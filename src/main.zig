@@ -96,6 +96,11 @@ const App = struct {
             error.InvalidFlag => return app.fail(1, "{s}\n", .{diagnostic}),
         };
         for (settings.warnings) |w| app.warn("{s}", .{w});
+        const data: q.paths.DataPaths = try .init(a, app.env, process_cwd, cwd);
+        if (args.list_sessions) {
+            app.stdout.writeAll(try q.choose.listing(a, app.io, data, cwd)) catch {};
+            return exit_code.success;
+        }
 
         const format = args.output_format orelse blk: {
             const name = settings.string(&.{ "output", "format" }) orelse break :blk .text;
@@ -104,7 +109,7 @@ const App = struct {
         if (q.headless.incompatibility(args, format)) |message| return app.fail(1, "{s}\n", .{message});
 
         if (args.proxy) |url| for ([_][]const u8{ "http_proxy", "https_proxy" }) |name| try app.env.put(name, url);
-        return app.runSession(.{ .args = args, .settings = settings, .format = format, .cwd = cwd, .paths = paths });
+        return app.runSession(.{ .args = args, .settings = settings, .format = format, .cwd = cwd, .paths = paths, .data = data });
     }
 
     /// null when the arguments asked for something other than a session.
@@ -148,13 +153,121 @@ const App = struct {
         format: q.args.OutputFormat,
         cwd: []const u8,
         paths: q.paths.Paths,
+        data: q.paths.DataPaths,
     };
+
+    fn permissionMode(app: *App, plan: Plan) Error!q.contracts.PermissionMode {
+        const Mode = q.contracts.PermissionMode;
+        const disabled = q.permission.bypassDisabled(plan.settings);
+        if (plan.args.permission_mode) |m| {
+            const mode = std.meta.stringToEnum(Mode, m).?; // validated by `args`
+            if (mode == .bypass_permissions and disabled) return app.fail(exit_code.failure, "{s}\n", .{q.permission.disabled_text});
+            return mode;
+        }
+        const raw = plan.settings.string(&.{ "general", "defaultPermissionMode" }) orelse return .default;
+        const mode = std.meta.stringToEnum(Mode, q.args.permissionMode(raw) orelse "") orelse {
+            app.warn("Invalid default permission mode \"{s}\" in settings. Falling back to \"default\".", .{raw});
+            return .default;
+        };
+        if (mode == .auto or mode == .plan) {
+            app.warn("Permission mode \"{s}\" is not supported by qodercli-zig. Falling back to \"default\".", .{raw});
+            return .default;
+        }
+        if (mode == .bypass_permissions and disabled) {
+            app.warn("{s} Falling back to \"default\".", .{q.permission.disabled_text});
+            return .default;
+        }
+        return mode;
+    }
+
+    fn settingList(app: *App, s: q.settings.Settings, keys: []const []const u8) Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (q.json.items(s.get(keys) orelse .null)) |x| if (x == .string) try out.append(app.arena, x.string);
+        return out.items;
+    }
+
+    /// Real paths of `--add-dir` and `permissions.additionalDirectories`.
+    fn addedDirs(app: *App, plan: Plan) Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        const configured = try app.settingList(plan.settings, &.{ "permissions", "additionalDirectories" });
+        for ([_][]const []const u8{ plan.args.add_dirs, configured }) |list| for (list) |raw| {
+            const tilde = raw.len > 0 and raw[0] == '~' and (raw.len == 1 or raw[1] == '/');
+            const full = if (tilde)
+                try std.fs.path.resolve(app.arena, &.{ plan.paths.home, std.mem.trimStart(u8, raw[1..], "/") })
+            else
+                try std.fs.path.resolve(app.arena, &.{ plan.cwd, raw });
+            const real = Io.Dir.cwd().realPathFileAlloc(app.io, full, app.arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    app.warn("Skipping additional directory {s}: {t}", .{ full, e });
+                    continue;
+                },
+            };
+            const dir = if (Io.Dir.cwd().statFile(app.io, real, .{})) |st| st.kind == .directory else |_| false;
+            if (dir) try out.append(app.arena, real) else app.warn("Skipping additional directory {s}: not a directory", .{full});
+        };
+        return out.items;
+    }
+
+    /// How commands see the environment: without the keys of model providers.
+    fn childEnv(app: *App, plan: Plan) Error!q.child_env.Options {
+        const a = app.arena;
+        const redaction = [_][]const u8{ "security", "environmentVariableRedaction" };
+        var extra: std.ArrayList([2][]const u8) = .empty;
+        // What the settings spell out is given on purpose.
+        if (plan.settings.get(&.{"env"})) |v| if (v == .object) for (v.object.keys(), v.object.values()) |key, x| {
+            if (x == .string) try extra.append(a, .{ key, x.string });
+        };
+        const enabled = plan.settings.get(&(redaction ++ .{"enabled"}));
+        return .{
+            .hidden = try q.providers.secretNames(a, plan.settings),
+            .redact = enabled != null and enabled.? == .bool and enabled.?.bool,
+            .allowed = try app.settingList(plan.settings, &(redaction ++ .{"allowed"})),
+            .blocked = try app.settingList(plan.settings, &(redaction ++ .{"blocked"})),
+            .extra = extra.items,
+        };
+    }
+
+    /// Tools that `--tools` leaves out, in the form of deny rules.
+    fn leftOut(app: *App, plan: Plan, builtin: []const q.contracts.Tool) Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        const wanted = plan.args.tools orelse blk: {
+            const core = plan.settings.get(&.{ "tools", "core" }) orelse return &.{};
+            if (core != .array) return &.{};
+            var list: std.ArrayList([]const u8) = .empty;
+            for (core.array.items) |x| if (x == .string) try q.args.splitTools(app.arena, &list, x.string);
+            break :blk list.items;
+        };
+        for (wanted) |w| if (std.ascii.eqlIgnoreCase(w, "default")) return &.{};
+        for (builtin) |t| {
+            for (wanted) |w| {
+                if (std.mem.eql(u8, w, t.spec.name)) break;
+            } else try out.append(app.arena, t.spec.name);
+        }
+        return out.items;
+    }
 
     fn runSession(app: *App, plan: Plan) Error!u8 {
         const a = app.arena;
         const args = plan.args;
+        const mode = try app.permissionMode(plan);
+        const add_dirs = try app.addedDirs(plan);
         const override = try app.textOrFile(args.system_prompt, args.system_prompt_file, plan.cwd);
         const append = try app.textOrFile(args.append_system_prompt, args.append_system_prompt_file, plan.cwd);
+
+        const choice = switch (try q.choose.choose(a, app.io, plan.data, plan.cwd, .{
+            .session_id = args.session_id,
+            .latest = args.continue_latest,
+            .wanted = args.resume_id,
+            .fork = args.fork_session,
+            .persist = !args.no_session_persistence,
+        })) {
+            .ok => |x| x,
+            .fail => |message| return app.fail(exit_code.input, "{s}\n", .{message}),
+        };
+        const loaded = choice.loaded orelse q.resume_session.Loaded{};
+        if (loaded.bad_lines > 0) app.warn("Warning: {d} damaged lines of the session were skipped.", .{loaded.bad_lines});
+        if (loaded.broken_chain) app.warn("Warning: the start of the session is missing.", .{});
 
         const rt = try q.Runtime.init(app.gpa, app.io, .{ .env = app.env });
         defer if (!app.leave_now) rt.deinit();
@@ -174,7 +287,7 @@ const App = struct {
             var warnings: std.ArrayList([]const u8) = .empty;
             const catalog = try q.providers.load(a, app.env, plan.settings, &warnings);
             for (warnings.items) |w| app.warn("{s}", .{w});
-            model_key = args.model orelse plan.settings.string(&.{ "model", "name" }) orelse "";
+            model_key = args.model orelse loaded.model orelse plan.settings.string(&.{ "model", "name" }) orelse "";
             const ref = catalog.find(model_key) orelse
                 return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
             display = ref.model.display_name;
@@ -191,15 +304,59 @@ const App = struct {
 
         var registry: q.contracts.Registry = .init(app.gpa);
         defer registry.deinit();
-        if (std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1")) {
-            registry.setOwned(.builtin, &.{try q.stub.tool(a)}) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Conflict => unreachable, // the registry is empty
-            };
-        }
-        const view = try q.contracts.ToolView.mainView(a, &registry, .{});
+        var host: q.ToolHost = .{ .rt = rt, .data = plan.data, .home = plan.paths.home, .config_dir_name = plan.paths.dir_name };
+        var inbox: q.inbox = .init(app.gpa);
+        defer inbox.deinit();
+        var tasks: q.tasks = .{ .rt = rt, .output = undefined, .inbox = &inbox };
+        defer if (!app.leave_now) tasks.deinit();
+        var bash: q.bash_tool.Bash = .{
+            .host = &host,
+            .tasks = &tasks,
+            .env = try app.childEnv(plan),
+            .background_timeout_ms = if (args.input_format == .text) 600_000 else 1_800_000,
+        };
+        var builtin: std.ArrayList(q.contracts.Tool) = .empty;
+        try builtin.appendSlice(a, &.{
+            try bash.tool(a),
+            try q.edit_tool.tool(a, &host),
+            try q.glob_tool.tool(a, &host),
+            try q.grep_tool.tool(a, &host),
+            try q.read_tool.tool(a, &host),
+            try q.task_stop.tool(a, &tasks),
+            try q.write_tool.tool(a, &host),
+        });
+        if (std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1")) try builtin.append(a, try q.stub.tool(a));
+        registry.setOwned(.builtin, builtin.items) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Conflict => unreachable, // the registry is empty
+        };
+
+        const engine = try q.permission.init(rt, .{
+            .settings = plan.settings,
+            .home = plan.paths.home,
+            .data = plan.data,
+            .config_dir_name = plan.paths.dir_name,
+            .allowed = args.allowed_tools,
+            .disallowed = try std.mem.concat(a, []const u8, &.{ args.disallowed_tools, try app.leftOut(plan, builtin.items) }),
+            // The history of a copied session still points at these files.
+            .readable = if (choice.source) |id| try a.dupe([]const u8, &.{try plan.data.toolResults(a, id)}) else &.{},
+            .mode = mode,
+        });
+        defer if (!app.leave_now) engine.deinit();
+        host.engine = engine;
+        const names = try a.alloc([]const u8, builtin.items.len);
+        for (names, builtin.items) |*n, t| n.* = t.spec.name;
+        for (try engine.warnings(a, names)) |w| app.warn("{s}", .{w});
+        const view = try q.contracts.ToolView.mainView(a, &registry, .{ .deny = try engine.hiddenTools(a, names) });
+
         var hooks: q.HookEngine = .{ .rt = rt };
-        var executor: q.executor.Executor = .{ .registry = &registry, .hooks = hooks.hooks() };
+        var executor: q.executor.Executor = .{
+            .registry = &registry,
+            .hooks = hooks.hooks(),
+            .engine = engine,
+            .data = plan.data,
+            .repeat_limit = q.executor.repeatLimit(app.env),
+        };
         var emitter: q.Emitter = .{
             .rt = rt,
             .writer = app.stdout,
@@ -215,16 +372,35 @@ const App = struct {
             .hooks = hooks.hooks(),
             .output = emitter.output(),
         };
-        const fresh = q.ids.newUuid(app.io);
+        executor.output = emitter.output();
+        tasks.output = emitter.output();
         const scope = try q.Scope.create(rt, .{
-            .session_id = args.session_id orelse &fresh,
+            .session_id = choice.id,
             .model_key = model_key,
             .max_turns = args.max_turns orelse q.Scope.default_max_turns,
             .cwd = plan.cwd,
-            .permission_mode = if (args.deferred.permission_mode) |m| std.meta.stringToEnum(q.contracts.PermissionMode, m).? else .default, // validated by `args`
+            .permission_mode = mode,
             .tools = view,
+            .add_dirs = add_dirs,
         });
         defer if (!app.leave_now) scope.release();
+
+        var store: q.store.Store = undefined;
+        store.init(rt, .{
+            .header = .{
+                .session_id = choice.id,
+                .cwd = plan.cwd,
+                .version = q.version,
+                .git_branch = try q.instructions.gitBranch(a, app.io, plan.cwd),
+            },
+            .path = if (args.no_session_persistence) null else try plan.data.transcript(a, choice.id),
+            .lock_path = try plan.data.lock(a, choice.id),
+            .lock = choice.lock,
+            .existing = choice.loaded != null and choice.source == null,
+        });
+        defer if (!app.leave_now) store.deinit();
+        try app.restore(&store, choice.source, loaded.entries);
+        try q.resume_session.restoreFiles(&scope.read_state, loaded.entries);
 
         var session: q.headless.Session = undefined;
         session.init(rt, &services, &emitter, scope, .{
@@ -236,8 +412,13 @@ const App = struct {
             .model_wire = wire_model,
             .system = try q.prompt.system(a, .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root }),
             .stderr = app.stderr,
+            .engine = engine,
+            .store = &store,
+            .tasks = &tasks,
+            .resumed = loaded.entries.len > 0,
         });
         const code = try session.run();
+        q.process.killLingering(app.io);
         if (session.abandoned_reader) {
             app.leave_now = true;
             return code;
@@ -247,6 +428,25 @@ const App = struct {
         while (rt.busy()) rt.pumpOnce();
         session.deinit();
         return code;
+    }
+
+    /// Puts an earlier conversation into the log; one from another session
+    /// gets new ids and is written.
+    fn restore(app: *App, store: *q.store.Store, source: ?[]const u8, entries: []const q.contracts.Entry) Error!void {
+        if (source == null) {
+            for (entries) |e| try store.restore(e);
+            return;
+        }
+        store.copying_from = source;
+        defer store.copying_from = null;
+        var parent: ?q.contracts.Uuid = null;
+        for (entries) |e| {
+            var copy = e;
+            copy.uuid = q.ids.newUuid(app.io);
+            copy.parent = parent;
+            parent = copy.uuid;
+            try store.copy(copy, e.uuid);
+        }
     }
 
     fn loadFake(app: *App, file: []const u8, model: ?[]const u8) Error!q.fake.FakeProvider {

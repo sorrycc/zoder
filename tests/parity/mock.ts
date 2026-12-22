@@ -36,7 +36,9 @@ export function startMock() {
       const reply = script[Math.min(seen.length, script.length) - 1];
       const stream = new ReadableStream({
         start(controller) {
-          controller.enqueue(new TextEncoder().encode(reply.body));
+          // Every response has an id of its own; QC joins answers with the same one.
+          const body = reply.body.replaceAll(/"(chatcmpl|msg|resp)[-_]1"/g, `"$1-${seen.length}"`);
+          controller.enqueue(new TextEncoder().encode(body));
           if (!reply.hang) controller.close();
         },
       });

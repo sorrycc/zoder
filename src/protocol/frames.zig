@@ -4,6 +4,7 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
+const time = @import("../base/time.zig");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const Allocator = std.mem.Allocator;
@@ -51,6 +52,7 @@ pub const Encoder = struct {
                 try out.append(e.arena, try e.identify(v));
             },
             .result => |r| try out.append(e.arena, try e.result(r.*)),
+            .system => |v| try out.append(e.arena, try e.identify(try json.shallowCopy(e.arena, v))),
             .raw => |v| try out.append(e.arena, v),
         }
     }
@@ -180,13 +182,21 @@ pub const Encoder = struct {
             try json.object(e.arena, .{ .type = "text", .text = u.block.text.text })
         else
             try e.block(u.block);
+        const origin: ?Value = if (u.notification) try json.object(e.arena, .{ .kind = "task-notification" }) else null;
+        var meta: ?Value = null;
+        if (u.denial_kind) |kind| if (u.block == .tool_result) {
+            meta = json.emptyArray(e.arena);
+            try json.push(&meta.?, try json.object(e.arena, .{ .id = u.block.tool_result.tool_use_id, .non_execution_kind = kind }));
+        };
         return json.object(e.arena, .{
             .type = "user",
+            .origin = origin,
+            .tool_result_meta = meta,
             .message = .{ .role = "user", .content = .{content} },
             .parent_tool_use_id = e.parent(),
             .session_id = e.scope.session_id,
             .uuid = @as([]const u8, try e.arena.dupe(u8, &u.uuid)),
-            .timestamp = try isoTime(e.arena, u.timestamp_ms),
+            .timestamp = try time.iso(e.arena, u.timestamp_ms),
             .isSynthetic = u.synthetic,
             .tool_use_result = u.structured,
         });
@@ -269,16 +279,16 @@ pub const Encoder = struct {
             .stop_reason = stopValue(r.stop_reason),
             .total_cost_usd = 0,
             .total_credits = 0,
-            .usage = try e.usage(r.usage.total(), .{ .request_id = r.last_request_id, .ratio = r.context_usage_ratio, .hidden = true }),
+            .usage = if (r.shown_usage) |u| try e.usage(u, .{}) else try e.usage(r.usage.total(), .{ .request_id = r.last_request_id, .ratio = r.context_usage_ratio, .hidden = true }),
             .modelUsage = by_model,
-            .permission_denials = json.emptyArray(a),
+            .permission_denials = r.denials,
         });
         if (!ok) {
             var errors = json.emptyArray(a);
             try json.push(&errors, .{ .string = try errorText(a, r) });
             try json.put(a, &v, "errors", errors);
         }
-        const terminal: ?[]const u8 = if (r.outcome == .max_turns)
+        const terminal: ?[]const u8 = r.terminal orelse if (r.outcome == .max_turns)
             "max_turns"
         else if (r.aborted_while) |w| switch (w) {
             .streaming => "aborted_streaming",
@@ -297,6 +307,7 @@ pub const Encoder = struct {
             if (err.provider_message) |m| try json.put(a, &v, "error_message", .{ .string = m });
         }
         if (!r.not_started) try json.put(a, &v, "fast_mode_state", .{ .string = "off" });
+        if (r.notification) try json.put(a, &v, "origin", try json.object(a, .{ .kind = "task-notification" }));
         return e.identify(v);
     }
 };
@@ -314,20 +325,6 @@ pub fn errorText(arena: Allocator, r: c.TurnResult) Allocator.Error![]const u8 {
 /// null becomes an explicit JSON null.
 fn stopValue(s: ?types.StopReason) Value {
     return if (s) |x| .{ .string = @tagName(x) } else .null;
-}
-
-/// 2026-01-02T03:04:05.678Z
-pub fn isoTime(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
-    const t: u64 = @intCast(@max(ms, 0));
-    const seconds: std.time.epoch.EpochSeconds = .{ .secs = t / 1000 };
-    const year_day = seconds.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    const day = seconds.getDaySeconds();
-    return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        year_day.year,         month_day.month.numeric(), month_day.day_index + 1,
-        day.getHoursIntoDay(), day.getMinutesIntoHour(),  day.getSecondsIntoMinute(),
-        t % 1000,
-    });
 }
 
 // ---- tests ------------------------------------------------------------------

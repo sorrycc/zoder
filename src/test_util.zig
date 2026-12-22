@@ -4,6 +4,17 @@ const std = @import("std");
 const util = @import("base/util.zig");
 const Io = std.Io;
 
+/// `s` written `n` times.
+pub fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        var out: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+        const done = out;
+        break :blk &done;
+    };
+}
+
 /// A temporary directory outside this repository, for tests that look for
 /// `.git` in parent directories.
 pub const SystemTmp = struct {

@@ -9,8 +9,8 @@
 //!
 //! Matching works on UTF-8 code points: `.` and classes consume one whole
 //! scalar value. A byte that does not start a valid UTF-8 sequence is a
-//! single unit that only `.` and negated classes match. `\d`, `\w`, `\s`,
-//! `\b` and the POSIX classes are ASCII-only; case-insensitive matching
+//! single unit that only `.` and negated classes match. `\d`, `\w`, `\s` and
+//! `\b` follow Unicode, the POSIX classes are ASCII-only; case-insensitive matching
 //! folds ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic letters.
 //!
 //! A compiled `Regex` is immutable and can be shared between threads; each
@@ -18,6 +18,7 @@
 //! so a search never allocates.
 
 const std = @import("std");
+const unicode_ranges = @import("unicode_ranges.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
@@ -27,6 +28,8 @@ pub const Options = struct {
     multiline: bool = false,
     /// `.` also matches `\n`; `(?s)` inline.
     dot_all: bool = false,
+    /// With `multiline`: a line can also end in `\r\n` or `\r`.
+    crlf: bool = false,
 };
 
 pub const CompileError = error{ OutOfMemory, InvalidPattern };
@@ -65,7 +68,7 @@ fn r(lo: u32, hi: u32) Range {
 /// A character class: sorted, disjoint ranges plus an ASCII bitmap.
 const Class = struct { ascii: u128, off: u32, len: u32 };
 
-const Assert = enum { text_start, text_end, line_start, line_end, word, not_word, word_start, word_end };
+const Assert = enum { text_start, text_end, line_start, line_end, crlf_start, crlf_end, word, not_word, word_start, word_end };
 
 const Inst = union(enum) {
     /// Consume exactly this unit.
@@ -115,7 +118,7 @@ pub const Regex = struct {
             .gpa = gpa,
             .src = pattern,
             .diag = diag,
-            .flags = .{ .i = opts.case_insensitive, .m = opts.multiline, .s = opts.dot_all },
+            .flags = .{ .i = opts.case_insensitive, .m = opts.multiline, .s = opts.dot_all, .crlf = opts.crlf },
         };
         defer p.deinit();
         const root = try p.parseAlt();
@@ -418,8 +421,25 @@ pub const Matcher = struct {
     }
 };
 
-fn isWordByte(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '_';
+/// Whether the character that starts at `pos` belongs to `\w`.
+fn wordAt(hay: []const u8, pos: usize) bool {
+    if (hay[pos] < 0x80) return std.ascii.isAlphanumeric(hay[pos]) or hay[pos] == '_';
+    const cp = decode(hay, pos).cp;
+    var lo: usize = 0;
+    var hi: usize = word_unicode.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp > word_unicode[mid].hi) lo = mid + 1 else hi = mid;
+    }
+    return lo < word_unicode.len and cp >= word_unicode[lo].lo;
+}
+
+fn wordBefore(hay: []const u8, pos: usize) bool {
+    var start = pos - 1;
+    while (start > 0 and pos - start < 4 and isCont(hay[start])) start -= 1;
+    // A stray continuation byte is not part of a character.
+    if (hay[start] >= 0x80 and start + decode(hay, start).len != pos) return false;
+    return wordAt(hay, start);
 }
 
 fn check(a: Assert, hay: []const u8, pos: usize) bool {
@@ -428,9 +448,12 @@ fn check(a: Assert, hay: []const u8, pos: usize) bool {
         .text_end => pos == hay.len,
         .line_start => pos == 0 or hay[pos - 1] == '\n',
         .line_end => pos == hay.len or hay[pos] == '\n',
+        // Never between `\r` and `\n`.
+        .crlf_start => pos == 0 or hay[pos - 1] == '\n' or (hay[pos - 1] == '\r' and (pos == hay.len or hay[pos] != '\n')),
+        .crlf_end => pos == hay.len or hay[pos] == '\r' or (hay[pos] == '\n' and (pos == 0 or hay[pos - 1] != '\r')),
         .word, .not_word, .word_start, .word_end => {
-            const before = pos > 0 and isWordByte(hay[pos - 1]);
-            const after = pos < hay.len and isWordByte(hay[pos]);
+            const before = pos > 0 and wordBefore(hay, pos);
+            const after = pos < hay.len and wordAt(hay, pos);
             return switch (a) {
                 .word => before != after,
                 .not_word => before == after,
@@ -509,6 +532,18 @@ const digit_ranges = [_]Range{r('0', '9')};
 const word_ranges = [_]Range{ r('0', '9'), r('A', 'Z'), r('_', '_'), r('a', 'z') };
 const space_ranges = [_]Range{ r('\t', '\r'), r(' ', ' ') };
 
+// `\d`, `\w` and `\s`; the POSIX classes above stay ASCII.
+const digit_unicode = fromTable(&unicode_ranges.digit);
+const word_unicode = fromTable(&unicode_ranges.word);
+const space_unicode = fromTable(&unicode_ranges.space);
+
+fn fromTable(comptime table: []const [2]u32) [table.len]Range {
+    @setEvalBranchQuota(10_000);
+    var out: [table.len]Range = undefined;
+    for (&out, table) |*x, row| x.* = r(row[0], row[1]);
+    return out;
+}
+
 const posix_classes = [_]struct { name: []const u8, ranges: []const Range }{
     .{ .name = "alnum", .ranges = &.{ r('0', '9'), r('A', 'Z'), r('a', 'z') } },
     .{ .name = "alpha", .ranges = &.{ r('A', 'Z'), r('a', 'z') } },
@@ -575,7 +610,7 @@ const Node = union(enum) {
     repeat: struct { sub: u32, min: u32, max: ?u32, greedy: bool },
 };
 
-const Flags = struct { i: bool, m: bool, s: bool };
+const Flags = struct { i: bool, m: bool, s: bool, crlf: bool = false };
 
 const Perl = enum { digit, not_digit, word, not_word, space, not_space };
 
@@ -682,11 +717,11 @@ const Parser = struct {
             },
             '^' => {
                 p.pos += 1;
-                return try p.add(.{ .assert = if (p.flags.m) .line_start else .text_start });
+                return try p.add(.{ .assert = if (!p.flags.m) .text_start else if (p.flags.crlf) .crlf_start else .line_start });
             },
             '$' => {
                 p.pos += 1;
-                return try p.add(.{ .assert = if (p.flags.m) .line_end else .text_end });
+                return try p.add(.{ .assert = if (!p.flags.m) .text_end else if (p.flags.crlf) .crlf_end else .line_end });
             },
             '\\' => return switch (try p.parseEscape(false)) {
                 .cp => |cp| try p.literal(cp),
@@ -934,12 +969,12 @@ const Parser = struct {
 
     fn addPerl(p: *Parser, k: Perl) Error!void {
         const rs: []const Range, const negate = switch (k) {
-            .digit => .{ &digit_ranges, false },
-            .not_digit => .{ &digit_ranges, true },
-            .word => .{ &word_ranges, false },
-            .not_word => .{ &word_ranges, true },
-            .space => .{ &space_ranges, false },
-            .not_space => .{ &space_ranges, true },
+            .digit => .{ &digit_unicode, false },
+            .not_digit => .{ &digit_unicode, true },
+            .word => .{ &word_unicode, false },
+            .not_word => .{ &word_unicode, true },
+            .space => .{ &space_unicode, false },
+            .not_space => .{ &space_unicode, true },
         };
         try appendSet(p.gpa, &p.set, rs, negate);
     }
@@ -1535,7 +1570,12 @@ test "UTF-8 units" {
     try expectFind(".", "\xff", .{ 0, 1 });
     try expectFind("[^a]", "\xff", .{ 0, 1 });
     try expectFind("a.b", "a\xc3b", .{ 0, 3 });
-    try expectFind("\\w", "\xc3\xa9", null);
+    try expectFind("\\w", "\xc3\xa9", .{ 0, 2 });
+    try expectFind("\\w+", " 中文 ", .{ 1, 7 });
+    try expectFind("\\bend\\b", "éend end", .{ 6, 9 });
+    try expectFind("\\W", "é\u{3002}", .{ 2, 5 });
+    try expectFind("\\s", "a\u{3000}", .{ 1, 4 });
+    try expectFind("\\d", "\u{0663}", .{ 0, 2 });
     try expectFind("[a-z]", "\xe2\x82a", .{ 2, 3 });
 }
 

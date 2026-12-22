@@ -18,6 +18,10 @@ pub const Options = struct {
     agent_type: ?[]const u8 = null,
     /// A background agent is canceled only with the whole runtime.
     background: bool = false,
+    /// Further directories the agent may read and write.
+    add_dirs: []const []const u8 = &.{},
+    /// null: the parent's, or one made from `cwd`. Strings are copied.
+    workspace: ?c.Workspace = null,
 };
 
 pub const default_max_turns = 1000;
@@ -30,7 +34,17 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
     errdefer arena.deinit();
     const a = arena.allocator();
     const cwd = try a.dupe(u8, opts.cwd);
-    const roots = try a.dupe([]const u8, &.{cwd});
+    const workspace: c.Workspace = if (opts.workspace orelse (if (opts.parent) |p| p.workspace else null)) |w| .{
+        .root = try a.dupe(u8, w.root),
+        .project_root = try a.dupe(u8, w.project_root),
+        .write_roots = try dupeList(a, null, w.write_roots),
+        .read_roots = try dupeList(a, null, w.read_roots),
+        .sealed = try dupeList(a, null, w.sealed),
+        .clean_git_env = w.clean_git_env,
+    } else blk: {
+        const roots = try dupeList(a, cwd, opts.add_dirs);
+        break :blk .{ .root = cwd, .project_root = cwd, .write_roots = roots, .read_roots = roots };
+    };
     const token_parent = if (opts.parent != null and !opts.background) &opts.parent.?.cancel else &rt.root_cancel;
     s.* = .{
         .rt = rt,
@@ -46,9 +60,10 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
         .model_key = try a.dupe(u8, opts.model_key),
         .max_turns = opts.max_turns,
         .cwd = cwd,
-        .workspace = .{ .root = cwd, .project_root = cwd, .write_roots = roots, .read_roots = roots },
+        .workspace = workspace,
         .declared_permission_mode = opts.permission_mode,
         .tools = opts.tools,
+        .read_state = .init(rt.gpa),
     };
     s.arena = arena; // moved in only after its last allocation
     if (opts.parent) |p| p.retain();
@@ -57,6 +72,26 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
 
 fn dupeOptional(a: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
     return if (s) |x| try a.dupe(u8, x) else null;
+}
+
+fn dupeList(a: Allocator, first: ?[]const u8, rest: []const []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (first) |s| try out.append(a, s);
+    for (rest) |s| try out.append(a, try a.dupe(u8, s));
+    return out.items;
+}
+
+test "runtime scope: file state forgets the least recently used" {
+    var f: c.FileState = .init(std.testing.allocator);
+    defer f.deinit();
+    const s: c.FileState.State = .{ .hash = undefined, .mtime_ms = 1, .full = true };
+    var buf: [16]u8 = undefined;
+    for (0..c.FileState.max_entries) |i| try f.put(try std.fmt.bufPrint(&buf, "/{d}", .{i}), s);
+    try std.testing.expect(f.get("/0") != null);
+    try f.put("/new", s);
+    try std.testing.expect(f.get("/1") == null and f.get("/0") != null and f.get("/new") != null);
+    f.remove("/new");
+    try std.testing.expect(f.get("/new") == null);
 }
 
 test "runtime scope: references and cancellation" {

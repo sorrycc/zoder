@@ -85,12 +85,26 @@ pub fn Registry(comptime Tool: type) type {
             return out[0..n];
         }
 
-        /// Up to three visible tools to offer for an unknown name.
+        /// Up to three visible tools to offer for an unknown name, the most
+        /// similar first.
         pub fn suggest(r: *const Self, view: *const ToolView, name: []const u8, out: *[3][]const u8) [][]const u8 {
             _ = r;
-            _ = name; // phase 2 ranks by similarity
-            const n = @min(view.names.len, out.len);
-            @memcpy(out[0..n], view.names[0..n]);
+            var distances: [3]usize = undefined;
+            var n: usize = 0;
+            for (view.names) |candidate| {
+                const d = editDistance(name, candidate);
+                var at = n;
+                while (at > 0 and distances[at - 1] > d) at -= 1;
+                if (at == out.len) continue;
+                if (n < out.len) n += 1;
+                var i = n - 1;
+                while (i > at) : (i -= 1) {
+                    out[i] = out[i - 1];
+                    distances[i] = distances[i - 1];
+                }
+                out[at] = candidate;
+                distances[at] = d;
+            }
             return out[0..n];
         }
 
@@ -135,6 +149,29 @@ pub const ToolView = struct {
         return v;
     }
 
+    /// The view of a child agent: what the parent has, narrowed by `allow`,
+    /// plus the private tools in `add`, minus `deny`.
+    pub fn derive(parent: *const ToolView, registry: anytype, arena: Allocator, f: ViewFilter) error{ OutOfMemory, NotPrivate }!*ToolView {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (parent.names) |name| {
+            if (f.allow) |allow| if (!listed(allow, name)) continue;
+            if (!listed(f.deny, name)) try names.append(arena, name);
+        }
+        for (f.add) |name| {
+            // Anything else would give back a tool the parent was denied.
+            const t = registry.find(name) orelse return error.NotPrivate;
+            if (!t.private) return error.NotPrivate;
+            if (!listed(f.deny, name) and !listed(names.items, name)) try names.append(arena, t.spec.name);
+        }
+        std.mem.sort([]const u8, names.items, {}, lessThan);
+        const v = try arena.create(ToolView);
+        v.* = .{
+            .names = names.items,
+            .denied_agent_types = try std.mem.concat(arena, []const u8, &.{ parent.denied_agent_types, f.deny_agent_types }),
+        };
+        return v;
+    }
+
     /// The declarations sent to the model; deferred tools are left out.
     pub fn specs(v: *const ToolView, registry: anytype, arena: Allocator) error{OutOfMemory}![]const types.ToolSpec {
         var out: std.ArrayList(types.ToolSpec) = .empty;
@@ -149,6 +186,26 @@ pub const ToolView = struct {
 fn listed(list: []const []const u8, name: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
+}
+
+const max_distance_len = 64;
+
+/// Levenshtein distance; only the first bytes of long names count.
+fn editDistance(a_full: []const u8, b_full: []const u8) usize {
+    const a = a_full[0..@min(a_full.len, max_distance_len)];
+    const b = b_full[0..@min(b_full.len, max_distance_len)];
+    var row: [max_distance_len + 1]usize = undefined;
+    for (row[0 .. b.len + 1], 0..) |*x, i| x.* = i;
+    for (a, 1..) |ca, i| {
+        var diagonal = row[0];
+        row[0] = i;
+        for (b, 1..) |cb, j| {
+            const above = row[j];
+            row[j] = @min(@min(above, row[j - 1]) + 1, diagonal + @intFromBool(ca != cb));
+            diagonal = above;
+        }
+    }
+    return row[b.len];
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -193,4 +250,42 @@ test "runtime registry: ownership, views and order" {
     try std.testing.expectEqualStrings("Workflow", R.canonicalName("RunWorkflow"));
     var three: [3][]const u8 = undefined;
     try std.testing.expectEqual(3, r.suggest(v, "Nope", &three).len);
+}
+
+test "runtime registry: suggestions are ranked like QC" {
+    const T = struct { spec: types.ToolSpec };
+    const r: Registry(T) = .init(std.testing.allocator);
+    const view: ToolView = .{ .names = &.{ "Agent", "Bash", "Edit", "Glob", "Grep", "Read", "Write" } };
+    // Captured from QC.
+    const cases = [_][4][]const u8{
+        .{ "Reed", "Read", "Grep", "Agent" },
+        .{ "Nope", "Bash", "Edit", "Glob" },
+        .{ "Globb", "Glob", "Grep", "Agent" },
+        .{ "edit", "Edit", "Write", "Agent" },
+    };
+    for (cases) |row| {
+        var three: [3][]const u8 = undefined;
+        for (r.suggest(&view, row[0], &three), row[1..]) |got, want| try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "runtime registry: a child view never exceeds its parent" {
+    const T = struct { spec: types.ToolSpec, deferred: bool = false, private: bool = false };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Registry(T) = .init(std.testing.allocator);
+    defer r.deinit();
+    const spec = struct {
+        fn spec(name: []const u8) types.ToolSpec {
+            return .{ .name = name, .description = "", .input_schema = .null };
+        }
+    }.spec;
+    try r.setOwned(.builtin, &.{ .{ .spec = spec("A") }, .{ .spec = spec("B") }, .{ .spec = spec("P"), .private = true } });
+    const parent = try ToolView.mainView(a, &r, .{ .deny = &.{"B"} });
+    const child = try parent.derive(&r, a, .{ .add = &.{"P"}, .allow = &.{ "A", "B" } });
+    try std.testing.expect(child.contains("A") and child.contains("P") and !child.contains("B"));
+    try std.testing.expectError(error.NotPrivate, parent.derive(&r, a, .{ .add = &.{"B"} }));
+    const less = try child.derive(&r, a, .{ .deny = &.{"P"} });
+    try std.testing.expect(!less.contains("P"));
 }

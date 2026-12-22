@@ -35,7 +35,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   const paths: Paths = { cwd: join(base, 'ws'), home: join(base, 'home'), port: mock.port! };
   mkdirSync(paths.cwd, { recursive: true });
   mkdirSync(join(paths.home, '.qoder'), { recursive: true });
-  mock.register(key, s.replies);
+  mock.register(key, s.replies.map((r) => ({ ...r, body: r.body.replaceAll('<ws>', paths.cwd) })));
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
   const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider } }), ...s.settings };
@@ -58,10 +58,6 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
     const r = Bun.spawnSync(['sh', '-c', s.setup], { cwd: paths.cwd, env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
     if (r.exitCode !== 0) throw new Error(`${s.name}: setup failed: ${r.stderr}`);
   }
-  const args = [...s.args];
-  if (s.model !== null) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
-  if (!args.includes('-o') && s.format !== 'settings') args.push('--output-format', s.format ?? 'stream-json');
-  const cmd = side === 'zig' ? [binary, ...args] : ['bun', join(qcDir, 'packages/cli/bin.ts'), ...args];
   if (side === 'qc') {
     Object.assign(env, {
       BRAND_NAME: 'Qoder',
@@ -71,6 +67,30 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
       BRAND_FIXED_ENV_PREFIX: 'QODER_',
     });
   }
+  // The runs of one scenario share their directories and the reply script.
+  const outcomes: { exit: number | null; stdout: string; stderr: string }[] = [];
+  for (const run of [s.args, ...(s.then ?? [])]) {
+    const args = run.map((a) => a.replaceAll('<ws>', paths.cwd));
+    if (s.model !== null) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
+    if (!args.includes('-o') && s.format !== 'settings') args.push('--output-format', s.format ?? 'stream-json');
+    const cmd = side === 'zig' ? [binary, ...args] : ['bun', join(qcDir, 'packages/cli/bin.ts'), ...args];
+    outcomes.push(await runOnce(s, key, cmd, paths, env));
+  }
+  const norm = (x: string) => x.replaceAll(key, s.name);
+  const last = outcomes[outcomes.length - 1];
+  return JSON.parse(
+    norm(
+      JSON.stringify({
+        exit: last.exit,
+        stdout: (s.format ?? 'stream-json') === 'text' ? plain(outcomes.map((o) => o.stdout).join(''), paths) : outcomes.flatMap((o) => frames(o.stdout, paths, s.unordered)),
+        stderr: plain(outcomes.map((o) => o.stderr).join(''), paths),
+        requests: mock.requests(key).map((r) => request(r, paths)),
+      }),
+    ),
+  );
+}
+
+async function runOnce(s: Scenario, key: string, cmd: string[], paths: Paths, env: Record<string, string>) {
   const child = Bun.spawn(cmd, { cwd: paths.cwd, env, stdin: s.stdin === undefined ? 'ignore' : new Blob([s.stdin]), stdout: 'pipe', stderr: 'pipe' });
   const timer = setTimeout(() => child.kill('SIGKILL'), TIMEOUT_MS);
   if (s.signal) {
@@ -83,18 +103,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
   await child.exited;
   clearTimeout(timer);
-  const exit = child.exitCode ?? (child.signalCode === 'SIGINT' ? 130 : child.signalCode === 'SIGTERM' ? 143 : null);
-  const norm = (x: string) => x.replaceAll(key, s.name);
-  return JSON.parse(
-    norm(
-      JSON.stringify({
-        exit,
-        stdout: (s.format ?? 'stream-json') === 'text' ? plain(stdout, paths) : frames(stdout, paths),
-        stderr: plain(stderr, paths),
-        requests: mock.requests(key).map((r) => request(r, paths)),
-      }),
-    ),
-  );
+  return { exit: child.exitCode ?? (child.signalCode === 'SIGINT' ? 130 : child.signalCode === 'SIGTERM' ? 143 : null), stdout, stderr };
 }
 
 function diff(a: any, b: any, path: string, out: string[], allowed: string[] = []) {
@@ -118,10 +127,10 @@ function diff(a: any, b: any, path: string, out: string[], allowed: string[] = [
  * The Zig prompt must be QC's prompt minus the lines listed in
  * omitted-prompt-lines.txt, in the same order.
  */
-function diffSystem(qc: string[], zig: string[], out: string[]) {
+function diffSystem(qc: string[], zig: string[], out: string[], more: string[] = []) {
   const file = join(import.meta.dir, 'omitted-prompt-lines.txt');
   const omitted = new Set(existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
-  const strip = (blocks: string[]) => blocks.join('\n\n').split('\n').filter((l) => l !== '' && !omitted.has(l));
+  const strip = (blocks: string[]) => blocks.join('\n\n').split('\n').filter((l) => l !== '' && !omitted.has(l) && !more.some((m) => l.startsWith(m)));
   diff(strip(qc), strip(zig), 'system', out);
 }
 
@@ -151,7 +160,7 @@ await Promise.all(
           diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
           const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);
           diff(bare(qc), bare(zig), 'request', problems, s.differs);
-          if (qc.requests[0] && zig.requests[0]) diffSystem(qc.requests[0].system, zig.requests[0].system, problems);
+          if (qc.requests[0] && zig.requests[0]) diffSystem(qc.requests[0].system, zig.requests[0].system, problems, s.omitted);
         }
       } catch (e) {
         problems.push(String(e));

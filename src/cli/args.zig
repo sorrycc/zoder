@@ -14,16 +14,10 @@ pub const InputFormat = enum { text, @"stream-json" };
 
 /// Accepted now, used by later phases.
 pub const DeferredArgs = struct {
-    permission_mode: ?[]const u8 = null,
-    tools: ?[]const []const u8 = null,
-    allowed_tools: []const []const u8 = &.{},
-    disallowed_tools: []const []const u8 = &.{},
-    add_dirs: []const []const u8 = &.{},
     include_hook_events: bool = false,
     headless_fast_hooks: bool = false,
     disable_builtin_skills: bool = false,
     strict_mcp_config: bool = false,
-    no_session_persistence: bool = false,
 };
 
 pub const Args = struct {
@@ -44,7 +38,20 @@ pub const Args = struct {
     setting_sources: ?[]const settings.Source = null,
     max_turns: ?u32 = null,
     overrides: providers.Overrides = .{},
+    /// Canonical name of a mode, from the command line or the environment.
+    permission_mode: ?[]const u8 = null,
+    /// Entries of the tool lists, split; `tools` null means every tool.
+    tools: ?[]const []const u8 = null,
+    allowed_tools: []const []const u8 = &.{},
+    disallowed_tools: []const []const u8 = &.{},
+    add_dirs: []const []const u8 = &.{},
     session_id: ?[]const u8 = null,
+    continue_latest: bool = false,
+    /// "" when the flag had no value.
+    resume_id: ?[]const u8 = null,
+    fork_session: bool = false,
+    list_sessions: bool = false,
+    no_session_persistence: bool = false,
     include_partial_messages: bool = false,
     replay_user_messages: bool = false,
     fake_responses: ?[]const u8 = null,
@@ -76,7 +83,8 @@ const Id = enum {
     context_window, session_id, include_partial_messages, replay_user_messages, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
     add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, strict_mcp_config,
-    no_session_persistence, ignored, later, unsupported,
+    no_session_persistence, continue_latest, resume_session, fork_session, list_sessions,
+    ignored, later, unsupported,
     // zig fmt: on
 };
 const Option = struct { long: []const u8 = "", short: u8 = 0, arity: Arity = .flag, id: Id };
@@ -111,7 +119,12 @@ const options = [_]Option{
     .{ .long = "debug", .short = 'd', .id = .debug },
     .{ .long = "version", .short = 'v', .id = .version },
     .{ .long = "help", .short = 'h', .id = .help },
-    // Permissions, phase 2.
+    // Permissions and sessions.
+    .{ .long = "continue", .short = 'c', .id = .continue_latest },
+    .{ .long = "resume", .short = 'r', .arity = .optional, .id = .resume_session },
+    .{ .long = "fork-session", .id = .fork_session },
+    .{ .long = "list-sessions", .id = .list_sessions },
+    .{ .long = "no-session-persistence", .id = .no_session_persistence },
     .{ .long = "permission-mode", .arity = .value, .id = .permission_mode },
     .{ .long = "dangerously-skip-permissions", .id = .bypass },
     .{ .long = "yolo", .id = .bypass },
@@ -124,15 +137,10 @@ const options = [_]Option{
     .{ .long = "headless-fast-hooks", .id = .headless_fast_hooks },
     .{ .long = "disable-builtin-skills", .id = .disable_builtin_skills },
     .{ .long = "strict-mcp-config", .id = .strict_mcp_config },
-    .{ .long = "no-session-persistence", .id = .no_session_persistence },
     // Planned for later phases.
-    .{ .long = "continue", .short = 'c', .id = .later },
-    .{ .long = "resume", .short = 'r', .arity = .optional, .id = .later },
-    .{ .long = "fork-session", .id = .later },
     .{ .long = "resume-session-at", .arity = .value, .id = .later },
     .{ .long = "resume-drops-turn", .arity = .value, .id = .later },
     .{ .long = "name", .short = 'n', .arity = .value, .id = .later },
-    .{ .long = "list-sessions", .id = .later },
     .{ .long = "delete-session", .arity = .value, .id = .later },
     .{ .long = "permission-prompt-tool", .arity = .value, .id = .later },
     .{ .long = "session-mirror", .id = .later },
@@ -224,8 +232,6 @@ const Parser = struct {
     thinking: ?[]const u8 = null,
     thinking_budget: ?[]const u8 = null,
     context_window: ?[]const u8 = null,
-    saw_continue: bool = false,
-    saw_resume: bool = false,
     later: ?[]const u8 = null,
     unsupported: ?[]const u8 = null,
 
@@ -351,20 +357,25 @@ const Parser = struct {
             },
             .permission_mode => p.permission_mode = v,
             .bypass => p.bypass = true,
-            .tools => try p.tools.append(p.arena, v),
-            .allowed_tools => try p.allowed.append(p.arena, v),
-            .disallowed_tools => try p.disallowed.append(p.arena, v),
+            .tools => {
+                o.tools = &.{}; // an empty list means no tools
+                try splitTools(p.arena, &p.tools, v);
+            },
+            .allowed_tools => try splitTools(p.arena, &p.allowed, v),
+            .disallowed_tools => try splitTools(p.arena, &p.disallowed, v),
             .add_dir => try p.commaSeparated(&p.add_dirs, v),
             .include_hook_events => o.deferred.include_hook_events = true,
             .headless_fast_hooks => o.deferred.headless_fast_hooks = true,
             .disable_builtin_skills => o.deferred.disable_builtin_skills = true,
             .strict_mcp_config => o.deferred.strict_mcp_config = true,
-            .no_session_persistence => o.deferred.no_session_persistence = true,
+            .no_session_persistence => o.no_session_persistence = true,
+            .continue_latest => o.continue_latest = true,
+            .resume_session => o.resume_id = v,
+            .fork_session => o.fork_session = true,
+            .list_sessions => o.list_sessions = true,
             .ignored => try p.ignored.append(p.arena, try p.display(opt)),
-            .later => {
-                if (eql(u8, opt.long, "continue")) p.saw_continue = true;
-                if (eql(u8, opt.long, "resume")) p.saw_resume = true;
-                if (p.later == null) p.later = try p.display(opt);
+            .later => if (p.later == null) {
+                p.later = try p.display(opt);
             },
             .unsupported => if (p.unsupported == null) {
                 p.unsupported = try p.display(opt);
@@ -392,11 +403,11 @@ const Parser = struct {
             return p.fail("Invalid values:\n  Argument: input-format, Given: \"{s}\", Choices: \"text\", \"stream-json\"", .{f});
 
         if (p.permission_mode orelse envValue(env, "QODER_PERMISSION_MODE")) |raw| {
-            o.deferred.permission_mode = permissionMode(raw) orelse
+            o.permission_mode = permissionMode(raw) orelse
                 return p.fail("Invalid values:\n  Argument: permission-mode, Given: \"{s}\", Choices: \"default\", \"plan\", \"auto\", \"bypass_permissions\", \"accept_edits\", \"dont_ask\"", .{raw});
         }
-        if (p.bypass) o.deferred.permission_mode = "bypass_permissions";
-        if (p.saw_continue and p.saw_resume)
+        if (p.bypass) o.permission_mode = "bypass_permissions";
+        if (o.continue_latest and o.resume_id != null)
             return p.fail("Cannot combine --continue, --resume, --remote, and --remote-session.", .{});
 
         const positional: ?[]const u8 = if (p.positionals.items.len > 0) try std.mem.join(p.arena, " ", p.positionals.items) else null;
@@ -407,7 +418,9 @@ const Parser = struct {
 
         if (p.unsupported) |name| return p.fail("Error: {s} is not supported by qodercli-zig.", .{name});
         if (p.later) |name| return p.fail("Error: {s} is not supported yet by qodercli-zig.", .{name});
-        if (!o.print and p.prompt_flag == null and o.input_format != .@"stream-json")
+        for ([_][]const u8{ "auto", "plan" }) |mode| if (o.permission_mode) |m| if (eql(u8, m, mode))
+            return p.fail("Permission mode \"{s}\" is not supported by qodercli-zig", .{mode});
+        if (!o.print and p.prompt_flag == null and o.input_format != .@"stream-json" and !o.list_sessions)
             return p.fail("qodercli-zig only supports non-interactive mode. Use -p/--print.", .{});
 
         try p.modelOverrides();
@@ -424,10 +437,10 @@ const Parser = struct {
             }
             o.setting_sources = sources.items;
         }
-        if (p.tools.items.len > 0) o.deferred.tools = p.tools.items;
-        o.deferred.allowed_tools = p.allowed.items;
-        o.deferred.disallowed_tools = p.disallowed.items;
-        o.deferred.add_dirs = p.add_dirs.items;
+        if (o.tools != null) o.tools = p.tools.items;
+        o.allowed_tools = p.allowed.items;
+        o.disallowed_tools = p.disallowed.items;
+        o.add_dirs = p.add_dirs.items;
         o.ignored = p.ignored.items;
         return .{ .ok = o.* };
     }
@@ -474,6 +487,24 @@ const Parser = struct {
     }
 };
 
+/// Splits at commas and spaces that are not inside parentheses.
+pub fn splitTools(arena: Allocator, out: *std.ArrayList([]const u8), text: []const u8) Allocator.Error!void {
+    var depth: usize = 0;
+    var start: usize = 0;
+    for (text, 0..) |ch, i| switch (ch) {
+        '(' => depth += 1,
+        ')' => depth -|= 1,
+        ',', ' ' => if (depth == 0) {
+            const s = util.trimSpace(text[start..i]);
+            if (s.len > 0) try out.append(arena, s);
+            start = i + 1;
+        },
+        else => {},
+    };
+    const s = util.trimSpace(text[start..]);
+    if (s.len > 0) try out.append(arena, s);
+}
+
 fn envValue(env: *const Environ.Map, name: []const u8) ?[]const u8 {
     const s = util.trimSpace(util.getenv(env, name));
     return if (s.len > 0) s else null;
@@ -491,7 +522,7 @@ fn positiveInt(raw: []const u8) ?u32 {
 }
 
 /// Canonical name of a permission mode, ignoring case and punctuation.
-fn permissionMode(raw: []const u8) ?[]const u8 {
+pub fn permissionMode(raw: []const u8) ?[]const u8 {
     var buf: [32]u8 = undefined;
     var n: usize = 0;
     for (raw) |c| if (std.ascii.isAlphanumeric(c)) {
@@ -533,8 +564,19 @@ pub const usage =
     \\      --thinking <mode>             auto, adaptive, enabled, or disabled
     \\      --thinking-budget <tokens>    Fixed thinking budget
     \\      --context-window <size>       Context window in tokens
-    \\      --session-id <id>             Session id
-    \\      --permission-mode <mode>      Permission mode
+    \\      --permission-mode <mode>      default, accept_edits, dont_ask, or
+    \\                                    bypass_permissions
+    \\      --yolo                        Same as --permission-mode bypass_permissions
+    \\      --tools <names...>            Only these built-in tools
+    \\      --allowed-tools <rules>       Rules that allow calls, such as "Bash(git *)"
+    \\      --disallowed-tools <rules>    Rules that deny calls
+    \\      --add-dir <dirs>              More directories the agent may use
+    \\  -c, --continue                    Continue the latest session here
+    \\  -r, --resume <id>                 Continue a session by id or list number
+    \\      --fork-session                Continue in a copy of the session
+    \\      --session-id <id>             Id of the new session, a UUID
+    \\      --list-sessions               List the sessions of this directory
+    \\      --no-session-persistence      Do not write the session to disk
     \\      --fake-responses <file>       Replay recorded model responses (testing)
     \\  -d, --debug                       Diagnostics on stderr
     \\  -v, --version                     Print the version
@@ -583,9 +625,23 @@ test "args: lists and sources" {
     defer t.arena.deinit();
     const a = try t.ok(&.{ "-p", "--setting-sources", "user,local", "--setting-sources=bad, project", "--add-dir", "a,b", "--add-dir", "c", "--tools", "Read", "Edit", "-q", "x" });
     try std.testing.expectEqualSlices(settings.Source, &.{ .user, .local, .project }, a.setting_sources.?);
-    try std.testing.expectEqual(3, a.deferred.add_dirs.len);
-    try std.testing.expectEqual(2, a.deferred.tools.?.len);
+    try std.testing.expectEqual(3, a.add_dirs.len);
+    try std.testing.expectEqual(2, a.tools.?.len);
     try std.testing.expectEqualStrings("--quiet", a.ignored[0]);
+}
+
+test "args: sessions and rules" {
+    var t: TestArgs = .{};
+    defer t.arena.deinit();
+    const a = try t.ok(&.{ "-p", "-r", "--fork-session", "--allowed-tools", "Bash(git log, x), Read Edit", "--allowed-tools=Glob", "--tools", "" });
+    try std.testing.expectEqualStrings("", a.resume_id.?);
+    try std.testing.expect(a.fork_session and !a.continue_latest);
+    try std.testing.expectEqual(4, a.allowed_tools.len);
+    try std.testing.expectEqualStrings("Bash(git log, x)", a.allowed_tools[0]);
+    try std.testing.expectEqual(0, a.tools.?.len);
+    try std.testing.expect((try t.ok(&.{"--list-sessions"})).list_sessions);
+    try std.testing.expectEqualStrings("7", (try t.ok(&.{ "-p", "-r", "7", "go" })).resume_id.?);
+    try std.testing.expect((try t.ok(&.{"-p"})).tools == null);
 }
 
 test "args: messages" {
@@ -594,7 +650,8 @@ test "args: messages" {
     try t.fails(&.{ "-p", "x", "-f", "xml" }, "Invalid values:\n  Argument: output-format, Given: \"xml\", Choices: \"text\", \"json\", \"stream-json\"");
     try t.fails(&.{ "-p", "--max-turns", "-1" }, "error: option '--max-turns <count>' argument '-1' is invalid. --max-turns must be a non-negative integer (0 disables the limit)");
     try t.fails(&.{ "-p", "-c", "-r" }, "Cannot combine --continue, --resume, --remote, and --remote-session.");
-    try t.fails(&.{ "-p", "-c" }, "Error: --continue is not supported yet by qodercli-zig.");
+    try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported yet by qodercli-zig.");
+    try t.fails(&.{ "-p", "--permission-mode", "plan" }, "Permission mode \"plan\" is not supported by qodercli-zig");
     try t.fails(&.{ "-p", "hi", "--prompt", "yo" }, "Cannot use both a positional prompt and the --prompt flag together");
     try t.fails(&.{ "-p", "--acp" }, "Error: --acp is not supported by qodercli-zig.");
     try t.fails(&.{"hi"}, "qodercli-zig only supports non-interactive mode. Use -p/--print.");
@@ -631,7 +688,7 @@ test "args: environment fills gaps" {
     try env.put("QODER_WORKING_DIR", "/w");
     const got = (try parse(a, &.{ "-p", "--workspace", "/ws" }, &env)).ok;
     try std.testing.expectEqualStrings("p/env", got.model.?);
-    try std.testing.expectEqualStrings("accept_edits", got.deferred.permission_mode.?);
+    try std.testing.expectEqualStrings("accept_edits", got.permission_mode.?);
     try std.testing.expectEqualStrings("/ws", got.cwd.?);
     try std.testing.expectEqualStrings("p/cli", (try parse(a, &.{ "-p", "-m", "p/cli" }, &env)).ok.model.?);
 }

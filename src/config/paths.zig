@@ -66,6 +66,101 @@ fn validDirName(s: []const u8) bool {
     return true;
 }
 
+/// Where this program keeps its own data: `~/.qodercli-zig`, or
+/// `QODERCLI_ZIG_HOME`. QC's directories are never written.
+pub const DataPaths = struct {
+    root: []const u8,
+    /// `<root>/projects/<encoded working directory>`
+    project: []const u8,
+
+    /// `cwd` must be a real path.
+    pub fn init(arena: Allocator, env: *const Environ.Map, process_cwd: []const u8, cwd: []const u8) Allocator.Error!DataPaths {
+        const explicit = util.getenv(env, "QODERCLI_ZIG_HOME");
+        const root = if (explicit.len > 0)
+            try path.resolve(arena, &.{ process_cwd, explicit })
+        else
+            try path.resolve(arena, &.{ process_cwd, util.homeDir(env), ".qodercli-zig" });
+        return .{ .root = root, .project = try path.join(arena, &.{ root, "projects", try encodeProject(arena, cwd) }) };
+    }
+
+    pub fn transcript(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ p.project, session_id });
+    }
+
+    pub fn lock(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}.lock", .{ p.project, session_id });
+    }
+
+    pub fn toolResults(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}/tool-results", .{ p.project, session_id });
+    }
+
+    pub fn subagents(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}/subagents", .{ p.project, session_id });
+    }
+
+    /// Output of background commands.
+    pub fn tasks(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/tmp/{s}/tasks", .{ p.root, session_id });
+    }
+
+    pub fn permissions(p: DataPaths, a: Allocator, scope: enum { user, project }) Allocator.Error![]const u8 {
+        const name = if (scope == .user) "user" else path.basename(p.project);
+        return std.fmt.allocPrint(a, "{s}/permissions/{s}.json", .{ p.root, name });
+    }
+};
+
+const max_encoded_len = 200;
+
+/// Every UTF-16 unit that is not a letter or digit becomes `-`; long names end
+/// in a hash. Different paths can share a name.
+pub fn encodeProject(a: Allocator, cwd: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var hash: i64 = 5381;
+    var i: usize = 0;
+    while (i < cwd.len) {
+        const len = std.unicode.utf8ByteSequenceLength(cwd[i]) catch 1;
+        const end = @min(i + len, cwd.len);
+        const cp: u21 = std.unicode.utf8Decode(cwd[i..end]) catch 0xfffd;
+        i = end;
+        var units: [2]u16 = undefined;
+        const n = std.unicode.utf16CodepointSequenceLength(cp) catch 1;
+        if (n == 1) units[0] = @intCast(cp) else units = .{ @intCast(0xd7c0 + (cp >> 10)), @intCast(0xdc00 + (cp & 0x3ff)) };
+        for (units[0..n]) |unit| {
+            // JavaScript: multiplies as a double, then XOR on 32 bits.
+            hash = @as(i32, @truncate(hash * 33)) ^ @as(i32, unit);
+            try out.append(a, if (unit < 0x80 and std.ascii.isAlphanumeric(@intCast(unit))) @intCast(unit) else '-');
+        }
+    }
+    if (out.items.len <= max_encoded_len) return out.items;
+    out.shrinkRetainingCapacity(max_encoded_len);
+    try out.append(a, '-');
+    var buf: [16]u8 = undefined;
+    var n = @abs(hash);
+    var at = buf.len;
+    while (at > 0) {
+        at -= 1;
+        buf[at] = "0123456789abcdefghijklmnopqrstuvwxyz"[@intCast(n % 36)];
+        n /= 36;
+        if (n == 0) break;
+    }
+    try out.appendSlice(a, buf[at..]);
+    return out.items;
+}
+
+test "settings paths: project names match QC" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("-Users-me-my-app", try encodeProject(a, "/Users/me/my.app"));
+    try std.testing.expectEqualStrings("-a----b", try encodeProject(a, "/a/é😀b"));
+    // Computed with QC's sanitizePath.
+    const long = try encodeProject(a, "/p/" ++ @import("../test_util.zig").repeat("abcdé", 60));
+    try std.testing.expectEqual(200, std.mem.findScalarLast(u8, long, '-').?);
+    try std.testing.expectEqualStrings(long_hash, long[201..]);
+}
+const long_hash = "azb1qt";
+
 test "settings paths: precedence" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

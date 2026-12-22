@@ -1,7 +1,7 @@
 import type { Recorded } from './mock.ts';
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
-const ZERO_KEYS = new Set(['duration_ms', 'duration_api_ms', 'retry_delay_ms']);
+const ZERO_KEYS = new Set(['duration_ms', 'duration_api_ms', 'retry_delay_ms', 'pid', 'end_time', 'durationMs']);
 const TIME_KEYS = new Set(['timestamp', 'checked_at']);
 /** init lists whose contents depend on features of later phases. */
 const TYPE_ONLY = new Set(['tools', 'slash_commands', 'agents', 'skills']);
@@ -20,14 +20,30 @@ export interface Paths {
   port: number;
 }
 
-function text(s: string, p: Paths): string {
+/** Where each side keeps its own files. */
+const OWN_FILES: [RegExp, string][] = [
+  [/(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
+  [/<home>\/\.qodercli-zig\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
+  [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
+  [/<home>\/\.qoder\/tmp\/[^/\s]+\/tool-outputs\/session-<uuid>\//g, '<results>/'],
+  [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
+  // The Monitor tool does not exist here.
+  [/To wait for a condition, use Monitor with [^)]*\)\. /g, ''],
+];
+/** Ids of background commands. */
+const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)|$)/g;
+
+function text(raw: string, p: Paths): string {
+  let s = raw.replaceAll(p.cwd, '<ws>').replaceAll(p.home, '<home>').replace(UUID, '<uuid>');
+  for (const [pattern, name] of OWN_FILES) s = s.replace(pattern, name);
   return s
+    .replace(TASK, '<task>')
     .replaceAll(p.cwd, '<ws>')
     .replaceAll(p.home, '<home>')
     .replaceAll(`127.0.0.1:${p.port}`, '<mock>')
     .replace(UUID, '<uuid>')
     .replace(/\bqodercli-zig\b/g, '<cli>')
-    .replace(/ Did you mean one of: [^?]*\?/g, '');
+    .replace(/( not found\.) Did you mean (one of: )?"[^?]*\?/g, '$1');
 }
 
 function walk(v: any, p: Paths, key = ''): any {
@@ -44,7 +60,20 @@ function walk(v: any, p: Paths, key = ''): any {
   return v;
 }
 
-export function frames(stdout: string, p: Paths): any[] {
+const TASK_FRAMES = new Set(['background_tasks_changed', 'task_started', 'task_updated', 'task_notification']);
+
+/**
+ * `unordered`: frames about background tasks and compaction overtake the
+ * messages in QC, so they are sorted and compared after the rest.
+ */
+export function frames(stdout: string, p: Paths, unordered = false): any[] {
+  const all = parse(stdout, p);
+  if (!unordered) return all;
+  const late = (f: any) => f.type === 'system' && (TASK_FRAMES.has(f.subtype) || f.subtype === 'status');
+  return [...all.filter((f) => !late(f)), ...all.filter(late).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))];
+}
+
+function parse(stdout: string, p: Paths): any[] {
   return stdout
     .split('\n')
     .filter(Boolean)
@@ -56,6 +85,8 @@ export function frames(stdout: string, p: Paths): any[] {
       }
     })
     .filter((f) => !(f.type === 'system' && SKIPPED_FRAMES.has(f.subtype)))
+    // QC can report the end of a compaction twice.
+    .filter((f, i, all) => !(f.subtype === 'status' && f.status === null && all[i - 1]?.subtype === 'status' && all[i - 1].status === null))
     .map((f) => {
       const out = walk(f, p);
       if (out.type === 'system' && out.subtype === 'init') {

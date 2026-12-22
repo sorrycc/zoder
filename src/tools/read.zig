@@ -1,0 +1,229 @@
+//! The Read tool, for text files. Follows QC `tools/read-file.ts`.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const c = @import("../runtime/contracts.zig");
+const tokens = @import("../model/tokens.zig");
+const Host = @import("Host.zig");
+const text_file = @import("text_file.zig");
+const Allocator = std.mem.Allocator;
+
+const default_lines = 2000;
+const max_output_bytes = 256 * 1024;
+const max_output_tokens = 25_000;
+const unchanged_text = "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead.";
+
+const vtable: c.Tool.VTable = .{
+    .normalize = normalize,
+    .traits = traits,
+    .validate = validate,
+    .permission_target = permissionTarget,
+    .run = run,
+};
+
+pub fn tool(arena: Allocator, host: *Host) Allocator.Error!c.Tool {
+    return .{ .ptr = host, .spec = try Host.spec(arena, "Read"), .vtable = &vtable, .max_result_chars = std.math.maxInt(u32) };
+}
+
+/// A limit that is not positive counts as not given.
+fn normalize(_: *anyopaque, call: *c.ToolCall) void {
+    const v = json.get(call.input, "limit") orelse return;
+    if ((v == .integer and v.integer <= 0) or (v == .float and v.float <= 0)) _ = call.input.object.orderedRemove("limit");
+}
+
+fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
+    return .{ .read_only = true, .concurrency_safe = true };
+}
+
+const blocked_devices = [_][]const u8{
+    "/dev/zero",   "/dev/random", "/dev/urandom", "/dev/full", "/dev/stdin", "/dev/tty", "/dev/console",
+    "/dev/stdout", "/dev/stderr", "/dev/fd/0",    "/dev/fd/1", "/dev/fd/2",
+};
+const binary_extensions = [_][]const u8{
+    ".7z",  ".a",   ".bin", ".bmp", ".bz2", ".class", ".dat", ".dll", ".doc", ".docx", ".dylib", ".exe", ".gz",   ".jar", ".lib",  ".o",
+    ".obj", ".odp", ".ods", ".odt", ".ppt", ".pptx",  ".pyc", ".pyo", ".rar", ".so",   ".tar",   ".war", ".wasm", ".xls", ".xlsx", ".zip",
+};
+const unsupported_extensions = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ipynb" };
+
+fn listed(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
+    return false;
+}
+
+fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
+    const host: *Host = @ptrCast(@alignCast(ptr));
+    if (util.trimSpace(json.str(call.input, "file_path")).len == 0) return "The 'file_path' parameter must be non-empty.";
+    host.pinPath(call, "file_path");
+    const path = json.str(call.input, "file_path");
+    if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
+    const proc = std.mem.startsWith(u8, path, "/proc/") and (std.mem.endsWith(u8, path, "/fd/0") or std.mem.endsWith(u8, path, "/fd/1") or std.mem.endsWith(u8, path, "/fd/2"));
+    if (proc or listed(&blocked_devices, path))
+        return std.fmt.allocPrint(call.arena, "Cannot read '{s}': this device file would block or produce infinite output.", .{path}) catch "Cannot read this device file.";
+    const ext = std.fs.path.extension(path);
+    if (listed(&binary_extensions, ext)) {
+        const lower = std.ascii.allocLowerString(call.arena, ext) catch ext;
+        return std.fmt.allocPrint(call.arena, "This tool cannot read binary files. The file appears to be a binary {s} file. Please use appropriate tools for binary file analysis.", .{lower}) catch "This tool cannot read binary files.";
+    }
+    if (listed(&unsupported_extensions, ext))
+        return std.fmt.allocPrint(call.arena, "Reading {s} files is not supported by qodercli-zig.", .{ext}) catch "Reading this kind of file is not supported.";
+    return null;
+}
+
+fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
+    return .{ .tool = "Read", .kind = .{ .read_path = json.str(call.input, "file_path") } };
+}
+
+const State = struct {
+    host: *Host,
+    call: *c.ToolCall,
+    path: []const u8,
+    /// 1-based
+    offset: u32,
+    limit: ?u32,
+    before: ?c.FileState.State,
+    seen: ?c.FileState.State = null,
+};
+
+fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
+    const host: *Host = @ptrCast(@alignCast(ptr));
+    const path = json.str(call.input, "file_path");
+    if (host.touched) |t| t.func(t.ctx, path);
+    Host.background(call, cont, State{
+        .host = host,
+        .call = call,
+        .path = path,
+        .offset = std.math.lossyCast(u32, @max(json.intOr(call.input, "offset", 1), 1)),
+        .limit = if (json.get(call.input, "limit") != null) std.math.lossyCast(u32, json.int(call.input, "limit")) else null,
+        .before = call.scope.read_state.get(path),
+    }, work, remember);
+}
+
+fn remember(s: *State, _: *c.ToolResult) void {
+    const state = s.seen orelse return;
+    s.call.scope.read_state.put(s.path, state) catch {}; // an unknown file only costs another Read
+}
+
+fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
+    const io = s.host.rt.io;
+    if (s.before) |b| if (b.offset == s.offset and (b.limit orelse default_lines) == (s.limit orelse default_lines) and !b.not_in_context) {
+        if (std.Io.Dir.cwd().statFile(io, s.path, .{})) |st| {
+            if (st.mtime.toMilliseconds() == b.mtime_ms) return .{
+                .content = .{ .string = unchanged_text },
+                .structured = try json.object(a, .{ .type = "file_unchanged", .file = .{ .filePath = s.path } }),
+            };
+        } else |_| {}
+    };
+    const t = text_file.read(a, io, s.path) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound, error.NotDirectory => .{
+            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
+            .is_error = true,
+            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
+        },
+        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        error.TooLarge => try Host.failed(a, false, "File '{s}' is too large to read. Use the Bash tool to look at parts of it.", .{s.path}),
+        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+    };
+
+    const wanted = s.limit orelse default_lines;
+    const page = slice(t.content, s.offset - 1, wanted);
+    if (s.limit == null and page.text.len > max_output_bytes) return try Host.failed(
+        a,
+        false,
+        "File content ({s}) exceeds maximum allowed size (256KB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",
+        .{try shortSize(a, t.bytes)},
+    );
+    const count = tokens.text(page.text);
+    if (count > max_output_tokens) return try Host.failed(
+        a,
+        false,
+        "File content ({d} tokens) exceeds maximum allowed tokens ({d}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",
+        .{ count, max_output_tokens },
+    );
+
+    const end = s.offset - 1 + page.lines;
+    const cut = s.limit == null and end < page.total;
+    s.seen = .{
+        .hash = text_file.hash(t.content),
+        .mtime_ms = t.mtime_ms,
+        // Without an offset the same Read runs again instead of being refused.
+        .offset = if (cut or t.not_text != null) null else s.offset,
+        .limit = s.limit,
+        .full = s.offset == 1 and end == page.total,
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    if (t.bytes == 0) {
+        try out.appendSlice(a, "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>");
+    } else if (page.lines == 0) {
+        try out.print(a, "<system-reminder>Warning: the file exists but is shorter than the provided offset ({d}). The file has {d} lines.</system-reminder>", .{ s.offset, page.total });
+    } else {
+        var lines = std.mem.splitScalar(u8, page.text, '\n');
+        var n = s.offset;
+        while (lines.next()) |line| : (n += 1) {
+            if (n > s.offset) try out.append(a, '\n');
+            try out.print(a, "{d}\t{s}", .{ n, line });
+        }
+        if (cut) try out.print(a, "\n\n<system-reminder>Showing lines {d}-{d} of {d} using the default {d}-line limit. Call Read with offset={d} limit={d} for the next page{s}. Do NOT answer from this page alone if the answer may be further in the file.</system-reminder>", .{
+            s.offset, end, page.total, default_lines, end + 1, page.lines, if (s.call.scope.tools.contains("Grep")) ", or Grep to find a specific section" else "",
+        });
+    }
+    if (t.not_text) |why| try out.print(a, "\n\n{s}", .{try why.readNote(a)});
+    return .{
+        .content = .{ .string = out.items },
+        .structured = try json.object(a, .{ .type = "text", .file = .{
+            .filePath = try Host.relative(a, s.call.scope, s.path),
+            .content = page.text,
+            .numLines = page.lines,
+            .startLine = s.offset,
+            .totalLines = page.total,
+        } }),
+    };
+}
+
+const Page = struct { text: []const u8, lines: u32, total: u32 };
+
+/// Up to `count` lines after the first `skip`. A final newline starts an empty
+/// line, as in QC.
+fn slice(content: []const u8, skip: u32, count: u32) Page {
+    var start: ?usize = null;
+    var end: usize = content.len;
+    var line: u32 = 0;
+    var at: usize = 0;
+    while (true) : (line += 1) {
+        if (line == skip) start = at;
+        const next = std.mem.findScalarPos(u8, content, at, '\n');
+        if (start != null and line - skip == count - 1) end = next orelse content.len;
+        at = (next orelse break) + 1;
+    }
+    const total = line + 1;
+    const from = start orelse return .{ .text = "", .lines = 0, .total = total };
+    return .{ .text = content[from..end], .lines = @min(count, total - skip), .total = total };
+}
+
+/// 300KB, 1.5MB
+fn shortSize(a: Allocator, bytes: u64) Allocator.Error![]const u8 {
+    const s = try @import("spill.zig").fileSize(a, @intCast(bytes));
+    return std.mem.replaceOwned(u8, a, s, " ", if (bytes < 1024) " " else "");
+}
+
+test "read: pages" {
+    const cases = [_]struct { []const u8, u32, u32, []const u8, u32, u32 }{
+        .{ "a\nb\nc", 0, 2000, "a\nb\nc", 3, 3 },
+        .{ "a\nb\n", 0, 2000, "a\nb\n", 3, 3 },
+        .{ "a\nb\nc", 1, 1, "b", 1, 3 },
+        .{ "a\nb\nc", 2, 9, "c", 1, 3 },
+        .{ "a\nb\nc", 3, 9, "", 0, 3 },
+        .{ "", 0, 9, "", 1, 1 },
+        .{ "a\n", 1, 9, "", 1, 2 },
+    };
+    for (cases) |x| {
+        const p = slice(x[0], x[1], x[2]);
+        try std.testing.expectEqualStrings(x[3], p.text);
+        try std.testing.expectEqual(x[4], p.lines);
+        try std.testing.expectEqual(x[5], p.total);
+    }
+}

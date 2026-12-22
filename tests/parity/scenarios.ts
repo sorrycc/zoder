@@ -26,9 +26,29 @@ export interface Scenario {
   requests?: number;
   /** Paths of intended differences, each explained in ALLOWED_DIFFS.md. */
   differs?: string[];
+  /** Starts of prompt lines that only this scenario leaves out. */
+  omitted?: string[];
   /** Takes many seconds on both sides; started first. */
   slow?: boolean;
+  /** Arguments of further runs in the same directories; `exit` is that of the last. */
+  then?: string[][];
+  /** Compare frames of background tasks without their position. */
+  unordered?: boolean;
 }
+
+/** One answer that calls tools. `<ws>` stands for the working directory. */
+let calls = 0;
+const use = (...list: [string, object][]): Reply => ({
+  body: list.map(([name, input], i) => chat.tool(i, `call_${++calls}`, name, JSON.stringify(input))).join('') + chat.end('tool_calls'),
+});
+const sized = (r: Reply, tokens: number): Reply => ({ body: r.body.replace('"prompt_tokens":10', `"prompt_tokens":${tokens}`) });
+const say = (s: string): Reply => ({ body: chat.text(s) + chat.end() });
+/** Sizes in the boundary frame at `index`: the tools and context of QC are larger. */
+const counts = (index: number) => ['messages_summarized', 'post_tokens', 'pre_tokens'].map((k) => `stdout[${index}].compact_metadata.${k}`);
+const tooLong: Reply = { status: 400, body: JSON.stringify({ error: { message: "This model's maximum context length is 128000 tokens", code: 'context_length_exceeded' } }) };
+const sessionId ='11111111-2222-4333-8444-555555555555';
+const otherId = '21111111-2222-4333-8444-555555555555';
+const small = { models: [{ model: 'm1', contextWindow: 60_000, maxOutputTokens: 4_000 }] };
 
 const hello: Reply = { body: chat.text('hel') + chat.text('lo') + chat.end() };
 const nope: Reply = { body: chat.text('let me') + chat.tool(0, 'call_1', 'Nope', '{"a":') + chat.args(0, '1}') + chat.end('tool_calls') };
@@ -155,5 +175,51 @@ export const scenarios: Scenario[] = [
   { name: 'bad-partial-format', args: ['-p', 'hi', '--include-partial-messages'], format: 'text', replies: [hello], exit: 1, requests: 0 },
   { name: 'bad-stream-input-format', args: streamIn, format: 'json', stdin: user('one'), replies: [hello], exit: 1, requests: 0 },
   { name: 'both-prompts', args: ['-p', 'hi', '--prompt', 'yo'], replies: [hello], exit: 1, requests: 0 },
+  // ---- tools
+  { name: 'read-basic', args: ['-p', 'hi'], files: { 'a.txt': 'one\ntwo\n', 'b/c.txt': 'x' }, replies: [use(['Read', { file_path: 'a.txt' }]), use(['Read', { file_path: '<ws>/a.txt' }], ['Read', { file_path: '<ws>/b/c.txt' }]), hello], exit: 0 },
+  { name: 'read-paging', args: ['-p', 'hi'], files: { 'long.txt': 'line é\n'.repeat(2500), 'empty.txt': '' }, replies: [
+    use(['Read', { file_path: '<ws>/long.txt' }]), use(['Read', { file_path: '<ws>/long.txt', offset: 2499 }]), use(['Read', { file_path: '<ws>/long.txt', offset: 3, limit: 2 }]),
+    use(['Read', { file_path: '<ws>/long.txt', offset: 9999 }]), use(['Read', { file_path: '<ws>/empty.txt' }]), hello], exit: 0 },
+  { name: 'read-missing', args: ['-p', 'hi'], files: { 'src/main.ts': 'x' }, replies: [use(['Read', { file_path: '<ws>/main.ts' }]), use(['Read', { file_path: '<ws>/src/main.js' }]), use(['Read', { file_path: '<ws>/src' }]), use(['Read', {}]), use(['Read', { file_path: 1 }]), hello], exit: 0 },
+  { name: 'write-edit', args: ['-p', 'hi', '--yolo'], files: { 'old.txt': 'a\nb\na\n' }, replies: [
+    use(['Write', { file_path: '<ws>/new/n.txt', content: 'one\ntwo\n' }]), use(['Write', { file_path: '<ws>/old.txt', content: 'z' }]), use(['Read', { file_path: '<ws>/old.txt' }]),
+    use(['Edit', { file_path: '<ws>/old.txt', old_string: 'a', new_string: 'c' }]), use(['Edit', { file_path: '<ws>/old.txt', old_string: 'b', new_string: 'B' }]),
+    use(['Edit', { file_path: '<ws>/old.txt', old_string: 'a', new_string: 'c', replace_all: true }]), use(['Edit', { file_path: '<ws>/old.txt', old_string: 'nothing', new_string: 'c' }]),
+    use(['Edit', { file_path: '<ws>/none.txt', old_string: 'x', new_string: 'y' }]), use(['Write', { file_path: '<ws>/old.txt', content: 'all new\n' }]), hello], exit: 0 },
+  { name: 'search', args: ['-p', 'hi'], files: { 'a.ts': 'const x = 1;\nlet y;\n', 'sub/b.ts': 'const z = 2;\n', 'c.md': 'const\n' }, replies: [
+    use(['Grep', { pattern: 'const' , type: 'ts', output_mode: 'content', '-n': true }]), use(['Grep', { pattern: 'const', output_mode: 'count', glob: 'sub/*' }]), use(['Grep', { pattern: 'none' }]), use(['Glob', { pattern: 'sub/*.ts' }]), use(['Glob', { pattern: '*.zz' }]), hello], exit: 0 },
+  { name: 'bash-exit', args: ['-p', 'hi', '--yolo'], replies: [
+    use(['Bash', { command: 'echo out; echo err >&2; exit 3' }]), use(['Bash', { command: 'echo x | grep y' }]), use(['Bash', { command: 'true' }]), use(['Bash', { command: 'printf "\\n a \\n\\n"' }]), use(['Bash', { command: 'kill -9 $$' }]), use(['Bash', { command: 'sleep 30' }]), hello], exit: 0 },
+  { name: 'bash-large', args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'seq 1 20000' }]), hello], exit: 0 },
+  { name: 'bash-cd', args: ['-p', 'hi', '--yolo'], files: { 'sub/x': '' }, replies: [use(['Bash', { command: 'cd sub' }]), use(['Bash', { command: 'pwd' }]), use(['Bash', { command: 'cd /usr' }]), use(['Bash', { command: 'pwd' }]), hello], exit: 0 },
+  { name: 'bash-background', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'sleep 1; echo late', run_in_background: true, description: 'Run tests' }]), hello, say('seen')], exit: 0, requests: 3 },
+  { name: 'bash-background-json', args: ['-p', 'hi', '--yolo'], format: 'json', replies: [use(['Bash', { command: 'sleep 1; exit 3', run_in_background: true }]), hello, say('seen')], exit: 0, requests: 3 },
+  { name: 'bash-background-text', args: ['-p', 'hi', '--yolo'], format: 'text', replies: [use(['Bash', { command: 'sleep 1; exit 3', run_in_background: true }]), hello, say('seen')], exit: 0, requests: 3 },
+  { name: 'bash-timeout', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'echo start; for i in 1 2 3 4 5; do sleep 0.4; done; echo end', timeout: 700, description: 'slow' }]), hello, say('seen')], exit: 0, requests: 3 },
+  { name: 'task-stop', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [use(['TaskStop', { task_id: 'nope' }]), use(['TaskStop', {}]), hello], exit: 0 },
+  // ---- permissions
+  { name: 'deny-headless', args: ['-p', 'hi'], replies: [use(['Bash', { command: 'npm publish' }]), use(['Write', { file_path: '<ws>/x', content: 'x' }]), use(['Bash', { command: 'ls' }]), hello], exit: 0 },
+  { name: 'dont-ask', args: ['-p', 'hi', '--permission-mode', 'dont_ask'], replies: [use(['Bash', { command: 'npm publish' }]), hello], exit: 0 },
+  { name: 'yolo-rm-root', args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'rm -rf /' }]), use(['Bash', { command: 'rm -rf ~' }]), hello], exit: 0 },
+  { name: 'accept-edits', args: ['-p', 'hi', '--permission-mode', 'accept_edits'], replies: [use(['Write', { file_path: '<ws>/x', content: 'x' }]), use(['Bash', { command: 'npm publish' }]), hello], exit: 0 },
+  { name: 'rules', args: ['-p', 'hi', '--allowed-tools', 'Bash(touch *)', '--disallowed-tools', 'Bash(touch bad)'], files: { 'secret/k': 'k', 'ok': 'k' }, settings: { permissions: { deny: ['Read(//**/secret/**)'] } }, replies: [
+    use(['Bash', { command: 'touch good' }]), use(['Bash', { command: 'touch bad' }]), use(['Bash', { command: 'touch good; npm publish' }]), use(['Read', { file_path: '<ws>/secret/k' }]), use(['Read', { file_path: '<ws>/ok' }]), hello], exit: 0 },
+  { name: 'tools-flag', omitted: [' - Prefer dedicated tools over Bash'], args: ['-p', 'hi', '--yolo', '--tools', 'Read'], files: { a: 'a' }, replies: [use(['Bash', { command: 'ls' }]), use(['Read', { file_path: '<ws>/a' }]), hello], exit: 0 },
+  { name: 'repeated-call', args: ['-p', 'hi', '--yolo'], replies: Array.from({ length: 6 }, () => use(['Bash', { command: 'echo same' }])), exit: 1, requests: 5 },
+  // ---- sessions
+  { name: 'resume', args: ['-p', 'first', '--session-id', sessionId], files: { a: 'a' }, replies: [use(['Read', { file_path: '<ws>/a' }]), say('one'), say('two'), say('three')], then: [['-p', 'second', '--resume', sessionId], ['-p', 'third', '--resume', '1']], exit: 0, requests: 4 },
+  { name: 'continue', args: ['-p', 'first', '--session-id', sessionId], replies: [say('one'), say('two')], then: [['-p', 'second', '--continue']], exit: 0, requests: 2 },
+  { name: 'fork', args: ['-p', 'first', '--session-id', sessionId], replies: [say('one'), say('two'), say('three')], then: [['-p', 'second', '--resume', sessionId, '--fork-session', '--session-id', otherId], ['-p', 'third', '--resume', sessionId]], exit: 0, requests: 3 },
+  { name: 'session-in-use', args: ['-p', 'first', '--session-id', sessionId], replies: [say('one')], then: [['-p', 'second', '--session-id', sessionId]], exit: 42, requests: 1 },
+  { name: 'resume-unknown', differs: ['stderr'], args: ['-p', 'hi', '--resume', 'zzz'], replies: [hello], exit: 42, requests: 0 },
+  { name: 'resume-no-id', args: ['-p', 'hi', '--resume'], replies: [hello], exit: 42, requests: 0 },
+  { name: 'continue-none', args: ['-p', 'hi', '--continue'], replies: [hello], exit: 42, requests: 0 },
+  { name: 'fork-alone', args: ['-p', 'hi', '--fork-session'], replies: [hello], exit: 42, requests: 0 },
+  // ---- compaction
+  { name: 'auto-compact', unordered: true, differs: counts(5), args: ['-p', 'hi', '--yolo'], provider: small, files: { b1: 'one\n', b2: 'two\n', b3: 'three\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), sized(use(['Read', { file_path: '<ws>/b2' }]), 45_000), say('<analysis>a</analysis>\n<summary>\nSUM\n\n\nline\n</summary>'), use(['Read', { file_path: '<ws>/b3' }]), say('fin')], exit: 0, requests: 5 },
+  { name: 'overflow-compact', unordered: true, differs: counts(5), args: ['-p', 'hi', '--yolo'], files: { b1: 'one is long\n'.repeat(900), b2: 'two\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), sized(use(['Read', { file_path: '<ws>/b2' }]), 5_000), tooLong, say('<summary>SUM</summary>'), say('fin')], exit: 0, requests: 5 },
+  { name: 'overflow-truncate', unordered: true, differs: ['request[4].body.messages'], args: ['-p', 'hi', '--yolo'], files: { b1: 'one\n', b2: 'two\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), use(['Read', { file_path: '<ws>/b2' }]), tooLong, say('<summary>SUM</summary>'), say('fin')], exit: 0, requests: 5 },
+  { name: 'manual-compact', differs: [...counts(6), 'stdout[9].usage.input_tokens', 'stdout[9].usage.output_tokens'], args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId], replies: [say('one'), say('<summary>S</summary>'), say('two')], then: [['-p', '/compact keep names', '--resume', sessionId], ['-p', 'second', '--resume', sessionId]], exit: 0, requests: 3 },
+  { name: 'compact-nothing', args: ['-p', '/compact'], replies: [hello], exit: 0, requests: 0 },
   { name: 'thinking-no-budget', differs: ['stderr'], args: ['-p', 'hi', '--thinking', 'enabled'], replies: [hello], exit: 1, requests: 0 },
 ];

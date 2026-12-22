@@ -1,22 +1,46 @@
 //! Runs the tool calls of one assistant message. Every call, whatever its
 //! source, takes the same path: view, validate, PreToolUse hook, preflight,
-//! permission, run, PostToolUse hook. Phase 1 has no permission rules, so that
-//! step always allows.
+//! permission, run, PostToolUse hook, truncation. Nothing may go around it.
 //!
-//! Neighboring calls that are safe to run together do; any other call runs
-//! alone. Results keep the order of the calls.
+//! Neighboring calls that are safe to run together do, up to a limit; any
+//! other call runs alone. Results keep the order of the calls.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
+const types = @import("../model/types.zig");
 const Aggregator = @import("../model/Aggregator.zig");
+const Engine = @import("../permission/Engine.zig");
+const DataPaths = @import("../config/paths.zig").DataPaths;
+const schema = @import("schema.zig");
+const spill = @import("spill.zig");
 const Allocator = std.mem.Allocator;
 
 pub const canceled_text = "[Request interrupted by user for tool use]";
+const max_parallel = 10;
+/// Of all results of one message.
+const max_batch_chars = 200_000;
+
+const no_surface_text = "Tool use was denied: this call requires approval, but this session has no approval surface (nobody can answer a permission prompt), so it was denied automatically. The action was NOT performed and nothing was changed; do not claim it succeeded. Do not retry this call: it, and any other action that requires approval, will be denied the same way for the rest of this session. Continue with the parts of the task that do not require approval.";
+const repeated_text = "Repeated tool call requires confirmation, but no interactive prompt is available.";
+pub const repeated_stop_text = "Repeated tool execution was stopped. Change your prompt and continue.";
+const default_repeat_limit = 5;
 
 pub const Executor = struct {
     registry: *c.Registry,
     hooks: c.Hooks,
+    output: ?c.Output = null,
+    /// Without an engine only read-only tools run.
+    engine: ?*Engine = null,
+    /// Looked up at every use, because the channel can close.
+    asker: ?c.Asker = null,
+    data: ?DataPaths = null,
+    /// Identical calls in a row that end the Turn; 0 never does.
+    repeat_limit: u32 = default_repeat_limit,
+    /// Of the main agent. Hash of the last call and how often it came in a row.
+    last_call: u64 = 0,
+    repeats: u32 = 0,
 
     pub fn runner(e: *Executor) c.ToolRunner {
         return .{ .ptr = e, .runBatch = runBatch };
@@ -26,11 +50,21 @@ pub const Executor = struct {
         const e: *Executor = @ptrCast(@alignCast(ptr));
         const run = batch.arena.create(BatchRun) catch @panic("out of memory"); // the Turn would wait forever
         run.* = .{ .e = e, .rt = rt, .batch = batch, .done = done, .calls = batch.arena.alloc(CallRun, batch.calls.len) catch @panic("out of memory") };
-        for (run.calls, batch.calls, 0..) |*x, call, i| x.* = .{ .run = run, .call = call, .index = i };
+        for (run.calls, batch.calls, 0..) |*x, call, i| {
+            // Tools replace fields; the stored message must not change with them.
+            call.input = json.shallowCopy(call.arena, call.input) catch @panic("out of memory");
+            x.* = .{ .run = run, .call = call, .index = i };
+        }
         // Not synchronously: the caller may still be setting up.
         rt.complete(.{ .ctx = run, .func = BatchRun.begin }, .{});
     }
 };
+
+/// `QODER_REPEATED_TOOL_CALL_THRESHOLD`
+pub fn repeatLimit(env: *const std.process.Environ.Map) u32 {
+    const n = std.fmt.parseInt(u32, util.trimSpace(util.getenv(env, "QODER_REPEATED_TOOL_CALL_THRESHOLD")), 10) catch return default_repeat_limit;
+    return if (n > 0) n else default_repeat_limit;
+}
 
 const BatchRun = struct {
     e: *Executor,
@@ -40,6 +74,8 @@ const BatchRun = struct {
     calls: []CallRun,
     next: usize = 0,
     active: usize = 0,
+    /// A call ended the Turn; the rest do not run.
+    stopped: bool = false,
 
     fn begin(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
         const run: *BatchRun = @ptrCast(@alignCast(ctx.?));
@@ -49,11 +85,11 @@ const BatchRun = struct {
     /// Starts the next group once the previous one finished.
     fn advance(run: *BatchRun) void {
         if (run.active > 0) return;
-        if (run.next == run.calls.len) return run.done.func(run.done.ctx, run.rt, run.batch);
+        if (run.next == run.calls.len) return run.limitTotal();
         const first = run.next;
         run.next += 1;
         if (run.concurrent(first)) {
-            while (run.next < run.calls.len and run.concurrent(run.next)) run.next += 1;
+            while (run.next < run.calls.len and run.next - first < max_parallel and run.concurrent(run.next)) run.next += 1;
         }
         // Count the group before starting it: a call may finish at once.
         run.active = run.next - first;
@@ -61,11 +97,51 @@ const BatchRun = struct {
         for (run.calls[first..end]) |*x| x.start();
     }
 
+    /// Results that are fine alone can be too much together.
+    fn limitTotal(run: *BatchRun) void {
+        var total: usize = 0;
+        for (run.batch.results) |r| total += resultChars(r);
+        if (total > max_batch_chars) if (run.rt.spawn(.{ .ctx = run, .func = totalLimited }, limitJob, run)) |_| return else |_| {};
+        run.done.func(run.done.ctx, run.rt, run.batch);
+    }
+
+    fn resultChars(r: ?c.ToolResult) usize {
+        const content = (r orelse return 0).content;
+        return if (content == .string) util.utf16Len(content.string) else 0;
+    }
+
+    /// Saves the largest results to files until the rest fits.
+    fn limitJob(_: Allocator, run: *BatchRun) c.Runtime.Result {
+        const data = run.e.data orelse return .{};
+        const results = run.batch.results;
+        var total: usize = 0;
+        for (results) |r| total += resultChars(r);
+        while (total > max_batch_chars) {
+            var at: usize = 0;
+            for (results, 0..) |r, i| if (resultChars(r) > resultChars(results[at])) {
+                at = i;
+            };
+            const size = resultChars(results[at]);
+            const call = run.batch.calls[at];
+            const short = spill.replace(run.batch.arena, run.rt.io, data, call.scope.session_id, call.name, call.id, results[at].?.content.string) orelse break;
+            const now = util.utf16Len(short);
+            if (now >= size) break;
+            results[at].?.content = .{ .string = short };
+            total = total - size + now;
+        }
+        return .{};
+    }
+
+    fn totalLimited(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+        const run: *BatchRun = @ptrCast(@alignCast(ctx.?));
+        run.done.func(run.done.ctx, run.rt, run.batch);
+    }
+
     fn concurrent(run: *BatchRun, i: usize) bool {
-        const call = run.calls[i].call;
-        const tool = run.findTool(call.name) orelse return true; // fails immediately
-        if (tool.vtable.validate(tool.ptr, call) != null) return true; // so does this
-        return tool.vtable.traits(tool.ptr, call).concurrency_safe;
+        const x = &run.calls[i];
+        x.tool = run.findTool(x.call.name) orelse return true; // fails immediately
+        if (x.problem() != null) return true; // so does this
+        return x.tool.?.vtable.traits(x.tool.?.ptr, x.call).concurrency_safe;
     }
 
     fn findTool(run: *BatchRun, name: []const u8) ?*const c.Tool {
@@ -84,89 +160,316 @@ const CallRun = struct {
     run: *BatchRun,
     call: *c.ToolCall,
     index: usize,
-    tool: *const c.Tool = undefined,
+    tool: ?*const c.Tool = null,
     result: c.ToolResult = undefined,
+    verdict: c.HookVerdict = .none,
+    /// The question that hooks or the asker are answering.
+    pending: c.Decision = undefined,
+    /// A person or a hook approved; only deny rules can still stop the call.
+    approved: bool = false,
+    /// Changes the mode after this call, not during it.
+    late_updates: []const c.PermissionUpdate = &.{},
 
     fn start(x: *CallRun) void {
         const call = x.call;
-        if (call.cancel.requested()) return x.fail(canceled_text, false);
+        if (call.cancel.requested() or x.run.stopped) return x.fail(canceled_text);
+        if (x.repeated()) return x.stopTurn();
         x.tool = x.run.findTool(call.name) orelse return x.notFound();
-        if (x.validate()) |problem| return x.fail(problem, true);
+        if (x.problem()) |p| return x.failError(p);
         const h = x.run.e.hooks;
         h.fire(h.ptr, call.scope, .PreToolUse, call.input, .{ .ctx = x, .func = afterPreHook });
     }
 
-    fn validate(x: *CallRun) ?[]const u8 {
-        if (Aggregator.toolInputProblem(x.call.input)) |p| return p;
-        return x.tool.vtable.validate(x.tool.ptr, x.call);
+    /// What is wrong with the input, ready to show.
+    fn problem(x: *CallRun) ?[]const u8 {
+        const tool = x.tool.?;
+        const call = x.call;
+        if (Aggregator.toolInputProblem(call.input)) |p| return p;
+        if (tool.vtable.normalize) |f| f(tool.ptr, call);
+        const text = (schema.validate(call.arena, tool.spec.input_schema, &call.input) catch return "Out of memory") orelse
+            tool.vtable.validate(tool.ptr, call) orelse return null;
+        // QC shows this tool under another name.
+        const name = if (std.mem.eql(u8, tool.spec.name, "TaskStop")) "Stop Task" else tool.spec.name;
+        return std.fmt.allocPrint(call.arena, "{s} tool parameter validation failed: {s}", .{ name, text }) catch text;
     }
+
+    // ---- identical calls ----------------------------------------------------
+
+    /// Whether the agent asked for the same call too often in a row.
+    fn repeated(x: *CallRun) bool {
+        const e = x.run.e;
+        if (e.repeat_limit == 0 or x.call.scope.agent_id != null) return false;
+        const key = json.hashValue(x.call.input, std.hash.Wyhash.hash(1, x.call.name)) | 1; // never 0
+        const count = if (key == e.last_call) e.repeats + 1 else 1;
+        if (count >= e.repeat_limit) return true;
+        e.last_call = key;
+        e.repeats = count;
+        return false;
+    }
+
+    fn stopTurn(x: *CallRun) void {
+        x.run.stopped = true;
+        const e = x.run.e;
+        const text = std.fmt.allocPrint(x.call.arena, "Repeated tool call detected: {s} was requested {d} recent times with identical input.", .{ x.call.name, e.repeat_limit }) catch repeated_text;
+        e.last_call = 0;
+        e.repeats = 0;
+        x.denied(repeated_text, "repeatedToolCall", text, null, repeated_stop_text);
+    }
+
+    // ---- permission ---------------------------------------------------------
 
     fn afterPreHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
-        if (o.decision == .deny) return x.fail(o.reason, false);
-        if (o.updated_input) |v| {
-            x.call.input = json.clone(x.call.arena, v) catch return x.fail("Out of memory", false);
-            x.call.input_modified_by_hook = true;
-            if (x.validate()) |problem| return x.fail(problem, true);
+        if (o.decision == .deny) {
+            const reason = x.call.arena.dupe(u8, o.reason) catch return x.fail("Out of memory");
+            return x.denied(reason, "hook", reason, "permission-rule", null);
         }
-        const preflight = x.tool.vtable.preflight orelse return x.execute();
-        preflight(x.tool.ptr, x.call, .{ .ctx = x, .func = afterPreflight });
+        x.verdict = switch (o.decision) {
+            .allow => .allow,
+            .ask => .ask,
+            else => .none,
+        };
+        if (o.updated_input) |v| {
+            x.replaceInput(v) catch return x.fail("Out of memory");
+            x.call.input_modified_by_hook = true;
+            if (x.problem()) |p| return x.failError(p);
+        }
+        x.preflight();
+    }
+
+    fn replaceInput(x: *CallRun, v: json.Value) Allocator.Error!void {
+        x.call.input = try json.clone(x.call.arena, v);
+    }
+
+    fn preflight(x: *CallRun) void {
+        const f = x.tool.?.vtable.preflight orelse return x.authorize();
+        f(x.tool.?.ptr, x.call, .{ .ctx = x, .func = afterPreflight });
     }
 
     fn afterPreflight(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx));
         if (r) |result| return x.finish(result.*);
-        // Phase 2 asks the permission engine here.
+        x.authorize();
+    }
+
+    fn authorize(x: *CallRun) void {
+        const call = x.call;
+        const tool = x.tool.?;
+        if (call.cancel.requested()) return x.fail(canceled_text);
+        const engine = x.run.e.engine orelse {
+            if (tool.vtable.traits(tool.ptr, call).read_only) return x.execute();
+            return x.denied(no_surface_text, "other", no_surface_text, null, null);
+        };
+        const target = tool.vtable.permission_target(tool.ptr, call);
+        if (x.approved) return engine.recheck(call, target, .{ .ctx = x, .func = afterRecheck });
+        engine.check(call, target, x.verdict, x.run.batch.overlay, .{ .ctx = x, .func = afterCheck });
+    }
+
+    fn afterCheck(ctx: *anyopaque, _: *c.Runtime, d: *const c.Decision) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx));
+        if (x.call.cancel.requested()) return x.fail(canceled_text);
+        switch (d.*) {
+            .allow => x.execute(),
+            .deny => |r| x.denyFor(r),
+            .ask => |q| {
+                // The decision lives only during this call.
+                x.pending = .{ .ask = q };
+                x.pending.ask.reason.message = x.call.arena.dupe(u8, q.reason.message) catch return x.fail("Out of memory");
+                x.pending.ask.blocked_path = if (q.blocked_path) |p| x.call.arena.dupe(u8, p) catch return x.fail("Out of memory") else null;
+                x.pending.ask.suggestions = &.{};
+                const h = x.run.e.hooks;
+                h.fire(h.ptr, x.call.scope, .PermissionRequest, x.call.input, .{ .ctx = x, .func = afterRequestHook });
+            },
+        }
+    }
+
+    fn afterRequestHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx.?));
+        switch (o.decision) {
+            .allow => return x.approve(o.updated_input, true),
+            .deny => {
+                const reason = x.call.arena.dupe(u8, o.reason) catch return x.fail("Out of memory");
+                return x.denied(reason, "hook", reason, "permission-rule", null);
+            },
+            .none, .ask => {},
+        }
+        const asker = x.run.e.asker orelse return x.denied(no_surface_text, x.pending.ask.reason.wireName(), no_surface_text, null, null);
+        asker.ask(asker.ptr, x.call, &x.pending, .{ .ctx = x, .func = afterAnswer });
+    }
+
+    fn afterAnswer(ctx: *anyopaque, _: *c.Runtime, o: *const c.AskOutcome) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx));
+        switch (o.*) {
+            .withdrawn => x.fail(canceled_text),
+            .deny => |d| {
+                const message = x.call.arena.dupe(u8, d.message) catch return x.fail("Out of memory");
+                if (d.interrupt) x.call.scope.cancel.set();
+                x.denied(message, x.pending.ask.reason.wireName(), message, "user-rejected", null);
+            },
+            .allow => |a| {
+                if (x.run.e.engine) |engine| x.late_updates = engine.applyNow(x.call.arena, a.updates);
+                x.approve(a.updated_input, false);
+            },
+        }
+    }
+
+    /// Checks again what must hold even for an approved call.
+    fn approve(x: *CallRun, updated: ?json.Value, by_hook: bool) void {
+        x.approved = true;
+        const v = updated orelse return x.authorize();
+        x.replaceInput(v) catch return x.fail("Out of memory");
+        if (by_hook) x.call.input_modified_by_hook = true;
+        if (x.problem()) |p| return x.failError(p);
+        x.preflight();
+    }
+
+    fn afterRecheck(ctx: *anyopaque, _: *c.Runtime, d: *const c.Decision) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx));
+        if (x.call.cancel.requested()) return x.fail(canceled_text);
+        if (d.* == .deny) return x.denyFor(d.deny);
         x.execute();
     }
 
+    fn denyFor(x: *CallRun, r: c.Reason) void {
+        const message = x.call.arena.dupe(u8, r.message) catch return x.fail("Out of memory");
+        x.denied(message, r.wireName(), message, "permission-rule", null);
+    }
+
+    /// Reports a refused call to the model, the frame stream and `result`.
+    fn denied(x: *CallRun, message: []const u8, reason_type: []const u8, reason: []const u8, kind: ?[]const u8, stop: ?[]const u8) void {
+        const a = x.call.arena;
+        const e = x.run.e;
+        const denial = json.object(a, .{
+            .tool_name = x.call.name,
+            .tool_use_id = x.call.id,
+            .tool_input = x.call.input,
+            .message = message,
+            .decision_reason_type = reason_type,
+            .decision_reason = reason,
+            .tool_denial_kind = kind,
+        }) catch return x.fail(message);
+        if (e.output) |out| if (json.object(a, .{
+            .type = "system",
+            .subtype = "permission_denied",
+            .tool_name = x.call.name,
+            .tool_use_id = x.call.id,
+            .message = message,
+            .decision_reason_type = reason_type,
+            .decision_reason = reason,
+            .tool_denial_kind = kind,
+        })) |frame| out.emit(out.ptr, x.call.scope, .{ .system = frame }) else |_| {};
+        x.finish(.{
+            .content = .{ .string = std.fmt.allocPrint(a, "Error: {s}", .{message}) catch message },
+            .is_error = true,
+            .structured = softFailure(a),
+            .denial = denial,
+            .stop = stop,
+        });
+    }
+
+    // ---- run ----------------------------------------------------------------
+
     fn execute(x: *CallRun) void {
-        if (x.call.cancel.requested()) return x.fail(canceled_text, false);
-        x.tool.vtable.run(x.tool.ptr, x.call, .{ .ctx = x, .func = afterRun });
+        if (x.call.cancel.requested()) return x.fail(canceled_text);
+        x.tool.?.vtable.run(x.tool.?.ptr, x.call, .{ .ctx = x, .func = afterRun });
     }
 
     fn afterRun(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx));
-        const result = r orelse return x.fail("Tool returned no result", true);
-        x.result = result.*;
-        x.result.content = json.clone(x.call.arena, result.content) catch return x.fail("Out of memory", true);
-        if (x.call.cancel.requested()) return x.fail(canceled_text, false);
+        const result = r orelse return x.failError("Tool returned no result");
+        x.keep(result) catch return x.failError("Out of memory");
+        // What a finished call did stays in the history, but starts nothing new.
+        if (x.call.cancel.requested()) return if (x.result.is_error) x.fail(canceled_text) else x.shorten();
         const h = x.run.e.hooks;
         const event: c.HookEvent = if (x.result.is_error) .PostToolUseFailure else .PostToolUse;
         h.fire(h.ptr, x.call.scope, event, x.call.input, .{ .ctx = x, .func = afterPostHook });
     }
 
+    /// The tool's own result is gone when its continuation returns.
+    fn keep(x: *CallRun, r: *const c.ToolResult) Allocator.Error!void {
+        const a = x.call.arena;
+        x.result = r.*;
+        x.result.content = try json.clone(a, r.content);
+        if (r.structured) |v| x.result.structured = try json.clone(a, v);
+        if (r.followup.len > 0) {
+            const messages = try a.alloc(types.Message, r.followup.len);
+            for (messages, r.followup) |*m, f| m.* = try f.clone(a);
+            x.result.followup = messages;
+        }
+        if (x.result.is_error and x.result.structured == null) x.result.structured = softFailure(a);
+    }
+
     fn afterPostHook(ctx: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
+        x.shorten();
+    }
+
+    fn shorten(x: *CallRun) void {
+        const r = &x.result;
+        if (r.is_error or r.content != .string) return x.finish(r.*);
+        const text = r.content.string;
+        if (text.len == 0) {
+            r.content = .{ .string = std.fmt.allocPrint(x.call.arena, "({s} completed with no output)", .{x.tool.?.spec.name}) catch "(no output)" };
+            return x.finish(r.*);
+        }
+        const limit = x.tool.?.max_result_chars;
+        if (text.len <= limit or util.utf16Len(text) <= limit) return x.finish(r.*);
+        x.run.rt.spawn(.{ .ctx = x, .func = afterSpill }, spillJob, x) catch return x.finish(r.*);
+    }
+
+    fn spillJob(_: Allocator, x: *CallRun) c.Runtime.Result {
+        const text = x.result.content.string;
+        const limit = x.tool.?.max_result_chars;
+        const scope = x.call.scope;
+        const short = spill.shorten(x.call.arena, scope.rt.io, x.run.e.data, scope.session_id, x.call.name, x.call.id, text, limit) catch
+            util.truncateUtf16(text, limit);
+        return .{ .text = short };
+    }
+
+    fn afterSpill(ctx: ?*anyopaque, _: *c.Runtime, r: c.Runtime.Result) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx.?));
+        x.result.content = .{ .string = r.text };
         x.finish(x.result);
     }
+
+    // ---- results ------------------------------------------------------------
 
     fn notFound(x: *CallRun) void {
         const a = x.call.arena;
         var names: [3][]const u8 = undefined;
         const near = x.run.e.registry.suggest(x.run.batch.view, x.call.name, &names);
         var out: std.ArrayList(u8) = .empty;
-        write(a, &out, x.call.name, near) catch return x.fail("Error: Tool not found.", false);
-        x.finish(.{
-            .content = .{ .string = out.items },
-            .is_error = true,
-            .structured = json.object(a, .{ .isHardFailure = false }) catch null,
-        });
+        write(a, &out, x.call.name, near) catch return x.fail("Error: Tool not found.");
+        x.finish(.{ .content = .{ .string = out.items }, .is_error = true, .structured = softFailure(a) });
     }
 
     fn write(a: Allocator, out: *std.ArrayList(u8), name: []const u8, near: []const []const u8) Allocator.Error!void {
         try out.print(a, "Error: Tool \"{s}\" not found.", .{name});
-        for (near, 0..) |n, i| try out.print(a, "{s}\"{s}\"", .{ if (i == 0) " Did you mean one of: " else ", ", n });
+        for (near, 0..) |n, i| try out.print(a, "{s}\"{s}\"", .{ if (i > 0) ", " else if (near.len > 1) " Did you mean one of: " else " Did you mean ", n });
         if (near.len > 0) try out.append(a, '?');
     }
 
-    fn fail(x: *CallRun, text: []const u8, prefix: bool) void {
-        const message = if (prefix) std.fmt.allocPrint(x.call.arena, "Error: {s}", .{text}) catch text else x.call.arena.dupe(u8, text) catch text;
-        x.finish(.{ .content = .{ .string = message }, .is_error = true });
+    fn fail(x: *CallRun, text: []const u8) void {
+        x.finish(.{ .content = .{ .string = text }, .is_error = true });
+    }
+
+    fn failError(x: *CallRun, text: []const u8) void {
+        const a = x.call.arena;
+        x.finish(.{
+            .content = .{ .string = std.fmt.allocPrint(a, "Error: {s}", .{text}) catch text },
+            .is_error = true,
+            .structured = softFailure(a),
+        });
     }
 
     fn finish(x: *CallRun, result: c.ToolResult) void {
+        if (x.late_updates.len > 0) if (x.run.e.engine) |engine| engine.applyUpdates(x.late_updates) catch {};
         x.run.batch.results[x.index] = result;
         x.run.settled();
     }
 };
+
+/// `tool_use_result` of a failure the model can work around.
+fn softFailure(a: Allocator) ?json.Value {
+    return json.object(a, .{ .isHardFailure = false }) catch null;
+}

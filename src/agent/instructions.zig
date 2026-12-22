@@ -90,6 +90,23 @@ pub fn gitRoot(arena: Allocator, io: Io, dir: []const u8) Allocator.Error!?[]con
     }
 }
 
+/// The branch checked out in the repository around `dir`, without starting
+/// git. "HEAD" when there is none.
+pub fn gitBranch(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]const u8 {
+    const root = try gitRoot(arena, io, dir) orelse return "HEAD";
+    var git_dir: []const u8 = try path.join(arena, &.{ root, ".git" });
+    // In a linked worktree `.git` is a file.
+    if (util.readFile(arena, io, git_dir, 4096)) |text| {
+        const target = util.trimSpace(text);
+        if (!std.mem.startsWith(u8, target, "gitdir:")) return "HEAD";
+        git_dir = try path.resolve(arena, &.{ root, util.trimSpace(target[7..]) });
+    }
+    const head = util.readFile(arena, io, try path.join(arena, &.{ git_dir, "HEAD" }), 4096) orelse return "HEAD";
+    const prefix = "ref: refs/heads/";
+    const line = util.trimSpace(head);
+    return if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else "HEAD";
+}
+
 /// Files closer to the root get their share first.
 fn applyBudget(arena: Allocator, files: []File) Allocator.Error!void {
     var remaining: usize = project_total_budget;

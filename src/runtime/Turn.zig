@@ -15,6 +15,7 @@ const util = @import("../base/util.zig");
 const c = @import("contracts.zig");
 const types = @import("../model/types.zig");
 const history = @import("../model/history.zig");
+const tokens = @import("../model/tokens.zig");
 const Allocator = std.mem.Allocator;
 const Runtime = c.Runtime;
 const Block = types.Block;
@@ -72,6 +73,9 @@ last_stop: ?types.StopReason = null,
 usage: types.UsageByModel = .{},
 last_request_id: []const u8 = "",
 context_usage_ratio: ?f64 = null,
+denials: std.ArrayList(json.Value) = .empty,
+/// Set by tool results, and gone with the Turn.
+overlay: ?c.QueryOverlay = null,
 started_ms: i64,
 request_ms: i64 = 0,
 api_ms: u64 = 0,
@@ -106,7 +110,15 @@ pub fn start(rt: *Runtime, svc: *const c.Services, scope: *c.Scope, log: c.Sessi
         .step = .init(rt.gpa),
         .started_ms = util.monoMs(rt.io),
     };
+    errdefer t.arena.deinit();
     for (opts.user) |u| try t.append(u.message, .{ .synthetic = u.synthetic });
+    const compaction = &scope.compaction;
+    compaction.failures = 0;
+    compaction.reactive_used = false;
+    compaction.truncations = 0;
+    compaction.dropped_rounds = 0;
+    compaction.rapid_refills = 0;
+    compaction.turns_since = null;
     scope.retain();
     scope.busy = true;
     t.goto(prepare);
@@ -225,6 +237,8 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
         .tools = try t.scope.tools.specs(t.svc.registry, a),
         .max_output_tokens = t.raised_output_limit,
         .cancel = &t.scope.cancel,
+        .selection = &t.selection,
+        .arena = a,
     };
     t.next_hook = 0;
     t.runHooks();
@@ -344,7 +358,13 @@ fn deliver(t: *Turn, r: *const types.Response, aborted: bool) error{OutOfMemory}
         .usage = r.usage,
         .model = r.model,
         .stop_reason = r.stop_reason,
+        .message_id = r.id,
     });
+    // What the next request adds is estimated on top of these.
+    if (!aborted and r.usage.input > 0) {
+        t.scope.compaction.last_tokens = r.usage.input + r.usage.output;
+        t.scope.compaction.last_estimate = tokens.request(&t.request) + tokens.blocks(r.blocks);
+    }
 }
 
 /// A complete response arrived.
@@ -468,8 +488,13 @@ fn waitJob(_: Allocator, w: Wait) Runtime.Result {
 
 fn onOverflow(ctx: *anyopaque, _: *Runtime, o: c.BeforeRequestOutcome) void {
     const t: *Turn = @ptrCast(@alignCast(ctx));
+    if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
     switch (o) {
-        .proceed, .restart => t.restart(),
+        // The handler gives up by itself after a few attempts.
+        .proceed, .restart => {
+            t.num_turns -= 1; // the refused request does not count
+            t.goto(prepare);
+        },
         .fail => |e| t.fail(e),
     }
 }
@@ -538,7 +563,13 @@ fn runTools(t: *Turn) error{OutOfMemory}!void {
     };
     const results = try a.alloc(?c.ToolResult, calls.items.len);
     @memset(results, null);
-    t.batch = .{ .calls = calls.items, .results = results, .view = t.scope.tools, .arena = a };
+    t.batch = .{
+        .calls = calls.items,
+        .results = results,
+        .view = t.scope.tools,
+        .overlay = if (t.overlay) |*o| o else null,
+        .arena = a,
+    };
     const r = t.svc.tools;
     r.runBatch(r.ptr, t.rt, &t.batch, .{ .ctx = t, .func = onTools });
 }
@@ -557,7 +588,19 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
         b.* = .{ .tool_result = .{ .tool_use_id = call.id, .content = result.content, .is_error = result.is_error } };
     }
     try t.addResults(blocks, t.batch.results);
-    for (t.batch.results) |r| if (r) |x| for (x.followup) |m| try t.append(m, .{ .synthetic = true });
+    var stop: ?[]const u8 = null;
+    for (t.batch.results) |r| if (r) |x| {
+        for (x.followup) |m| try t.append(m, .{ .synthetic = true });
+        if (x.denial) |d| try t.denials.append(t.arena.allocator(), try json.clone(t.arena.allocator(), d));
+        if (x.query_overlay) |o| t.overlay = o;
+        stop = stop orelse x.stop;
+    };
+    if (stop) |message| return t.finish(.{
+        .outcome = .err,
+        .stop_reason = t.last_stop,
+        .terminal = "repeated_tool_call_denied",
+        .err = .{ .kind = .unknown, .message = message, .code = "REPEATED_TOOL_CALL_STOPPED" },
+    });
     if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .tools });
     t.after_tools = true;
     if (t.response.stop_reason == .max_tokens) return t.raiseOutputLimit();
@@ -568,15 +611,20 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
 fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) error{OutOfMemory}!void {
     const uuid = ids.newUuid(t.rt.io);
     for (blocks, 0..) |b, i| {
-        const structured = if (results) |rs| (if (rs[i]) |r| r.structured else null) else null;
+        const result = if (results) |rs| rs[i] else null;
+        const structured = if (result) |r| r.structured else null;
+        const kind = if (result) |r| (if (r.denial) |d| json.str(d, "tool_denial_kind") else "") else "";
         t.emit(.{ .user = .{
+            .denial_kind = if (kind.len > 0) kind else null,
             .block = b,
             .uuid = if (blocks.len > 1) ids.derive(uuid, @intCast(i)) else uuid,
             .timestamp_ms = nowMs(t),
             .structured = structured,
         } });
     }
-    try t.append(.{ .role = .user, .blocks = blocks }, .{});
+    const structured = try t.step.allocator().alloc(?json.Value, blocks.len);
+    for (structured, 0..) |*s, i| s.* = if (results) |rs| (if (rs[i]) |r| r.structured else null) else null;
+    try t.append(.{ .role = .user, .blocks = blocks }, .{ .structured = structured });
     // The final text starts after the last tool result.
     t.text.clearRetainingCapacity();
 }
@@ -600,6 +648,7 @@ fn finish(t: *Turn, partial_result: c.TurnResult) void {
     r.usage = t.usage;
     r.last_request_id = t.last_request_id;
     r.context_usage_ratio = t.context_usage_ratio;
+    r.denials = t.denials.items;
     t.scope.busy = false;
     const done = t.opts.on_done;
     done.func(done.ctx, t.rt, &r);

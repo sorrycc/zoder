@@ -1,0 +1,350 @@
+//! Text files as the tools see them: LF line ends, UTF-8, no byte-order mark.
+//! Writing restores what the file had. Worker threads only.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const ids = @import("../base/ids.zig");
+const diff = @import("../base/diff.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+/// Larger files are refused; they would not fit into the conversation anyway.
+pub const max_bytes = 256 << 20;
+const nul_scan_bytes = 8000;
+const bom = "\u{FEFF}";
+
+pub const Encoding = enum { utf8, utf16le };
+
+/// Why the tools cannot write a file back unchanged.
+pub const NotText = enum {
+    not_utf8,
+    nul,
+    utf16be,
+
+    pub fn describe(n: NotText) []const u8 {
+        return switch (n) {
+            .not_utf8 => "is not valid UTF-8: it uses a legacy encoding such as Windows-1252, Shift-JIS or GBK, or it is binary",
+            .nul => "has NUL bytes in its first 8 KB: binary data, UTF-16/UTF-32 without a byte-order mark, or text with embedded NULs",
+            .utf16be => "is UTF-16 big-endian (it starts FE FF), which these tools cannot write",
+        };
+    }
+
+    pub fn refusal(n: NotText, a: Allocator) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "File {s}. These tools write UTF-8 (or UTF-16LE behind its byte-order mark) and never convert a file's encoding on their own, so nothing was written. If the file is text, make the change with a shell command that reads and writes it in its own encoding (iconv, or PowerShell Get-Content/Set-Content -Encoding), or ask the user whether to convert it to UTF-8 first. To replace the whole file with new UTF-8 text anyway, delete it first, then Write it.", .{n.describe()});
+    }
+
+    pub fn readNote(n: NotText, a: Allocator) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "[This file {s}.{s} Edit and Write will refuse it: change it with a shell command that keeps its encoding, or ask the user whether to convert it to UTF-8.]", .{
+            n.describe(), if (n == .not_utf8) " Its undecodable bytes show above as U+FFFD." else "",
+        });
+    }
+};
+
+pub const Text = struct {
+    /// LF, without byte-order mark.
+    content: []const u8,
+    bytes: u64,
+    encoding: Encoding = .utf8,
+    has_bom: bool = false,
+    crlf: bool = false,
+    not_text: ?NotText = null,
+    mtime_ms: i64,
+    mode: std.posix.mode_t,
+};
+
+pub const OpenError = error{ OutOfMemory, NotFound, IsDirectory, NotRegular, TooLarge, AccessDenied, NotDirectory, Failed };
+
+/// Opens without blocking on pipes and devices.
+pub fn read(a: Allocator, io: Io, path: []const u8) OpenError!Text {
+    // Look before opening: opening a FIFO for reading waits for a writer.
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch |e| return openError(e);
+    switch (st.kind) {
+        .file => {},
+        .directory => return error.IsDirectory,
+        else => return error.NotRegular,
+    }
+    if (st.size > max_bytes) return error.TooLarge;
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes + 1)) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.TooLarge,
+        else => openError(e),
+    };
+    var t = try decode(a, raw);
+    t.mtime_ms = st.mtime.toMilliseconds();
+    t.mode = st.permissions.toMode() & 0o7777;
+    return t;
+}
+
+fn openError(e: anyerror) OpenError {
+    return switch (e) {
+        error.FileNotFound => error.NotFound,
+        error.NotDir => error.NotDirectory,
+        error.IsDir => error.IsDirectory,
+        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        else => error.Failed,
+    };
+}
+
+pub fn decode(a: Allocator, raw: []const u8) Allocator.Error!Text {
+    var t: Text = .{ .content = "", .bytes = raw.len, .mtime_ms = 0, .mode = 0o644 };
+    var text = raw;
+    if (std.mem.startsWith(u8, raw, "\xff\xfe")) {
+        t.encoding = .utf16le;
+        t.has_bom = true;
+        const units = try a.alloc(u16, (raw.len - 2) / 2);
+        for (units, 0..) |*u, i| u.* = std.mem.readInt(u16, raw[2 + 2 * i ..][0..2], .little);
+        text = try std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf16Le(units)});
+    } else {
+        if (std.mem.startsWith(u8, raw, "\xfe\xff")) {
+            t.not_text = .utf16be;
+        } else if (std.mem.findScalar(u8, raw[0..@min(raw.len, nul_scan_bytes)], 0) != null) {
+            t.not_text = .nul;
+        } else if (!std.unicode.utf8ValidateSlice(raw)) t.not_text = .not_utf8;
+        if (std.mem.startsWith(u8, raw, bom)) {
+            t.has_bom = true;
+            text = raw[bom.len..];
+        }
+        if (!std.unicode.utf8ValidateSlice(text)) text = try std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf8(text)});
+    }
+    if (std.mem.findScalar(u8, text, '\r') != null) {
+        // The start decides about the line ends, as in QC.
+        const head = text[0..@min(text.len, 4096)];
+        const crlf = std.mem.count(u8, head, "\r\n");
+        t.crlf = crlf > std.mem.count(u8, head, "\n") - crlf;
+        text = try std.mem.replaceOwned(u8, a, text, "\r\n", "\n");
+    }
+    t.content = text;
+    return t;
+}
+
+/// SHA-256 of `content` after removing what `decode` removes.
+pub fn hash(content: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &out, .{});
+    return out;
+}
+
+/// `content` (LF, no byte-order mark) in the format of `like`.
+pub fn encode(a: Allocator, content: []const u8, like: Text) Allocator.Error![]const u8 {
+    const text = if (like.crlf) try std.mem.replaceOwned(u8, a, content, "\n", "\r\n") else content;
+    if (like.encoding == .utf16le) {
+        const units = std.unicode.utf8ToUtf16LeAlloc(a, text) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidUtf8 => return text, // decoded input is always valid
+        };
+        return std.mem.concat(a, u8, &.{ "\xff\xfe", std.mem.sliceAsBytes(units) });
+    }
+    if (like.has_bom and text.len > 0) return std.mem.concat(a, u8, &.{ bom, text });
+    return text;
+}
+
+pub const ReplaceError = error{ OutOfMemory, Changed, AccessDenied, NoSpace, IsDirectory, Failed };
+
+/// Writes `data` to `real`, a path without links, so that readers see the old
+/// or the new file. `expected` is the text the caller based its change on, or
+/// null for a file that must not exist. Hold `Host.write_lock`.
+pub fn replace(a: Allocator, io: Io, real: []const u8, data: []const u8, expected: ?Text) ReplaceError!i64 {
+    const cwd = Io.Dir.cwd();
+    // Another program may have written in the meantime.
+    if (read(a, io, real)) |now| {
+        const before = expected orelse return error.Changed;
+        if (!std.mem.eql(u8, now.content, before.content)) return error.Changed;
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound, error.NotDirectory => if (expected != null) return error.Changed,
+        error.IsDirectory => return error.IsDirectory,
+        error.AccessDenied => return error.AccessDenied,
+        else => return error.Failed,
+    }
+    const dir = util.dirname(real);
+    cwd.createDirPath(io, dir) catch |e| return writeError(e);
+    const id = ids.newUuid(io);
+    const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{s}.tmp", .{ dir, util.basename(real)[0..@min(util.basename(real).len, 100)], id[0..8] });
+    var failed = true;
+    defer if (failed) cwd.deleteFile(io, temporary) catch {};
+    {
+        const file = cwd.createFile(io, temporary, .{ .exclusive = true }) catch |e| return writeError(e);
+        defer file.close(io);
+        file.writeStreamingAll(io, data) catch |e| return writeError(e);
+        if (expected) |t| {
+            // A read-only file stays read-only: the user protected it.
+            if (t.mode & 0o200 == 0) return error.AccessDenied;
+            file.setPermissions(io, .fromMode(t.mode)) catch |e| return writeError(e);
+        }
+    }
+    Io.Dir.renameAbsolute(temporary, real, io) catch |e| return writeError(e);
+    failed = false;
+    const st = cwd.statFile(io, real, .{}) catch return error.Failed;
+    return st.mtime.toMilliseconds();
+}
+
+fn writeError(e: anyerror) ReplaceError {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => error.AccessDenied,
+        error.NoSpaceLeft, error.DiskQuota => error.NoSpace,
+        error.IsDir => error.IsDirectory,
+        else => error.Failed,
+    };
+}
+
+/// The message QC shows for a failed write.
+pub fn describeWrite(a: Allocator, path: []const u8, e: ReplaceError) Allocator.Error![]const u8 {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Changed => "File has been modified since it was last read. Read it again before attempting to write it.",
+        error.AccessDenied => std.fmt.allocPrint(a, "Permission denied writing to file: {s} (EACCES)", .{path}),
+        error.NoSpace => std.fmt.allocPrint(a, "No space left on device: {s} (ENOSPC)", .{path}),
+        error.IsDirectory => std.fmt.allocPrint(a, "Target is a directory, not a file: {s} (EISDIR)", .{path}),
+        error.Failed => std.fmt.allocPrint(a, "Error writing to file '{s}'", .{path}),
+    };
+}
+
+/// `tool_use_result` of Write and Edit. `bytes` is left out for Edit.
+pub fn changeResult(a: Allocator, path: []const u8, old: []const u8, new: []const u8, bytes: ?usize, with_diff: bool) Allocator.Error!json.Value {
+    const u = if (with_diff) diff.unified(a, old, new, .{ .max_lines = 0 }) catch return error.OutOfMemory else diff.Unified{ .text = "", .stats = .{ .added = 0, .removed = 0 }, .truncated = false };
+    return json.object(a, .{
+        .success = true,
+        .file_path = path,
+        .bytesWritten = bytes,
+        .diff = @as(?[]const u8, if (u.text.len > 0) try fullHeaders(a, u.text) else null),
+        .additions = u.stats.added,
+        .deletions = u.stats.removed,
+    });
+}
+
+/// QC always writes both numbers, and starts at line 1 even for no lines.
+fn fullHeaders(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "@@ -")) {
+            var it = std.mem.tokenizeScalar(u8, line[3..], ' ');
+            try out.appendSlice(a, "@@");
+            for (0..2) |_| {
+                const part = it.next() orelse break;
+                const comma = std.mem.findScalar(u8, part, ',');
+                const start = part[1 .. comma orelse part.len];
+                try out.print(a, " {c}{s},{s}", .{ part[0], if (std.mem.eql(u8, start, "0")) "1" else start, if (comma) |i| part[i + 1 ..] else "1" });
+            }
+            try out.appendSlice(a, " @@");
+        } else try out.appendSlice(a, line);
+        if (lines.index != null) try out.append(a, '\n');
+    }
+    return out.items;
+}
+
+// ---- suggestions ------------------------------------------------------------
+
+/// "File does not exist..." with a guess at what was meant.
+pub fn missing(a: Allocator, io: Io, cwd: []const u8, path: []const u8) Allocator.Error![]const u8 {
+    const guess = try underCwd(a, io, cwd, path) orelse try similar(a, io, path);
+    return std.fmt.allocPrint(a, "File does not exist. Note: your current working directory is {s}.{s}{s}{s}", .{
+        cwd, if (guess != null) " Did you mean " else "", guess orelse "", if (guess != null) "?" else "",
+    });
+}
+
+/// A file with the same name and another extension.
+fn similar(a: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
+    var dir = Io.Dir.cwd().openDir(io, util.dirname(path), .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    const stem = std.fs.path.stem(path);
+    var best: ?[]const u8 = null;
+    var it = dir.iterate();
+    var seen: usize = 0;
+    while (it.next(io) catch null) |e| {
+        seen += 1;
+        if (seen > 10_000) break;
+        if (!std.mem.eql(u8, std.fs.path.stem(e.name), stem) or std.mem.eql(u8, e.name, util.basename(path))) continue;
+        if (best == null or std.mem.lessThan(u8, e.name, best.?)) best = try a.dupe(u8, e.name);
+    }
+    return best;
+}
+
+/// `/src/repo/x` when the model wrote `/src/x`.
+fn underCwd(a: Allocator, io: Io, cwd: []const u8, path: []const u8) Allocator.Error!?[]const u8 {
+    const parent = std.fs.path.dirname(cwd) orelse return null;
+    const inside = struct {
+        fn inside(dir: []const u8, p: []const u8) bool {
+            return std.mem.startsWith(u8, p, dir) and (p.len == dir.len or dir[dir.len - 1] == '/' or p[dir.len] == '/');
+        }
+    }.inside;
+    if (!inside(parent, path) or inside(cwd, path)) return null;
+    const candidate = try std.fs.path.join(a, &.{ cwd, std.mem.trimStart(u8, path[parent.len..], "/") });
+    return if (util.exists(io, candidate)) candidate else null;
+}
+
+test "read text_file: encodings survive a round trip" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "a\nb\n", "a\nb\n" },
+        .{ "a\r\nb\r\n", "a\nb\n" },
+        .{ "\xEF\xBB\xBFa\n", "a\n" },
+        .{ "\xff\xfeh\x00\xe9\x00\r\x00\n\x00", "hé\n" },
+    };
+    for (cases) |x| {
+        const t = try decode(a, x[0]);
+        try std.testing.expectEqualStrings(x[1], t.content);
+        try std.testing.expect(t.not_text == null);
+        try std.testing.expectEqualStrings(x[0], try encode(a, t.content, t));
+    }
+    try std.testing.expectEqual(NotText.not_utf8, (try decode(a, "A\xe9")).not_text.?);
+    try std.testing.expectEqualStrings("A\u{FFFD}B", (try decode(a, "A\xe9B")).content);
+    try std.testing.expectEqual(NotText.nul, (try decode(a, "A\x00")).not_text.?);
+    try std.testing.expectEqual(NotText.utf16be, (try decode(a, "\xfe\xff\x00a")).not_text.?);
+}
+
+test "read text_file: replace" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = try std.fs.path.join(a, &.{ root, "d/e/f" });
+    _ = try replace(a, io, file, "one\n", null);
+    try std.testing.expectError(error.Changed, replace(a, io, file, "x", null));
+    const t = try read(a, io, file);
+    try tmp.dir.setFilePermissions(io, "d/e/f", .fromMode(0o755), .{});
+    var with_mode = try read(a, io, file);
+    try std.testing.expectEqual(0o755, with_mode.mode);
+    _ = try replace(a, io, file, "two\n", with_mode);
+    try std.testing.expectEqual(0o755, (try read(a, io, file)).mode);
+    try std.testing.expectError(error.Changed, replace(a, io, file, "three\n", t));
+    try tmp.dir.setFilePermissions(io, "d/e/f", .fromMode(0o444), .{});
+    with_mode = try read(a, io, file);
+    try std.testing.expectError(error.AccessDenied, replace(a, io, file, "x", with_mode));
+    // Nothing temporary is left behind.
+    var dir = try tmp.dir.openDir(io, "d/e", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    try std.testing.expectEqual(1, n);
+    try std.testing.expectError(error.IsDirectory, read(a, io, root));
+    try std.testing.expectError(error.NotRegular, read(a, io, "/dev/null"));
+}
+
+test "read text_file: results and suggestions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const v = try changeResult(a, "/f", "", "new", null, true);
+    try std.testing.expectEqualStrings("@@ -1,0 +1,1 @@\n+new\n\\ No newline at end of file\n", json.str(v, "diff"));
+    const w = try changeResult(a, "/f", "l1\nl2\nl3\n", "l1\nL2\nl3\n", 9, true);
+    try std.testing.expectEqualStrings("@@ -1,3 +1,3 @@\n l1\n-l2\n+L2\n l3\n", json.str(w, "diff"));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/foo.js", .data = "" });
+    const cwd = try std.fs.path.join(a, &.{ root, "repo" });
+    try std.testing.expect(std.mem.endsWith(u8, try missing(a, io, cwd, try std.fs.path.join(a, &.{ cwd, "foo.ts" })), " Did you mean foo.js?"));
+    try std.testing.expect(std.mem.endsWith(u8, try missing(a, io, cwd, try std.fs.path.join(a, &.{ root, "foo.js" })), "/repo/foo.js?"));
+    try std.testing.expect(std.mem.endsWith(u8, try missing(a, io, cwd, "/none/x"), "/repo."));
+}

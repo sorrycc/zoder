@@ -312,7 +312,10 @@ pub const IgnoreFile = struct {
                 .anchored = r.anchored,
             });
         }
-        return .{ .arena = arena, .base = try aa.dupe(u8, base), .rules = try rules.toOwnedSlice(aa) };
+        const owned_base = try aa.dupe(u8, base);
+        const owned_rules = try rules.toOwnedSlice(aa);
+        // Moved only after its last allocation.
+        return .{ .arena = arena, .base = owned_base, .rules = owned_rules };
     }
 
     pub fn deinit(f: *IgnoreFile) void {
@@ -1182,4 +1185,16 @@ test "Walker: symlinks" {
         const want: Io.File.Kind = if (std.mem.eql(u8, e.rel, "link_file")) .sym_link else .file;
         try testing.expectEqual(want, e.kind);
     }
+}
+
+test "fuzz glob ignore files" {
+    try testing.fuzz({}, struct {
+        fn one(_: void, s: *testing.Smith) !void {
+            var buf: [256]u8 = undefined;
+            var name: [64]u8 = undefined;
+            var f: IgnoreFile = try .parse(testing.allocator, "sub", buf[0..s.slice(&buf)]);
+            defer f.deinit();
+            _ = f.check(name[0..s.slice(&name)], true);
+        }
+    }.one, .{ .corpus = &.{ "*.log\n!a[b-\\]c/**/x\n/\\#d \\ \n", "**/**/{a,b}*?/\n" } });
 }

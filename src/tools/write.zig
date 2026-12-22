@@ -1,0 +1,159 @@
+//! The Write tool. Follows QC `tools/write-file.ts`: every check runs before
+//! the user is asked, and again just before the file is replaced.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const c = @import("../runtime/contracts.zig");
+const Engine = @import("../permission/Engine.zig");
+const paths = @import("../permission/paths.zig");
+const Host = @import("Host.zig");
+const text_file = @import("text_file.zig");
+const Allocator = std.mem.Allocator;
+
+const current_hint = " The file state is current in your context; no need to read it back.";
+
+const vtable: c.Tool.VTable = .{
+    .traits = traits,
+    .validate = validate,
+    .preflight = preflight,
+    .permission_target = permissionTarget,
+    .run = run,
+};
+
+pub fn tool(arena: Allocator, host: *Host) Allocator.Error!c.Tool {
+    return .{ .ptr = host, .spec = try Host.spec(arena, "Write"), .vtable = &vtable };
+}
+
+fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
+    return .{ .read_only = false, .concurrency_safe = false };
+}
+
+fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
+    const host: *Host = @ptrCast(@alignCast(ptr));
+    const path = json.str(call.input, "file_path");
+    if (util.trimSpace(path).len == 0) return "Missing or empty \"file_path\"";
+    if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
+    host.pinPath(call, "file_path");
+    return null;
+}
+
+fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
+    return .{ .tool = "Write", .kind = .{ .write_path = json.str(call.input, "file_path") } };
+}
+
+const State = struct {
+    host: *Host,
+    call: *c.ToolCall,
+    path: []const u8,
+    before: ?c.FileState.State,
+    access: Engine.Access,
+    written: ?c.FileState.State = null,
+};
+
+fn state(ptr: *anyopaque, call: *c.ToolCall) State {
+    const host: *Host = @ptrCast(@alignCast(ptr));
+    const path = json.str(call.input, "file_path");
+    return .{ .host = host, .call = call, .path = path, .before = call.scope.read_state.get(path), .access = .init(host.engine, call.scope) };
+}
+
+fn preflight(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
+    Host.background(call, cont, state(ptr, call), checkOnly, null);
+}
+
+fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
+    const s = state(ptr, call);
+    if (s.host.touched) |t| t.func(t.ctx, s.path);
+    Host.background(call, cont, s, work, remember);
+}
+
+fn remember(s: *State, _: *c.ToolResult) void {
+    const known = &s.call.scope.read_state;
+    if (s.written) |w| known.put(s.path, w) catch known.remove(s.path);
+}
+
+const Prepared = union(enum) {
+    problem: c.ToolResult,
+    /// The file as it is, or null for a new one, and where it really is.
+    ready: struct { old: ?text_file.Text, real: []const u8 },
+};
+
+fn checkOnly(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
+    defer s.access.deinit();
+    return switch (try prepare(s, a)) {
+        .problem => |r| r,
+        .ready => null,
+    };
+}
+
+fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
+    const io = s.host.rt.io;
+    const facts = try paths.resolve(a, io, s.path);
+    const real = facts.real orelse return .{ .problem = try Host.failed(a, true, "Error accessing path properties for validation: {s}. Reason: ELOOP: too many symbolic links encountered, stat '{s}'", .{ s.path, s.path }) };
+    const answer = try s.access.read(a, facts);
+    if (answer == .denied) return .{ .problem = Host.failure(a, "Read permission denied for this file.", true) };
+    const old = text_file.read(a, io, s.path) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound => .{ .ready = .{ .old = null, .real = real } },
+        error.IsDirectory => .{ .problem = try Host.failed(a, true, "Path is a directory, not a file: {s}", .{s.path}) },
+        error.NotDirectory => .{ .problem = try Host.failed(a, true, "Error accessing path properties for validation: {s}. Reason: ENOTDIR: not a directory, stat '{s}'", .{ s.path, s.path }) },
+        error.AccessDenied => .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}': EACCES: permission denied, open '{s}' (EACCES)", .{ s.path, s.path }) },
+        error.NotRegular => .{ .problem = try Host.failed(a, true, "Path is not a regular file: {s}", .{s.path}) },
+        error.TooLarge, error.Failed => .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}'", .{s.path}) },
+    };
+    if (old.not_text) |why| return .{ .problem = Host.failure(a, try why.refusal(a), true) };
+
+    const last = s.before;
+    // A page that the agent asked for counts as read, as in QC; one that was
+    // cut by the default limit does not.
+    const unread = last == null or (!last.?.full and last.?.limit == null);
+    // Only a changed time makes the content worth comparing.
+    if (unread or old.mtime_ms > last.?.mtime_ms) {
+        const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(old.content)) else false;
+        if (!same and !(last == null and answer == .automatic)) return .{ .problem = if (unread)
+            Host.failure(a, "File has not been read yet. Read it first before writing to it.", true)
+        else
+            Host.failure(a, "File has been modified since it was last read. Read it again before attempting to write it.", false) };
+    }
+    return .{ .ready = .{ .old = old, .real = real } };
+}
+
+fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
+    defer s.access.deinit();
+    const io = s.host.rt.io;
+    const ready = switch (try prepare(s, a)) {
+        .problem => |r| return r,
+        .ready => |r| r,
+    };
+    const given = json.str(s.call.input, "content");
+    const like = ready.old orelse text_file.Text{ .content = "", .bytes = 0, .mtime_ms = 0, .mode = 0 };
+    // Compared and hashed the way it will be read back.
+    const content = (try text_file.decode(a, given)).content;
+    const data = if (ready.old != null) try text_file.encode(a, content, like) else given;
+
+    s.host.write_lock.lockUncancelable(io);
+    defer s.host.write_lock.unlock(io);
+    // The link may point somewhere else than when the user agreed.
+    const now = (try paths.resolve(a, io, s.path)).real orelse "";
+    if (!std.mem.eql(u8, now, ready.real)) return Host.failure(a, "File has been modified since it was last read. Read it again before attempting to write it.", false);
+    const mtime = text_file.replace(a, io, ready.real, data, ready.old) catch |e| {
+        const message = try text_file.describeWrite(a, s.path, e);
+        return Host.failure(a, message, e != error.Changed);
+    };
+    const by_hook = s.call.input_modified_by_hook;
+    s.written = .{ .hash = text_file.hash(content), .mtime_ms = mtime, .full = true, .not_in_context = by_hook };
+
+    const mark = if (like.has_bom and content.len > 0) "\u{FEFF}" else "";
+    const old_text = try std.mem.concat(a, u8, &.{ if (like.content.len > 0) mark else "", like.content });
+    const new_text = if (ready.old != null) try std.mem.concat(a, u8, &.{ mark, content }) else given;
+    return .{
+        .content = .{ .string = try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}", .{
+            if (ready.old == null) "File created successfully at: " else "The file ",
+            s.path,
+            if (ready.old == null) "" else " has been updated successfully.",
+            if (by_hook) " A hook modified the write parameters. Read the affected code before relying on its contents." else "",
+            if (by_hook) "" else current_hint,
+        }) },
+        .structured = try text_file.changeResult(a, s.path, old_text, new_text, new_text.len, ready.old != null),
+    };
+}

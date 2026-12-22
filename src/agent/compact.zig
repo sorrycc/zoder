@@ -1,0 +1,916 @@
+//! Replaces an old conversation by a summary when it no longer fits the
+//! model. Hooks into a Turn before every request and when a prompt was too
+//! long; `/compact` uses it directly. Follows QC `compression-v2/`.
+//!
+//! The new conversation is written as a chain of its own. Only the mark at
+//! its end makes it count, so a crash leaves either the old or the new one.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const ids = @import("../base/ids.zig");
+const c = @import("../runtime/contracts.zig");
+const types = @import("../model/types.zig");
+const history = @import("../model/history.zig");
+const tokens = @import("../model/tokens.zig");
+const providers = @import("../config/providers.zig");
+const Engine = @import("../permission/Engine.zig");
+const permission_paths = @import("../permission/paths.zig");
+const text_file = @import("../tools/text_file.zig");
+const Store = @import("../session/store.zig").Store;
+const Allocator = std.mem.Allocator;
+const Message = types.Message;
+const Block = types.Block;
+
+const summary_tokens = 20_000;
+const min_buffer = 13_000;
+const max_failures = 3;
+const rapid_turns = 3;
+const max_rapid = 3;
+const max_truncations = 3;
+/// A preserved answer up to this size is also shown to the summarizer.
+const small_tail_tokens = 8_000;
+const restore_files = 5;
+const restore_file_tokens = 5_000;
+
+const directive = @embedFile("prompt/compact.md");
+const short_directive = @embedFile("prompt/compact_short.md");
+const extra_section = "\n\nAdditional Instructions:\n{{extra}}";
+const format_reminder = "\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags. Every message before those instructions is conversation to summarize: do not answer it, and do not do the work that it asks for.";
+const truncated_text = "[earlier conversation truncated for compaction retry]";
+const unseen_text = "The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.";
+const seen_text = "The messages after this summary are the most recent messages from before compaction, kept verbatim for exact details.";
+
+// ---- sizes ------------------------------------------------------------------
+
+pub const Limits = struct {
+    /// `QODER_AUTOCOMPACT_WINDOW`: a smaller context window.
+    window: ?u32 = null,
+    /// `QODER_AUTOCOMPACT_PCT_OVERRIDE`: can only lower the threshold.
+    percent: ?f64 = null,
+
+    pub fn fromEnv(env: *const std.process.Environ.Map) Limits {
+        const window = std.fmt.parseInt(u32, util.trimSpace(util.getenv(env, "QODER_AUTOCOMPACT_WINDOW")), 10) catch 0;
+        const percent = std.fmt.parseFloat(f64, util.trimSpace(util.getenv(env, "QODER_AUTOCOMPACT_PCT_OVERRIDE"))) catch 0;
+        return .{
+            .window = if (window > 0) window else null,
+            .percent = if (percent > 0 and percent <= 100) percent else null,
+        };
+    }
+
+    /// The prompt size at which a conversation is compacted.
+    pub fn threshold(l: Limits, window: u32, max_output: u32) u64 {
+        const size = @min(window, l.window orelse window);
+        const effective = size -| @min(max_output, summary_tokens);
+        const normal = effective -| @max(min_buffer, effective / 20);
+        const p = l.percent orelse return normal;
+        const lowered: u32 = @trunc(@as(f64, @floatFromInt(effective)) * p / 100);
+        return @min(lowered, normal);
+    }
+};
+
+// ---- splitting a conversation -----------------------------------------------
+
+fn lastAnswer(messages: []const Message) ?usize {
+    var i = messages.len;
+    while (i > 0) {
+        i -= 1;
+        if (messages[i].role == .assistant) return i;
+    }
+    return null;
+}
+
+fn hasResult(m: Message) bool {
+    for (m.blocks) |b| if (b == .tool_result) return true;
+    return false;
+}
+
+const Split = struct {
+    /// Goes into the summary.
+    old: []const Message,
+    /// The last answer with its tool results.
+    tail: []const Message,
+    /// Input that nobody answered yet.
+    unanswered: []const Message,
+};
+
+fn split(messages: []const Message, trigger: Trigger) Split {
+    const last = lastAnswer(messages) orelse return .{ .old = messages, .tail = &.{}, .unanswered = &.{} };
+    var cut = messages.len;
+    if (trigger != .manual) {
+        cut = last + 1;
+        while (cut < messages.len and hasResult(messages[cut])) cut += 1;
+    }
+    // Without an earlier answer everything is summarized.
+    const start = if (lastAnswer(messages[0..last]) != null) last else cut;
+    return .{ .old = messages[0..start], .tail = messages[start..cut], .unanswered = messages[cut..] };
+}
+
+/// Where each round starts: an answer and what follows it.
+fn rounds(a: Allocator, messages: []const Message) Allocator.Error![]const usize {
+    var out: std.ArrayList(usize) = .empty;
+    for (messages, 0..) |m, i| if (i == 0 or m.role == .assistant) try out.append(a, i);
+    return out.items;
+}
+
+/// How many of the oldest rounds to leave out, or 0 when that is impossible.
+fn roundsToDrop(messages: []const Message, starts: []const usize, gap: ?u64) usize {
+    if (starts.len < 2) return 0;
+    const most = starts.len - 1;
+    const missing = gap orelse return @min(most, @max(1, starts.len / 5));
+    var sum: u64 = 0;
+    for (1..most + 1) |n| {
+        sum += tokens.messages(messages[starts[n - 1]..starts[n]]);
+        if (sum >= missing) return n;
+    }
+    return most;
+}
+
+/// `messages` without its first `n` rounds, starting with a user message.
+fn dropRounds(a: Allocator, messages: []const Message, n: usize) Allocator.Error![]const Message {
+    const starts = try rounds(a, messages);
+    if (n == 0 or starts.len < 2) return messages;
+    const rest = messages[starts[@min(n, starts.len - 1)]..];
+    // The agent still has to know where it is.
+    const first = try std.mem.concat(a, Block, &.{ contextBlocks(messages), &.{.{ .text = .{ .text = truncated_text } }} });
+    return std.mem.concat(a, Message, &.{ &.{.{ .role = .user, .blocks = first }}, rest });
+}
+
+/// How far a prompt was over the limit, from the text of the error.
+fn tokenGap(message: []const u8) ?u64 {
+    var numbers: [8]struct { value: u64, start: usize, end: usize } = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < message.len and n < numbers.len) {
+        if (!std.ascii.isDigit(message[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        var value: u64 = 0;
+        while (i < message.len and (std.ascii.isDigit(message[i]) or message[i] == ',')) : (i += 1) if (message[i] != ',') {
+            value = value *| 10 +| (message[i] - '0');
+        };
+        numbers[n] = .{ .value = value, .start = start, .end = i };
+        n += 1;
+    }
+    const isTokens = struct {
+        fn f(rest: []const u8) bool {
+            return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, rest, " "), "token");
+        }
+    }.f;
+    const has = struct {
+        fn f(s: []const u8, words: []const []const u8) bool {
+            for (words) |w| if (std.ascii.findIgnoreCase(s, w) != null) return true;
+            return false;
+        }
+    }.f;
+    // "N tokens ... limit M", then "limit of M tokens ... resulted in N tokens".
+    for (numbers[0..n], 0..) |x, k| for (numbers[k + 1 .. n]) |y| {
+        if (!isTokens(message[x.end..])) continue;
+        const between = message[x.end..y.start];
+        if (x.value > y.value and has(between, &.{ "limit", "maximum", ">" })) return x.value - y.value;
+        if (y.value > x.value and isTokens(message[y.end..]) and has(message[0..x.start], &.{"limit"}) and has(between, &.{ "result", "contain", "used" })) return y.value - x.value;
+    };
+    return null;
+}
+
+// ---- texts ------------------------------------------------------------------
+
+/// Qwen models write the summary without a draft.
+fn usesShortDirective(model: []const u8) bool {
+    var rest = model;
+    while (rest.len > 0) {
+        for ([_][]const u8{ "qwen", "qmodel", "qfmodel" }) |name| if (std.ascii.startsWithIgnoreCase(rest, name)) {
+            const next = if (rest.len > name.len) rest[name.len] else return true;
+            if (next == '_' and name.len > 4) return true;
+            if (name.len == 4 and (std.ascii.isDigit(next) or std.ascii.isWhitespace(next) or next == '.' or next == '-')) return true;
+        };
+        const at = std.mem.findAny(u8, rest, " \t/:") orelse return false;
+        rest = rest[at + 1 ..];
+    }
+    return false;
+}
+
+fn directiveText(a: Allocator, model: []const u8, extra: []const u8, retry: bool) Allocator.Error![]const u8 {
+    const template = std.mem.trimEnd(u8, if (usesShortDirective(model)) short_directive else directive, "\n");
+    const wanted = util.trimSpace(extra);
+    const text = if (wanted.len == 0)
+        try util.replaceAll(a, template, extra_section, "")
+    else
+        try util.replaceAll(a, template, "{{extra}}", wanted);
+    return if (retry) std.mem.concat(a, u8, &.{ text, format_reminder }) else text;
+}
+
+/// The summary in an answer, ready for the conversation; null when empty.
+fn parseSummary(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+    if (util.trimSpace(raw).len == 0) return null;
+    var text = raw;
+    const draft = "<analysis>";
+    const open = "<summary>";
+    const close = "</summary>";
+    const lead = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, lead, draft)) {
+        if (std.mem.find(u8, lead, "</analysis>")) |at| {
+            text = lead[at + "</analysis>".len ..];
+        } else if (std.mem.find(u8, lead, open)) |at| {
+            if (std.mem.find(u8, lead[at..], close) != null) text = lead[at..];
+        }
+    }
+    if (std.mem.find(u8, text, open)) |from| {
+        const body = from + open.len;
+        if (std.mem.findPos(u8, text, body, close)) |to|
+            text = try std.fmt.allocPrint(a, "{s}Summary:\n{s}{s}", .{ text[0..from], util.trimSpace(text[body..to]), text[to + close.len ..] });
+    }
+    // At most one empty line in a row.
+    var out: std.ArrayList(u8) = .empty;
+    var breaks: usize = 0;
+    for (util.trimSpace(text)) |ch| {
+        breaks = if (ch == '\n') breaks + 1 else 0;
+        if (breaks <= 2) try out.append(a, ch);
+    }
+    return out.items;
+}
+
+fn summaryMessage(a: Allocator, summary: []const u8, transcript: ?[]const u8, go_on: bool) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "This session is being continued from a previous conversation that ran out of context.\nThe summary below covers the earlier portion of the conversation.\n\n{s}", .{summary});
+    if (transcript) |p| try out.print(a, "\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: {s}", .{p});
+    if (go_on) try out.appendSlice(a,
+        \\
+        \\
+        \\Continue the conversation from where it left off without asking the user any further questions.
+        \\Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with "I'll continue" or similar.
+        \\Pick up the last task as if the break never happened.
+    );
+    return out.items;
+}
+
+/// The blocks in front of the first prompt that describe the environment.
+fn contextBlocks(messages: []const Message) []const Block {
+    if (messages.len == 0 or messages[0].role != .user) return &.{};
+    const blocks = messages[0].blocks;
+    var n: usize = 0;
+    while (n < blocks.len and blocks[n] == .text and std.mem.startsWith(u8, blocks[n].text.text, "<system-reminder>")) n += 1;
+    return blocks[0..n];
+}
+
+fn textMessage(a: Allocator, text: []const u8) Allocator.Error!Message {
+    return .{ .role = .user, .blocks = try a.dupe(Block, &.{.{ .text = .{ .text = text } }}) };
+}
+
+// ---- compactor --------------------------------------------------------------
+
+pub const Trigger = enum { auto, reactive, manual };
+
+pub const Outcome = union(enum) {
+    /// Tokens before and after.
+    done: struct { before: u64 = 0, after: u64 = 0 },
+    /// There is no answer to summarize yet.
+    nothing,
+    /// A hook said no.
+    blocked: []const u8,
+    failed: []const u8,
+    canceled,
+};
+/// Main thread, exactly once. Strings are valid only during the call.
+pub const Cont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, *c.Runtime, Outcome) void,
+};
+
+/// One per conversation.
+pub const Compactor = struct {
+    rt: *c.Runtime,
+    svc: *const c.Services,
+    log: c.SessionLog,
+    /// The same as in normal requests, so that the prompt cache is used.
+    system: []const Block,
+    limits: Limits = .{},
+    /// Whether files may be read again.
+    engine: ?*Engine = null,
+    /// Where the summary sends the model for details.
+    store: ?*const Store = null,
+
+    pub fn beforeRequest(m: *Compactor) c.BeforeRequest {
+        return .{ .ptr = m, .func = check };
+    }
+
+    pub fn onOverflow(m: *Compactor) c.OnOverflow {
+        return .{ .ptr = m, .func = overflowed };
+    }
+
+    /// Looks at the size of `req` and compacts when it is time.
+    fn check(ptr: *anyopaque, scope: *c.Scope, req: *types.Request, cont: c.BeforeRequestCont) void {
+        const m: *Compactor = @ptrCast(@alignCast(ptr));
+        const rt = m.rt;
+        const s = &scope.compaction;
+        if (s.dropped_rounds > 0) {
+            req.messages = dropRounds(req.arena.?, req.messages, s.dropped_rounds) catch
+                return cont.func(cont.ctx, rt, .{ .fail = .{ .kind = .unknown, .message = "Out of memory." } });
+        }
+        const sel = req.selection orelse return cont.func(cont.ctx, rt, .proceed);
+        const model = std.hash.Wyhash.hash(0, sel.model.key);
+        if (s.fingerprint != model) {
+            s.fingerprint = model;
+            s.last_tokens = 0; // counted by another tokenizer
+        }
+        const estimate = tokens.request(req);
+        const count = if (s.last_tokens > 0) (s.last_tokens + estimate) -| s.last_estimate else estimate;
+        s.request_tokens = count;
+        const fresh = s.fresh;
+        s.fresh = false;
+        if (!fresh) if (s.turns_since) |*n| {
+            n.* +|= 1;
+        };
+        const limit = m.limits.threshold(sel.model.context_window, sel.params.max_output_tokens);
+        if (fresh or count < limit or s.failures >= max_failures or s.rapid_refills >= max_rapid or lastAnswer(req.messages) == null)
+            return cont.func(cont.ctx, rt, .proceed);
+        m.start(scope, .auto, "", count, .{ .request = cont });
+    }
+
+    /// The model refused the prompt as too long.
+    fn overflowed(ptr: *anyopaque, scope: *c.Scope, e: types.ModelError, cont: c.BeforeRequestCont) void {
+        const m: *Compactor = @ptrCast(@alignCast(ptr));
+        if (scope.compaction.reactive_used) return m.truncate(scope, e, cont);
+        scope.compaction.reactive_used = true;
+        m.start(scope, .reactive, "", 0, .{ .overflow = .{ .cont = cont, .err = e } });
+    }
+
+    /// Leaves out more of the oldest rounds; the log keeps them.
+    fn truncate(m: *Compactor, scope: *c.Scope, e: types.ModelError, cont: c.BeforeRequestCont) void {
+        const s = &scope.compaction;
+        var arena: std.heap.ArenaAllocator = .init(m.rt.gpa);
+        defer arena.deinit();
+        const n = if (s.truncations < max_truncations) m.moreRounds(arena.allocator(), s.dropped_rounds, e) catch 0 else 0;
+        if (n == 0) return cont.func(cont.ctx, m.rt, .{ .fail = e });
+        s.truncations += 1;
+        s.dropped_rounds += @intCast(n);
+        s.last_tokens = 0;
+        cont.func(cont.ctx, m.rt, .restart);
+    }
+
+    fn moreRounds(m: *Compactor, a: Allocator, dropped: u32, e: types.ModelError) Allocator.Error!usize {
+        const all = try history.normalize(a, try m.log.vtable.messages(m.log.ptr, a, null));
+        const starts = try rounds(a, all);
+        if (dropped >= starts.len) return 0;
+        const rest = all[starts[dropped]..];
+        return roundsToDrop(rest, try rounds(a, rest), tokenGap(e.provider_message orelse e.message));
+    }
+
+    /// `/compact`. The scope must be idle.
+    pub fn compactNow(m: *Compactor, scope: *c.Scope, instructions: []const u8, cont: Cont) void {
+        m.start(scope, .manual, instructions, 0, .{ .manual = cont });
+    }
+
+    fn start(m: *Compactor, scope: *c.Scope, trigger: Trigger, extra: []const u8, count: u64, waiting: Waiting) void {
+        const j = m.rt.gpa.create(Job) catch return answer(m, scope, waiting, .{ .failed = "Out of memory." });
+        j.* = .{ .m = m, .scope = scope, .trigger = trigger, .waiting = waiting, .arena = .init(m.rt.gpa), .count = count, .started_ms = util.monoMs(m.rt.io) };
+        scope.retain();
+        j.begin(extra) catch j.fail("Out of memory.");
+    }
+};
+
+const Waiting = union(enum) {
+    request: c.BeforeRequestCont,
+    overflow: struct { cont: c.BeforeRequestCont, err: types.ModelError },
+    manual: Cont,
+};
+
+/// Tells the caller how it ended.
+fn answer(m: *Compactor, scope: *c.Scope, waiting: Waiting, o: Outcome) void {
+    const s = &scope.compaction;
+    switch (waiting) {
+        .manual => |x| x.func(x.ctx, m.rt, o),
+        .request => |x| {
+            // A failure is not fatal: the request may still fit.
+            if (o == .failed or o == .blocked) s.failures +|= 1;
+            x.func(x.ctx, m.rt, if (o == .done) .restart else .proceed);
+        },
+        .overflow => |x| switch (o) {
+            .done => x.cont.func(x.cont.ctx, m.rt, .restart),
+            .blocked, .canceled => x.cont.func(x.cont.ctx, m.rt, .{ .fail = x.err }),
+            .nothing, .failed => m.truncate(scope, x.err, x.cont),
+        },
+    }
+}
+
+/// One compaction, from the first hook to the last.
+const Job = struct {
+    m: *Compactor,
+    scope: *c.Scope,
+    trigger: Trigger,
+    waiting: Waiting,
+    arena: std.heap.ArenaAllocator,
+    node: c.Runtime.Node = undefined,
+    outcome: Outcome = .canceled,
+    announced: bool = false,
+    started_ms: i64,
+    /// Tokens before.
+    count: u64,
+    extra: []const u8 = "",
+    all: []const Message = &.{},
+    parts: Split = undefined,
+
+    // The summary request.
+    selection: types.Selection = undefined,
+    request: types.Request = undefined,
+    with_tail: bool = false,
+    retried: bool = false,
+    truncations: u8 = 0,
+    dropped: usize = 0,
+    response: ?types.Response = null,
+    failure: ?types.ModelError = null,
+
+    // The new conversation.
+    summary: []const u8 = "",
+    messages: std.ArrayList(Message) = .empty,
+    note: ?[]const u8 = null,
+    files: []File = &.{},
+    access: ?Engine.Access = null,
+    boundary: c.Uuid = undefined,
+    after: u64 = 0,
+
+    const File = struct { path: []const u8, text: ?[]const u8 = null, state: c.FileState.State = undefined };
+
+    fn begin(j: *Job, extra: []const u8) Allocator.Error!void {
+        const a = j.arena.allocator();
+        j.extra = try a.dupe(u8, extra);
+        const log = j.m.log;
+        j.all = try log.vtable.messages(log.ptr, a, null);
+        const nothing = lastAnswer(j.all) == null;
+        j.announce(!nothing or j.trigger == .manual);
+        if (nothing) return j.finish(.nothing);
+        if (j.trigger == .reactive) j.count = j.scope.compaction.request_tokens;
+        if (j.trigger == .manual) j.count = tokens.request(&.{
+            .session_id = "",
+            .request_id = "",
+            .system = j.m.system,
+            .messages = j.all,
+            .tools = try j.scope.tools.specs(j.m.svc.registry, a),
+            .cancel = &j.scope.cancel,
+        });
+        j.parts = split(j.all, j.trigger);
+        const input = try json.object(a, .{ .trigger = j.triggerName(), .custom_instructions = j.extra });
+        j.fire(.PreCompact, input, afterPreHook);
+    }
+
+    /// QC knows only these two.
+    fn triggerName(j: *const Job) []const u8 {
+        return if (j.trigger == .auto) "auto" else "manual";
+    }
+
+    fn fire(j: *Job, event: c.HookEvent, input: json.Value, comptime next: fn (*Job, *const c.HookOutcome) Allocator.Error!void) void {
+        const h = j.m.svc.hooks;
+        h.fire(h.ptr, j.scope, event, input, .{ .ctx = j, .func = struct {
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
+                const x: *Job = @ptrCast(@alignCast(ctx.?));
+                next(x, o) catch x.fail("Out of memory.");
+            }
+        }.on });
+    }
+
+    /// The status frames of the main conversation.
+    fn announce(j: *Job, on: bool) void {
+        if (j.scope.agent_id != null or j.announced == on) return;
+        j.announced = on;
+        var v = json.object(j.arena.allocator(), .{ .type = "system", .subtype = "status" }) catch return;
+        json.put(j.arena.allocator(), &v, "status", if (on) .{ .string = "compacting" } else .null) catch return;
+        j.emit(.{ .system = v });
+    }
+
+    fn emit(j: *Job, f: c.Frame) void {
+        const o = j.m.svc.output;
+        o.emit(o.ptr, j.scope, f);
+    }
+
+    fn canceled(j: *Job) bool {
+        return j.scope.cancel.requested();
+    }
+
+    fn afterPreHook(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
+        if (j.canceled()) return j.finish(.canceled);
+        const a = j.arena.allocator();
+        if (o.stop or o.decision == .deny) return j.finish(.{ .blocked = try a.dupe(u8, if (o.stop) o.stop_reason else o.reason) });
+        for (o.reminders) |r| j.extra = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ j.extra, if (j.extra.len > 0) "\n" else "", r });
+        const p = j.m.svc.provider;
+        try p.vtable.select(p.ptr, j.m.rt, a, .{
+            .purpose = .compact,
+            .session_id = j.scope.session_id,
+            .agent_id = j.scope.agent_id,
+            .turn_index = 0,
+            .main_key = j.scope.model_key,
+        }, &j.scope.cancel, .{ .ctx = j, .func = onSelect });
+    }
+
+    fn onSelect(ctx: *anyopaque, _: *c.Runtime, r: c.SelectResult) void {
+        const j: *Job = @ptrCast(@alignCast(ctx));
+        switch (r) {
+            .ok => |s| {
+                j.selection = s;
+                j.with_tail = j.trigger != .reactive and j.parts.tail.len > 0 and tokens.messages(j.parts.tail) <= small_tail_tokens;
+                j.ask() catch j.fail("Out of memory.");
+            },
+            .fail => |f| j.fail(if (f.detail.len > 0) f.detail else @errorName(f.err)),
+        }
+    }
+
+    // ---- the summary --------------------------------------------------------
+
+    fn ask(j: *Job) Allocator.Error!void {
+        if (j.canceled()) return j.finish(.canceled);
+        const a = j.arena.allocator();
+        const base = j.all[0 .. j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0];
+        const kept = try dropRounds(a, try history.normalize(a, base), j.dropped);
+        const request_id = ids.newUuid(j.m.rt.io);
+        const last = try textMessage(a, try directiveText(a, j.selection.model.id, j.extra, j.retried));
+        j.request = .{
+            .purpose = .compact,
+            .session_id = j.scope.session_id,
+            .request_id = try a.dupe(u8, &request_id),
+            .system = j.m.system,
+            .messages = try history.normalize(a, try std.mem.concat(a, Message, &.{ kept, &.{last} })),
+            .tools = try j.scope.tools.specs(j.m.svc.registry, a),
+            .cancel = &j.scope.cancel,
+            .selection = &j.selection,
+        };
+        j.response = null;
+        j.failure = null;
+        const p = j.m.svc.provider;
+        try p.vtable.inference(p.ptr, j.m.rt, a, j.selection, &j.request, .{ .ctx = j, .func = onEvent });
+    }
+
+    fn onEvent(ctx: *anyopaque, _: *c.Runtime, e: types.Event) void {
+        const j: *Job = @ptrCast(@alignCast(ctx));
+        switch (e) {
+            .message_complete => |r| j.response = r,
+            .failed => |f| j.failure = f,
+            else => return,
+        }
+        j.later(answered);
+    }
+
+    /// Continues from the event loop.
+    fn later(j: *Job, comptime f: fn (*Job) Allocator.Error!void) void {
+        j.node = .{ .cont = j.cont(f) };
+        j.m.rt.post(&j.node);
+    }
+
+    fn cont(j: *Job, comptime f: fn (*Job) Allocator.Error!void) c.Runtime.Cont {
+        return .{ .ctx = j, .func = struct {
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+                const x: *Job = @ptrCast(@alignCast(ctx.?));
+                f(x) catch x.fail("Out of memory.");
+            }
+        }.on };
+    }
+
+    fn answered(j: *Job) Allocator.Error!void {
+        if (j.canceled()) return j.finish(.canceled);
+        const a = j.arena.allocator();
+        if (j.failure) |e| {
+            if (e.kind != .prompt_too_long) return j.fail(e.message);
+            if (j.with_tail) {
+                j.with_tail = false;
+                return j.ask();
+            }
+            if (j.truncations == max_truncations) return j.fail(e.message);
+            j.truncations += 1;
+            const all = try history.normalize(a, j.parts.old);
+            const starts = try rounds(a, all);
+            const rest = if (j.dropped < starts.len) all[starts[j.dropped]..] else return j.fail(e.message);
+            const n = roundsToDrop(rest, try rounds(a, rest), tokenGap(e.provider_message orelse e.message));
+            if (n == 0) return j.fail(e.message);
+            j.dropped += n;
+            return j.ask();
+        }
+        // Tool calls are ignored; nothing runs during a compaction.
+        var text: std.ArrayList(u8) = .empty;
+        for (j.response.?.blocks) |b| if (b == .text) try text.appendSlice(a, b.text.text);
+        j.summary = try parseSummary(a, text.items) orelse {
+            if (j.retried) return j.fail("The model returned an empty summary.");
+            j.retried = true;
+            return j.ask();
+        };
+        try j.assemble();
+    }
+
+    // ---- the new conversation -----------------------------------------------
+
+    fn assemble(j: *Job) Allocator.Error!void {
+        const a = j.arena.allocator();
+        const transcript = if (j.m.store) |s| s.path() else null;
+        var first: std.ArrayList(Block) = .empty;
+        try first.appendSlice(a, contextBlocks(j.all));
+        try first.append(a, .{ .text = .{ .text = try summaryMessage(a, j.summary, transcript, j.parts.unanswered.len == 0) } });
+        if (j.parts.tail.len > 0) {
+            j.note = if (j.with_tail) seen_text else unseen_text;
+            try first.append(a, .{ .text = .{ .text = j.note.? } });
+        }
+        try j.messages.append(a, .{ .role = .user, .blocks = first.items });
+        try j.messages.appendSlice(a, j.parts.tail);
+        try j.messages.appendSlice(a, j.parts.unanswered);
+        if (tokens.messages(j.messages.items) >= j.count) return j.fail("The summary is not shorter than the conversation.");
+
+        // Files that the agent used last come back, unless it still sees them.
+        var buf: [restore_files * 4][]const u8 = undefined;
+        var files: std.ArrayList(File) = .empty;
+        for (j.scope.read_state.recent(&buf)) |path| {
+            if (files.items.len == restore_files) break;
+            if (!keeps(j.parts.tail, path)) try files.append(a, .{ .path = try a.dupe(u8, path) });
+        }
+        j.files = files.items;
+        j.access = .init(j.m.engine, j.scope);
+        try j.m.rt.spawn(j.cont(commit), readFiles, j);
+    }
+
+    /// Whether one of the preserved calls read `path`.
+    fn keeps(tail: []const Message, path: []const u8) bool {
+        for (tail) |m| for (m.blocks) |b| if (b == .tool_use and std.mem.eql(u8, b.tool_use.name, "Read")) {
+            if (std.mem.endsWith(u8, path, std.mem.trimStart(u8, json.str(b.tool_use.input, "file_path"), "./"))) return true;
+        };
+        return false;
+    }
+
+    fn readFiles(_: Allocator, j: *Job) c.Runtime.Result {
+        const a = j.arena.allocator();
+        for (j.files) |*f| j.readFile(a, f) catch {};
+        return .{};
+    }
+
+    fn readFile(j: *Job, a: Allocator, f: *File) !void {
+        const io = j.m.rt.io;
+        const facts = try permission_paths.resolve(a, io, f.path);
+        if (try j.access.?.read(a, facts) != .automatic) return;
+        const t = try text_file.read(a, io, f.path);
+        if (t.not_text != null) return;
+        var out: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, t.content, '\n');
+        var n: u32 = 1;
+        var used: u64 = 0;
+        var whole = true;
+        while (lines.next()) |line| : (n += 1) {
+            used += tokens.text(line) + 2;
+            if (used > restore_file_tokens) {
+                whole = false;
+                break;
+            }
+            try out.print(a, "{s}{d}\t{s}", .{ if (n > 1) "\n" else "", n, line });
+        }
+        if (n == 1) return; // not even the first line fits
+        if (!whole) try out.print(a, "\n\n[Only the first {d} lines are shown. Use the Read tool for the rest.]", .{n - 1});
+        f.text = out.items;
+        f.state = .{ .hash = text_file.hash(t.content), .mtime_ms = t.mtime_ms, .full = whole, .not_in_context = !whole };
+    }
+
+    fn commit(j: *Job) Allocator.Error!void {
+        const a = j.arena.allocator();
+        if (j.canceled()) return j.finish(.canceled);
+        var restored: std.ArrayList(Block) = .empty;
+        for (j.files) |f| if (f.text) |text| {
+            const input = try json.object(a, .{ .file_path = f.path });
+            try restored.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "<system-reminder>\nCalled the Read tool with the following input: {s}\n</system-reminder>", .{try json.stringify(a, input)}) } });
+            try restored.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "<system-reminder>\nResult of calling the Read tool:\n{s}\n</system-reminder>", .{text}) } });
+        };
+        if (restored.items.len > 0) {
+            try j.messages.append(a, .{ .role = .user, .blocks = restored.items });
+            if (tokens.messages(j.messages.items) >= j.count) {
+                _ = j.messages.pop();
+                for (j.files) |*f| f.text = null;
+            }
+        }
+
+        const log = j.m.log;
+        const old_tip = log.vtable.tip(log.ptr);
+        // What follows counts only after the second mark.
+        if (log.vtable.mark) |mark| try mark(log.ptr, null);
+        const now = std.Io.Clock.real.now(j.m.rt.io).toMilliseconds();
+        const uuids = try a.alloc(c.Uuid, j.messages.items.len);
+        for (uuids) |*u| u.* = ids.newUuid(j.m.rt.io);
+        j.boundary = ids.newUuid(j.m.rt.io);
+        const after = tokens.messages(j.messages.items);
+        j.after = after;
+        const summarized = j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0;
+        const kept = j.parts.tail.len + j.parts.unanswered.len;
+        const duration = util.monoMs(j.m.rt.io) - j.started_ms;
+        try log.vtable.append(log.ptr, .{
+            .uuid = j.boundary,
+            .parent = null,
+            .timestamp_ms = now,
+            .message = .{ .role = .user, .blocks = &.{} },
+            .meta = .{ .kind = .compact_boundary, .boundary = try json.object(a, .{
+                .trigger = j.triggerName(),
+                .preTokens = j.count,
+                .postTokens = after,
+                .messagesSummarized = summarized,
+                .durationMs = duration,
+                .logicalParentUuid = @as(?[]const u8, if (old_tip) |*u| u else null),
+            }) },
+        });
+        var parent = j.boundary;
+        for (j.messages.items, uuids, 0..) |x, uuid, i| {
+            try log.vtable.append(log.ptr, .{
+                .uuid = uuid,
+                .parent = parent,
+                .timestamp_ms = now,
+                .message = x,
+                .meta = .{ .kind = if (i == 0) .compact_summary else .message, .synthetic = i > kept },
+            });
+            parent = uuid;
+        }
+        if (log.vtable.mark) |mark| try mark(log.ptr, j.boundary);
+
+        const s = &j.scope.compaction;
+        s.last_tokens = 0;
+        s.last_estimate = 0;
+        s.dropped_rounds = 0;
+        s.failures = 0;
+        if (j.trigger == .auto) {
+            s.rapid_refills = if (s.turns_since != null and s.turns_since.? < rapid_turns) s.rapid_refills + 1 else 0;
+            s.turns_since = 0;
+        }
+        s.fresh = true;
+        try j.rememberFiles();
+
+        j.announce(false);
+        if (j.scope.agent_id == null) {
+            var meta = try json.object(a, .{
+                .trigger = j.triggerName(),
+                .pre_tokens = j.count,
+                .post_tokens = after,
+                .messages_summarized = summarized,
+                .duration_ms = duration,
+            });
+            if (kept > 0) try json.put(a, &meta, "preserved_segment", try json.object(a, .{
+                .head_uuid = @as([]const u8, &uuids[1]),
+                .anchor_uuid = @as([]const u8, &uuids[0]),
+                .tail_uuid = @as([]const u8, &uuids[kept]),
+            }));
+            const r = j.response.?;
+            j.emit(.{ .system = try json.object(a, .{
+                .type = "system",
+                .subtype = "compact_boundary",
+                .compact_metadata = meta,
+                .usage = .{ .context_usage_ratio = r.context_usage_ratio },
+                .modelRequestIds = .{r.request_id},
+            }) });
+            const first = j.messages.items[0].blocks;
+            for (first[contextBlocks(j.all).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
+        }
+        log.vtable.barrier(log.ptr, j.cont(written));
+    }
+
+    /// The agent only knows files that are still in the conversation.
+    fn rememberFiles(j: *Job) Allocator.Error!void {
+        const a = j.arena.allocator();
+        const known = &j.scope.read_state;
+        const Kept = struct { path: []const u8, state: c.FileState.State };
+        var kept: std.ArrayList(Kept) = .empty;
+        var it = known.map.iterator();
+        while (it.next()) |e| if (keeps(j.parts.tail, e.key_ptr.*)) try kept.append(a, .{ .path = try a.dupe(u8, e.key_ptr.*), .state = e.value_ptr.state });
+        known.clear();
+        for (kept.items) |k| try known.put(k.path, k.state);
+        for (j.files) |f| if (f.text != null) try known.put(f.path, f.state);
+    }
+
+    fn written(j: *Job) Allocator.Error!void {
+        const a = j.arena.allocator();
+        j.fire(.PostCompact, try json.object(a, .{ .trigger = j.triggerName(), .compact_summary = j.summary }), afterPostHook);
+    }
+
+    fn afterPostHook(j: *Job, _: *const c.HookOutcome) Allocator.Error!void {
+        j.fire(.SessionStart, try json.object(j.arena.allocator(), .{ .source = "compact" }), afterStartHook);
+    }
+
+    fn afterStartHook(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
+        const log = j.m.log;
+        for (o.reminders) |r| try log.vtable.append(log.ptr, .{
+            .uuid = ids.newUuid(j.m.rt.io),
+            .parent = log.vtable.tip(log.ptr),
+            .timestamp_ms = std.Io.Clock.real.now(j.m.rt.io).toMilliseconds(),
+            .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = r } }} },
+            .meta = .{ .synthetic = true },
+        });
+        j.finish(.{ .done = .{ .before = j.count, .after = j.after } });
+    }
+
+    // ---- end ----------------------------------------------------------------
+
+    fn fail(j: *Job, message: []const u8) void {
+        if (j.canceled()) return j.finish(.canceled);
+        j.finish(.{ .failed = message });
+    }
+
+    fn finish(j: *Job, o: Outcome) void {
+        j.outcome = o;
+        j.announce(false);
+        if (j.access) |x| x.deinit();
+        // The provider may still be inside this job's arena.
+        j.node = .{ .cont = .{ .ctx = j, .func = end } };
+        j.m.rt.post(&j.node);
+    }
+
+    fn end(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+        const j: *Job = @ptrCast(@alignCast(ctx.?));
+        answer(j.m, j.scope, j.waiting, j.outcome);
+        j.scope.release();
+        j.arena.deinit();
+        rt.gpa.destroy(j);
+    }
+};
+
+// ---- tests ------------------------------------------------------------------
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+fn say(comptime role: types.Role, comptime s: []const u8) Message {
+    return .{ .role = role, .blocks = &.{.{ .text = .{ .text = s } }} };
+}
+fn result(comptime id: []const u8) Message {
+    return .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = id, .content = .{ .string = "r" } } }} };
+}
+
+test "compact: thresholds" {
+    const l: Limits = .{};
+    try expectEqual(167_000, l.threshold(200_000, 64_000));
+    try expectEqual(95_000, l.threshold(128_000, 32_000));
+    try expectEqual(43_000, l.threshold(60_000, 4_000));
+    try expectEqual(0, l.threshold(20_000, 32_000));
+    try expectEqual(931_000, l.threshold(1_000_000, 32_000));
+    try expectEqual(43_000, (Limits{ .window = 60_000 }).threshold(200_000, 4_000));
+    try expectEqual(90_000, (Limits{ .percent = 50 }).threshold(200_000, 64_000));
+    try expectEqual(167_000, (Limits{ .percent = 99 }).threshold(200_000, 64_000));
+}
+
+test "compact: what is preserved" {
+    const all = [_]Message{ say(.user, "q"), say(.assistant, "a1"), result("1"), say(.assistant, "a2"), result("2"), say(.user, "next") };
+    const s = split(&all, .auto);
+    try expect(s.old.len == 3 and s.tail.len == 2 and s.unanswered.len == 1);
+    const manual = split(&all, .manual);
+    try expect(manual.old.len == 3 and manual.tail.len == 3 and manual.unanswered.len == 0);
+    const single = split(all[0..3], .auto);
+    try expect(single.old.len == 3 and single.tail.len == 0 and single.unanswered.len == 0);
+}
+
+test "compact: dropping rounds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = [_]Message{ say(.user, "aaaaaaaa"), say(.assistant, "bbbb"), result("1"), say(.assistant, "c"), result("2"), say(.assistant, "d") };
+    const starts = try rounds(a, &all);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 3, 5 }, starts);
+    try expectEqual(1, roundsToDrop(&all, starts, null));
+    try expectEqual(1, roundsToDrop(&all, starts, 2));
+    try expectEqual(2, roundsToDrop(&all, starts, 3));
+    try expectEqual(3, roundsToDrop(&all, starts, 1000));
+    try expectEqual(0, roundsToDrop(all[0..1], starts[0..1], null));
+    const rest = try dropRounds(a, &all, 2);
+    try expect(rest.len == 4 and rest[0].role == .user and rest[1].role == .assistant);
+    try expectEqualStrings(truncated_text, rest[0].blocks[0].text.text);
+}
+
+test "compact: token gap in error messages" {
+    const T = struct { []const u8, ?u64 };
+    for ([_]T{
+        .{ "Please reduce your prompt; it contains 137,500 tokens which exceeds the limit 135000", 2500 },
+        .{ "prompt is too long: 205000 tokens > 200000 maximum", 5000 },
+        .{ "Input tokens exceed the configured limit of 272,000 tokens. Your messages resulted in 280,123 tokens.", 8123 },
+        .{ "This model's maximum context length is exceeded", null },
+        .{ "Request payload size exceeds the limit: 1048576 bytes", null },
+        .{ "10 tokens is below the limit 20", null },
+    }) |x| try expectEqual(x[1], tokenGap(x[0]));
+}
+
+test "compact: reading a summary" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct { []const u8, ?[]const u8 };
+    for ([_]T{
+        .{ "<analysis>a</analysis>\n<summary>\nSUM\n\n\nline\n</summary>", "Summary:\nSUM\n\nline" },
+        .{ "<analysis>open <summary>x</summary>", "Summary:\nx" },
+        .{ "plain", "plain" },
+        .{ "talk <analysis>kept</analysis>", "talk <analysis>kept</analysis>" },
+        .{ "<summary>cut", "<summary>cut" },
+        .{ " \n", null },
+    }) |x| {
+        const got = try parseSummary(a, x[0]);
+        if (x[1]) |want| try expectEqualStrings(want, got.?) else try expect(got == null);
+    }
+}
+
+test "compact: the request" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "qwen3-max", "p/Qwen", "x:qwen.2", "qmodel_latest" }) |m| try expect(usesShortDirective(m));
+    for ([_][]const u8{ "gpt-5", "myqwen3", "qwenish", "" }) |m| try expect(!usesShortDirective(m));
+    const plain = try directiveText(a, "m", "", false);
+    try expect(std.mem.find(u8, plain, "{{") == null and std.mem.find(u8, plain, "Additional Instructions:") == null);
+    try expect(std.mem.find(u8, plain, "\n\n\n") == null);
+    const with = try directiveText(a, "qwen3", " keep names\n", true);
+    try expect(std.mem.find(u8, with, "\n\nAdditional Instructions:\nkeep names\n\n") != null);
+    try expect(std.mem.endsWith(u8, with, "the work that it asks for."));
+}

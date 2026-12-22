@@ -1,6 +1,6 @@
 # Intended differences from QC
 
-Baseline: qodercli `7f1cfb85ad`, run from source (`packages/cli/bin.ts`) with
+Baseline: qodercli `dd73dc4ed7`, run from source (`packages/cli/bin.ts`) with
 Qoder branding. `run.ts` compares exit code, stdout, stderr and every model
 request; anything not listed here is a failure.
 
@@ -12,8 +12,12 @@ request; anything not listed here is a failure.
 | No `system/hook_diagnostics` frame | Phase 4 |
 | No `system/agents_md_size_warning` frame | The model is told about the truncation; QC sends the same frame twice |
 | No `tool_use_result.telemetryExecutionId` | No telemetry |
-| `init` lists (`tools`, `slash_commands`, `agents`, `skills`) are compared by type only | Their contents arrive in phases 2, 4 and 5 |
-| Request `tools` are not compared; "Did you mean one of" is dropped | Phase 2 |
+| `init` lists (`tools`, `slash_commands`, `agents`, `skills`) are compared by type only | More tools, commands, agents and skills arrive in phases 4 and 5 |
+| Request `tools` are not compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The seven definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
+| Session files are in `~/.qodercli-zig`, output of background commands too | QC's directories are never written; its background output goes to `/tmp/qwen-code-<uid>` |
+| No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
+| Frames about tasks and compaction are compared without their position (`unordered`) | In QC they overtake the messages; here they come when it happens |
+| `status: null` once at the end of a compaction | QC can send it twice |
 | No agent and skill list blocks in the first message | Phases 5 and 4 |
 | The system prompt lacks the lines in `omitted-prompt-lines.txt` | They describe tools that are not registered yet |
 
@@ -28,6 +32,10 @@ request; anything not listed here is a failure.
 | `conn-refused` | Wording after `ECONNREFUSED:` | QC repeats Bun's text |
 | `effort-invalid`, `thinking-no-budget` | No "unexpected critical error" prefix and stack trace | They are usage errors |
 | `bad-settings-json` | Parser wording | Different JSON parser |
+| `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
+| `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
+| `auto-compact`, `overflow-compact`, `manual-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 
 ## Not covered by a scenario
 
@@ -35,5 +43,12 @@ request; anything not listed here is a failure.
 |---|---|
 | `-m` with an unknown model fails | QC falls back to `auto`; a silent model change is worse |
 | `--settings` overrides `model.name` | QC ignores that key in `--settings`; the design makes the flag the highest layer |
-| `/compact` fails with "not supported yet" | Phase 2 |
+| `--permission-mode auto` fails; as a default in the settings it becomes `default` with a warning | There is no classifier model |
+| `--yolo` fails when the settings disable it | QC warns and uses `default`; an explicit flag should not be ignored |
+| Writing `.qoder/settings.json` and other configuration always needs approval, also in yolo mode | QC lists these files as protected but lets the writes through |
+| Read-only git commands ask when the repository configures programs that git would run | QC runs them without a check |
+| Commands do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
+| Two processes cannot continue the same session | QC lets both write |
+| Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
+| Images, PDF files and notebooks cannot be read | Out of scope |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |

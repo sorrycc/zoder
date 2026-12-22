@@ -132,6 +132,10 @@ pub const Request = struct {
     /// Overrides the selection's limit.
     max_output_tokens: ?u32 = null,
     cancel: *const Cancel,
+    /// For hooks that run before the request.
+    selection: ?*const Selection = null,
+    /// For what those hooks add; lives as long as the request.
+    arena: ?Allocator = null,
 };
 
 pub const Delta = union(enum) {

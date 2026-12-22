@@ -46,6 +46,38 @@ pub fn build(b: *std.Build) void {
     parity.addArtifactArg(exe);
     parity.has_side_effects = true;
     b.step("parity", "Compare with qodercli against a mock provider").dependOn(&parity.step);
+
+    // Differential tests against ripgrep and tree-sitter-bash.
+    const probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/diff/main.zig"),
+        .target = target,
+        // A debug build would say nothing useful about speed.
+        .optimize = .fast,
+        .link_libc = true,
+    });
+    const fast_lib = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    });
+    fast_lib.addOptions("build_options", options);
+    probe_mod.addImport("qodercli", fast_lib);
+    const probe = b.addExecutable(.{ .name = "diff-probe", .root_module = probe_mod });
+    for ([_][2][]const u8{
+        .{ "rg-diff", "tests/diff/rg.ts" },
+        .{ "shell-diff", "tests/diff/shell.ts" },
+    }) |x| {
+        const step = b.addSystemCommand(&.{ "bun", x[1] });
+        step.addArtifactArg(probe);
+        step.has_side_effects = true;
+        b.step(x[0], "Compare with ripgrep or tree-sitter-bash").dependOn(&step.step);
+    }
+    // The transcript must survive a kill at any moment.
+    const crash = b.addSystemCommand(&.{ "bun", "tests/crash/kill9.ts" });
+    crash.addArtifactArg(exe);
+    crash.has_side_effects = true;
+    b.step("crash", "Kill sessions at random moments and resume them").dependOn(&crash.step);
 }
 
 fn checkVersion(version: []const u8) void {

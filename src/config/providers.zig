@@ -247,6 +247,36 @@ pub fn load(arena: Allocator, env: *const Environ.Map, s: settings_mod.Settings,
     return .{ .providers = out.items };
 }
 
+/// The environment variables that hold the keys of providers. Commands that
+/// the agent runs must not see them.
+pub fn secretNames(arena: Allocator, s: settings_mod.Settings) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_]settings_mod.Layer{ .user, .flag }) |layer| {
+        const block = json.get(s.layers.get(layer), "providers") orelse continue;
+        if (block != .object) continue;
+        for (block.object.values()) |p| {
+            if (json.str(p, "envKey").len > 0) try out.append(arena, json.str(p, "envKey"));
+            try variables(arena, json.str(p, "apiKey"), &out);
+            const headers = json.get(p, "headers") orelse continue;
+            if (headers == .object) for (headers.object.values()) |h| if (h == .string) try variables(arena, h.string, &out);
+        }
+    }
+    return out.items;
+}
+
+/// Names after `$` and `${`.
+fn variables(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    var rest = text;
+    while (std.mem.findScalar(u8, rest, '$')) |at| {
+        rest = rest[at + 1 ..];
+        if (rest.len > 0 and rest[0] == '{') rest = rest[1..];
+        var n: usize = 0;
+        while (n < rest.len and (std.ascii.isAlphanumeric(rest[n]) or rest[n] == '_')) n += 1;
+        if (n > 0) try out.append(arena, rest[0..n]);
+        rest = rest[n..];
+    }
+}
+
 /// Parses one `providers` object. A provider with any problem is left out.
 pub fn parse(arena: Allocator, v: Value, warnings: *std.ArrayList([]const u8)) Allocator.Error![]const ProviderConfig {
     if (v == .null) return &.{};

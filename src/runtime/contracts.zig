@@ -81,6 +81,9 @@ pub const Scope = struct {
     /// null follows the parent.
     declared_permission_mode: ?PermissionMode,
     tools: *const ToolView,
+    /// What this agent has read; never shared with another scope.
+    read_state: FileState,
+    compaction: CompactionState = .{},
     /// A Turn is running in this scope.
     busy: bool = false,
 
@@ -94,10 +97,124 @@ pub const Scope = struct {
         if (s.refs > 0) return;
         const parent = s.parent;
         const gpa = s.rt.gpa;
+        s.read_state.deinit();
         s.arena.deinit();
         gpa.destroy(s);
         if (parent) |p| p.release();
     }
+};
+
+/// What an agent knows about files: a content hash, the modification time and
+/// the range it saw. Main thread only.
+pub const FileState = struct {
+    gpa: Allocator,
+    map: std.StringHashMapUnmanaged(Slot) = .empty,
+    clock: u64 = 0,
+
+    pub const max_entries = 5000;
+    const Slot = struct { state: State, used: u64 };
+
+    pub const State = struct {
+        /// SHA-256 of the text without BOM and with LF line ends.
+        hash: [32]u8,
+        mtime_ms: i64,
+        /// 1-based; null when the file was written, not read.
+        offset: ?u32 = null,
+        /// As given to Read; null when omitted.
+        limit: ?u32 = null,
+        /// The agent saw the whole file.
+        full: bool,
+        /// Changed by a hook or the user, or its output was truncated.
+        not_in_context: bool = false,
+    };
+
+    pub fn init(gpa: Allocator) FileState {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(f: *FileState) void {
+        f.clear();
+        f.map.deinit(f.gpa);
+    }
+
+    pub fn clear(f: *FileState) void {
+        var it = f.map.keyIterator();
+        while (it.next()) |k| f.gpa.free(k.*);
+        f.map.clearRetainingCapacity();
+    }
+
+    pub fn get(f: *FileState, path: []const u8) ?State {
+        const slot = f.map.getPtr(path) orelse return null;
+        f.clock += 1;
+        slot.used = f.clock;
+        return slot.state;
+    }
+
+    pub fn put(f: *FileState, path: []const u8, state: State) error{OutOfMemory}!void {
+        f.clock += 1;
+        if (f.map.getPtr(path)) |slot| {
+            slot.* = .{ .state = state, .used = f.clock };
+            return;
+        }
+        if (f.map.count() >= max_entries) f.evict();
+        const key = try f.gpa.dupe(u8, path);
+        errdefer f.gpa.free(key);
+        try f.map.put(f.gpa, key, .{ .state = state, .used = f.clock });
+    }
+
+    pub fn remove(f: *FileState, path: []const u8) void {
+        const e = f.map.fetchRemove(path) orelse return;
+        f.gpa.free(e.key);
+    }
+
+    /// The files used last, latest first.
+    pub fn recent(f: *const FileState, out: [][]const u8) [][]const u8 {
+        var n: usize = 0;
+        var before: u64 = std.math.maxInt(u64);
+        while (n < out.len) : (n += 1) {
+            var best: u64 = 0;
+            var it = f.map.iterator();
+            while (it.next()) |e| if (e.value_ptr.used < before and e.value_ptr.used > best) {
+                best = e.value_ptr.used;
+                out[n] = e.key_ptr.*;
+            };
+            if (best == 0) break;
+            before = best;
+        }
+        return out[0..n];
+    }
+
+    fn evict(f: *FileState) void {
+        var oldest: ?[]const u8 = null;
+        var used: u64 = std.math.maxInt(u64);
+        var it = f.map.iterator();
+        while (it.next()) |e| if (e.value_ptr.used < used) {
+            used = e.value_ptr.used;
+            oldest = e.key_ptr.*;
+        };
+        if (oldest) |k| f.remove(k);
+    }
+};
+
+/// Owned by `agent/compact.zig`; the Turn only records token counts.
+pub const CompactionState = struct {
+    /// Reset by every user submission.
+    failures: u8 = 0,
+    reactive_used: bool = false,
+    truncations: u8 = 0,
+    /// Oldest rounds left out of requests, because even a summary failed.
+    dropped_rounds: u32 = 0,
+    rapid_refills: u8 = 0,
+    turns_since: ?u32 = null,
+    /// The next request is the first one after a compaction.
+    fresh: bool = false,
+    /// Input plus output of the last response; 0 when unknown.
+    last_tokens: u64 = 0,
+    /// Size of the request that is being made.
+    request_tokens: u64 = 0,
+    /// Estimate of the last request with its response.
+    last_estimate: u64 = 0,
+    fingerprint: u64 = 0,
 };
 
 // ---- tools ------------------------------------------------------------------
@@ -128,8 +245,12 @@ pub const Tool = struct {
     deferred: bool = false,
     /// Belongs to one agent's MCP server; the main view skips it.
     private: bool = false,
+    /// Longer results go to a file. In UTF-16 units.
+    max_result_chars: u32 = 50_000,
 
     pub const VTable = struct {
+        /// Repairs the input before it is checked against the schema.
+        normalize: ?*const fn (*anyopaque, *ToolCall) void = null,
         traits: *const fn (*anyopaque, *const ToolCall) Traits,
         /// Returns the problem with the input, or null.
         validate: *const fn (*anyopaque, *ToolCall) ?[]const u8,
@@ -174,6 +295,10 @@ pub const ToolResult = struct {
     structured: ?json.Value = null,
     followup: []const Message = &.{},
     query_overlay: ?QueryOverlay = null,
+    /// An entry of `result.permission_denials`.
+    denial: ?json.Value = null,
+    /// Ends the Turn after this batch, with this error.
+    stop: ?[]const u8 = null,
 };
 
 /// Main thread, exactly once. null means "continue" from `preflight`.
@@ -190,11 +315,132 @@ pub const Batch = struct {
     results: []?ToolResult,
     /// The view the request was made with.
     view: *const ToolView,
+    /// Temporary allow rules of the running Turn.
+    overlay: ?*const QueryOverlay = null,
     arena: Allocator,
 };
 pub const BatchDone = struct {
     ctx: *anyopaque,
     func: *const fn (*anyopaque, *Runtime, *Batch) void,
+};
+
+// ---- permissions ------------------------------------------------------------
+
+pub const RuleSource = enum {
+    user,
+    project,
+    local,
+    flag,
+    cli,
+    session,
+
+    /// The name used in messages and permission updates.
+    pub fn wireName(s: RuleSource) []const u8 {
+        return switch (s) {
+            .user => "userSettings",
+            .project => "projectSettings",
+            .local => "localSettings",
+            .flag => "flagSettings",
+            .cli => "cliArg",
+            .session => "session",
+        };
+    }
+};
+pub const RuleBehavior = enum { allow, deny, ask };
+
+pub const PermissionUpdate = union(enum) {
+    add_rules: Rules,
+    replace_rules: Rules,
+    remove_rules: Rules,
+    set_mode: struct { mode: PermissionMode, destination: RuleSource },
+    add_directories: Directories,
+    remove_directories: Directories,
+
+    pub const Rules = struct { rules: []const []const u8, behavior: RuleBehavior, destination: RuleSource };
+    pub const Directories = struct { directories: []const []const u8, destination: RuleSource };
+};
+
+pub const Reason = struct {
+    kind: enum { rule, mode, hook, safety_check, working_dir, other },
+    message: []const u8,
+    /// For logs; keeps the names QC uses.
+    decision_point: []const u8 = "",
+
+    /// `decision_reason_type` in frames.
+    pub fn wireName(r: Reason) []const u8 {
+        return switch (r.kind) {
+            .rule => "rule",
+            .mode => "mode",
+            .hook => "hook",
+            .safety_check => "safetyCheck",
+            .working_dir => "workingDir",
+            .other => "other",
+        };
+    }
+};
+pub const Ask = struct {
+    reason: Reason,
+    /// No rule mentioned this call, so a tool-level allow rule may answer.
+    fillable: bool = false,
+    /// Not even bypassPermissions answers this one.
+    bypass_immune: bool = false,
+    blocked_path: ?[]const u8 = null,
+    suggestions: []const PermissionUpdate = &.{},
+};
+pub const Decision = union(enum) {
+    /// `explicit`: a rule or a hook granted it.
+    allow: struct { explicit: bool = false },
+    deny: Reason,
+    ask: Ask,
+};
+/// Main thread, exactly once. The decision is valid only during the call.
+pub const DecisionCont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, *Runtime, *const Decision) void,
+};
+/// A hook deny never reaches the engine.
+pub const HookVerdict = enum { none, allow, ask };
+
+pub const AskOutcome = union(enum) {
+    allow: struct { updated_input: ?json.Value = null, updates: []const PermissionUpdate = &.{} },
+    deny: struct { message: []const u8, interrupt: bool = false },
+    /// The question was taken back; the call counts as canceled.
+    withdrawn,
+};
+pub const AskCont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, *Runtime, *const AskOutcome) void,
+};
+/// Someone who can answer. Without one, `ask` becomes `deny`.
+pub const Asker = struct {
+    ptr: *anyopaque,
+    ask: *const fn (*anyopaque, *ToolCall, *const Decision, AskCont) void,
+    /// Ids can repeat across agents, so the scope is part of the key.
+    withdraw: *const fn (*anyopaque, *Scope, tool_use_id: []const u8) void,
+    withdrawScope: *const fn (*anyopaque, *Scope) void,
+};
+
+// ---- messages between agents ------------------------------------------------
+
+pub const Item = struct {
+    /// null: the main conversation.
+    target_agent_id: ?[]const u8,
+    text: []const u8,
+    origin: Origin,
+    seq: u64 = 0,
+
+    pub const Origin = union(enum) {
+        task_notification,
+        coordinator,
+        peer: []const u8,
+    };
+};
+
+/// Delivers to the main conversation. `Full` means: try again later.
+pub const MainInput = struct {
+    ptr: *anyopaque,
+    /// Main thread. Copies the item.
+    push: *const fn (*anyopaque, Item) error{ OutOfMemory, Full }!void,
 };
 
 // ---- model ------------------------------------------------------------------
@@ -310,6 +556,12 @@ pub const Entry = struct {
 
     pub const Meta = struct {
         synthetic: bool = false,
+        kind: enum { message, compact_boundary, compact_summary } = .message,
+        /// `tool_use_result` of each block; empty when there is none.
+        structured: []const ?json.Value = &.{},
+        /// Of a compact boundary.
+        boundary: ?json.Value = null,
+        message_id: ?[]const u8 = null,
         request_id: ?[]const u8 = null,
         usage: ?types.Usage = null,
         model: ?[]const u8 = null,
@@ -331,6 +583,9 @@ pub const SessionLog = struct {
         messages: *const fn (*anyopaque, Allocator, leaf: ?Uuid) Error![]const Message,
         /// The latest entry; the parent of the next one.
         tip: *const fn (*anyopaque) ?Uuid,
+        /// Makes the latest entry the end of the conversation for a later
+        /// resume. `boundary` is set after compaction.
+        mark: ?*const fn (*anyopaque, boundary: ?Uuid) Error!void = null,
     };
 };
 
@@ -365,7 +620,8 @@ pub const BeforeRequest = struct {
     ptr: *anyopaque,
     func: *const fn (*anyopaque, *Scope, *types.Request, BeforeRequestCont) void,
 };
-/// Runs when the prompt does not fit the model.
+/// Runs when the prompt does not fit the model. Must fail in the end: the Turn
+/// does not count its restarts.
 pub const OnOverflow = struct {
     ptr: *anyopaque,
     func: *const fn (*anyopaque, *Scope, ModelError, BeforeRequestCont) void,
@@ -417,6 +673,13 @@ pub const TurnResult = struct {
     not_started: bool = false,
     /// `error_code` when it is a number.
     numeric_code: ?u32 = null,
+    denials: []const json.Value = &.{},
+    /// Overrides `terminal_reason`.
+    terminal: ?[]const u8 = null,
+    /// The Turn answered a background task, not the user.
+    notification: bool = false,
+    /// Shown instead of `usage`, even where token counts are hidden.
+    shown_usage: ?types.Usage = null,
 };
 /// Main thread, exactly once. The result is valid only during the call.
 pub const TurnDone = struct {
@@ -435,6 +698,8 @@ pub const Frame = union(enum) {
     api_retry: RetryInfo,
     /// Emitted by the session layer only.
     result: *const TurnResult,
+    /// An object with `type` and `subtype`; uuid and session_id are added.
+    system: json.Value,
     /// For later phases; must already carry uuid and session_id.
     raw: json.Value,
 
@@ -454,6 +719,10 @@ pub const Frame = union(enum) {
         timestamp_ms: i64,
         synthetic: bool = false,
         structured: ?json.Value = null,
+        /// It comes from a background task.
+        notification: bool = false,
+        /// Why a call did not run, such as "permission-rule".
+        denial_kind: ?[]const u8 = null,
     };
 };
 

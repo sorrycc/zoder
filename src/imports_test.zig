@@ -12,7 +12,7 @@ const rules = [_]Rule{
     .{ .file = "model/types.zig", .allowed = &.{ "base/", "config/", "runtime/Cancel.zig" } },
     .{ .file = "runtime/registry.zig", .allowed = &.{"model/types.zig"} },
     .{ .file = "runtime/contracts.zig", .allowed = &.{ "base/", "config/", "model/types.zig", "runtime/" } },
-    .{ .file = "runtime/Turn.zig", .allowed = &.{ "base/", "model/types.zig", "model/history.zig", "runtime/" } },
+    .{ .file = "runtime/Turn.zig", .allowed = &.{ "base/", "model/types.zig", "model/history.zig", "model/tokens.zig", "runtime/" } },
 };
 
 const Graph = std.StringArrayHashMapUnmanaged([]const []const u8);

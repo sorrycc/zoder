@@ -74,7 +74,18 @@ pub const Context = struct {
     git_status: ?[]const u8 = null,
     /// YYYY-MM-DD
     date: []const u8,
+    /// Nothing asks for permission, so Bash may do what other tools do.
+    bypass: bool = false,
 };
+
+const bypass_text =
+    \\<system-reminder>
+    \\While bypass permissions mode is active:
+    \\
+    \\You can do much of your work through the Bash tool when it is the simpler route: read files with cat, head, or sed -n, search with grep and find, and make small, mechanical file changes with sed, heredocs, or short scripts instead of the dedicated Read, Edit, or Write tools. The choice is yours: prefer Edit or Write when a shell edit would be fragile, such as exact or multi-line replacements, or sed/awk flags that differ between GNU and BSD/macOS.
+    \\</system-reminder>
+    \\
+;
 
 pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
     var blocks: std.ArrayList(Block) = .empty;
@@ -105,6 +116,7 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
     if (x.instructions) |s| try blocks.append(arena, textBlock(s));
     if (x.git_status) |s| try blocks.append(arena, textBlock(s));
     try blocks.append(arena, textBlock(try std.fmt.allocPrint(arena, "<system-reminder>\nToday's date is {s}.\n</system-reminder>\n", .{x.date})));
+    if (x.bypass) try blocks.append(arena, textBlock(bypass_text));
     return blocks.items;
 }
 

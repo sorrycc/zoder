@@ -1,4 +1,4 @@
-//! A session log that lives in memory. Phase 2 adds the one on disk.
+//! A session log that lives in memory. `store.zig` adds the file.
 
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
@@ -33,6 +33,10 @@ pub const MemoryLog = struct {
         copy.message = try e.message.clone(a);
         if (e.meta.request_id) |s| copy.meta.request_id = try a.dupe(u8, s);
         if (e.meta.model) |s| copy.meta.model = try a.dupe(u8, s);
+        // Only the file needs these; the caller's memory goes away.
+        copy.meta.structured = &.{};
+        copy.meta.boundary = null;
+        copy.meta.message_id = null;
         try m.entries.append(a, copy);
     }
 
@@ -51,7 +55,7 @@ pub const MemoryLog = struct {
             const e = &m.entries.items[i];
             const want = next orelse break;
             if (!std.mem.eql(u8, &e.uuid, &want)) continue;
-            try out.append(a, e.message);
+            if (e.meta.kind != .compact_boundary) try out.append(a, e.message);
             next = e.parent;
         }
         std.mem.reverse(c.Message, out.items);

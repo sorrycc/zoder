@@ -1,0 +1,377 @@
+//! Decides about one Bash command. The order of the steps is the design
+//! (02 §5.8): what must never happen first, then questions, then grants.
+//! Worker threads only, because it resolves paths.
+
+const std = @import("std");
+const c = @import("../../runtime/contracts.zig");
+const rules = @import("../rules.zig");
+const paths = @import("../paths.zig");
+const Snapshot = @import("../Snapshot.zig");
+const parse = @import("parse.zig");
+const analyze = @import("analyze.zig");
+const readonly = @import("readonly.zig");
+const danger = @import("danger.zig");
+const removal = @import("removal.zig");
+const Allocator = std.mem.Allocator;
+const Word = analyze.Word;
+
+pub const Input = struct {
+    command: []const u8,
+    cwd: []const u8,
+    s: *const Snapshot,
+    w: c.Workspace,
+    /// Directories of this session that may always be read.
+    internal: []const []const u8,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cancel: *const c.Cancel,
+};
+
+fn deny(kind: @FieldType(c.Reason, "kind"), message: []const u8) c.Decision {
+    return .{ .deny = .{ .kind = kind, .message = message } };
+}
+
+/// What holds even after an approval: sealed directories and deny rules.
+pub fn denied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.Decision {
+    if (std.mem.trim(u8, in.command, " \t\r\n").len == 0) return deny(.other, "No command was provided, so it cannot be checked.");
+    if (try sealedTarget(a, in, x)) |message| return deny(.safety_check, message);
+    if (in.s.deny.len == 0) return null;
+    if (try matching(a, in, x, .deny)) |r| return deny(.rule, try std.fmt.allocPrint(a, "Command denied by {s} rule: {s}", .{ r.source.wireName(), in.command }));
+    for (x.commands) |cmd| for (cmd.redirects) |r| {
+        if (!r.writes() or !r.target.literal()) continue;
+        const facts = try resolve(a, in, r.target.value);
+        if (try paths.writeDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
+    };
+    return null;
+}
+
+pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
+    const x = try analyze.analyze(a, in.command);
+    if (try denied(a, in, x)) |d| return d;
+
+    if (try removal.check(a, x, .{ .io = in.io, .cwd = in.cwd, .home = in.s.home, .workspace = try std.mem.concat(a, []const u8, &.{ &.{in.w.root}, in.w.read_roots, in.w.write_roots, in.w.sealed }) })) |why|
+        return .{ .ask = .{ .reason = .{ .kind = .safety_check, .message = why, .decision_point = "shell.dangerous_removal.ask" }, .bypass_immune = true } };
+    if (x.incomplete) |why| if (in.s.hasContentRule(.deny, "Bash") or in.s.hasContentRule(.ask, "Bash"))
+        return .{ .ask = .{ .reason = .{
+            .kind = .safety_check,
+            .message = try std.fmt.allocPrint(a, "This command cannot be compared with the deny and ask rules, because {s}.", .{why}),
+        }, .bypass_immune = true } };
+    if (try matching(a, in, x, .ask)) |r|
+        return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
+
+    const dangerous: ?c.Decision = if (danger.check(x)) |warning| .{ .ask = .{ .reason = .{
+        .kind = .safety_check,
+        .message = try std.fmt.allocPrint(a, "This command {s}.", .{warning}),
+    } } } else null;
+    switch (allowedBy(in.s, x, in.command)) {
+        // The rule names the redirections as well.
+        .exact => return dangerous orelse .{ .allow = .{ .explicit = true } },
+        .pattern => {
+            if (dangerous) |d| return d;
+            // The rule grants the program, not the files it is pointed at.
+            const d = try redirections(a, in, x) orelse return .{ .allow = .{ .explicit = true } };
+            return if (d == .ask and d.ask.fillable) .{ .allow = .{ .explicit = true } } else d;
+        },
+        .none => {},
+    }
+    if (try readonly.check(a, x)) |v| return readOnly(a, in, v);
+    if (dangerous) |d| return d;
+    if (try redirections(a, in, x)) |d| if (d != .allow) return bashAsk(a, in, x, d);
+    return bashAsk(a, in, x, null);
+}
+
+/// The ordinary question. `file` is what a redirection needs.
+fn bashAsk(a: Allocator, in: Input, x: analyze.Analysis, file: ?c.Decision) Allocator.Error!c.Decision {
+    if (file) |d| if (d == .deny or !d.ask.fillable) return d;
+    return .{
+        .ask = .{
+            .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow Bash to run: {s}?", .{in.command}) },
+            // Without a full analysis a rule for all of Bash is not enough.
+            .fillable = x.incomplete == null,
+            .suggestions = try suggestions(a, in.command, x),
+        },
+    };
+}
+
+fn resolve(a: Allocator, in: Input, path: []const u8) Allocator.Error!paths.Facts {
+    const full = if (path.len > 0 and path[0] == '~' and (path.len == 1 or path[1] == '/'))
+        try std.mem.concat(a, u8, &.{ in.s.home, path[1..] })
+    else
+        try std.fs.path.resolve(a, &.{ in.cwd, path });
+    return paths.resolve(a, in.io, full);
+}
+
+/// Where a relative path of `cmd` starts: after `cd X &&` at X.
+fn withDirectory(a: Allocator, in: Input, x: analyze.Analysis, cmd: *const analyze.Simple) Allocator.Error!Input {
+    var out = in;
+    for (x.commands) |*other| {
+        if (other.source.ptr != cmd.source.ptr or other.words.len < 2 or cmd.words.len == 0) continue;
+        if (other.words[0].start >= cmd.words[0].start or !std.mem.eql(u8, other.words[0].value, "cd")) continue;
+        const to = other.words[1];
+        if (to.literal()) out.cwd = (try resolve(a, out, to.value)).lexical;
+    }
+    return out;
+}
+
+/// The strictest decision about the files the command redirects into; null
+/// when there are none.
+fn redirections(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.Decision {
+    var worst: ?c.Decision = null;
+    for (x.commands) |*cmd| {
+        const here = try withDirectory(a, in, x, cmd);
+        for (cmd.redirects) |r| {
+            if (!r.writes()) continue;
+            if (r.target.static and std.mem.eql(u8, r.target.value, "/dev/null")) continue;
+            const d: c.Decision = if (r.target.literal())
+                try paths.checkWrite(a, in.s, in.w, try resolve(a, here, r.target.value))
+            else
+                .{ .ask = .{ .reason = .{ .kind = .safety_check, .message = try std.fmt.allocPrint(a, "The file this command writes to cannot be determined: {s}", .{r.target.raw}) } } };
+            if (rank(d) > rank(worst orelse .{ .allow = .{} }) or worst == null) worst = d;
+        }
+    }
+    return worst;
+}
+
+fn rank(d: c.Decision) u8 {
+    return switch (d) {
+        .allow => 0,
+        .ask => |q| if (q.fillable) 1 else 2,
+        .deny => 3,
+    };
+}
+
+fn readOnly(a: Allocator, in: Input, v: readonly.Verdict) Allocator.Error!c.Decision {
+    var question: ?c.Decision = null;
+    for (v.reads) |p| switch (try paths.checkRead(a, in.s, in.w, in.internal, try resolve(a, in, p))) {
+        .allow => {},
+        .deny => |r| return .{ .deny = r },
+        .ask => |q| question = question orelse .{ .ask = .{ .reason = .{ .kind = .other, .message = q.reason.message }, .fillable = q.reason.kind != .rule } },
+    };
+    if (question) |q| return q;
+    if (v.uses_git and try readonly.gitRunsPrograms(a, in.io, in.env, in.cwd, in.cancel)) return .{ .ask = .{
+        .reason = .{ .kind = .other, .message = "The configuration of this repository can make git run other programs." },
+        .fillable = true,
+    } };
+    return .{ .allow = .{} };
+}
+
+// ---- rules ------------------------------------------------------------------
+
+/// The first deny or ask rule that covers any part of the command. Looks
+/// through assignments and wrappers as far as possible.
+fn matching(a: Allocator, in: Input, x: analyze.Analysis, behavior: c.RuleBehavior) Allocator.Error!?rules.Rule {
+    if (!in.s.hasContentRule(behavior, "Bash")) return null;
+    var candidates: std.ArrayList([]const u8) = .empty;
+    try candidates.append(a, std.mem.trim(u8, in.command, " \t\r\n"));
+    for (x.base.segments) |seg| try candidates.append(a, seg.text);
+    for (x.commands) |cmd| {
+        try candidates.append(a, cmd.text);
+        const end = analyze.head(cmd.words) orelse cmd.words.len;
+        // Every place where a wrapper's options could end.
+        for (0..@min(end + 1, cmd.words.len)) |i| {
+            const text = try analyze.join(a, cmd.words[i..]);
+            try candidates.append(a, text);
+            const name = cmd.words[i].value;
+            const base = analyze.baseName(name);
+            if (base.len < name.len) try candidates.append(a, try std.mem.concat(a, u8, &.{ base, text[name.len..] }));
+        }
+    }
+    for (x.execs) |e| try candidates.append(a, try analyze.join(a, e.words));
+    for (in.s.list(behavior)) |r| {
+        const pattern = r.content orelse continue;
+        if (!std.mem.eql(u8, r.tool, "Bash")) continue;
+        for (candidates.items) |text| if (rules.matchContent(pattern, text, .{})) return r;
+    }
+    return null;
+}
+
+/// Assignments that cannot change which program runs or what it does.
+const safe_variables = [_][]const u8{ "NODE_ENV", "CI", "DEBUG", "VERBOSE", "LANG", "LC_ALL", "TZ", "TERM", "FORCE_COLOR", "NO_COLOR", "NPM_CONFIG_YES" };
+
+const Grant = enum { none, pattern, exact };
+
+fn allowedBy(s: *const Snapshot, x: analyze.Analysis, command: []const u8) Grant {
+    if (s.allow.len == 0) return .none;
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    for (s.allow) |r| {
+        const pattern = r.content orelse continue;
+        if (std.mem.eql(u8, r.tool, "Bash") and rules.kind(pattern) == .exact and std.mem.eql(u8, pattern, trimmed)) return .exact;
+    }
+    if (x.incomplete != null or x.base.background or x.base.segments.len == 0) return .none;
+    for (x.base.segments) |seg| {
+        const cmd = x.base.commands[seg.command orelse return .none];
+        if (!segmentAllowed(s, seg.text, cmd)) return .none;
+    }
+    return .pattern;
+}
+
+fn segmentAllowed(s: *const Snapshot, text: []const u8, cmd: analyze.Simple) bool {
+    for (cmd.assigns) |w| {
+        const name = std.mem.trimEnd(u8, w.raw[0..std.mem.findScalar(u8, w.raw, '=').?], "+");
+        if (!w.literal() or !analyze.oneOf(&safe_variables, name)) return false;
+    }
+    if (cmd.words.len == 0) return false;
+    // An unknown program is never covered by the name in a rule.
+    if (!cmd.words[0].literal()) return false;
+    const stripped = safeWrappers(cmd.words);
+    const inner = if (std.mem.eql(u8, cmd.words[stripped].value, "xargs")) xargsCommand(cmd.words, stripped) else null;
+    for (s.allow) |r| {
+        const pattern = r.content orelse continue;
+        if (!std.mem.eql(u8, r.tool, "Bash")) continue;
+        if (rules.matchContent(pattern, text, .{})) return true;
+        if (rules.matchContent(pattern, from(cmd, 0), .{}) or rules.matchContent(pattern, from(cmd, stripped), .{})) return true;
+        // xargs only appends arguments, which such a rule allows anyway.
+        if (inner) |i| if (rules.kind(pattern) != .exact and rules.matchContent(pattern, from(cmd, i), .{})) return true;
+    }
+    return false;
+}
+
+/// The command as written, from word `i` on.
+fn from(cmd: analyze.Simple, i: usize) []const u8 {
+    const end = @intFromPtr(cmd.text.ptr) + cmd.text.len - @intFromPtr(cmd.source.ptr);
+    return cmd.source[cmd.words[i].start..end];
+}
+
+/// Skips `timeout 5`, `nice -n 5`, `nohup` and similar when their options are
+/// exactly known.
+fn safeWrappers(words: []const Word) usize {
+    var at: usize = 0;
+    while (true) {
+        const name = words[at].value;
+        var i = at + 1;
+        if (std.mem.eql(u8, name, "timeout")) {
+            while (i < words.len and words[i].literal() and words[i].value.len > 1 and words[i].value[0] == '-') {
+                const v = words[i].value;
+                if (analyze.oneOf(&.{ "--foreground", "--preserve-status", "--verbose", "-v" }, v) or
+                    std.mem.startsWith(u8, v, "--kill-after=") or std.mem.startsWith(u8, v, "--signal="))
+                {
+                    i += 1;
+                } else if (analyze.oneOf(&.{ "-k", "-s", "--kill-after", "--signal" }, v)) {
+                    i += 2;
+                } else return at;
+            }
+            if (i >= words.len or !words[i].literal() or words[i].value.len == 0 or !std.ascii.isDigit(words[i].value[0])) return at;
+            i += 1;
+        } else if (std.mem.eql(u8, name, "nice")) {
+            if (i + 1 < words.len and std.mem.eql(u8, words[i].value, "-n")) i += 2;
+        } else if (std.mem.eql(u8, name, "stdbuf")) {
+            const first = i;
+            while (i < words.len and words[i].literal() and words[i].value.len > 2 and words[i].value[0] == '-' and std.mem.findScalar(u8, "ioe", words[i].value[1]) != null) i += 1;
+            if (i == first) return at;
+        } else if (!std.mem.eql(u8, name, "nohup")) return at;
+        if (i < words.len and std.mem.eql(u8, words[i].value, "--")) i += 1;
+        if (i >= words.len or !words[i].literal() or words[i].value.len == 0 or words[i].value[0] == '-') return at;
+        at = i;
+    }
+}
+
+fn xargsCommand(words: []const Word, at: usize) ?usize {
+    var i = at + 1;
+    while (i < words.len and words[i].literal() and words[i].value.len > 1 and words[i].value[0] == '-') {
+        // An option whose value is a separate word would shift everything.
+        if (words[i].value.len == 2 and std.mem.findScalar(u8, "0rtpx", words[i].value[1]) == null) return null;
+        i += 1;
+    }
+    return if (i < words.len and words[i].literal()) i else null;
+}
+
+// ---- sealed directories -----------------------------------------------------
+
+/// A write that leaves the worktree of the agent for the checkout it was made
+/// from. Best effort: it finds literal targets only and is not a sandbox.
+fn sealedTarget(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?[]const u8 {
+    if (in.w.sealed.len == 0) return null;
+    for (x.commands) |*cmd| {
+        const here = try withDirectory(a, in, x, cmd);
+        for (cmd.redirects) |r| if (r.writes()) if (try sealed(a, here, r.target)) |m| return m;
+    }
+    for (x.execs) |e| {
+        const here = try withDirectory(a, in, x, e.command);
+        const args = e.args();
+        const Kind = enum { tee, touch, mkdir, rmdir, rm, unlink, truncate, chmod, chown, mv, cp, ln, install, rsync, sed, perl, dd, git };
+        switch (std.meta.stringToEnum(Kind, e.name) orelse continue) {
+            .tee, .touch, .mkdir, .rmdir, .rm, .unlink, .truncate, .chmod, .chown, .mv => for (args) |w| {
+                if (try sealed(a, here, w)) |m| return m;
+            },
+            .cp, .ln, .install, .rsync => {
+                if (args.len > 0) if (try sealed(a, here, args[args.len - 1])) |m| return m;
+                for (args, 0..) |w, i| {
+                    const v = w.value;
+                    if (std.mem.startsWith(u8, v, "--target-directory=")) {
+                        if (try sealedPath(a, here, v["--target-directory=".len..])) |m| return m;
+                    } else if ((std.mem.eql(u8, v, "-t") or std.mem.eql(u8, v, "--target-directory")) and i + 1 < args.len) {
+                        if (try sealed(a, here, args[i + 1])) |m| return m;
+                    }
+                }
+            },
+            .sed, .perl => {
+                const in_place = for (args) |w| {
+                    if (w.value.len > 1 and w.value[0] == '-' and (std.mem.startsWith(u8, w.value, "--in-place") or (w.value[1] != '-' and std.mem.findScalar(u8, w.value, 'i') != null))) break true;
+                } else false;
+                if (in_place) for (args) |w| if (try sealed(a, here, w)) |m| return m;
+            },
+            .dd => for (args) |w| if (std.mem.startsWith(u8, w.value, "of=")) if (try sealedPath(a, here, w.value[3..])) |m| return m,
+            .git => if (try sealedGit(a, here, e)) |m| return m,
+        }
+    }
+    return null;
+}
+
+fn sealed(a: Allocator, in: Input, w: Word) Allocator.Error!?[]const u8 {
+    if (!w.static or w.value.len == 0 or w.value[0] == '-') return null;
+    return sealedPath(a, in, w.value);
+}
+
+fn sealedPath(a: Allocator, in: Input, path: []const u8) Allocator.Error!?[]const u8 {
+    const facts = try resolve(a, in, path);
+    if (try paths.sealedReason(a, in.w, facts) == null) return null;
+    return try std.fmt.allocPrint(a, "Command writes to {s}, which is in the main working tree. Use the matching path under {s}.", .{ facts.lexical, in.w.root });
+}
+
+fn sealedGit(a: Allocator, in: Input, e: analyze.Exec) Allocator.Error!?[]const u8 {
+    const at = danger.gitCommand(e);
+    if (at < e.words.len and analyze.oneOf(&.{ "diff", "log", "show", "status", "blame", "ls-files", "rev-parse", "describe", "shortlog", "merge-base", "rev-list", "cat-file" }, e.words[at].value)) return null;
+    for (e.words[1..@min(at, e.words.len)], 1..) |w, i| {
+        const next: ?Word = if (i + 1 < e.words.len) e.words[i + 1] else null;
+        if (analyze.oneOf(&.{ "-C", "--git-dir", "--work-tree" }, w.value)) {
+            if (next) |n| if (try sealed(a, in, n)) |m| return m;
+        }
+        for ([_][]const u8{ "--git-dir=", "--work-tree=" }) |prefix| if (std.mem.startsWith(u8, w.value, prefix)) {
+            if (try sealedPath(a, in, w.value[prefix.len..])) |m| return m;
+        };
+    }
+    for (e.command.assigns) |w| for ([_][]const u8{ "GIT_DIR=", "GIT_WORK_TREE=" }) |prefix| if (w.static and std.mem.startsWith(u8, w.value, prefix)) {
+        if (try sealedPath(a, in, w.value[prefix.len..])) |m| return m;
+    };
+    return null;
+}
+
+// ---- suggestions ------------------------------------------------------------
+
+const no_prefix = [_][]const u8{
+    "sh",      "bash", "zsh",  "fish", "csh",    "tcsh",   "ksh",     "dash", "env",  "xargs", "nice", "stdbuf", "nohup",
+    "timeout", "time", "sudo", "doas", "pkexec", "python", "python3", "node", "perl", "ruby",  "eval", "exec",
+};
+
+fn suggestions(a: Allocator, command: []const u8, x: analyze.Analysis) Allocator.Error![]const c.PermissionUpdate {
+    if (std.mem.findAny(u8, command, "*\n") != null) return &.{};
+    var content = command;
+    if (!x.compound()) {
+        const words = x.base.commands[0].words;
+        if (words.len > 0 and words[0].literal() and !analyze.oneOf(&no_prefix, analyze.baseName(words[0].value))) {
+            const two = words.len > 1 and words[1].literal() and subcommand(words[1].value);
+            content = try std.fmt.allocPrint(a, "{s}{s}{s}:*", .{ words[0].value, if (two) " " else "", if (two) words[1].value else "" });
+        }
+    }
+    const list = try a.alloc([]const u8, 1);
+    list[0] = try std.fmt.allocPrint(a, "Bash({s})", .{content});
+    const out = try a.alloc(c.PermissionUpdate, 1);
+    out[0] = .{ .add_rules = .{ .rules = list, .behavior = .allow, .destination = .local } };
+    return out;
+}
+
+fn subcommand(s: []const u8) bool {
+    if (s.len == 0 or !std.ascii.isLower(s[0])) return false;
+    for (s) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '-') return false;
+    return true;
+}

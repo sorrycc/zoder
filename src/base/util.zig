@@ -57,6 +57,32 @@ pub fn cutUtf8(s: []const u8, max: usize) []const u8 {
     return s[0..cut];
 }
 
+/// Length in UTF-16 units, which is what QC calls characters. An invalid byte
+/// counts as one.
+pub fn utf16Len(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |b| n += if (isContinuation(b)) 0 else if (b >= 0xf0) 2 else 1;
+    return n;
+}
+
+/// The start of `s` with at most `max` UTF-16 units, never half a character.
+pub fn truncateUtf16(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n: usize = 0;
+    for (s, 0..) |b, i| {
+        if (isContinuation(b)) continue;
+        n += if (b >= 0xf0) 2 else 1;
+        if (n > max) return s[0..i];
+    }
+    return s;
+}
+
+test truncateUtf16 {
+    try std.testing.expectEqual(4, utf16Len("aé😀"));
+    try std.testing.expectEqualStrings("aé", truncateUtf16("aé😀", 3));
+    try std.testing.expectEqualStrings("aé😀", truncateUtf16("aé😀", 4));
+}
+
 pub fn approxTokens(n_bytes: usize) i64 {
     return @intCast(n_bytes / 4);
 }

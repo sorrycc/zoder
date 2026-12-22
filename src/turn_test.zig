@@ -12,12 +12,14 @@ const Executor = @import("tools/executor.zig").Executor;
 const HookEngine = @import("hooks/Engine.zig");
 const MemoryLog = @import("session/memory.zig").MemoryLog;
 const stub = @import("tools/stub.zig");
+const compact = @import("agent/compact.zig");
+const Compactor = compact.Compactor;
 const Allocator = std.mem.Allocator;
 const Runtime = c.Runtime;
 const Block = types.Block;
 
 const Reply = union(enum) {
-    say: struct { blocks: []const Block, stop: types.StopReason = .end_turn, cut: []const types.CutTool = &.{} },
+    say: struct { blocks: []const Block, stop: types.StopReason = .end_turn, cut: []const types.CutTool = &.{}, input: u64 = 10 },
     fail: types.ModelError,
     /// Waits until the scope is canceled.
     hang,
@@ -130,7 +132,7 @@ const World = struct {
                 .model = "m",
                 .blocks = say.blocks,
                 .stop_reason = say.stop,
-                .usage = .{ .input = 10, .output = 1 },
+                .usage = .{ .input = say.input, .output = 1 },
                 .abandoned_tools = say.cut,
                 .request_id = s.req.request_id,
                 .context_usage_ratio = 0.5,
@@ -280,9 +282,36 @@ test "turn: tools run in order, in parallel where safe" {
     try std.testing.expectEqual(2, r.num_turns);
     try std.testing.expect(r.duration_ms < 115); // 1 and 2 overlap
     try std.testing.expectEqualStrings(
-        "u:hi|a:let me|call:1|call:2|call:3|call:4|call:5|result:1=slow|result:2=slow2|result:3=bad|result:4=Error: text is required|result:5=Error: Tool \"Nope\" not found. Did you mean one of: \"StubEcho\"?|",
+        "u:hi|a:let me|call:1|call:2|call:3|call:4|call:5|result:1=slow|result:2=slow2|result:3=bad|result:4=Error: StubEcho tool parameter validation failed: params must have required property 'text'|result:5=Error: Tool \"Nope\" not found. Did you mean \"StubEcho\"?|",
         try k.sentText(1),
     );
+}
+
+test "turn: the results of one message share a limit" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    w.executor.data = .{ .root = root, .project = root };
+    var calls: [5]Block = undefined;
+    for (&calls, 0..) |*b, i| b.* = .{ .tool_use = .{
+        .id = try std.fmt.allocPrint(a, "{d}", .{i}),
+        .name = "StubEcho",
+        .input = try json.object(a, .{ .text = @import("test_util.zig").repeat("0123456789", 4500)[i * 10 ..] }),
+    } };
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &calls, .stop = .tool_use } }, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    _ = try k.run();
+    const results = k.script.sent.items[1].messages[2].blocks;
+    var saved: usize = 0;
+    for (results) |b| saved += @intFromBool(std.mem.startsWith(u8, b.tool_result.content.string, "<persisted-output>\n"));
+    try std.testing.expectEqual(1, saved);
+    // The largest one went to a file.
+    try std.testing.expect(std.mem.startsWith(u8, results[0].tool_result.content.string, "<persisted-output>\n"));
 }
 
 test "turn: turn limit applies after the tool results" {
@@ -515,6 +544,152 @@ test "turn: overflow handler restarts the request" {
         }
     }.f };
     try std.testing.expectEqualStrings("ok", (try k.run()).text);
+}
+
+const padding = @import("test_util.zig").repeat("many words ", 60);
+
+const long_input = [_]c.PendingInput{.{ .message = .{ .role = .user, .blocks = &.{ text("<system-reminder>env</system-reminder>"), text(padding) } } }};
+
+/// A conversation with a compactor.
+const Compacting = struct {
+    w: World,
+    k: Talk,
+    m: Compactor,
+    hooks: [1]c.BeforeRequest,
+
+    fn init(x: *Compacting, comptime replies: fn (Allocator) anyerror![]const Reply) !void {
+        try x.w.init();
+        try x.k.init(&x.w, "s", try replies(x.w.arena.allocator()), 0);
+        x.k.options.user = &long_input;
+        x.m = .{ .rt = x.w.t.rt, .svc = &x.w.svc, .log = x.k.log.log(), .system = &.{} };
+        x.hooks = .{x.m.beforeRequest()};
+        x.k.options.before_request = &x.hooks;
+        x.k.options.on_overflow = x.m.onOverflow();
+    }
+    fn deinit(x: *Compacting) void {
+        x.k.deinit();
+        x.w.deinit();
+    }
+};
+
+fn answers(a: Allocator, s: []const u8) !Reply {
+    return .{ .say = .{ .blocks = try a.dupe(Block, &.{.{ .text = .{ .text = s } }}) } };
+}
+
+fn useTool(a: Allocator, id: []const u8, input: u64) !Reply {
+    const blocks = try a.dupe(Block, &.{try call(a, id, try std.fmt.allocPrint(a, "{{\"text\":\"out{s}\"}}", .{id}))});
+    return .{ .say = .{ .blocks = blocks, .stop = .tool_use, .input = input } };
+}
+
+test "compact: a long conversation goes on after its summary" {
+    var x: Compacting = undefined;
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            return a.dupe(Reply, &.{
+                try useTool(a, "1", 10),                                      try useTool(a, "2", 95_000),
+                try answers(a, "<analysis>x</analysis><summary>S</summary>"), try answers(a, "fin"),
+            });
+        }
+    }.f);
+    defer x.deinit();
+    const r = try x.k.run();
+    try std.testing.expectEqualStrings("fin", r.text);
+    try std.testing.expectEqual(4, x.k.script.sent.items.len);
+    // The small last round is shown to the summarizer too.
+    const asked = try x.k.sentText(2);
+    try std.testing.expect(std.mem.find(u8, asked, "|call:2|result:2=out2|u:CRITICAL: Respond with TEXT ONLY.") != null);
+    const after = try x.k.sentText(3);
+    try std.testing.expect(std.mem.startsWith(u8, after, "u:<system-reminder>env</system-reminder>|u:This session is being continued"));
+    try std.testing.expect(std.mem.find(u8, after, "Summary:\nS\n\nContinue the conversation") != null);
+    try std.testing.expect(std.mem.endsWith(u8, after, "kept verbatim for exact details.|call:2|result:2=out2|"));
+    try std.testing.expect(std.mem.find(u8, after, "call:1") == null);
+    const s = x.k.scope.compaction;
+    try std.testing.expect(s.failures == 0 and s.turns_since.? == 0 and s.last_tokens == 11);
+}
+
+test "compact: failures stop it until the next prompt" {
+    var x: Compacting = undefined;
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            var out: std.ArrayList(Reply) = .empty;
+            const broken: Reply = .{ .fail = .{ .kind = .server, .message = "down" } };
+            for ([_][]const u8{ "1", "2", "3", "4", "5" }, 0..) |id, i| {
+                try out.append(a, try useTool(a, id, 99_000));
+                if (i < 3) try out.append(a, broken);
+            }
+            try out.append(a, try answers(a, "fin"));
+            return out.items;
+        }
+    }.f);
+    defer x.deinit();
+    try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+    try std.testing.expectEqual(9, x.k.script.sent.items.len);
+    try std.testing.expectEqual(3, x.k.scope.compaction.failures);
+}
+
+test "compact: a prompt that is too long" {
+    const long: Reply = .{ .fail = .{ .kind = .prompt_too_long, .message = "too long" } };
+    // The summary helps.
+    var x: Compacting = undefined;
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            return a.dupe(Reply, &.{ try useTool(a, "1", 10), try useTool(a, "2", 2_000), long, try answers(a, "S"), try answers(a, "fin") });
+        }
+    }.f);
+    try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+    // The overflowing request must not grow again.
+    try std.testing.expect(std.mem.find(u8, try x.k.sentText(3), "call:2") == null);
+    try std.testing.expect(std.mem.find(u8, try x.k.sentText(4), "The summary was written without seeing them") != null);
+    x.deinit();
+
+    // It does not: the oldest rounds are left out, then it is an error.
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            return a.dupe(Reply, &.{ try useTool(a, "1", 10), try useTool(a, "2", 10), try useTool(a, "3", 10), try useTool(a, "4", 10), long });
+        }
+    }.f);
+    defer x.deinit();
+    const r = try x.k.run();
+    try std.testing.expect(r.outcome == .err and r.err.?.kind == .prompt_too_long);
+    try std.testing.expectEqualStrings("too long", x.k.message);
+    const sent = x.k.script.sent.items.len;
+    try std.testing.expectEqual(4 + 1 + 4 + 3, sent);
+    const last = try x.k.sentText(sent - 1);
+    try std.testing.expect(std.mem.startsWith(u8, last, "u:<system-reminder>env</system-reminder>|u:[earlier conversation truncated for compaction retry]|call:3|result:3=out3|call:4"));
+}
+
+test "compact: on request" {
+    var x: Compacting = undefined;
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            return a.dupe(Reply, &.{ try answers(a, "one"), .{ .say = .{ .blocks = &.{} } }, try answers(a, "S") });
+        }
+    }.f);
+    defer x.deinit();
+    const Waiter = struct {
+        done: bool = false,
+        outcome: std.meta.Tag(compact.Outcome) = .failed,
+        fn on(ctx: *anyopaque, _: *Runtime, o: compact.Outcome) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.* = .{ .done = true, .outcome = o };
+        }
+    };
+    var early: Waiter = .{};
+    x.m.compactNow(x.k.scope, "", .{ .ctx = &early, .func = Waiter.on });
+    x.w.t.rt.pumpUntil(&early.done);
+    try std.testing.expect(early.outcome == .nothing);
+    _ = try x.k.run();
+    var s: Waiter = .{};
+    x.m.compactNow(x.k.scope, "keep names", .{ .ctx = &s, .func = Waiter.on });
+    x.w.t.rt.pumpUntil(&s.done);
+    try std.testing.expect(s.outcome == .done);
+    // An empty answer is asked for once more.
+    try std.testing.expectEqual(3, x.k.script.sent.items.len);
+    try std.testing.expect(std.mem.find(u8, try x.k.sentText(1), "Additional Instructions:\nkeep names") != null);
+    try std.testing.expect(std.mem.endsWith(u8, try x.k.sentText(2), "the work that it asks for.|"));
+    const log = x.k.log.log();
+    const now = try log.vtable.messages(log.ptr, x.w.arena.allocator(), null);
+    try std.testing.expectEqual(1, now.len);
 }
 
 test "turn: waiting input joins after tool results only" {

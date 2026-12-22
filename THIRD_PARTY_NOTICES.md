@@ -1,5 +1,15 @@
 # Third-party notices
 
+## Generated data
+
+`tests/parity/generate.ts` writes these files:
+
+| File here | Source |
+|---|---|
+| `src/tools/definitions.json`, `src/permission/shell/readonly_flags.json`, `src/agent/prompt/*.md` | qodercli, Apache License 2.0 |
+| `src/tools/search/file_types.json` | `rg --type-list` of ripgrep, MIT or Unlicense, copyright Andrew Gallant |
+| `src/base/unicode_ranges.zig` | The Unicode Character Database, Unicode License |
+
 ## oi
 
 `qodercli-zig` contains code from oi (https://github.com/egoist/oi), commit
@@ -10,8 +20,8 @@
 | `src/base/json.zig` | `src/json.zig` | The last of several equal object keys wins |
 | `src/base/util.zig` | `src/util.zig` | None |
 | `src/base/platform.zig` | `src/platform.zig` | `OI_SHELL` renamed to `QODERCLI_ZIG_SHELL` |
-| `src/base/regex.zig` | `src/regex.zig` | None |
-| `src/base/glob.zig` | `src/glob.zig` | None |
+| `src/base/regex.zig` | `src/regex.zig` | `\w`, `\d`, `\s` and `\b` know Unicode; CRLF line ends |
+| `src/base/glob.zig` | `src/glob.zig` | A possible leak in `IgnoreFile.parse` fixed |
 | `src/base/diff.zig` | `src/diff.zig` | None |
 | `src/base/frontmatter.zig` | `src/frontmatter.zig` | None |
 | `src/model/sse.zig` | `src/sse.zig` | Size limits; the handler can stop the stream |

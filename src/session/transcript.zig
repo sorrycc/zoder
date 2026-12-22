@@ -1,0 +1,273 @@
+//! The lines of a session file. The format is QC's (`protocol/transcript/`),
+//! plus `_qz_` fields for what providers need to see again. One message can
+//! take several lines: one per block of an answer, one per tool result.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const ids = @import("../base/ids.zig");
+const time = @import("../base/time.zig");
+const c = @import("../runtime/contracts.zig");
+const types = @import("../model/types.zig");
+const Allocator = std.mem.Allocator;
+const Value = json.Value;
+const Uuid = c.Uuid;
+
+pub const max_line_bytes = 32 << 20;
+
+/// What every message line repeats.
+pub const Header = struct {
+    session_id: []const u8,
+    cwd: []const u8,
+    version: []const u8,
+    git_branch: ?[]const u8 = null,
+    /// Set for the transcript of a child agent.
+    agent_id: ?[]const u8 = null,
+};
+
+fn uuidText(a: Allocator, u: Uuid) Allocator.Error![]const u8 {
+    return a.dupe(u8, &u);
+}
+
+/// Appends the lines of `e` to `out`. The last line has the uuid of the entry.
+pub fn encode(a: Allocator, h: Header, e: c.Entry, forked_from: ?struct { session_id: []const u8, uuid: Uuid }, out: *std.ArrayList(u8)) Allocator.Error!void {
+    const m = e.message;
+    if (e.meta.kind == .compact_boundary) {
+        var v = try json.object(a, .{ .type = "system", .subtype = "compact_boundary", .content = "Conversation compacted", .level = "info", .compactMetadata = e.meta.boundary });
+        return line(a, h, e, &v, try uuidText(a, e.uuid), e.parent, out);
+    }
+    // Only tool results and answers are split.
+    const split = m.blocks.len > 1 and (m.role == .assistant or allResults(m.blocks));
+    const count = if (split) m.blocks.len else 1;
+    var parent = e.parent;
+    for (0..count) |i| {
+        const last = i + 1 == count;
+        const uuid = if (last) e.uuid else ids.derive(e.uuid, @intCast(i));
+        const blocks = if (split) m.blocks[i .. i + 1] else m.blocks;
+        var content = json.emptyArray(a);
+        for (blocks) |b| try json.push(&content, try encodeBlock(a, b));
+        var message = if (m.role == .user) try json.object(a, .{ .role = "user", .content = content }) else try json.object(a, .{
+            .id = e.meta.message_id orelse "",
+            .type = "message",
+            .role = "assistant",
+            .model = e.meta.model orelse "",
+            .content = content,
+        });
+        if (m.role == .assistant) {
+            // The last block knows how the answer ended.
+            try json.put(a, &message, "stop_reason", if (last and e.meta.stop_reason != null) .{ .string = @tagName(e.meta.stop_reason.?) } else .null);
+            try json.put(a, &message, "stop_sequence", .null);
+            if (last) if (e.meta.usage) |u| try json.put(a, &message, "usage", try json.object(a, .{
+                .input_tokens = u.input,
+                .output_tokens = u.output,
+                .cache_read_input_tokens = u.cache_read,
+                .cache_creation_input_tokens = u.cache_write,
+            }));
+        }
+        var v = try json.object(a, .{ .type = @as([]const u8, @tagName(m.role)), .message = message });
+        if (e.meta.request_id) |id| if (m.role == .assistant) try json.put(a, &v, "requestId", .{ .string = id });
+        if (e.meta.synthetic) try json.put(a, &v, "isMeta", .{ .bool = true });
+        if (e.meta.kind == .compact_summary) {
+            try json.put(a, &v, "isCompactSummary", .{ .bool = true });
+            try json.put(a, &v, "isVisibleInTranscriptOnly", .{ .bool = true });
+        }
+        if (blocks.len > 0 and blocks[0] == .tool_result) {
+            if (e.parent) |p| try json.put(a, &v, "sourceToolAssistantUUID", .{ .string = try uuidText(a, p) });
+            if (i < e.meta.structured.len) if (e.meta.structured[i]) |s| try json.put(a, &v, "toolUseResult", s);
+        }
+        if (forked_from) |f| try json.put(a, &v, "forkedFrom", try json.object(a, .{ .sessionId = f.session_id, .messageUuid = try uuidText(a, f.uuid) }));
+        try line(a, h, e, &v, try uuidText(a, uuid), parent, out);
+        parent = uuid;
+    }
+}
+
+fn allResults(blocks: []const types.Block) bool {
+    for (blocks) |b| if (b != .tool_result) return false;
+    return true;
+}
+
+fn line(a: Allocator, h: Header, e: c.Entry, v: *Value, uuid: []const u8, parent: ?Uuid, out: *std.ArrayList(u8)) Allocator.Error!void {
+    try json.put(a, v, "uuid", .{ .string = uuid });
+    try json.put(a, v, "parentUuid", if (parent) |p| .{ .string = try uuidText(a, p) } else .null);
+    if (e.meta.kind == .compact_boundary) if (e.meta.boundary) |b| if (json.get(b, "logicalParentUuid")) |p| try json.put(a, v, "logicalParentUuid", p);
+    try json.put(a, v, "timestamp", .{ .string = try time.iso(a, e.timestamp_ms) });
+    try json.put(a, v, "isSidechain", .{ .bool = h.agent_id != null });
+    if (h.agent_id) |id| try json.put(a, v, "agentId", .{ .string = id });
+    try json.put(a, v, "cwd", .{ .string = h.cwd });
+    try json.put(a, v, "sessionId", .{ .string = h.session_id });
+    try json.put(a, v, "userType", .{ .string = "external" });
+    try json.put(a, v, "entrypoint", .{ .string = "cli" });
+    try json.put(a, v, "version", .{ .string = h.version });
+    if (h.git_branch) |b| try json.put(a, v, "gitBranch", .{ .string = b });
+    try record(a, v.*, out);
+}
+
+/// Appends any record as one line.
+pub fn record(a: Allocator, v: Value, out: *std.ArrayList(u8)) Allocator.Error!void {
+    try out.appendSlice(a, try json.stringifyOpts(a, v, .{ .sort_keys = false }));
+    try out.append(a, '\n');
+}
+
+fn encodeBlock(a: Allocator, b: types.Block) Allocator.Error!Value {
+    return switch (b) {
+        .text => |t| json.object(a, .{ .type = "text", .text = t.text }),
+        .thinking => |t| json.object(a, .{ .type = "thinking", .thinking = t.text, .signature = t.signature, ._qz_replay = t.replay }),
+        .redacted_thinking => |t| json.object(a, .{ .type = "redacted_thinking", .data = t.data, ._qz_replay = t.replay }),
+        .tool_use => |t| json.object(a, .{ .type = "tool_use", .id = t.id, .name = t.name, .input = t.input, ._qz_raw_input = t.raw_input, ._qz_replay = t.replay }),
+        .tool_result => |t| json.object(a, .{ .type = "tool_result", .tool_use_id = t.tool_use_id, .content = t.content, .is_error = @as(?bool, if (t.is_error) true else null) }),
+    };
+}
+
+fn optional(v: Value, key: []const u8) ?[]const u8 {
+    return json.asStr(json.get(v, key) orelse return null);
+}
+
+/// null for blocks this program does not know, such as images.
+fn decodeBlock(v: Value) ?types.Block {
+    const Kind = enum { text, thinking, redacted_thinking, tool_use, tool_result };
+    const replay = json.get(v, "_qz_replay");
+    return switch (std.meta.stringToEnum(Kind, json.str(v, "type")) orelse return null) {
+        .text => .{ .text = .{ .text = json.str(v, "text") } },
+        .thinking => .{ .thinking = .{ .text = json.str(v, "thinking"), .signature = optional(v, "signature"), .replay = replay } },
+        .redacted_thinking => .{ .redacted_thinking = .{ .data = json.str(v, "data"), .replay = replay } },
+        .tool_use => blk: {
+            const input = json.get(v, "input") orelse json.emptyObject();
+            if (json.str(v, "id").len == 0) return null;
+            break :blk .{ .tool_use = .{
+                .id = json.str(v, "id"),
+                .name = json.str(v, "name"),
+                .input = if (input == .object) input else json.emptyObject(),
+                .raw_input = optional(v, "_qz_raw_input"),
+                .replay = replay,
+            } };
+        },
+        .tool_result => blk: {
+            const content = json.get(v, "content") orelse Value{ .string = "" };
+            break :blk .{ .tool_result = .{
+                .tool_use_id = json.str(v, "tool_use_id"),
+                .content = if (content == .string or content == .array) content else .{ .string = "" },
+                .is_error = json.boolean(v, "is_error"),
+            } };
+        },
+    };
+}
+
+/// One line that is part of the conversation.
+pub const Record = struct {
+    uuid: Uuid,
+    parent: ?Uuid,
+    entry: c.Entry,
+    /// Of an answer; its other blocks share both.
+    message_id: []const u8 = "",
+    request_id: []const u8 = "",
+    sidechain: bool = false,
+};
+
+fn toUuid(s: ?[]const u8) ?Uuid {
+    const text = s orelse return null;
+    if (!ids.isUuid(text)) return null;
+    return text[0..36].*;
+}
+
+/// null for records that hold no message. Strings point into `v`.
+pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
+    const kind = json.str(v, "type");
+    const boundary = std.mem.eql(u8, kind, "system") and std.mem.eql(u8, json.str(v, "subtype"), "compact_boundary");
+    const assistant = std.mem.eql(u8, kind, "assistant");
+    if (!boundary and !assistant and !std.mem.eql(u8, kind, "user")) return null;
+    const uuid = toUuid(optional(v, "uuid")) orelse return null;
+    const parent = toUuid(optional(v, "parentUuid"));
+    const message = json.get(v, "message") orelse .null;
+    var blocks: std.ArrayList(types.Block) = .empty;
+    if (json.get(message, "content")) |content| switch (content) {
+        .string => |s| try blocks.append(a, .{ .text = .{ .text = s } }),
+        .array => |list| for (list.items) |x| if (x == .string) {
+            try blocks.append(a, .{ .text = .{ .text = x.string } });
+        } else if (decodeBlock(x)) |b| try blocks.append(a, b),
+        else => {},
+    };
+    var meta: c.Entry.Meta = .{ .synthetic = json.boolean(v, "isMeta") };
+    if (boundary) {
+        meta.kind = .compact_boundary;
+        meta.boundary = json.get(v, "compactMetadata");
+    } else if (json.boolean(v, "isCompactSummary")) meta.kind = .compact_summary;
+    if (assistant) {
+        meta.message_id = json.str(message, "id");
+        meta.request_id = optional(v, "requestId");
+        meta.model = optional(message, "model");
+        meta.stop_reason = std.meta.stringToEnum(types.StopReason, json.str(message, "stop_reason"));
+        if (json.get(message, "usage")) |u| meta.usage = .{
+            .input = @intCast(@max(json.int(u, "input_tokens"), 0)),
+            .output = @intCast(@max(json.int(u, "output_tokens"), 0)),
+            .cache_read = @intCast(@max(json.int(u, "cache_read_input_tokens"), 0)),
+            .cache_write = @intCast(@max(json.int(u, "cache_creation_input_tokens"), 0)),
+        };
+    }
+    if (json.get(v, "toolUseResult")) |r| {
+        const list = try a.alloc(?Value, 1);
+        list[0] = r;
+        meta.structured = list;
+    }
+    return .{
+        .uuid = uuid,
+        .parent = parent,
+        .entry = .{
+            .uuid = uuid,
+            .parent = parent,
+            .timestamp_ms = time.parseIso(json.str(v, "timestamp")),
+            .message = .{ .role = if (assistant) .assistant else .user, .blocks = blocks.items },
+            .meta = meta,
+        },
+        .message_id = meta.message_id orelse "",
+        .request_id = meta.request_id orelse "",
+        .sidechain = json.boolean(v, "isSidechain"),
+    };
+}
+
+test "transcript: a round trip keeps everything a provider needs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h: Header = .{ .session_id = "S", .cwd = "/w", .version = "0.2.0", .git_branch = "main" };
+    const uuid = ids.newUuid(std.testing.io);
+    const parent = ids.newUuid(std.testing.io);
+    const replay = try json.parse(a, "{\"encrypted_content\":\"e\"}");
+    var out: std.ArrayList(u8) = .empty;
+    try encode(a, h, .{ .uuid = uuid, .parent = parent, .timestamp_ms = 1767323045678, .message = .{ .role = .assistant, .blocks = &.{
+        .{ .thinking = .{ .text = "hm", .signature = "sig", .replay = replay } },
+        .{ .tool_use = .{ .id = "t", .name = "Read", .input = try json.parse(a, "{\"a\":1}"), .raw_input = "{a", .replay = .{ .string = "g" } } },
+    } }, .meta = .{ .request_id = "r", .message_id = "m", .model = "x", .usage = .{ .input = 5, .output = 2 }, .stop_reason = .tool_use } }, null, &out);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.items, "\n"), '\n');
+    const first = (try decode(a, try json.parse(a, lines.next().?))).?;
+    const second = (try decode(a, try json.parse(a, lines.next().?))).?;
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expectEqualStrings(&parent, &first.parent.?);
+    try std.testing.expectEqualStrings(&first.uuid, &second.parent.?);
+    try std.testing.expectEqualStrings(&uuid, &second.uuid);
+    const t = first.entry.message.blocks[0].thinking;
+    try std.testing.expect(std.mem.eql(u8, t.signature.?, "sig") and std.mem.eql(u8, json.str(t.replay.?, "encrypted_content"), "e"));
+    const u = second.entry.message.blocks[0].tool_use;
+    try std.testing.expect(std.mem.eql(u8, u.raw_input.?, "{a") and std.mem.eql(u8, u.replay.?.string, "g") and json.int(u.input, "a") == 1);
+    try std.testing.expect(first.entry.meta.usage == null and second.entry.meta.usage.?.input == 5 and second.entry.meta.stop_reason == .tool_use);
+    try std.testing.expectEqual(1767323045678, second.entry.timestamp_ms);
+
+    out = .empty;
+    try encode(a, h, .{ .uuid = uuid, .parent = parent, .timestamp_ms = 0, .message = .{ .role = .user, .blocks = &.{
+        .{ .tool_result = .{ .tool_use_id = "1", .content = .{ .string = "x" } } },
+        .{ .tool_result = .{ .tool_use_id = "2", .content = .{ .string = "y" }, .is_error = true } },
+    } }, .meta = .{ .structured = &.{ replay, null } } }, null, &out);
+    try std.testing.expectEqual(2, std.mem.count(u8, out.items, "\n"));
+    try std.testing.expectEqual(2, std.mem.count(u8, out.items, "sourceToolAssistantUUID"));
+    try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"toolUseResult\":{\"encrypted_content\""));
+}
+
+test "fuzz transcript" {
+    try std.testing.fuzz({}, struct {
+        fn one(_: void, s: *std.testing.Smith) !void {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var buf: [1024]u8 = undefined;
+            const v = json.parseOrNull(arena.allocator(), buf[0..s.slice(&buf)]) orelse return;
+            _ = try decode(arena.allocator(), v);
+        }
+    }.one, .{ .corpus = &.{"{\"type\":\"assistant\",\"uuid\":\"11111111-2222-4333-8444-555555555555\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"a\",\"input\":1}],\"usage\":{\"input_tokens\":-1}}}"} });
+}
