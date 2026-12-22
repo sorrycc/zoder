@@ -1,0 +1,639 @@
+//! Tests of the Turn state machine with a scripted provider and the real
+//! executor. Separate from `Turn.zig`, which must not import implementations.
+
+const std = @import("std");
+const json = @import("base/json.zig");
+const c = @import("runtime/contracts.zig");
+const types = @import("model/types.zig");
+const providers = @import("config/providers.zig");
+const Turn = @import("runtime/Turn.zig");
+const Scope = @import("runtime/Scope.zig");
+const Executor = @import("tools/executor.zig").Executor;
+const HookEngine = @import("hooks/Engine.zig");
+const MemoryLog = @import("session/memory.zig").MemoryLog;
+const stub = @import("tools/stub.zig");
+const Allocator = std.mem.Allocator;
+const Runtime = c.Runtime;
+const Block = types.Block;
+
+const Reply = union(enum) {
+    say: struct { blocks: []const Block, stop: types.StopReason = .end_turn, cut: []const types.CutTool = &.{} },
+    fail: types.ModelError,
+    /// Waits until the scope is canceled.
+    hang,
+};
+
+fn text(comptime s: []const u8) Block {
+    return .{ .text = .{ .text = s } };
+}
+
+// Container-level, so that slices of them stay valid.
+const hi_input = [_]c.PendingInput{.{ .message = .{ .role = .user, .blocks = &.{text("hi")} } }};
+const also_input = [_]c.PendingInput{.{ .message = .{ .role = .user, .blocks = &.{text("also")} } }};
+
+/// Answers the requests of one scope in order; the last reply repeats.
+const Script = struct {
+    replies: []const Reply,
+    select_error: ?c.SelectFailure = null,
+    /// Holds back the selection until set.
+    gate: ?*bool = null,
+    sent: std.ArrayList(Sent) = .empty,
+
+    const Sent = struct { messages: []const types.Message, limit: ?u32 };
+};
+
+const config: providers.ProviderConfig = .{ .id = "p", .base_url = "", .api_key = "", .protocol = .chat, .auth = .bearer, .default_model = "m", .models = &.{} };
+const model: providers.ModelInfo = .{ .id = "m", .key = "p/m", .display_name = "m" };
+
+const World = struct {
+    t: Runtime.Testing,
+    arena: std.heap.ArenaAllocator,
+    scripts: std.StringHashMapUnmanaged(*Script) = .empty,
+    registry: c.Registry,
+    hooks: HookEngine,
+    executor: Executor = undefined,
+    view: *c.ToolView = undefined,
+    svc: c.Services = undefined,
+    out: std.ArrayList(u8) = .empty,
+
+    fn init(w: *World) !void {
+        const t: Runtime.Testing = try .init();
+        w.* = .{ .t = t, .arena = .init(std.testing.allocator), .registry = .init(std.testing.allocator), .hooks = .{ .rt = t.rt } };
+        const a = w.arena.allocator();
+        try w.registry.setOwned(.builtin, &.{try stub.tool(a)});
+        w.view = try .mainView(a, &w.registry, .{});
+        w.executor = .{ .registry = &w.registry, .hooks = w.hooks.hooks() };
+        w.svc = .{
+            .provider = .{ .ptr = w, .vtable = &.{ .select = select, .inference = inference } },
+            .registry = &w.registry,
+            .tools = w.executor.runner(),
+            .hooks = w.hooks.hooks(),
+            .output = .{ .ptr = w, .emit = emit },
+        };
+    }
+
+    fn deinit(w: *World) void {
+        w.t.deinit();
+        w.registry.deinit();
+        w.arena.deinit();
+    }
+
+    fn cast(ptr: *anyopaque) *World {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    const Selecting = struct {
+        s: *Script,
+        cont: c.SelectCont,
+        fn poll(ctx: ?*anyopaque, rt: *Runtime, _: Runtime.Result) void {
+            const p: *Selecting = @ptrCast(@alignCast(ctx.?));
+            if (p.s.gate) |g| if (!g.*) {
+                _ = rt.after(2, .{ .ctx = p, .func = poll }) catch unreachable;
+                return;
+            };
+            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = &model, .params = .{} } });
+        }
+    };
+
+    fn select(ptr: *anyopaque, rt: *Runtime, arena: Allocator, ctx: c.SelectContext, _: *const c.Cancel, cont: c.SelectCont) error{OutOfMemory}!void {
+        const p = try arena.create(Selecting);
+        p.* = .{ .s = cast(ptr).scripts.get(ctx.session_id).?, .cont = cont };
+        rt.complete(.{ .ctx = p, .func = Selecting.poll }, .{});
+    }
+
+    /// Sends one event per loop iteration, so concurrent Turns interleave.
+    const Sending = struct {
+        rt: *Runtime,
+        reply: Reply,
+        req: *const types.Request,
+        sink: c.EventSink,
+        step: usize = 0,
+
+        fn next(ctx: ?*anyopaque, rt: *Runtime, _: Runtime.Result) void {
+            const s: *Sending = @ptrCast(@alignCast(ctx.?));
+            if (s.req.cancel.requested()) return s.last(.{ .failed = .{ .kind = .unknown, .message = "Operation aborted" } });
+            const say = switch (s.reply) {
+                .fail => |f| return s.last(.{ .failed = f }),
+                .hang => {
+                    _ = rt.after(2, .{ .ctx = s, .func = next }) catch unreachable;
+                    return;
+                },
+                .say => |x| x,
+            };
+            if (s.step == 0) {
+                s.sink.func(s.sink.ctx, rt, .{ .message_start = .{ .id = "id", .model = "m", .usage = .{} } });
+            } else if (s.step <= say.blocks.len) {
+                const i: u32 = @intCast(s.step - 1);
+                s.sink.func(s.sink.ctx, rt, .{ .block_complete = .{ .index = i, .block = say.blocks[i] } });
+            } else return s.last(.{ .message_complete = .{
+                .id = "id",
+                .model = "m",
+                .blocks = say.blocks,
+                .stop_reason = say.stop,
+                .usage = .{ .input = 10, .output = 1 },
+                .abandoned_tools = say.cut,
+                .request_id = s.req.request_id,
+                .context_usage_ratio = 0.5,
+            } });
+            s.step += 1;
+            rt.complete(.{ .ctx = s, .func = next }, .{});
+        }
+        fn last(s: *Sending, e: types.Event) void {
+            s.sink.func(s.sink.ctx, s.rt, e);
+        }
+    };
+
+    fn inference(ptr: *anyopaque, rt: *Runtime, arena: Allocator, _: c.Selection, req: *const types.Request, sink: c.EventSink) error{OutOfMemory}!void {
+        const w = cast(ptr);
+        const script = w.scripts.get(req.session_id).?;
+        const a = w.arena.allocator();
+        const copy = try a.alloc(types.Message, req.messages.len);
+        for (copy, req.messages) |*m, x| m.* = try x.clone(a);
+        const reply = script.replies[@min(script.sent.items.len, script.replies.len - 1)];
+        try script.sent.append(a, .{ .messages = copy, .limit = req.max_output_tokens });
+        const s = try arena.create(Sending);
+        s.* = .{ .rt = rt, .reply = reply, .req = req, .sink = sink };
+        rt.complete(.{ .ctx = s, .func = Sending.next }, .{});
+    }
+
+    fn emit(ptr: *anyopaque, scope: *const c.Scope, f: c.Frame) void {
+        const w = cast(ptr);
+        const a = w.arena.allocator();
+        _ = scope;
+        switch (f) {
+            .assistant => |x| {
+                const b = x.message.blocks[x.block_index];
+                w.out.print(a, "A{s}{s}:{s} ", .{ if (x.final) "!" else "", if (x.aborted) "x" else "", if (b == .text) b.text.text else @tagName(b) }) catch {};
+            },
+            .synthetic => |s| w.out.print(a, "S:{s} ", .{s[0..@min(s.len, 40)]}) catch {},
+            .user => |u| w.out.print(a, "U{s}:{s} ", .{ if (u.synthetic) "s" else "", if (u.block == .tool_result) u.block.tool_result.content.string else "prompt" }) catch {},
+            .api_retry => |r| w.out.print(a, "retry{d} ", .{r.attempt}) catch {},
+            else => {},
+        }
+    }
+};
+
+/// One conversation: its scope, log and collected result.
+const Talk = struct {
+    w: *World,
+    script: *Script,
+    scope: *c.Scope,
+    log: MemoryLog,
+    options: Turn.Options,
+    done: bool = false,
+    result: c.TurnResult = undefined,
+    message: []const u8 = "",
+
+    fn init(k: *Talk, w: *World, name: []const u8, replies: []const Reply, max_turns: u32) !void {
+        const a = w.arena.allocator();
+        const script = try a.create(Script);
+        script.* = .{ .replies = replies };
+        try w.scripts.put(a, name, script);
+        k.* = .{
+            .w = w,
+            .script = script,
+            .scope = try Scope.create(w.t.rt, .{ .session_id = name, .model_key = "p/m", .cwd = "/w", .tools = w.view, .max_turns = max_turns }),
+            .log = .init(w.t.rt),
+            .options = .{ .user = &hi_input, .on_done = .{ .ctx = k, .func = onDone } },
+        };
+    }
+
+    fn deinit(k: *Talk) void {
+        k.scope.release();
+        k.log.deinit();
+    }
+
+    fn onDone(ctx: *anyopaque, _: *Runtime, r: *const c.TurnResult) void {
+        const k: *Talk = @ptrCast(@alignCast(ctx));
+        const a = k.w.arena.allocator();
+        k.result = r.*;
+        k.result.text = a.dupe(u8, r.text) catch "";
+        if (r.err) |e| k.message = a.dupe(u8, e.message) catch "";
+        k.done = true;
+    }
+
+    fn start(k: *Talk) !void {
+        try Turn.start(k.w.t.rt, &k.w.svc, k.scope, k.log.log(), k.options);
+    }
+
+    fn run(k: *Talk) !c.TurnResult {
+        try k.start();
+        k.w.t.rt.pumpUntil(&k.done);
+        return k.result;
+    }
+
+    fn sentText(k: *Talk, request: usize) ![]const u8 {
+        const a = k.w.arena.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        for (k.script.sent.items[request].messages) |m| for (m.blocks) |b| switch (b) {
+            .text => |t| try out.print(a, "{c}:{s}|", .{ @tagName(m.role)[0], t.text }),
+            .tool_use => |t| try out.print(a, "call:{s}|", .{t.id}),
+            .tool_result => |t| try out.print(a, "result:{s}={s}|", .{ t.tool_use_id, t.content.string }),
+            else => {},
+        };
+        return out.items;
+    }
+};
+
+fn call(a: Allocator, id: []const u8, input: []const u8) !Block {
+    return .{ .tool_use = .{ .id = id, .name = "StubEcho", .input = try json.parse(a, input) } };
+}
+
+fn single(replies: []const Reply, max_turns: u32, w: *World, k: *Talk) !c.TurnResult {
+    try w.init();
+    try k.init(w, "s", replies, max_turns);
+    return k.run();
+}
+
+test "turn: plain answer" {
+    var w: World = undefined;
+    var k: Talk = undefined;
+    const r = try single(&.{.{ .say = .{ .blocks = &.{ text("a"), text("b") } } }}, 0, &w, &k);
+    defer w.deinit();
+    defer k.deinit();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqualStrings("ab", r.text);
+    try std.testing.expectEqual(1, r.num_turns);
+    try std.testing.expectEqual(0.5, r.context_usage_ratio.?);
+    try std.testing.expectEqualStrings("A:a A!:b ", w.out.items);
+    try std.testing.expect(!k.scope.busy);
+}
+
+test "turn: tools run in order, in parallel where safe" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const calls = [_]Block{
+        text("let me"),
+        try call(a, "1", "{\"text\":\"slow\",\"delay_ms\":60}"),
+        try call(a, "2", "{\"text\":\"slow2\",\"delay_ms\":60}"),
+        try call(a, "3", "{\"text\":\"bad\",\"fail\":true}"),
+        try call(a, "4", "{}"),
+        .{ .tool_use = .{ .id = "5", .name = "Nope", .input = json.emptyObject() } },
+    };
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &calls, .stop = .tool_use } }, .{ .say = .{ .blocks = &.{text("hello")} } } }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqualStrings("hello", r.text);
+    try std.testing.expectEqual(2, r.num_turns);
+    try std.testing.expect(r.duration_ms < 115); // 1 and 2 overlap
+    try std.testing.expectEqualStrings(
+        "u:hi|a:let me|call:1|call:2|call:3|call:4|call:5|result:1=slow|result:2=slow2|result:3=bad|result:4=Error: text is required|result:5=Error: Tool \"Nope\" not found. Did you mean one of: \"StubEcho\"?|",
+        try k.sentText(1),
+    );
+}
+
+test "turn: turn limit applies after the tool results" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const calls = [_]Block{try call(w.arena.allocator(), "1", "{\"text\":\"x\"}")};
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{.{ .say = .{ .blocks = &calls, .stop = .tool_use } }}, 2);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.max_turns, r.outcome);
+    try std.testing.expectEqual(2, r.num_turns);
+    try std.testing.expectEqual(types.StopReason.tool_use, r.stop_reason.?);
+    try std.testing.expectEqualStrings("A!:tool_use U:x A!:tool_use U:x ", w.out.items);
+}
+
+test "turn: output limit is raised once" {
+    var w: World = undefined;
+    var k: Talk = undefined;
+    const r = try single(&.{.{ .say = .{ .blocks = &.{text("one ")}, .stop = .max_tokens, .cut = &.{.{ .id = "c", .name = "N" }} } }}, 0, &w, &k);
+    defer w.deinit();
+    defer k.deinit();
+    try std.testing.expectEqualStrings("max_output_tokens", r.err.?.code.?);
+    try std.testing.expectEqual(types.StopReason.max_tokens, r.stop_reason.?);
+    try std.testing.expectEqual(2, k.script.sent.items.len);
+    try std.testing.expectEqual(64_000, k.script.sent.items[1].limit.?);
+    try std.testing.expect(std.mem.find(u8, try k.sentText(1), "- c (N)\nReissue") != null);
+    try std.testing.expectEqualStrings("A!:one  Us:prompt A!:one  S:The model reached its output token limit ", w.out.items);
+}
+
+test "turn: a fixed output limit is respected" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{.{ .say = .{ .blocks = &.{text("one ")}, .stop = .max_tokens } }}, 0);
+    defer k.deinit();
+    k.options.fixed_output_limit = true;
+    _ = try k.run();
+    try std.testing.expectEqual(1, k.script.sent.items.len);
+}
+
+fn cut(comptime s: []const u8, kind: types.ErrorKind, blocks: []const Block, lost: []const types.CutTool) Reply {
+    return .{ .fail = .{
+        .kind = kind,
+        .message = s,
+        .code = "incomplete_stream",
+        .interruption = if (kind == .server) .server else if (kind == .network) .ended_early else .other,
+        .partial = .{ .id = "id", .model = "m", .blocks = blocks, .stop_reason = null, .usage = .{}, .abandoned_tools = lost, .request_id = "r" },
+    } };
+}
+
+test "turn: cut streams continue twice, then fail" {
+    var w: World = undefined;
+    var k: Talk = undefined;
+    const r = try single(&.{cut("gone", .network, &.{text("x ")}, &.{})}, 0, &w, &k);
+    defer w.deinit();
+    defer k.deinit();
+    try std.testing.expectEqual(3, r.num_turns);
+    try std.testing.expectEqualStrings("incomplete_stream", r.err.?.code.?);
+    const more = "A!:x  S:Model response interrupted. Continuing w ";
+    try std.testing.expectEqualStrings(more ++ more ++ "A!:x  S:gone ", w.out.items);
+    try std.testing.expect(std.mem.find(u8, try k.sentText(1), "because the response stream ended before completion.") != null);
+}
+
+test "turn: tools of a cut stream are recorded but never run" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const blocks = [_]Block{ text("t"), try call(w.arena.allocator(), "1", "{\"text\":\"ran\"}") };
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ cut("gone", .server, &blocks, &.{.{ .id = "2", .name = "N" }}), .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqualStrings("ok", r.text);
+    const sent = try k.sentText(1);
+    try std.testing.expect(std.mem.find(u8, sent, "result:1=Error: Tool was not executed because the model response was interrupted before this call was dispatched.") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "result:2=Error: Tool was not executed because the model response was interrupted before its arguments") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "temporarily unavailable") != null);
+    try std.testing.expect(std.mem.find(u8, sent, "ran") == null);
+    try std.testing.expect(std.mem.find(u8, w.out.items, "retry1 ") != null);
+}
+
+test "turn: failures that cannot continue" {
+    var w: World = undefined;
+    var k: Talk = undefined;
+    var r = try single(&.{cut("bad", .unknown, &.{text("x")}, &.{})}, 0, &w, &k);
+    try std.testing.expectEqual(1, r.num_turns);
+    try std.testing.expectEqualStrings("A!:x S:bad ", w.out.items);
+    k.deinit();
+    w.deinit();
+
+    r = try single(&.{.{ .say = .{ .blocks = &.{text("no")}, .stop = .refusal } }}, 0, &w, &k);
+    try std.testing.expectEqual(c.Outcome.refusal, r.outcome);
+    try std.testing.expectEqual(types.StopReason.refusal, r.stop_reason.?);
+    k.deinit();
+    w.deinit();
+
+    r = try single(&.{.{ .fail = .{ .kind = .auth, .message = "denied" } }}, 0, &w, &k);
+    defer w.deinit();
+    defer k.deinit();
+    try std.testing.expectEqualStrings("S:denied ", w.out.items);
+    try std.testing.expect(r.last_request_id.len == 0 and r.stop_reason == null);
+}
+
+test "turn: selection failures carry their detail" {
+    for ([_]struct { c.SelectFailure, []const u8 }{
+        .{ .{ .err = error.PolicyFailed, .detail = "host says no", .code = "h1" }, "host says no" },
+        .{ .{ .err = error.PolicyFailed }, "Model policy request failed." },
+        .{ .{ .err = error.ModelNotFound }, "Model \"p/m\" is not available." },
+        .{ .{ .err = error.NoModelConfigured }, "No model is configured." },
+    }) |case| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        var k: Talk = undefined;
+        try k.init(&w, "s", &.{.hang}, 0);
+        defer k.deinit();
+        k.script.select_error = case[0];
+        const r = try k.run();
+        try std.testing.expectEqual(c.Outcome.err, r.outcome);
+        try std.testing.expectEqualStrings(case[1], k.message);
+        try std.testing.expectEqual(0, k.script.sent.items.len);
+    }
+}
+
+test "turn: cancel while streaming and while running tools" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{.hang}, 0);
+    defer k.deinit();
+    try k.start();
+    while (k.script.sent.items.len == 0) w.t.rt.pumpOnce();
+    k.scope.cancel.set();
+    w.t.rt.pumpUntil(&k.done);
+    try std.testing.expectEqual(c.Outcome.aborted, k.result.outcome);
+    try std.testing.expect(k.result.aborted_while.? == .streaming);
+
+    const calls = [_]Block{ try call(w.arena.allocator(), "1", "{\"text\":\"x\",\"delay_ms\":50000}"), try call(w.arena.allocator(), "2", "{\"text\":\"y\",\"fail\":true}") };
+    var b: Talk = undefined;
+    try b.init(&w, "b", &.{.{ .say = .{ .blocks = &calls, .stop = .tool_use } }}, 0);
+    defer b.deinit();
+    try b.start();
+    while (std.mem.find(u8, w.out.items, "tool_use") == null) w.t.rt.pumpOnce();
+    b.scope.cancel.set();
+    w.t.rt.pumpUntil(&b.done);
+    try std.testing.expect(b.result.aborted_while.? == .tools);
+    // Both calls still have a result.
+    const log = b.log.log();
+    const messages = try log.vtable.messages(log.ptr, w.arena.allocator(), null);
+    try std.testing.expectEqual(2, messages[messages.len - 1].blocks.len);
+}
+
+test "turn: cancel after partial output keeps it" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{cut("Operation aborted", .unknown, &.{text("par")}, &.{})}, 0);
+    defer k.deinit();
+    // Cancel between the request and its failure.
+    k.options.before_request = &.{.{ .ptr = k.scope, .func = struct {
+        fn f(ptr: *anyopaque, _: *c.Scope, _: *types.Request, cont: c.BeforeRequestCont) void {
+            const scope: *c.Scope = @ptrCast(@alignCast(ptr));
+            cont.func(cont.ctx, scope.rt, .proceed);
+        }
+    }.f }};
+    try k.start();
+    while (k.script.sent.items.len == 0) w.t.rt.pumpOnce();
+    w.t.rt.pumpOnce(); // the failure is on its way
+    k.scope.cancel.set();
+    w.t.rt.pumpUntil(&k.done);
+    try std.testing.expect(k.result.outcome == .aborted and k.result.aborted_while == null);
+    try std.testing.expectEqualStrings("A!x:par S:Model response interrupted. Completed ou ", w.out.items);
+}
+
+const Gatekeeper = struct {
+    w: *World,
+    restarts: u32,
+    calls: u32 = 0,
+    outcome: c.BeforeRequestOutcome = .restart,
+
+    fn hook(g: *Gatekeeper) c.BeforeRequest {
+        return .{ .ptr = g, .func = before };
+    }
+    fn before(ptr: *anyopaque, _: *c.Scope, req: *types.Request, cont: c.BeforeRequestCont) void {
+        const g: *Gatekeeper = @ptrCast(@alignCast(ptr));
+        g.calls += 1;
+        req.max_output_tokens = 77;
+        cont.func(cont.ctx, g.w.t.rt, if (g.calls <= g.restarts) g.outcome else .proceed);
+    }
+};
+
+test "turn: request hooks can edit, restart and fail" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    for ([_]struct { u32, c.Outcome }{ .{ 3, .end_turn }, .{ 4, .err } }, 0..) |case, i| {
+        var g: Gatekeeper = .{ .w = &w, .restarts = case[0] };
+        var k: Talk = undefined;
+        try k.init(&w, if (i == 0) "a" else "b", &.{.{ .say = .{ .blocks = &.{text("ok")} } }}, 0);
+        defer k.deinit();
+        k.options.before_request = &.{g.hook()};
+        try std.testing.expectEqual(case[1], (try k.run()).outcome);
+        if (i == 0) try std.testing.expectEqual(77, k.script.sent.items[0].limit.?);
+    }
+    var g: Gatekeeper = .{ .w = &w, .restarts = 1, .outcome = .{ .fail = .{ .kind = .unknown, .message = "stop" } } };
+    var k: Talk = undefined;
+    try k.init(&w, "c", &.{.hang}, 0);
+    defer k.deinit();
+    k.options.before_request = &.{g.hook()};
+    _ = try k.run();
+    try std.testing.expectEqualStrings("stop", k.message);
+}
+
+test "turn: overflow handler restarts the request" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    const long: Reply = .{ .fail = .{ .kind = .prompt_too_long, .message = "too long" } };
+    try k.init(&w, "s", &.{ long, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    k.options.on_overflow = .{ .ptr = &w, .func = struct {
+        fn f(ptr: *anyopaque, _: *c.Scope, _: types.ModelError, cont: c.BeforeRequestCont) void {
+            cont.func(cont.ctx, World.cast(ptr).t.rt, .restart);
+        }
+    }.f };
+    try std.testing.expectEqualStrings("ok", (try k.run()).text);
+}
+
+test "turn: waiting input joins after tool results only" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const calls = [_]Block{try call(w.arena.allocator(), "1", "{\"text\":\"x\"}")};
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &calls, .stop = .tool_use } }, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    var drained: u32 = 0;
+    k.options.drain_input = .{ .ptr = &drained, .func = struct {
+        fn f(ptr: *anyopaque, _: *c.Scope, a: Allocator) Allocator.Error![]const c.PendingInput {
+            @as(*u32, @ptrCast(@alignCast(ptr))).* += 1;
+            return a.dupe(c.PendingInput, &also_input);
+        }
+    }.f };
+    _ = try k.run();
+    try std.testing.expectEqual(1, drained);
+    try std.testing.expectEqualStrings("u:hi|call:1|result:1=x|u:also|", try k.sentText(1));
+}
+
+test "turn: nothing is sent before the log is durable" {
+    const Slow = struct {
+        inner: c.SessionLog,
+        waiting: ?Runtime.Cont = null,
+
+        fn log(s: *@This()) c.SessionLog {
+            return .{ .ptr = s, .vtable = &.{ .append = append, .barrier = barrier, .messages = messages, .tip = tip } };
+        }
+        fn self(p: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(p));
+        }
+        fn append(p: *anyopaque, e: c.Entry) c.SessionLog.Error!void {
+            return self(p).inner.vtable.append(self(p).inner.ptr, e);
+        }
+        fn messages(p: *anyopaque, a: Allocator, leaf: ?c.Uuid) c.SessionLog.Error![]const c.Message {
+            return self(p).inner.vtable.messages(self(p).inner.ptr, a, leaf);
+        }
+        fn tip(p: *anyopaque) ?c.Uuid {
+            return self(p).inner.vtable.tip(self(p).inner.ptr);
+        }
+        fn barrier(p: *anyopaque, cont: Runtime.Cont) void {
+            self(p).waiting = cont;
+        }
+        /// Lets the pending barrier through after some idle time.
+        fn release(s: *@This(), rt: *Runtime) void {
+            while (s.waiting == null) rt.pumpOnce();
+            for (0..5) |_| {
+                rt.complete(.{}, .{}); // an empty round
+                rt.pumpOnce();
+            }
+            const cont = s.waiting.?;
+            s.waiting = null;
+            rt.complete(cont, .{});
+        }
+    };
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const calls = [_]Block{try call(w.arena.allocator(), "1", "{\"text\":\"x\"}")};
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &calls, .stop = .tool_use } }, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    var slow: Slow = .{ .inner = k.log.log() };
+    try Turn.start(w.t.rt, &w.svc, k.scope, slow.log(), k.options);
+    while (slow.waiting == null) w.t.rt.pumpOnce();
+    try std.testing.expectEqual(0, k.script.sent.items.len);
+    slow.release(w.t.rt);
+    while (slow.waiting == null) w.t.rt.pumpOnce();
+    try std.testing.expect(std.mem.find(u8, w.out.items, "U:x") == null); // the tool did not run yet
+    slow.release(w.t.rt);
+    slow.release(w.t.rt);
+    w.t.rt.pumpUntil(&k.done);
+    try std.testing.expectEqualStrings("ok", k.result.text);
+}
+
+test "turn: three Turns run independently" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var gate = false;
+    var a: Talk = undefined;
+    try a.init(&w, "a", &.{.{ .say = .{ .blocks = &.{ text("a1"), text("a2") } } }}, 0);
+    defer a.deinit();
+    var b: Talk = undefined;
+    try b.init(&w, "b", &.{.{ .say = .{ .blocks = &.{ text("b1"), text("b2") } } }}, 0);
+    defer b.deinit();
+    b.script.gate = &gate; // stuck in `select`
+    var d: Talk = undefined;
+    try d.init(&w, "d", &.{.hang}, 0);
+    defer d.deinit();
+    for ([_]*Talk{ &a, &b, &d }) |k| try k.start();
+    try std.testing.expectError(error.Busy, a.start());
+    w.t.rt.pumpUntil(&a.done);
+    try std.testing.expectEqualStrings("a1a2", a.result.text);
+    try std.testing.expect(!b.done and !d.done);
+    d.scope.cancel.set();
+    w.t.rt.pumpUntil(&d.done);
+    try std.testing.expect(!b.done and d.result.outcome == .aborted);
+    gate = true;
+    w.t.rt.pumpUntil(&b.done);
+    try std.testing.expectEqualStrings("b1b2", b.result.text);
+}
+
+test "turn: canceling the parent ends every child" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var talks: [3]Talk = undefined;
+    for (&talks, [_][]const u8{ "a", "b", "d" }) |*k, name| {
+        try k.init(&w, name, &.{.hang}, 0);
+        k.scope.cancel.parent = if (k == &talks[0]) &w.t.rt.root_cancel else &talks[0].scope.cancel;
+        try k.start();
+    }
+    defer for (&talks) |*k| k.deinit();
+    talks[0].scope.cancel.set();
+    for (&talks) |*k| {
+        w.t.rt.pumpUntil(&k.done);
+        try std.testing.expectEqual(c.Outcome.aborted, k.result.outcome);
+    }
+}

@@ -1,0 +1,368 @@
+//! Anthropic Messages.
+
+const std = @import("std");
+const json = @import("../../base/json.zig");
+const types = @import("../types.zig");
+const Aggregator = @import("../Aggregator.zig");
+const common = @import("common.zig");
+const Allocator = std.mem.Allocator;
+const Object = common.Object;
+const Value = json.Value;
+const eql = std.mem.eql;
+
+pub const operation = "inference.messages.stream";
+pub const transport = "anthropic-messages";
+
+pub fn url(arena: Allocator, base_url: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/v1/messages", .{base_url});
+}
+
+pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common.EncodeError![]const u8 {
+    const p = sel.params;
+    const cache: ?Value = if (sel.provider.promptCache(sel.model)) |ttl| try common.cacheControl(arena, ttl) else null;
+    var o: Object = .{ .arena = arena };
+    try o.put("model", sel.model.id);
+    try o.put("max_tokens", common.maxTokens(sel, req));
+
+    const last_user = if (cache != null) common.lastUserMessage(req.messages) else null;
+    var messages = json.emptyArray(arena);
+    for (req.messages, 0..) |m, mi| {
+        var blocks = json.emptyArray(arena);
+        for (m.blocks) |b| if (try encodeBlock(arena, b, p.preserve != false)) |v| try json.push(&blocks, v);
+        const list = blocks.array.items;
+        if (list.len == 0) continue;
+        if (last_user == mi) try json.put(arena, &list[list.len - 1], "cache_control", cache.?);
+        try json.push(&messages, try json.object(arena, .{ .role = @as([]const u8, @tagName(m.role)), .content = blocks }));
+    }
+    try o.put("messages", messages);
+    try o.put("stream", true);
+
+    var system = json.emptyArray(arena);
+    const mark = if (cache != null) common.lastSystemBlock(req.system) else null;
+    for (req.system, 0..) |b, i| {
+        if (b.text.text.len == 0) continue;
+        try json.push(&system, try json.object(arena, .{
+            .type = "text",
+            .text = b.text.text,
+            .cache_control = @as(?Value, if (mark == i) cache else null),
+        }));
+    }
+    if (system.array.items.len > 0) try o.put("system", system);
+
+    if (req.tools.len > 0) {
+        var tools = json.emptyArray(arena);
+        for (req.tools) |t| {
+            var schema = try json.object(arena, .{ .type = "object" });
+            if (t.input_schema == .object) {
+                var it = t.input_schema.object.iterator();
+                while (it.next()) |e| try json.put(arena, &schema, e.key_ptr.*, e.value_ptr.*);
+            }
+            try json.push(&tools, try json.object(arena, .{
+                .name = t.name,
+                .description = @as(?[]const u8, if (t.description.len > 0) t.description else null),
+                .input_schema = schema,
+            }));
+        }
+        try o.put("tools", tools);
+    }
+    try o.putOptional("temperature", common.number(p.temperature));
+    if (p.stop.len > 0) try o.put("stop_sequences", p.stop);
+    try o.putOptional("top_p", common.number(p.top_p));
+    try o.putOptional("top_k", common.number(p.top_k));
+    if (sel.model.supportsThinking()) {
+        if (p.thinkingDisabled()) {
+            try o.put("thinking", .{ .type = "disabled" });
+        } else {
+            if (p.thinking) |t| switch (t) {
+                .enabled => |budget| try o.put("thinking", .{ .type = "enabled", .budget_tokens = budget }),
+                .adaptive => try o.put("thinking", .{ .type = "adaptive" }),
+                .disabled => {},
+            };
+            if (p.effort) |e| try o.put("output_config", .{ .effort = @as([]const u8, @tagName(e)) });
+        }
+    }
+    return o.text();
+}
+
+/// null for blocks the API would reject.
+fn encodeBlock(arena: Allocator, b: types.Block, preserve: bool) Allocator.Error!?Value {
+    switch (b) {
+        .text => |t| return if (t.text.len == 0) null else try json.object(arena, .{ .type = "text", .text = t.text }),
+        .thinking => |t| {
+            const signature = t.signature orelse "";
+            if (!preserve or (t.text.len == 0 and signature.len == 0)) return null;
+            return try json.object(arena, .{ .type = "thinking", .thinking = t.text, .signature = signature });
+        },
+        .redacted_thinking => |t| {
+            if (!preserve or t.data.len == 0) return null;
+            return try json.object(arena, .{ .type = "redacted_thinking", .data = t.data });
+        },
+        .tool_use => |t| return try json.object(arena, .{ .type = "tool_use", .id = t.id, .name = t.name, .input = t.input }),
+        .tool_result => |r| {
+            if (r.tool_use_id.len == 0) return null;
+            return try json.object(arena, .{
+                .type = "tool_result",
+                .tool_use_id = r.tool_use_id,
+                .content = r.content,
+                .is_error = @as(?bool, if (r.is_error) true else null),
+            });
+        },
+    }
+}
+
+/// Unknown block types are skipped and the remaining blocks renumbered.
+pub const Decoder = struct {
+    g: *Aggregator,
+    op: []const u8,
+    message_id: ?[]const u8 = null,
+    /// Only thinking arrived so far, so the server may start over.
+    replaceable: bool = true,
+    next_index: u32 = 0,
+    /// Wire index to block index, for open blocks.
+    indexes: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
+    usage: WireUsage = .{},
+    stopped: bool = false,
+
+    const WireUsage = struct {
+        input: ?u64 = null,
+        output: ?u64 = null,
+        cache_write: ?u64 = null,
+        cache_read: ?u64 = null,
+
+        /// A missing or null counter keeps its previous value.
+        fn merge(u: *WireUsage, v: ?Value) void {
+            const x = v orelse return;
+            u.input = common.counter(x, "input_tokens") orelse u.input;
+            u.output = common.counter(x, "output_tokens") orelse u.output;
+            u.cache_write = common.counter(x, "cache_creation_input_tokens") orelse u.cache_write;
+            u.cache_read = common.counter(x, "cache_read_input_tokens") orelse u.cache_read;
+        }
+
+        fn total(u: WireUsage) types.Usage {
+            const read = u.cache_read orelse 0;
+            const write = u.cache_write orelse 0;
+            return .{
+                .input = if (u.input) |n| n +| read +| write else 0,
+                .output = u.output orelse 0,
+                .cache_read = read,
+                .cache_write = write,
+            };
+        }
+    };
+
+    pub fn init(g: *Aggregator, op: []const u8, _: []const u8) Decoder {
+        return .{ .g = g, .op = op };
+    }
+
+    pub fn isEnd(d: *const Decoder, _: []const u8) bool {
+        return d.stopped;
+    }
+
+    pub fn feed(d: *Decoder, _: []const u8, data: []const u8) Aggregator.Error!void {
+        const g = d.g;
+        const v = try common.parseEvent(g, d.op, data);
+        const kind = json.str(v, "type");
+        if (eql(u8, kind, "message_start")) {
+            const message = json.get(v, "message") orelse .null;
+            const id = json.str(message, "id");
+            if (d.message_id) |old| {
+                const blank = std.mem.trim(u8, old, " ").len == 0 or std.mem.trim(u8, id, " ").len == 0;
+                if (!d.replaceable or blank or eql(u8, old, id)) return g.protocolError("Unexpected repeated Messages message_start");
+                g.restart();
+                d.indexes.clearRetainingCapacity();
+                d.next_index = 0;
+                d.usage = .{};
+            }
+            d.message_id = try g.arena.dupe(u8, id);
+            d.usage.merge(json.get(message, "usage"));
+            try g.start(id, json.str(message, "model"), d.usage.total());
+        } else if (eql(u8, kind, "content_block_start")) {
+            try d.blockStart(common.index(v, "index") orelse 0, json.get(v, "content_block") orelse .null);
+        } else if (eql(u8, kind, "content_block_delta")) {
+            const delta = json.get(v, "delta") orelse .null;
+            const name = json.str(delta, "type");
+            const thinking = eql(u8, name, "thinking_delta") or eql(u8, name, "signature_delta");
+            const i = d.indexes.get(common.index(v, "index") orelse 0) orelse {
+                d.replaceable = false;
+                return;
+            };
+            if (!thinking) d.replaceable = false;
+            if (eql(u8, name, "text_delta")) try g.delta(i, .{ .text = json.str(delta, "text") });
+            if (eql(u8, name, "thinking_delta")) try g.delta(i, .{ .thinking = json.str(delta, "thinking") });
+            if (eql(u8, name, "signature_delta")) try g.delta(i, .{ .signature = json.str(delta, "signature") });
+            if (eql(u8, name, "input_json_delta")) try g.delta(i, .{ .input_json = json.str(delta, "partial_json") });
+        } else if (eql(u8, kind, "content_block_stop")) {
+            const entry = d.indexes.fetchOrderedRemove(common.index(v, "index") orelse 0) orelse {
+                d.replaceable = false;
+                return;
+            };
+            try g.close(entry.value, null);
+        } else if (eql(u8, kind, "message_delta")) {
+            d.replaceable = false;
+            d.usage.merge(json.get(v, "usage"));
+            try g.stop(stopReason(json.str(json.get(v, "delta") orelse .null, "stop_reason")), d.usage.total());
+        } else if (eql(u8, kind, "message_stop")) {
+            d.replaceable = false;
+            if (g.stop_reason == null) return;
+            d.stopped = true;
+            try g.finish();
+        } else if (eql(u8, kind, "error")) {
+            const e = json.get(v, "error") orelse .null;
+            const code = json.str(e, "type");
+            const text = json.str(e, "message");
+            const sep = if (code.len > 0 and text.len > 0) ": " else "";
+            const detail = if (code.len + text.len > 0) text else "unknown error";
+            return g.streamError(
+                try std.fmt.allocPrint(g.arena, "Messages stream error: {s}{s}{s}", .{ code, sep, detail }),
+                if (code.len > 0) code else null,
+                try common.compact(g.arena, v),
+            );
+        } else if (!eql(u8, kind, "ping")) d.replaceable = false;
+    }
+
+    pub fn finish(_: *Decoder) Aggregator.Error!void {}
+
+    fn blockStart(d: *Decoder, wire_index: u32, b: Value) Aggregator.Error!void {
+        const g = d.g;
+        const kind = json.str(b, "type");
+        const thinking = eql(u8, kind, "thinking");
+        const redacted = eql(u8, kind, "redacted_thinking");
+        if (d.indexes.contains(wire_index) or !(thinking or redacted)) d.replaceable = false;
+        const i = d.next_index;
+        if (eql(u8, kind, "text")) {
+            try g.openText(i);
+            const text = json.str(b, "text");
+            if (text.len > 0) try g.delta(i, .{ .text = text });
+        } else if (thinking) {
+            try g.openThinking(i, null);
+            const text = json.str(b, "thinking");
+            if (text.len > 0) try g.delta(i, .{ .thinking = text });
+            const signature = json.str(b, "signature");
+            if (signature.len > 0) try g.delta(i, .{ .signature = signature });
+        } else if (redacted) {
+            try g.openRedacted(i, json.str(b, "data"), null);
+        } else if (eql(u8, kind, "tool_use")) {
+            try g.openTool(i, json.str(b, "id"), json.str(b, "name"), null);
+            if (json.get(b, "input")) |input| if (input == .object and input.object.count() > 0)
+                try g.delta(i, .{ .input_json = try common.compact(g.arena, input) });
+        } else return;
+        try d.indexes.put(g.arena, wire_index, i);
+        d.next_index += 1;
+    }
+};
+
+fn stopReason(s: []const u8) types.StopReason {
+    const names: std.StaticStringMap(types.StopReason) = comptime .initComptime(.{
+        .{ "max_tokens", .max_tokens }, .{ "model_context_window_exceeded", .max_tokens },
+        .{ "tool_use", .tool_use },     .{ "refusal", .refusal },
+    });
+    return names.get(s) orelse .end_turn;
+}
+
+// ---- tests ------------------------------------------------------------------
+
+fn expectDecode(want: []const u8, events: []const []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(want, try common.decodeForTest(Decoder, arena.allocator(), events));
+}
+
+fn started(comptime id: []const u8) []const u8 {
+    return "{\"type\":\"message_start\",\"message\":{\"id\":\"" ++ id ++ "\",\"model\":\"c\",\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2,\"output_tokens\":1}}}";
+}
+fn open(comptime i: []const u8, comptime block: []const u8) []const u8 {
+    return "{\"type\":\"content_block_start\",\"index\":" ++ i ++ ",\"content_block\":" ++ block ++ "}";
+}
+fn piece(comptime i: []const u8, comptime d: []const u8) []const u8 {
+    return "{\"type\":\"content_block_delta\",\"index\":" ++ i ++ ",\"delta\":" ++ d ++ "}";
+}
+fn closed(comptime i: []const u8) []const u8 {
+    return "{\"type\":\"content_block_stop\",\"index\":" ++ i ++ "}";
+}
+fn stopped(comptime reason: []const u8) [2][]const u8 {
+    return .{ "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ reason ++ "\"},\"usage\":{\"output_tokens\":5,\"input_tokens\":null}}", "{\"type\":\"message_stop\"}" };
+}
+
+test "wire messages: thinking, unknown blocks, text and usage" {
+    try expectDecode(
+        \\start(a,c,in=12)
+        \\open0 thinking
+        \\delta0 thinking hmm
+        \\delta0 signature sig
+        \\block0 thinking(hmm,sig)
+        \\open1 text
+        \\delta1 text hi
+        \\block1 text(hi)
+        \\done end_turn in=12 out=5 read=3 write=2 blocks=2
+        \\
+    , &(.{
+        started("a"),
+        "{\"type\":\"ping\"}",
+        open("0", "{\"type\":\"thinking\",\"thinking\":\"\"}"),
+        piece("0", "{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}"),
+        piece("0", "{\"type\":\"signature_delta\",\"signature\":\"sig\"}"),
+        closed("0"),
+        open("1", "{\"type\":\"server_tool_use\",\"id\":\"x\"}"),
+        piece("1", "{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}"),
+        closed("1"),
+        open("2", "{\"type\":\"text\",\"text\":\"\"}"),
+        piece("2", "{\"type\":\"text_delta\",\"text\":\"hi\"}"),
+        closed("2"),
+    } ++ stopped("end_turn")));
+}
+
+test "wire messages: tools, limits and cuts" {
+    const tool = [_][]const u8{ started("a"), open("0", "{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"N\",\"input\":{}}"), piece("0", "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}") };
+    try expectDecode(
+        \\start(a,c,in=12)
+        \\open0 tool_use
+        \\delta0 input_json {"a":1}
+        \\block0 tool(t,N,{"a":1})
+        \\done tool_use in=12 out=5 read=3 write=2 blocks=1
+        \\
+    , &(tool ++ .{closed("0")} ++ stopped("tool_use")));
+    try expectDecode(
+        \\start(a,c,in=12)
+        \\open0 tool_use
+        \\delta0 input_json {"a":1}
+        \\done max_tokens in=12 out=5 read=3 write=2 blocks=0 cut=t/N
+        \\
+    , &(tool ++ stopped("max_tokens")));
+    try expectDecode("start(a,c,in=12)\nopen0 tool_use\ndelta0 input_json {\"a\":1}\n", &tool);
+}
+
+test "wire messages: errors and restarts" {
+    try expectDecode("Failed: Messages stream error: overloaded_error: busy\n", &.{"{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}"});
+    const thought = [_][]const u8{ started("a"), open("0", "{\"type\":\"thinking\",\"thinking\":\"x\"}") };
+    // `restart` drops the first attempt from the output.
+    try expectDecode("start(b,c,in=12)\n", &(thought ++ .{started("b")}));
+    try expectDecode("start(a,c,in=12)\nopen0 text\nProtocol: Unexpected repeated Messages message_start\n", &.{ started("a"), open("0", "{\"type\":\"text\",\"text\":\"\"}"), started("b") });
+}
+
+test "wire messages: request body" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: common.TestRequest = .{};
+    t.provider.protocol = .messages;
+    t.provider.cache_ttl = .@"1h";
+    t.model.thinking_modes = &.{.enabled};
+    t.params = .{ .effort = .low, .thinking = .{ .enabled = 9 } };
+    var req = t.request(try common.testMessages(a));
+    req.max_output_tokens = 64;
+    req.tools = &.{.{ .name = "Echo", .description = "", .input_schema = try json.parse(a, "{\"properties\":{}}") }};
+    try std.testing.expectEqualStrings(
+        \\{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"c1"},{"type":"text","text":"hi"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig"},{"type":"redacted_thinking","data":"enc"},{"type":"text","text":"t1"},{"type":"text","text":"t2"},{"type":"tool_use","id":"c1","name":"Echo","input":{"b":1,"a":[2.5]}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[{"type":"text","text":"r1"},{"type":"text","text":"r2"}],"is_error":true},{"type":"text","text":"next","cache_control":{"type":"ephemeral","ttl":"1h"}}]}],"stream":true,"system":[{"type":"text","text":"S1"},{"type":"text","text":"S2","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"Echo","input_schema":{"type":"object","properties":{}}}],"thinking":{"type":"enabled","budget_tokens":9},"output_config":{"effort":"low"}}
+    , try encode(a, t.selection(), req));
+
+    t.provider.cache_ttl = null;
+    t.params = .{ .effort = .none, .preserve = false };
+    const body = try json.parse(a, try encode(a, t.selection(), t.request(try common.testMessages(a))));
+    try std.testing.expectEqualStrings("disabled", json.str(json.get(body, "thinking").?, "type"));
+    try std.testing.expectEqual(3, json.arr(json.arr(body, "messages")[1], "content").len);
+    try std.testing.expect(json.get(json.arr(body, "system")[1], "cache_control") == null);
+}
+
+test "fuzz wire messages" {
+    try common.fuzzDecoder(Decoder, &.{comptime started("a") ++ "\n" ++ open("0", "{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"N\",\"input\":{\"a\":1}}") ++ "\n" ++ closed("0") ++ "\n" ++ stopped("tool_use")[0] ++ "\n" ++ stopped("tool_use")[1]});
+}

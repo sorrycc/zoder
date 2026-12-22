@@ -1,0 +1,159 @@
+import { chat, gemini, messages, responses, type Reply } from './sse.ts';
+
+export interface Scenario {
+  name: string;
+  args: string[];
+  replies: Reply[];
+  exit: number;
+  /** Provider fields; `baseUrl` and `apiKey` are filled in by the runner. */
+  provider?: Record<string, unknown>;
+  /** Extra keys merged into the user settings. */
+  settings?: Record<string, unknown>;
+  noProvider?: boolean;
+  /** Model passed with -m; null omits the flag. */
+  model?: string | null;
+  /** 'settings' omits the flag. */
+  format?: 'text' | 'json' | 'stream-json' | 'settings';
+  stdin?: string;
+  env?: Record<string, string>;
+  /** Files written below the working directory, or below $HOME when they start with "~/". */
+  files?: Record<string, string>;
+  /** Shell script run in the working directory before the test. */
+  setup?: string;
+  /** Sent once the first request has been received. */
+  signal?: 'SIGINT' | 'SIGTERM';
+  /** Exact number of model requests. */
+  requests?: number;
+  /** Paths of intended differences, each explained in ALLOWED_DIFFS.md. */
+  differs?: string[];
+  /** Takes many seconds on both sides; started first. */
+  slow?: boolean;
+}
+
+const hello: Reply = { body: chat.text('hel') + chat.text('lo') + chat.end() };
+const nope: Reply = { body: chat.text('let me') + chat.tool(0, 'call_1', 'Nope', '{"a":') + chat.args(0, '1}') + chat.end('tool_calls') };
+const cut = (text: string): Reply => ({ body: chat.text(text) });
+const httpError = (status: number, error: object, headers?: Record<string, string>): Reply => ({ status, headers, body: JSON.stringify({ error }) });
+const claude = { protocol: 'anthropic', authType: 'api-key', models: [{ model: 'm1' }] };
+const thinkingClaude = { ...claude, models: [{ model: 'm1', capabilities: { thinking: { modes: ['enabled'] } } }] };
+const gpt = { protocol: 'openai-responses', models: [{ model: 'm1', capabilities: { thinking: { modes: ['adaptive'], supportsEffort: true } } }] };
+const google = { protocol: 'gemini', authType: 'google-api-key', models: [{ model: 'm1' }] };
+const user = (content: unknown, extra: object = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, ...extra }) + '\n';
+const streamIn = ['-p', '--input-format', 'stream-json'];
+const git = (rest: string) => `git init -q -b main . && git config user.name 'Repo User' && git config user.email r@example.com && ${rest}`;
+const commits = 'for i in 1 2 3 4 5 6 7; do echo $i > a; git add a; git commit -qm "commit $i"; done';
+
+export const scenarios: Scenario[] = [
+  { name: 'chat-text', args: ['-p', 'hi'], format: 'text', replies: [hello], exit: 0 },
+  { name: 'chat-text-json', args: ['-p', 'hi'], format: 'json', replies: [hello], exit: 0 },
+  { name: 'chat-text-stream', args: ['-p', 'hi'], replies: [hello], exit: 0 },
+  { name: 'chat-partial', args: ['-p', 'hi', '--include-partial-messages'], replies: [{ body: chat.thinking('hmm') + chat.text('hel') + chat.text('lo') + chat.end() }], exit: 0 },
+  { name: 'chat-partial-tool', args: ['-p', 'hi', '--include-partial-messages'], replies: [nope, hello], exit: 0 },
+  { name: 'chat-expose-usage', args: ['-p', 'hi'], env: { QODER_EXPOSE_TOKEN_USAGE: '1' }, replies: [nope, hello], exit: 0 },
+  { name: 'chat-tool-missing', args: ['-p', 'hi'], replies: [nope, hello], exit: 0, requests: 2 },
+  { name: 'chat-tool-bad-json', args: ['-p', 'hi'], replies: [{ body: chat.tool(0, 'call_1', 'Nope', '{"file_path":') + chat.end('tool_calls') }, hello], exit: 0 },
+  { name: 'chat-tools-two', args: ['-p', 'hi'], replies: [{ body: chat.tool(0, 'call_1', 'Nope', '{}') + chat.tool(1, 'call_2', 'Nada', '{"b":[1,2.5,null]}') + chat.end('tool_calls') }, hello], exit: 0 },
+  { name: 'chat-thinking-replay', args: ['-p', 'hi'], replies: [{ body: chat.thinking('hmm') + chat.tool(0, 'call_1', 'Nope', '{}') + chat.end('tool_calls') }, hello], exit: 0 },
+  { name: 'chat-error-finish', args: ['-p', 'hi'], replies: [{ body: chat.delta({ content: 'bad thing' }) + chat.end('error_finish') }], exit: 1 },
+  { name: 'chat-preferences', args: ['-p', 'hi', '--max-output-tokens', '1000'], replies: [hello], exit: 0,
+    provider: { models: [{ model: 'm1', capabilities: { cacheControl: true, thinking: { modes: ['enabled'], supportsEffort: true } } }] },
+    settings: { model: { preferences: { 'chat-preferences/m1': { reasoning: { effort: 'high', preserve: true }, temperature: 0.5, topP: 0.9, topK: 40, stop: ['END'], maxTokens: 2000 } } } } },
+  { name: 'chat-effort-flag', args: ['-p', 'hi', '--reasoning-effort', 'low'], replies: [hello], exit: 0,
+    provider: { models: [{ model: 'm1', capabilities: { thinking: { modes: ['enabled'], supportsEffort: true } } }] } },
+  { name: 'chat-budget-flag', args: ['-p', 'hi', '--thinking-budget', '2048'], replies: [hello], exit: 0,
+    provider: { models: [{ model: 'm1', capabilities: { thinking: { modes: ['enabled'], supportsEffort: true } } }] } },
+  { name: 'alibaba-text', args: ['-p', 'hi'], provider: { type: 'alibaba', models: undefined, model: 'qwen3.8-max' }, model: 'qwen3.8-max', replies: [hello], exit: 0 },
+  { name: 'messages-thinking', args: ['-p', 'hi'], provider: thinkingClaude, replies: [{ body: messages.start() + messages.thinking(0, 'hmm', 'sig') + messages.text(1, 'hello') + messages.end() }], exit: 0 },
+  { name: 'messages-tool', args: ['-p', 'hi'], provider: claude, replies: [
+    { body: messages.start() + messages.thinking(0, 'hmm', 'sig') + messages.text(1, 'let me') + messages.tool(2, 'toolu_1', 'Nope', '{"a":1}') + messages.end('tool_use') },
+    { body: messages.start() + messages.text(0, 'hello') + messages.end() }], exit: 0 },
+  { name: 'messages-partial', args: ['-p', 'hi', '--include-partial-messages'], provider: claude, replies: [{ body: messages.start() + messages.thinking(0, 'hmm', 'sig') + messages.text(1, 'hello') + messages.end() }], exit: 0 },
+  { name: 'messages-cache-1h', args: ['-p', 'hi'], provider: { ...claude, anthropic: { cache: { ttl: '1h' } } }, replies: [{ body: messages.start() + messages.text(0, 'hello') + messages.end() }], exit: 0 },
+  { name: 'messages-overloaded', args: ['-p', 'hi'], provider: claude, replies: [
+    { body: messages.start() + messages.text(0, 'par') + `event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}\n\n` },
+    { body: messages.start() + messages.text(0, 'hello') + messages.end() }], exit: 0 },
+  { name: 'responses-text', args: ['-p', 'hi'], provider: gpt, replies: [{ body: responses.start() + responses.text(0, 'hello') + responses.end() }], exit: 0 },
+  { name: 'responses-tool', args: ['-p', 'hi'], provider: gpt, replies: [
+    { body: responses.start() + responses.reasoning(0, 'hmm', 'enc') + responses.text(1, 'let me') + responses.tool(2, 'call_1', 'Nope', '{"a":1}') + responses.end() },
+    { body: responses.start() + responses.text(0, 'hello') + responses.end() }], exit: 0 },
+  { name: 'gemini-text', args: ['-p', 'hi'], provider: google, replies: [{ body: gemini.parts([{ text: 'hel' }]) + gemini.parts([{ text: 'lo' }], 'STOP') }], exit: 0 },
+  { name: 'gemini-tool', differs: ['stdout[2].message.content[0].id', 'stdout[3].message.content[0].tool_use_id'], args: ['-p', 'hi'], provider: google, replies: [
+    { body: gemini.parts([{ text: 'hmm', thought: true }]) + gemini.parts([{ functionCall: { name: 'Nope', args: { a: 1 } }, thoughtSignature: 'sig' }], 'STOP') },
+    { body: gemini.parts([{ text: 'hello' }], 'STOP') }], exit: 0 },
+  { name: 'http-401', args: ['-p', 'hi'], replies: [httpError(401, { message: 'bad key testkey', type: 'x' })], exit: 1, requests: 1 },
+  { name: 'http-401-text', args: ['-p', 'hi'], format: 'text', replies: [httpError(401, { message: 'bad key testkey' })], exit: 1, requests: 1 },
+  { name: 'http-400', args: ['-p', 'hi'], replies: [httpError(400, { message: 'bad request' })], exit: 1, requests: 1 },
+  { name: 'http-400-code', args: ['-p', 'hi'], replies: [httpError(400, { message: 'bad request', code: 'weird' })], exit: 1, requests: 1 },
+  { name: 'http-500', slow: true, args: ['-p', 'hi'], replies: [httpError(500, { message: 'boom' })], exit: 1, requests: 5 },
+  { name: 'http-429-once', args: ['-p', 'hi'], replies: [httpError(429, { message: 'slow down' }, { 'retry-after': '1' }), hello], exit: 0, requests: 2 },
+  { name: 'cut-before-output', args: ['-p', 'hi'], replies: [{ body: chat.delta({ role: 'assistant' }) }, { body: chat.delta({ role: 'assistant' }) }, hello], exit: 0, requests: 3 },
+  { name: 'cut-after-output', args: ['-p', 'hi'], replies: [cut('one '), cut('two '), cut('three ')], exit: 1, requests: 3 },
+  { name: 'cut-then-ok', args: ['-p', 'hi'], replies: [cut('one '), hello], exit: 0, requests: 2 },
+  { name: 'cut-mid-tool', args: ['-p', 'hi'], replies: [{ body: chat.text('let me') + chat.tool(0, 'call_1', 'Nope', '{"a"') }, hello], exit: 0, requests: 2 },
+  { name: 'cut-partial', args: ['-p', 'hi', '--include-partial-messages'], replies: [cut('one '), hello], exit: 0 },
+  { name: 'empty-completion', args: ['-p', 'hi'], replies: [{ body: chat.end() }], exit: 1, requests: 3 },
+  { name: 'max-tokens', args: ['-p', 'hi'], replies: [{ body: chat.text('one ') + chat.end('length') }], exit: 1, requests: 2 },
+  { name: 'max-tokens-tool', args: ['-p', 'hi'], replies: [{ body: chat.text('one ') + chat.tool(0, 'call_1', 'Nope', '{"a"') + chat.end('length') }, hello], exit: 0, requests: 2 },
+  { name: 'max-tokens-thinking', args: ['-p', 'hi'], replies: [{ body: chat.thinking('hmm') + chat.end('length') }, hello], exit: 0, requests: 2 },
+  { name: 'max-tokens-fixed', args: ['-p', 'hi', '--max-output-tokens', '100'], replies: [{ body: chat.text('one ') + chat.end('length') }], exit: 1, requests: 2 },
+  { name: 'refusal', args: ['-p', 'hi'], replies: [{ body: chat.text('no') + chat.end('content_filter') }], exit: 1 },
+  { name: 'max-turns', args: ['-p', 'hi', '--max-turns', '2'], replies: [nope], exit: 1, requests: 2 },
+  { name: 'stream-input-two', args: [...streamIn, '--replay-user-messages'], stdin: user('one') + '\n' + user([{ type: 'text', text: 'two' }, 'three']), replies: [hello], exit: 0, requests: 2 },
+  { name: 'stream-input-bad', args: streamIn, stdin: user('one') + '{bad\n' + user('two'), replies: [hello], exit: 1 },
+  { name: 'stream-input-bad-first', args: streamIn, stdin: '{bad\n', replies: [hello], exit: 1, requests: 0 },
+  { name: 'stream-input-skip', args: streamIn, stdin: '[]\n1\n{"type":"x"}\n{"type":"user"}\n' + user('one'), replies: [hello], exit: 0, requests: 1 },
+  { name: 'plan-command', args: ['-p', '/plan x'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'empty-input', args: ['-p'], replies: [hello], exit: 42, requests: 0 },
+  { name: 'no-model', differs: ['stderr'], args: ['-p', 'hi'], model: null, replies: [hello], exit: 42, requests: 0 },
+  { name: 'stdin-plus-prompt', args: ['-p', 'hi'], stdin: 'piped\n', replies: [hello], exit: 0 },
+  { name: 'system-prompt-override', args: ['-p', 'hi', '--system-prompt', 'Be brief.', '--append-system-prompt', 'And kind.'], replies: [hello], exit: 0 },
+  { name: 'system-prompt-append', args: ['-p', 'hi', '--append-system-prompt', 'And kind.'], replies: [hello], exit: 0 },
+  { name: 'agents-md', args: ['-p', 'hi'], replies: [hello], exit: 0,
+    setup: 'mkdir -p .git',
+    files: { '~/.qoder/AGENTS.md': 'user rule\n', 'AGENTS.md': '# Project\n@docs/more.md\n`@docs/not.md`\n', 'docs/more.md': 'more\n', 'docs/not.md': 'not\n', 'AGENTS.local.md': 'local rule\n' } },
+  { name: 'agents-md-large', args: ['-p', 'hi'], replies: [hello], exit: 0, setup: 'mkdir -p .git', files: { 'AGENTS.md': 'é123456789\n'.repeat(4000) } },
+  { name: 'git-dirty', args: ['-p', 'hi'], replies: [hello], exit: 0, setup: git(`${commits}; git checkout -qb feat/x; echo x >> a; echo s > st; git add st; echo n > new.txt`) },
+  { name: 'git-empty', args: ['-p', 'hi'], replies: [hello], exit: 0, setup: git('true') },
+  { name: 'git-detached', args: ['-p', 'hi'], replies: [hello], exit: 0, setup: git(`${commits}; git checkout -q --detach HEAD~2`) },
+  { name: 'git-filter', args: ['-p', 'hi'], replies: [hello], exit: 0, setup: git(`${commits}; git config filter.x.clean 'touch ran'; echo '* filter=x' > .gitattributes`) },
+  { name: 'git-hang', slow: true, args: ['-p', 'hi'], replies: [hello], exit: 0, setup: `mkdir -p .git ../bin && printf '#!/bin/sh\\nexec sleep 60\\n' > ../bin/git && chmod +x ../bin/git` },
+  { name: 'settings-project', args: ['-p', 'hi'], model: null, replies: [hello], exit: 0,
+    provider: { models: [{ model: 'm1' }, { model: 'm2' }, { model: 'm3' }, { model: 'm4' }] },
+    settings: { model: { name: 'settings-project/m1' } },
+    files: { '.qoder/settings.json': '{\n// comment\n"model":{"name":"settings-project/m2",},}' } },
+  { name: 'settings-local', args: ['-p', 'hi'], model: null, replies: [hello], exit: 0,
+    provider: { models: [{ model: 'm1' }, { model: 'm2' }, { model: 'm3' }] },
+    settings: { model: { name: 'settings-local/m1' } },
+    files: { '.qoder/settings.json': '{"model":{"name":"settings-local/m2"}}', '.qoder/settings.local.json': '\uFEFF{"model":{"name":"settings-local/m3"}}' } },
+  { name: 'dotenv-model', args: ['-p', 'hi'], model: null, replies: [hello], exit: 0, files: { '.qoder/.env': 'QODER_MODEL=dotenv-model/m1\n', '~/.qoder/.env': 'QODER_MODEL=dotenv-model/zz\n' } },
+  { name: 'conn-refused', slow: true, differs: ['stdout[1].message.content[0].text', 'stdout[2].errors[0]'], args: ['-p', 'hi'], provider: { baseUrl: 'http://127.0.0.1:1' }, replies: [hello], exit: 1, requests: 0 },
+  { name: 'first-payload-timeout', slow: true, args: ['-p', 'hi'], provider: { firstPayloadTimeoutMs: 300 }, replies: [{ body: '', hang: true }], exit: 1, requests: 5 },
+  { name: 'stream-idle', args: ['-p', 'hi'], provider: { streamIdleTimeoutMs: 300 }, replies: [{ body: chat.text('one '), hang: true }, hello], exit: 0, requests: 2 },
+  { name: 'bad-sse-json', args: ['-p', 'hi'], replies: [{ body: 'data: {bad\n\n' }], exit: 1 },
+  { name: 'http-404', args: ['-p', 'hi'], replies: [httpError(404, { message: 'no such model' })], exit: 1, requests: 1 },
+  { name: 'http-502-html', args: ['-p', 'hi'], replies: [{ status: 502, body: '<html>bad gateway</html>' }, hello], exit: 0, requests: 2 },
+  { name: 'http-413', args: ['-p', 'hi'], replies: [httpError(413, { message: 'too big' })], exit: 1 },
+  { name: 'chat-tool-autoclose', args: ['-p', 'hi', '--include-partial-messages'], replies: [{ body: chat.tool(0, 'call_1', 'Nope', '{"a":[1') + chat.end('tool_calls') }, hello], exit: 0 },
+  { name: 'effort-unsupported', args: ['-p', 'hi', '--reasoning-effort', 'high'], replies: [hello], exit: 0 },
+  { name: 'effort-invalid', differs: ['stderr'], args: ['-p', 'hi', '--reasoning-effort', 'zzz'], replies: [hello], exit: 1 },
+  { name: 'max-tokens-16k', args: ['-p', 'hi', '--max-output-tokens', '16k'], replies: [{ body: chat.text('one ') + chat.end('length') }], exit: 1, requests: 1 },
+  { name: 'settings-flag', args: ['-p', 'hi', '--settings', '{"output":{"format":"json"}}'], format: 'settings', replies: [hello], exit: 0 },
+  { name: 'slash-unknown', differs: ['request[0].body.messages[1].content[4].text'], args: ['-p', '/foo bar'], replies: [hello], exit: 0 },
+  { name: 'slash-path', args: ['-p', '/usr/bin is a dir'], replies: [hello], exit: 0 },
+  { name: 'stream-input-image', args: streamIn, stdin: user([{ type: 'audio' }]), replies: [hello], exit: 42, requests: 0 },
+  { name: 'cut-thinking-only', args: ['-p', 'hi'], replies: [{ body: chat.thinking('hmm') }], exit: 1 },
+  { name: 'cut-complete-tool', differs: ['stdout', 'request'], args: ['-p', 'hi'], provider: claude, replies: [{ body: messages.start() + messages.tool(0, 'toolu_1', 'Nope', '{"a":1}') }, { body: messages.start() + messages.text(0, 'hello') + messages.end() }], exit: 0 },
+  { name: 'sigint', args: ['-p', 'hi'], replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGINT', exit: 130 },
+  { name: 'sigterm', args: ['-p', 'hi'], replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGTERM', exit: 143 },
+  { name: 'sigint-early', args: ['-p', 'hi'], replies: [{ body: '', hang: true }], signal: 'SIGINT', exit: 130 },
+  { name: 'bad-option', args: ['-p', 'hi', '--nope'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'bad-format', args: ['-p', 'hi', '-o', 'xml'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'bad-mode', args: ['-p', 'hi', '--permission-mode', 'zzz'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'bad-max-turns', args: ['-p', 'hi', '--max-turns', 'x'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'bad-settings-json', args: ['-p', 'hi', '--settings', '{bad}'], replies: [hello], exit: 1, requests: 0, differs: ['stderr'] },
+  { name: 'bad-settings-file', args: ['-p', 'hi', '--settings', 'missing.json'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'bad-partial-format', args: ['-p', 'hi', '--include-partial-messages'], format: 'text', replies: [hello], exit: 1, requests: 0 },
+  { name: 'bad-stream-input-format', args: streamIn, format: 'json', stdin: user('one'), replies: [hello], exit: 1, requests: 0 },
+  { name: 'both-prompts', args: ['-p', 'hi', '--prompt', 'yo'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'thinking-no-budget', differs: ['stderr'], args: ['-p', 'hi', '--thinking', 'enabled'], replies: [hello], exit: 1, requests: 0 },
+];

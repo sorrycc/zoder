@@ -1,0 +1,7 @@
+.{
+    .name = .qodercli_zig,
+    .version = "0.2.0",
+    .fingerprint = 0xdb30c5043eaaf698,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "THIRD_PARTY_NOTICES.md" },
+}

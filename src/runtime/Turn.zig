@@ -1,0 +1,617 @@
+//! One user submission: model requests and tool batches until the model is
+//! done. Every state starts asynchronous work and returns; a continuation
+//! moves on. Any number of Turns can run on one runtime, one per scope.
+//!
+//!   prepare -> select -> before_request -> model -> finish
+//!      ^                                     |
+//!      +------ tools / output limit / cut stream
+
+const Turn = @This();
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const ids = @import("../base/ids.zig");
+const util = @import("../base/util.zig");
+const c = @import("contracts.zig");
+const types = @import("../model/types.zig");
+const history = @import("../model/history.zig");
+const Allocator = std.mem.Allocator;
+const Runtime = c.Runtime;
+const Block = types.Block;
+
+pub const Options = struct {
+    /// At least one message.
+    user: []const c.PendingInput,
+    /// Must stay valid until `on_done` ran.
+    system: []const Block = &.{},
+    on_done: c.TurnDone,
+    include_partial: bool = false,
+    /// The user chose the output limit, so it is never raised.
+    fixed_output_limit: bool = false,
+    drain_input: ?c.DrainInput = null,
+    before_request: []const c.BeforeRequest = &.{},
+    on_overflow: ?c.OnOverflow = null,
+};
+
+pub const StartError = error{ OutOfMemory, Busy };
+
+const max_restarts = 3;
+const max_stream_recoveries = 2;
+const max_raised_output_tokens = 128_000;
+const synthetic_model = "<synthetic>";
+
+const refusal_text = "Sorry, I'm unable to answer this question for now. Let's change the topic!";
+const output_limit_text = "The model reached its output token limit and the response is incomplete. Please try again or break the task into smaller parts.";
+const continuing_text = "Model response interrupted. Continuing with the preserved output.";
+const stopped_text = "Model response interrupted. Completed output is preserved; automatic continuation stopped.";
+const not_dispatched_text = "Error: Tool was not executed because the model response was interrupted before this call was dispatched. Reissue the call if it is still needed.";
+const incomplete_arguments_text = "Error: Tool was not executed because the model response was interrupted before its arguments were fully received. Reissue the call with complete arguments.";
+const oom: types.ModelError = .{ .kind = .unknown, .message = "Out of memory." };
+
+rt: *Runtime,
+svc: *const c.Services,
+scope: *c.Scope,
+log: c.SessionLog,
+opts: Options,
+/// Lives as long as the Turn.
+arena: std.heap.ArenaAllocator,
+/// One request and its tools. Reset by `prepare`.
+step: std.heap.ArenaAllocator,
+/// Carries the next transition through the completion queue.
+node: Runtime.Node = undefined,
+finished: bool = false,
+
+num_turns: u32 = 0,
+restarts: u32 = 0,
+recoveries: u32 = 0,
+/// Tool results were just added, so waiting input may join.
+after_tools: bool = false,
+raised_output_limit: ?u32 = null,
+text: std.ArrayList(u8) = .empty,
+last_stop: ?types.StopReason = null,
+usage: types.UsageByModel = .{},
+last_request_id: []const u8 = "",
+context_usage_ratio: ?f64 = null,
+started_ms: i64,
+request_ms: i64 = 0,
+api_ms: u64 = 0,
+
+// Valid during one step.
+selection: c.Selection = undefined,
+request: types.Request = undefined,
+next_hook: usize = 0,
+message_uuid: c.Uuid = undefined,
+start_usage: types.Usage = .{},
+start_id: []const u8 = "",
+start_model: []const u8 = "",
+/// Blocks already sent while streaming.
+streamed: std.ArrayList(u32) = .empty,
+response: types.Response = undefined,
+batch: c.Batch = undefined,
+failure: types.ModelError = undefined,
+
+/// Main thread. `on_done` runs later, never from inside this call. `svc` must
+/// outlive the Turn.
+pub fn start(rt: *Runtime, svc: *const c.Services, scope: *c.Scope, log: c.SessionLog, opts: Options) StartError!void {
+    if (scope.busy) return error.Busy;
+    const t = try rt.gpa.create(Turn);
+    errdefer rt.gpa.destroy(t);
+    t.* = .{
+        .rt = rt,
+        .svc = svc,
+        .scope = scope,
+        .log = log,
+        .opts = opts,
+        .arena = .init(rt.gpa),
+        .step = .init(rt.gpa),
+        .started_ms = util.monoMs(rt.io),
+    };
+    for (opts.user) |u| try t.append(u.message, .{ .synthetic = u.synthetic });
+    scope.retain();
+    scope.busy = true;
+    t.goto(prepare);
+}
+
+const Transition = fn (*Turn) error{OutOfMemory}!void;
+
+/// Runs `f` from the event loop, so that nothing on the stack still uses the
+/// step arena.
+fn goto(t: *Turn, comptime f: Transition) void {
+    t.node = .{ .cont = t.cont(f) };
+    t.rt.post(&t.node);
+}
+
+fn cont(t: *Turn, comptime f: Transition) Runtime.Cont {
+    return .{ .ctx = t, .func = struct {
+        fn run(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
+            const turn: *Turn = @ptrCast(@alignCast(ctx.?));
+            f(turn) catch turn.fail(oom);
+        }
+    }.run };
+}
+
+fn canceled(t: *const Turn) bool {
+    return t.scope.cancel.requested();
+}
+
+fn append(t: *Turn, message: types.Message, meta: c.Entry.Meta) error{OutOfMemory}!void {
+    const v = t.log.vtable;
+    try v.append(t.log.ptr, .{
+        .uuid = ids.newUuid(t.rt.io),
+        .parent = v.tip(t.log.ptr),
+        .timestamp_ms = nowMs(t),
+        .message = message,
+        .meta = meta,
+    });
+}
+
+fn nowMs(t: *Turn) i64 {
+    return @divTrunc(util.nowNs(t.rt.io), std.time.ns_per_ms);
+}
+
+fn emit(t: *Turn, f: c.Frame) void {
+    t.svc.output.emit(t.svc.output.ptr, t.scope, f);
+}
+
+/// Says something in the model's place.
+fn emitSynthetic(t: *Turn, text: []const u8) error{OutOfMemory}!void {
+    t.emit(.{ .synthetic = text });
+    try t.usage.add(t.arena.allocator(), synthetic_model, .{});
+}
+
+// ---- prepare, select, before_request ----------------------------------------
+
+fn prepare(t: *Turn) error{OutOfMemory}!void {
+    if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
+    const limit = t.scope.max_turns;
+    if (limit > 0 and t.num_turns >= limit) return t.finish(.{ .outcome = .max_turns, .max_turns = limit, .stop_reason = t.last_stop });
+    _ = t.step.reset(.retain_capacity);
+    if (t.after_tools) if (t.opts.drain_input) |d| {
+        for (try d.func(d.ptr, t.scope, t.step.allocator())) |i| try t.append(i.message, .{ .synthetic = i.synthetic });
+    };
+    t.after_tools = false;
+    // The conversation must be durable before the model acts on it.
+    t.log.vtable.barrier(t.log.ptr, t.cont(select));
+}
+
+fn select(t: *Turn) error{OutOfMemory}!void {
+    if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
+    const p = t.svc.provider;
+    try p.vtable.select(p.ptr, t.rt, t.step.allocator(), .{
+        .purpose = if (t.scope.agent_id == null) .main else .subagent,
+        .session_id = t.scope.session_id,
+        .agent_id = t.scope.agent_id,
+        .turn_index = t.num_turns,
+        .main_key = t.scope.model_key,
+    }, &t.scope.cancel, .{ .ctx = t, .func = onSelect });
+}
+
+fn onSelect(ctx: *anyopaque, _: *Runtime, r: c.SelectResult) void {
+    const t: *Turn = @ptrCast(@alignCast(ctx));
+    switch (r) {
+        .ok => |s| {
+            t.selection = s;
+            t.buildRequest() catch t.fail(oom);
+        },
+        .fail => |f| t.selectFailed(f) catch t.fail(oom),
+    }
+}
+
+fn selectFailed(t: *Turn, f: c.SelectFailure) error{OutOfMemory}!void {
+    const a = t.step.allocator();
+    const kind: types.ErrorKind, const fallback: []const u8 = switch (f.err) {
+        error.Canceled => return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming }),
+        error.ModelNotFound => .{ .model_not_found, try std.fmt.allocPrint(a, "Model \"{s}\" is not available.", .{t.scope.model_key}) },
+        error.NoModelConfigured => .{ .model_not_found, "No model is configured." },
+        error.PolicyFailed => .{ .unknown, "Model policy request failed." },
+        error.OutOfMemory => .{ .unknown, oom.message },
+    };
+    t.fail(.{
+        .kind = kind,
+        .message = if (f.detail.len > 0) try a.dupe(u8, f.detail) else fallback,
+        .code = if (f.code) |s| try a.dupe(u8, s) else null,
+    });
+}
+
+fn buildRequest(t: *Turn) error{OutOfMemory}!void {
+    const a = t.step.allocator();
+    const request_id = ids.newUuid(t.rt.io);
+    t.request = .{
+        .purpose = if (t.scope.agent_id == null) .main else .subagent,
+        .session_id = t.scope.session_id,
+        .request_id = try a.dupe(u8, &request_id),
+        .system = t.opts.system,
+        .messages = try history.normalize(a, try t.log.vtable.messages(t.log.ptr, a, null)),
+        .tools = try t.scope.tools.specs(t.svc.registry, a),
+        .max_output_tokens = t.raised_output_limit,
+        .cancel = &t.scope.cancel,
+    };
+    t.next_hook = 0;
+    t.runHooks();
+}
+
+fn runHooks(t: *Turn) void {
+    if (t.next_hook == t.opts.before_request.len) return t.goto(send);
+    const h = t.opts.before_request[t.next_hook];
+    t.next_hook += 1;
+    h.func(h.ptr, t.scope, &t.request, .{ .ctx = t, .func = onHook });
+}
+
+fn onHook(ctx: *anyopaque, _: *Runtime, o: c.BeforeRequestOutcome) void {
+    const t: *Turn = @ptrCast(@alignCast(ctx));
+    switch (o) {
+        .proceed => t.runHooks(),
+        .restart => t.restart(),
+        .fail => |e| t.fail(e),
+    }
+}
+
+/// The history changed. Bounded, so that a hook cannot loop forever.
+fn restart(t: *Turn) void {
+    t.restarts += 1;
+    if (t.restarts > max_restarts) return t.fail(.{ .kind = .unknown, .message = "The request was restarted too many times." });
+    t.goto(prepare);
+}
+
+// ---- model ------------------------------------------------------------------
+
+fn send(t: *Turn) error{OutOfMemory}!void {
+    if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
+    t.num_turns += 1;
+    t.streamed = .empty;
+    t.message_uuid = ids.newUuid(t.rt.io);
+    t.request_ms = util.monoMs(t.rt.io);
+    const p = t.svc.provider;
+    try p.vtable.inference(p.ptr, t.rt, t.step.allocator(), t.selection, &t.request, .{ .ctx = t, .func = onEvent });
+}
+
+fn onEvent(ctx: *anyopaque, _: *Runtime, e: types.Event) void {
+    const t: *Turn = @ptrCast(@alignCast(ctx));
+    t.handleEvent(e) catch switch (e) {
+        // Without the final event there is nothing more to wait for.
+        .message_complete, .failed => t.fail(oom),
+        else => {},
+    };
+}
+
+fn handleEvent(t: *Turn, e: types.Event) error{OutOfMemory}!void {
+    if (t.opts.include_partial) try t.stream(e);
+    switch (e) {
+        .message_complete => |r| {
+            t.api_ms += @intCast(util.monoMs(t.rt.io) - t.request_ms);
+            t.restarts = 0;
+            t.response = r;
+            t.goto(answered);
+        },
+        .failed => |f| {
+            t.api_ms += @intCast(util.monoMs(t.rt.io) - t.request_ms);
+            t.failure = f;
+            t.goto(interrupted);
+        },
+        else => {},
+    }
+}
+
+/// Forwards one event of a partial message.
+fn stream(t: *Turn, e: types.Event) error{OutOfMemory}!void {
+    switch (e) {
+        .message_start => |m| {
+            t.start_usage = m.usage;
+            t.start_id = m.id;
+            t.start_model = m.model;
+            t.streamed = .empty;
+        },
+        .block_complete => |b| {
+            const r: types.Response = .{
+                .id = t.start_id,
+                .model = t.start_model,
+                .blocks = &.{b.block},
+                .stop_reason = null,
+                .usage = t.start_usage,
+                .request_id = t.request.request_id,
+            };
+            t.emit(.{ .assistant = .{ .message = &r, .block_index = 0, .uuid = ids.derive(t.message_uuid, b.index), .final = false, .partial = true } });
+            try t.streamed.append(t.step.allocator(), b.index);
+        },
+        .failed => return,
+        else => {},
+    }
+    t.emit(.{ .stream_event = .{ .event = e, .request_id = t.request.request_id } });
+}
+
+/// Emits the blocks of `r` that were not streamed, and accounts for it.
+fn deliver(t: *Turn, r: *const types.Response, aborted: bool) error{OutOfMemory}!void {
+    const skip = t.streamed.items.len;
+    for (r.blocks, 0..) |b, i| {
+        if (b == .text) try t.text.appendSlice(t.arena.allocator(), b.text.text);
+        if (i < skip) continue;
+        const index: u32 = @intCast(i);
+        t.emit(.{ .assistant = .{
+            .message = r,
+            .block_index = index,
+            .uuid = if (r.blocks.len > 1) ids.derive(t.message_uuid, index) else t.message_uuid,
+            .final = i + 1 == r.blocks.len,
+            .aborted = aborted,
+        } });
+    }
+    const a = t.arena.allocator();
+    try t.usage.add(a, r.model, r.usage);
+    if (r.request_id.len > 0) t.last_request_id = try a.dupe(u8, r.request_id);
+    if (r.context_usage_ratio) |x| t.context_usage_ratio = x;
+    t.last_stop = r.stop_reason;
+    if (r.blocks.len > 0) try t.append(.{ .role = .assistant, .blocks = r.blocks }, .{
+        .request_id = r.request_id,
+        .usage = r.usage,
+        .model = r.model,
+        .stop_reason = r.stop_reason,
+    });
+}
+
+/// A complete response arrived.
+fn answered(t: *Turn) error{OutOfMemory}!void {
+    const r = &t.response;
+    t.recoveries = 0;
+    try t.deliver(r, false);
+    if (r.stop_reason == .refusal) {
+        try t.emitSynthetic(refusal_text);
+        return t.finish(.{ .outcome = .refusal, .stop_reason = .refusal, .err = .{ .kind = .unknown, .message = refusal_text } });
+    }
+    for (r.blocks) |b| if (b == .tool_use) return t.log.vtable.barrier(t.log.ptr, t.cont(runTools));
+    if (r.stop_reason == .max_tokens) return t.raiseOutputLimit();
+    t.finish(.{ .outcome = .end_turn, .stop_reason = r.stop_reason });
+}
+
+/// The answer was cut off: ask for the rest once, with a higher limit.
+fn raiseOutputLimit(t: *Turn) error{OutOfMemory}!void {
+    const limit = t.request.max_output_tokens orelse t.selection.params.max_output_tokens;
+    if (t.opts.fixed_output_limit or t.raised_output_limit != null or limit >= max_raised_output_tokens) {
+        try t.emitSynthetic(output_limit_text);
+        return t.finish(.{ .outcome = .err, .stop_reason = .max_tokens, .err = .{ .kind = .unknown, .message = output_limit_text, .code = "max_output_tokens" } });
+    }
+    t.raised_output_limit = @min(limit * 2, max_raised_output_tokens);
+    try t.addSyntheticUser(try outputLimitPrompt(t.step.allocator(), &t.response), true);
+    t.goto(prepare);
+}
+
+fn outputLimitPrompt(a: Allocator, r: *const types.Response) error{OutOfMemory}![]const u8 {
+    var thought = false;
+    var spoke = r.abandoned_tools.len > 0;
+    for (r.blocks) |b| switch (b) {
+        .thinking, .redacted_thinking => thought = true,
+        .text => |x| if (std.mem.trim(u8, x.text, " \t\r\n").len > 0) {
+            spoke = true;
+        },
+        else => spoke = true,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, if (thought and !spoke)
+        \\Output token limit hit before any answer or complete tool call.
+        \\Restart from the visible conversation and verified tool results.
+        \\Keep reasoning brief and produce an answer or a complete tool call promptly.
+        \\Do not attempt to resume the discarded thinking block.
+    else
+        \\Output token limit hit. Resume directly — no apology or recap.
+        \\Continue from the last verifiable point in the visible conversation and tool results.
+        \\Break the remaining work into smaller pieces and continue until the original task is complete. Do not stop after completing only one piece.
+    );
+    if (r.abandoned_tools.len > 0) {
+        try out.appendSlice(a, "\n\nThe following tool calls were cut off by the output limit and were not executed:\n");
+        for (r.abandoned_tools) |x| {
+            if (x.id.len > 0 and x.name.len > 0) try out.print(a, "- {s} ({s})\n", .{ x.id, x.name }) else try out.print(a, "- {s}{s}\n", .{ x.name, x.id });
+        }
+        try out.appendSlice(a, "Reissue them in smaller pieces if still needed. Do not repeat tool calls that already completed.");
+    }
+    return out.items;
+}
+
+fn addSyntheticUser(t: *Turn, text: []const u8, visible: bool) error{OutOfMemory}!void {
+    const block: Block = .{ .text = .{ .text = text } };
+    if (visible) t.emit(.{ .user = .{ .block = block, .uuid = ids.newUuid(t.rt.io), .timestamp_ms = nowMs(t), .synthetic = true } });
+    try t.append(.{ .role = .user, .blocks = &.{block} }, .{ .synthetic = true });
+}
+
+// ---- failed and cut requests ------------------------------------------------
+
+/// The request ended without a complete response.
+fn interrupted(t: *Turn) error{OutOfMemory}!void {
+    const e = t.failure;
+    const stopping = t.canceled();
+    const partial = e.partial orelse {
+        if (stopping) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
+        if (e.kind == .prompt_too_long) if (t.opts.on_overflow) |o| {
+            return o.func(o.ptr, t.scope, e, .{ .ctx = t, .func = onOverflow });
+        };
+        return t.fail(e);
+    };
+    // Tool calls of a cut response never run; `recover` accounts for them.
+    var shown = partial;
+    var blocks: std.ArrayList(Block) = .empty;
+    for (partial.blocks) |b| {
+        const drop = b == .tool_use or (b == .text and b.text.text.len == 0);
+        if (!drop) try blocks.append(t.step.allocator(), b);
+    }
+    shown.blocks = blocks.items;
+    t.streamed.shrinkRetainingCapacity(@min(t.streamed.items.len, shown.blocks.len));
+    try t.deliver(&shown, stopping);
+    if (stopping) {
+        try t.emitSynthetic(stopped_text);
+        return t.finish(.{ .outcome = .aborted });
+    }
+    const transient = e.kind == .server or e.kind == .rate_limited;
+    const lost_connection = e.kind == .network and e.interruption != .other;
+    if (!(transient or lost_connection) or t.recoveries >= max_stream_recoveries) return t.fail(e);
+
+    try t.emitSynthetic(continuing_text);
+    const limit = t.scope.max_turns;
+    if (!transient or (limit > 0 and t.num_turns >= limit)) return t.recover();
+    var jitter: [4]u8 = undefined;
+    t.rt.io.random(&jitter);
+    const attempt = t.recoveries + 1;
+    const base: u64 = @as(u64, 500) << @intCast(attempt - 1);
+    const delay = base + base * std.mem.readInt(u32, &jitter, .little) / (4 << 32);
+    t.emit(.{ .api_retry = .{
+        .attempt = attempt,
+        .max_retries = max_stream_recoveries,
+        .delay_ms = delay,
+        .status = e.status,
+        .rate_limited = e.kind == .rate_limited,
+    } });
+    // A job rather than a timer: it notices cancellation.
+    try t.rt.spawn(t.cont(recover), waitJob, .{ .io = t.rt.io, .cancel = &t.scope.cancel, .ms = delay });
+}
+
+const Wait = struct { io: std.Io, cancel: *const c.Cancel, ms: u64 };
+fn waitJob(_: Allocator, w: Wait) Runtime.Result {
+    w.cancel.sleep(w.io, w.ms) catch return .{ .ok = false };
+    return .{};
+}
+
+fn onOverflow(ctx: *anyopaque, _: *Runtime, o: c.BeforeRequestOutcome) void {
+    const t: *Turn = @ptrCast(@alignCast(ctx));
+    switch (o) {
+        .proceed, .restart => t.restart(),
+        .fail => |e| t.fail(e),
+    }
+}
+
+/// Records what was lost with a cut response, then asks the model to go on.
+fn recover(t: *Turn) error{OutOfMemory}!void {
+    if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
+    const a = t.step.allocator();
+    const partial = t.failure.partial.?; // only cut responses get here
+    var calls: std.ArrayList(Block) = .empty;
+    var results: std.ArrayList(Block) = .empty;
+    for (partial.blocks) |b| if (b == .tool_use and b.tool_use.id.len > 0 and b.tool_use.name.len > 0) {
+        try calls.append(a, b);
+        try results.append(a, lostResult(b.tool_use.id, not_dispatched_text));
+    };
+    for (partial.abandoned_tools) |x| if (x.id.len > 0 and x.name.len > 0) {
+        try calls.append(a, .{ .tool_use = .{ .id = x.id, .name = x.name, .input = json.emptyObject() } });
+        try results.append(a, lostResult(x.id, incomplete_arguments_text));
+    };
+    if (calls.items.len > 0) {
+        t.streamed = .empty;
+        t.message_uuid = ids.newUuid(t.rt.io);
+        const id = if (partial.id.len > 0) partial.id else "recovery";
+        try t.deliver(&.{
+            .id = try std.fmt.allocPrint(a, "{s}_recovery", .{id}),
+            .model = partial.model,
+            .blocks = calls.items,
+            .stop_reason = .tool_use,
+            .usage = .{},
+            .request_id = "",
+        }, false);
+        try t.addResults(results.items, null);
+    }
+    try t.addSyntheticUser(try std.fmt.allocPrint(a,
+        \\<system-reminder>
+        \\The previous model response was interrupted before completion because {s}.
+        \\Tool execution details are recorded in the corresponding tool results.
+        \\Continue the original task using those results. Do not repeat completed tool calls because of this interruption.
+        \\</system-reminder>
+    , .{t.failure.interruption.describe()}), false);
+    t.recoveries += 1;
+    t.goto(prepare);
+}
+
+fn lostResult(id: []const u8, text: []const u8) Block {
+    return .{ .tool_result = .{ .tool_use_id = id, .content = .{ .string = text }, .is_error = true } };
+}
+
+// ---- tools ------------------------------------------------------------------
+
+fn runTools(t: *Turn) error{OutOfMemory}!void {
+    const a = t.step.allocator();
+    var calls: std.ArrayList(*c.ToolCall) = .empty;
+    for (t.response.blocks) |b| if (b == .tool_use) {
+        const call = try a.create(c.ToolCall);
+        call.* = .{
+            .scope = t.scope,
+            .id = b.tool_use.id,
+            .name = b.tool_use.name,
+            .input = b.tool_use.input,
+            .message_uuid = t.message_uuid,
+            .arena = a,
+            .cancel = &t.scope.cancel,
+        };
+        try calls.append(a, call);
+    };
+    const results = try a.alloc(?c.ToolResult, calls.items.len);
+    @memset(results, null);
+    t.batch = .{ .calls = calls.items, .results = results, .view = t.scope.tools, .arena = a };
+    const r = t.svc.tools;
+    r.runBatch(r.ptr, t.rt, &t.batch, .{ .ctx = t, .func = onTools });
+}
+
+fn onTools(ctx: *anyopaque, _: *Runtime, _: *c.Batch) void {
+    const t: *Turn = @ptrCast(@alignCast(ctx));
+    t.goto(toolsDone);
+}
+
+fn toolsDone(t: *Turn) error{OutOfMemory}!void {
+    const a = t.step.allocator();
+    const blocks = try a.alloc(Block, t.batch.calls.len);
+    for (blocks, t.batch.calls, t.batch.results) |*b, call, r| {
+        // Every call needs a result, or the next request would be invalid.
+        const result: c.ToolResult = r orelse .{ .content = .{ .string = "Tool returned no result" }, .is_error = true };
+        b.* = .{ .tool_result = .{ .tool_use_id = call.id, .content = result.content, .is_error = result.is_error } };
+    }
+    try t.addResults(blocks, t.batch.results);
+    for (t.batch.results) |r| if (r) |x| for (x.followup) |m| try t.append(m, .{ .synthetic = true });
+    if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .tools });
+    t.after_tools = true;
+    if (t.response.stop_reason == .max_tokens) return t.raiseOutputLimit();
+    t.goto(prepare);
+}
+
+/// Emits one frame per result and stores them as one message.
+fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) error{OutOfMemory}!void {
+    const uuid = ids.newUuid(t.rt.io);
+    for (blocks, 0..) |b, i| {
+        const structured = if (results) |rs| (if (rs[i]) |r| r.structured else null) else null;
+        t.emit(.{ .user = .{
+            .block = b,
+            .uuid = if (blocks.len > 1) ids.derive(uuid, @intCast(i)) else uuid,
+            .timestamp_ms = nowMs(t),
+            .structured = structured,
+        } });
+    }
+    try t.append(.{ .role = .user, .blocks = blocks }, .{});
+    // The final text starts after the last tool result.
+    t.text.clearRetainingCapacity();
+}
+
+// ---- finish -----------------------------------------------------------------
+
+/// Reports `e` as the model's answer and ends the Turn.
+fn fail(t: *Turn, e: types.ModelError) void {
+    t.emitSynthetic(e.message) catch {};
+    t.finish(.{ .outcome = .err, .err = e });
+}
+
+fn finish(t: *Turn, partial_result: c.TurnResult) void {
+    std.debug.assert(!t.finished);
+    t.finished = true;
+    var r = partial_result;
+    r.text = t.text.items;
+    r.num_turns = t.num_turns;
+    r.duration_ms = @intCast(util.monoMs(t.rt.io) - t.started_ms);
+    r.api_ms = t.api_ms;
+    r.usage = t.usage;
+    r.last_request_id = t.last_request_id;
+    r.context_usage_ratio = t.context_usage_ratio;
+    t.scope.busy = false;
+    const done = t.opts.on_done;
+    done.func(done.ctx, t.rt, &r);
+    // The caller may still be inside this Turn's arenas.
+    t.node = .{ .cont = .{ .ctx = t, .func = destroy } };
+    t.rt.post(&t.node);
+}
+
+fn destroy(ctx: ?*anyopaque, rt: *Runtime, _: Runtime.Result) void {
+    const t: *Turn = @ptrCast(@alignCast(ctx.?));
+    t.scope.release();
+    t.step.deinit();
+    t.arena.deinit();
+    rt.gpa.destroy(t);
+}

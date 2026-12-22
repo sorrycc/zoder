@@ -1,0 +1,289 @@
+//! Layered settings: defaults, user, project, local, `--settings`.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const jsonc = @import("../base/jsonc.zig");
+const util = @import("../base/util.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Value = json.Value;
+const path = std.fs.path;
+
+const max_file_bytes = 16 << 20;
+
+pub const Source = enum { user, project, local };
+pub const Layer = enum { defaults, user, project, local, flag };
+
+pub const Settings = struct {
+    merged: Value,
+    /// As written in each file, before environment expansion.
+    layers: std.EnumArray(Layer, Value),
+    warnings: []const []const u8,
+
+    pub fn get(s: Settings, keys: []const []const u8) ?Value {
+        return lookup(s.merged, keys);
+    }
+
+    /// The highest layer that defines `keys`.
+    pub fn origin(s: Settings, keys: []const []const u8) ?Layer {
+        var i = std.enums.values(Layer).len;
+        while (i > 0) {
+            i -= 1;
+            const layer = std.enums.values(Layer)[i];
+            if (lookup(s.layers.get(layer), keys) != null) return layer;
+        }
+        return null;
+    }
+
+    pub fn string(s: Settings, keys: []const []const u8) ?[]const u8 {
+        return json.asStr(s.get(keys) orelse return null);
+    }
+};
+
+pub const LoadOptions = struct {
+    user_root: []const u8,
+    /// `<cwd>/.qoder`
+    project_dir: []const u8,
+    cwd: []const u8,
+    home: []const u8,
+    /// null loads every source.
+    sources: ?[]const Source = null,
+    /// Value of `--settings`: inline JSON or a path relative to `process_cwd`.
+    flag: ?[]const u8 = null,
+    process_cwd: []const u8,
+    /// Receives the text to print when `load` returns `error.InvalidFlag`.
+    diagnostic: *[]const u8,
+};
+
+pub const LoadError = error{ OutOfMemory, InvalidFlag };
+
+pub fn load(arena: Allocator, io: Io, opts: LoadOptions) LoadError!Settings {
+    var warnings: std.ArrayList([]const u8) = .empty;
+    var layers: std.EnumArray(Layer, Value) = .initFill(json.emptyObject());
+    layers.set(.defaults, try defaults(arena));
+
+    const user_file = try path.join(arena, &.{ opts.user_root, "settings.json" });
+    if (enabled(opts, .user)) layers.set(.user, try readLayer(arena, io, user_file, &warnings));
+    // In the home directory the project files are the user's own.
+    const project_file = try path.join(arena, &.{ opts.project_dir, "settings.json" });
+    if (!std.mem.eql(u8, opts.cwd, opts.home) and !std.mem.eql(u8, project_file, user_file)) {
+        if (enabled(opts, .project)) layers.set(.project, try readLayer(arena, io, project_file, &warnings));
+        if (enabled(opts, .local)) {
+            const local = try path.join(arena, &.{ opts.project_dir, "settings.local.json" });
+            layers.set(.local, try readLayer(arena, io, local, &warnings));
+        }
+    }
+    if (opts.flag) |f| layers.set(.flag, try readFlag(arena, io, f, opts));
+
+    var merged = json.emptyObject();
+    for (std.enums.values(Layer)) |l| try mergeInto(arena, &merged, layers.get(l), "");
+    return .{ .merged = merged, .layers = layers, .warnings = warnings.items };
+}
+
+fn enabled(opts: LoadOptions, source: Source) bool {
+    const list = opts.sources orelse return true;
+    return std.mem.findScalar(Source, list, source) != null;
+}
+
+fn readLayer(arena: Allocator, io: Io, file: []const u8, warnings: *std.ArrayList([]const u8)) Allocator.Error!Value {
+    const text = Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(max_file_bytes)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return json.emptyObject(),
+        else => {
+            try warnings.append(arena, try std.fmt.allocPrint(arena, "Cannot read settings file {s}: {s}", .{ file, @errorName(e) }));
+            return json.emptyObject();
+        },
+    };
+    if (util.trimSpace(text).len == 0) return json.emptyObject();
+    const v = json.parse(arena, try jsonc.strip(arena, text)) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        try warnings.append(arena, try std.fmt.allocPrint(arena, "Ignoring invalid settings file {s}: {s}", .{ file, @errorName(e) }));
+        return json.emptyObject();
+    };
+    if (v == .object) return v;
+    try warnings.append(arena, try std.fmt.allocPrint(arena, "Ignoring settings file {s}: not a JSON object", .{file}));
+    return json.emptyObject();
+}
+
+fn readFlag(arena: Allocator, io: Io, flag: []const u8, opts: LoadOptions) LoadError!Value {
+    const trimmed = util.trimSpace(flag);
+    const inline_json = trimmed.len > 1 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
+    const text = if (inline_json) trimmed else blk: {
+        const file = try path.resolve(arena, &.{ opts.process_cwd, flag });
+        break :blk Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(max_file_bytes)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound, error.NotDir => return failFlag(arena, opts, "Error: Settings file not found: {s}", .{file}),
+            else => return failFlag(arena, opts, "Error: Cannot read settings file {s}: {s}", .{ file, @errorName(e) }),
+        };
+    };
+    const v = json.parse(arena, try jsonc.strip(arena, text)) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return failFlag(arena, opts, "Error: Invalid JSON provided to --settings: {s}", .{@errorName(e)});
+    };
+    if (v != .object) return failFlag(arena, opts, "Error: --settings JSON must be an object literal", .{});
+    return v;
+}
+
+fn failFlag(arena: Allocator, opts: LoadOptions, comptime fmt: []const u8, args: anytype) LoadError {
+    opts.diagnostic.* = try std.fmt.allocPrint(arena, fmt, args);
+    return error.InvalidFlag;
+}
+
+fn defaults(arena: Allocator) Allocator.Error!Value {
+    return json.object(arena, .{
+        .output = .{ .format = "text" },
+    });
+}
+
+fn lookup(root: Value, keys: []const []const u8) ?Value {
+    var v = root;
+    for (keys) |k| v = json.get(v, k) orelse return null;
+    return v;
+}
+
+// ---- merging ----------------------------------------------------------------
+
+/// How a field combines with the layer below. Everything else merges objects
+/// deeply and replaces other values. Later phases add their fields here.
+const Strategy = enum { shallow_merge, union_list };
+const strategies: std.StaticStringMap(Strategy) = .initComptime(.{
+    .{ "mcpServers", .shallow_merge },
+    .{ "enabledPlugins", .shallow_merge },
+    .{ "extraKnownMarketplaces", .shallow_merge },
+    .{ "skillOverrides", .shallow_merge },
+    .{ "providers", .shallow_merge },
+    .{ "blockedMarketplaces", .union_list },
+    .{ "skills.disabled", .union_list },
+    .{ "mcp.enabledProjectMcpServers", .union_list },
+    .{ "mcp.disabledProjectMcpServers", .union_list },
+});
+
+fn skippedKey(key: []const u8) bool {
+    for ([_][]const u8{ "__proto__", "constructor", "prototype" }) |k| if (std.mem.eql(u8, k, key)) return true;
+    return false;
+}
+
+fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8) Allocator.Error!void {
+    var it = source.object.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        const value = e.value_ptr.*;
+        if (skippedKey(key)) continue;
+        const field = if (prefix.len == 0) key else try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, key });
+        const previous = target.object.get(key);
+        const strategy = strategies.get(field);
+        const next: Value = switch (value) {
+            .object => |o| blk: {
+                var merged = if (previous != null and previous.? == .object) previous.? else json.emptyObject();
+                if (strategy == .shallow_merge) {
+                    var names = o.iterator();
+                    while (names.next()) |n| {
+                        if (!skippedKey(n.key_ptr.*)) try merged.object.put(arena, n.key_ptr.*, try json.clone(arena, n.value_ptr.*));
+                    }
+                } else try mergeInto(arena, &merged, value, field);
+                break :blk merged;
+            },
+            .array => |xs| blk: {
+                if (strategy != .union_list or previous == null or previous.? != .array) break :blk try json.clone(arena, value);
+                var merged = json.emptyArray(arena);
+                for ([_][]Value{ previous.?.array.items, xs.items }) |list| {
+                    for (list) |x| if (!contains(merged.array.items, x)) try merged.array.append(x);
+                }
+                break :blk merged;
+            },
+            else => value,
+        };
+        try target.object.put(arena, key, next);
+    }
+}
+
+fn contains(list: []const Value, v: Value) bool {
+    const s = json.asStr(v) orelse return false;
+    for (list) |x| if (json.asStr(x)) |t| if (std.mem.eql(u8, s, t)) return true;
+    return false;
+}
+
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: std.testing.TmpDir,
+    root: []const u8,
+    diagnostic: []const u8 = "",
+
+    fn init() !Fixture {
+        var f: Fixture = .{ .arena = .init(std.testing.allocator), .tmp = std.testing.tmpDir(.{}), .root = undefined };
+        f.root = try f.tmp.dir.realPathFileAlloc(std.testing.io, ".", f.arena.allocator());
+        return f;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.arena.deinit();
+        f.tmp.cleanup();
+    }
+
+    fn write(f: *Fixture, name: []const u8, data: []const u8) !void {
+        try util.writeFile(std.testing.io, try path.join(f.arena.allocator(), &.{ f.root, name }), data);
+    }
+
+    fn load(f: *Fixture, sources: ?[]const Source, flag: ?[]const u8) LoadError!Settings {
+        const a = f.arena.allocator();
+        return settingsLoad(a, std.testing.io, .{
+            .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+            .project_dir = try path.join(a, &.{ f.root, "ws/.qoder" }),
+            .cwd = try path.join(a, &.{ f.root, "ws" }),
+            .home = try path.join(a, &.{ f.root, "home" }),
+            .sources = sources,
+            .flag = flag,
+            .process_cwd = f.root,
+            .diagnostic = &f.diagnostic,
+        });
+    }
+};
+const settingsLoad = load;
+
+test "settings: five layers in order, with comments and BOM" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("home/.qoder/settings.json", "\xEF\xBB\xBF{\"model\":{\"name\":\"u\"},\"a\":{\"x\":1,\"y\":\"http://h\"}, // c\n\"l\":[1,2]}");
+    try f.write("ws/.qoder/settings.json", "{\"model\":{\"name\":\"p\"},\"a\":{\"x\":2},\"l\":[3],}");
+    try f.write("ws/.qoder/settings.local.json", "{\"model\":{\"name\":\"l\"},\"__proto__\":{\"z\":1}}");
+    const name: []const []const u8 = &.{ "model", "name" };
+
+    const all = try f.load(null, "{\"model\":{\"name\":\"f\"}}");
+    try std.testing.expectEqualStrings("f", all.string(name).?);
+    try std.testing.expectEqual(Layer.flag, all.origin(name).?);
+    try std.testing.expectEqual(2, json.int(all.get(&.{"a"}).?, "x"));
+    try std.testing.expectEqualStrings("http://h", all.string(&.{ "a", "y" }).?);
+    try std.testing.expectEqual(1, all.get(&.{"l"}).?.array.items.len);
+    try std.testing.expect(all.get(&.{"__proto__"}) == null);
+    try std.testing.expectEqualStrings("text", all.string(&.{ "output", "format" }).?);
+    try std.testing.expectEqual(Layer.defaults, all.origin(&.{ "output", "format" }).?);
+    try std.testing.expectEqual(0, all.warnings.len);
+
+    try std.testing.expectEqualStrings("l", (try f.load(null, null)).string(name).?);
+    try std.testing.expectEqualStrings("p", (try f.load(&.{ .user, .project }, null)).string(name).?);
+    try std.testing.expectEqualStrings("u", (try f.load(&.{.user}, null)).string(name).?);
+    try std.testing.expectEqualStrings("f", (try f.load(&.{}, "{\"model\":{\"name\":\"f\"}}")).string(name).?);
+}
+
+test "settings: merge strategies" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("home/.qoder/settings.json", "{\"providers\":{\"a\":{\"x\":1,\"y\":1},\"b\":{}},\"skills\":{\"disabled\":[\"s\",\"t\"]}}");
+    try f.write("ws/.qoder/settings.json", "{\"providers\":{\"a\":{\"x\":2}},\"skills\":{\"disabled\":[\"t\",\"u\"]}}");
+    const s = try f.load(null, null);
+    try std.testing.expect(json.get(s.get(&.{ "providers", "a" }).?, "y") == null);
+    try std.testing.expect(s.get(&.{ "providers", "b" }) != null);
+    try std.testing.expectEqual(3, s.get(&.{ "skills", "disabled" }).?.array.items.len);
+}
+
+test "settings: damaged files warn, a damaged flag fails" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("home/.qoder/settings.json", "{bad");
+    const s = try f.load(null, null);
+    try std.testing.expectEqual(1, s.warnings.len);
+    try std.testing.expectError(error.InvalidFlag, f.load(null, "{bad}"));
+    try std.testing.expect(std.mem.startsWith(u8, f.diagnostic, "Error: Invalid JSON provided to --settings: "));
+    try std.testing.expectError(error.InvalidFlag, f.load(null, "missing.json"));
+    try std.testing.expect(std.mem.endsWith(u8, f.diagnostic, "/missing.json"));
+}

@@ -1,0 +1,636 @@
+// Adapted from oi dafb92a, MIT (see THIRD_PARTY_NOTICES.md).
+//! HTTP for the model APIs over `std.http.Client`: proxies, custom CAs, and
+//! streamed POST requests with first-payload and idle timeouts. Blocking; run
+//! it in a job.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const http = std.http;
+const util = @import("../base/util.zig");
+const Cancel = @import("../runtime/Cancel.zig");
+const sse = @import("sse.zig");
+const version = @import("build_options").version;
+
+pub const Header = http.Header;
+
+const user_agent = "qodercli-zig/" ++ version;
+const max_error_body = 1 << 20;
+
+/// The shared client. Thread-safe for one request per thread.
+pub const HttpClient = struct {
+    gpa: Allocator,
+    io: Io,
+    client: http.Client,
+    env: *const std.process.Environ.Map,
+    /// Owns the proxy configuration.
+    arena: std.heap.ArenaAllocator,
+
+    /// `env` supplies proxies and certificates and must outlive the client.
+    pub fn init(hc: *HttpClient, gpa: Allocator, io: Io, env: *const std.process.Environ.Map) void {
+        hc.* = .{ .gpa = gpa, .io = io, .client = .{ .allocator = gpa, .io = io }, .env = env, .arena = .init(gpa) };
+        configureClient(&hc.client, hc.arena.allocator(), env);
+    }
+
+    pub fn deinit(hc: *HttpClient) void {
+        hc.client.deinit();
+        hc.arena.deinit();
+    }
+};
+
+// ---- client configuration (proxies, NO_PROXY, custom CAs) ---------------------
+
+/// Configures an `std.http.Client` from `env`:
+/// - `http_proxy` / `HTTP_PROXY` / `all_proxy` / `ALL_PROXY`
+/// - `https_proxy` / `HTTPS_PROXY` / `all_proxy` / `ALL_PROXY`
+/// - `SSL_CERT_FILE` and `SSL_CERT_DIR` (layered over system roots)
+///
+/// Proxy allocations live in `arena` (which must outlive `c.deinit()`).
+/// Custom CA allocations use `c.allocator` and are freed by `c.deinit()`.
+/// Invalid or missing proxy URLs and CA paths are ignored rather than failing startup.
+pub fn configureClient(c: *http.Client, arena: Allocator, env: *const std.process.Environ.Map) void {
+    if (c.http_proxy == null) {
+        c.http_proxy = parseProxyFromEnv(arena, env, &.{ "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY" });
+    }
+    if (c.https_proxy == null) {
+        c.https_proxy = parseProxyFromEnv(arena, env, &.{ "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" });
+    }
+    loadCustomCaBundle(c, env);
+}
+
+fn parseProxyFromEnv(arena: Allocator, env: *const std.process.Environ.Map, names: []const []const u8) ?*http.Client.Proxy {
+    const raw = firstEnv(env, names) orelse return null;
+    var url_buf: [1024]u8 = undefined;
+    const uri = if (std.mem.find(u8, raw, "://") != null)
+        (std.Uri.parse(raw) catch return null)
+    else blk: {
+        const prefixed = std.fmt.bufPrint(&url_buf, "http://{s}", .{raw}) catch return null;
+        break :blk std.Uri.parse(prefixed) catch return null;
+    };
+    const protocol = http.Client.Protocol.fromUri(uri) orelse return null;
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const raw_host = Io.net.HostName.fromUri(uri, &host_buf) catch return null;
+
+    const authorization: ?[]const u8 = if (uri.user != null or uri.password != null) blk: {
+        const auth_len = http.Client.basic_authorization.valueLengthFromUri(uri);
+        if (auth_len > http.Client.basic_authorization.max_value_len) return null;
+        const buf = arena.alloc(u8, auth_len) catch return null;
+        break :blk http.Client.basic_authorization.value(uri, buf);
+    } else null;
+
+    const host_bytes = arena.dupe(u8, raw_host.bytes) catch return null;
+    const proxy = arena.create(http.Client.Proxy) catch return null;
+    proxy.* = .{
+        .protocol = protocol,
+        .host = .{ .bytes = host_bytes },
+        .authorization = authorization,
+        .port = uriPort(uri, protocol),
+        .supports_connect = true,
+    };
+    return proxy;
+}
+
+fn loadCustomCaBundle(c: *http.Client, env: *const std.process.Environ.Map) void {
+    if (http.Client.disable_tls) return;
+    const cert_file = util.trimSpace(util.getenv(env, "SSL_CERT_FILE"));
+    const cert_dir = util.trimSpace(util.getenv(env, "SSL_CERT_DIR"));
+    if (cert_file.len == 0 and cert_dir.len == 0) return;
+
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(c.allocator);
+    const now = Io.Clock.real.now(c.io);
+
+    // Keep default system roots when present so a single internal CA in
+    // SSL_CERT_FILE doesn't break public endpoints; ignore failure in minimal
+    // containers that only provide SSL_CERT_FILE.
+    bundle.rescan(c.allocator, c.io, now) catch {};
+
+    const cwd = Io.Dir.cwd();
+    if (cert_file.len > 0) {
+        bundle.addCertsFromFilePath(c.allocator, c.io, now, cwd, cert_file) catch {};
+    }
+    if (cert_dir.len > 0) {
+        var dirs = std.mem.splitScalar(u8, cert_dir, Io.Dir.path.delimiter);
+        while (dirs.next()) |raw_dir| {
+            const dir_path = util.trimSpace(raw_dir);
+            if (dir_path.len == 0) continue;
+            var dir = cwd.openDir(c.io, dir_path, .{ .iterate = true }) catch continue;
+            defer dir.close(c.io);
+            var it = dir.iterate();
+            while (it.next(c.io) catch null) |entry| {
+                switch (entry.kind) {
+                    .file, .sym_link => {},
+                    else => continue,
+                }
+                bundle.addCertsFromFilePath(c.allocator, c.io, now, dir, entry.name) catch {};
+            }
+        }
+    }
+
+    if (bundle.map.count() > 0) {
+        bundle.bytes.shrinkAndFree(c.allocator, bundle.bytes.items.len);
+        c.ca_bundle_lock.lockUncancelable(c.io);
+        defer c.ca_bundle_lock.unlock(c.io);
+        c.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &c.ca_bundle, &bundle);
+    }
+}
+
+fn firstEnv(env: *const std.process.Environ.Map, names: []const []const u8) ?[]const u8 {
+    for (names) |name| {
+        const v = util.trimSpace(env.get(name) orelse continue);
+        if (v.len > 0) return v;
+    }
+    return null;
+}
+
+fn uriPort(uri: std.Uri, protocol: http.Client.Protocol) u16 {
+    return uri.port orelse switch (protocol) {
+        .plain => 80,
+        .tls => 443,
+    };
+}
+
+/// True when `uri` matches `no_proxy` / `NO_PROXY` in `env`.
+pub fn shouldBypassProxy(env: *const std.process.Environ.Map, uri: std.Uri) bool {
+    const no_proxy = firstEnv(env, &.{ "no_proxy", "NO_PROXY" }) orelse return false;
+    const protocol = http.Client.Protocol.fromUri(uri) orelse return false;
+    const host_comp = uri.host orelse return false;
+    const raw_host = switch (host_comp) {
+        .raw => |r| r,
+        .percent_encoded => |p| p,
+    };
+    return matchesNoProxy(no_proxy, raw_host, uriPort(uri, protocol));
+}
+
+/// Evaluates a comma-separated `NO_PROXY` list against `host` and `port`.
+/// Supports `*`, domain suffixes (`example.com`, `.example.com`, `*.example.com`),
+/// exact hostnames/IPs, optional `:port`, and IPv4/IPv6 CIDRs (`10.0.0.0/8`, `fd00::/8`).
+pub fn matchesNoProxy(no_proxy: []const u8, host_in: []const u8, port: u16) bool {
+    const host = stripTrailingDot(stripBrackets(util.trimSpace(host_in)));
+    if (host.len == 0) return false;
+    const target_ip = Io.net.IpAddress.parse(host, 0) catch null;
+
+    var it = std.mem.splitScalar(u8, no_proxy, ',');
+    while (it.next()) |raw_entry| {
+        const entry = util.trimSpace(raw_entry);
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+
+        // CIDR entry: e.g. 10.0.0.0/8 or fd00::/8
+        if (std.mem.findScalar(u8, entry, '/')) |slash| {
+            const ip_str = stripBrackets(entry[0..slash]);
+            const prefix = std.fmt.parseInt(u8, entry[slash + 1 ..], 10) catch continue;
+            const net_ip = Io.net.IpAddress.parse(ip_str, 0) catch continue;
+            if (target_ip) |tip| {
+                if (ipMatchesCidr(tip, net_ip, prefix)) return true;
+            }
+            continue;
+        }
+
+        // Optional :port suffix (careful with bare IPv6 literals like "::1").
+        var entry_host = entry;
+        var entry_port: ?u16 = null;
+        if (entry[0] == '[') {
+            const rb = std.mem.findScalar(u8, entry, ']') orelse continue;
+            entry_host = entry[1..rb];
+            if (rb + 1 < entry.len) {
+                if (entry[rb + 1] != ':') continue;
+                entry_port = std.fmt.parseInt(u16, entry[rb + 2 ..], 10) catch continue;
+            }
+        } else if (std.mem.findScalar(u8, entry, ':')) |first_colon| {
+            if (std.mem.findScalarPos(u8, entry, first_colon + 1, ':') == null) {
+                entry_host = entry[0..first_colon];
+                entry_port = std.fmt.parseInt(u16, entry[first_colon + 1 ..], 10) catch continue;
+            }
+        }
+
+        if (entry_port) |ep| if (ep != port) continue;
+        entry_host = stripTrailingDot(entry_host);
+        if (entry_host.len == 0) continue;
+
+        if (target_ip) |tip| {
+            if (Io.net.IpAddress.parse(entry_host, 0)) |eip| {
+                if (ipAddrEql(tip, eip)) return true;
+                continue;
+            } else |_| {}
+        }
+
+        var pattern = entry_host;
+        if (std.mem.startsWith(u8, pattern, "*.")) {
+            pattern = pattern[2..];
+        } else if (pattern[0] == '.') {
+            pattern = pattern[1..];
+        }
+        if (pattern.len == 0) continue;
+
+        if (std.ascii.eqlIgnoreCase(host, pattern)) return true;
+        if (host.len > pattern.len and host[host.len - pattern.len - 1] == '.' and
+            std.ascii.eqlIgnoreCase(host[host.len - pattern.len ..], pattern))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn stripBrackets(s: []const u8) []const u8 {
+    if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') return s[1 .. s.len - 1];
+    return s;
+}
+
+fn stripTrailingDot(s: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, s, ".");
+}
+
+fn ipAddrEql(a: Io.net.IpAddress, b: Io.net.IpAddress) bool {
+    return switch (a) {
+        .ip4 => |a4| switch (b) {
+            .ip4 => |b4| std.mem.eql(u8, &a4.bytes, &b4.bytes),
+            .ip6 => false,
+        },
+        .ip6 => |a6| switch (b) {
+            .ip4 => false,
+            .ip6 => |b6| std.mem.eql(u8, &a6.bytes, &b6.bytes),
+        },
+    };
+}
+
+fn ipMatchesCidr(ip: Io.net.IpAddress, net: Io.net.IpAddress, prefix_len: u8) bool {
+    return switch (ip) {
+        .ip4 => |a4| switch (net) {
+            .ip4 => |n4| {
+                if (prefix_len > 32) return false;
+                if (prefix_len == 0) return true;
+                const a = std.mem.readInt(u32, &a4.bytes, .big);
+                const b = std.mem.readInt(u32, &n4.bytes, .big);
+                const shift: u5 = @intCast(32 - prefix_len);
+                return (a >> shift) == (b >> shift);
+            },
+            .ip6 => false,
+        },
+        .ip6 => |a6| switch (net) {
+            .ip4 => false,
+            .ip6 => |n6| {
+                if (prefix_len > 128) return false;
+                if (prefix_len == 0) return true;
+                const a = std.mem.readInt(u128, &a6.bytes, .big);
+                const b = std.mem.readInt(u128, &n6.bytes, .big);
+                const shift: u7 = @intCast(128 - prefix_len);
+                return (a >> shift) == (b >> shift);
+            },
+        },
+    };
+}
+
+fn ensureCaBundle(c: *http.Client) http.Client.RequestError!void {
+    if (http.Client.disable_tls) unreachable;
+    const io = c.io;
+    {
+        try c.ca_bundle_lock.lockShared(io);
+        defer c.ca_bundle_lock.unlockShared(io);
+        if (c.now != null) return;
+    }
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(c.allocator);
+    const now = Io.Clock.real.now(io);
+    bundle.rescan(c.allocator, io, now) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return error.CertificateBundleLoadFailure,
+    };
+    try c.ca_bundle_lock.lock(io);
+    defer c.ca_bundle_lock.unlock(io);
+    if (c.now == null) {
+        c.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &c.ca_bundle, &bundle);
+    }
+}
+
+/// Opens an HTTP request on `c`, bypassing configured proxies when `uri`
+/// matches `no_proxy` / `NO_PROXY` in `env`.
+pub fn openRequest(
+    c: *http.Client,
+    env: *const std.process.Environ.Map,
+    method: http.Method,
+    uri: std.Uri,
+    options_in: http.Client.RequestOptions,
+) http.Client.RequestError!http.Client.Request {
+    var options = options_in;
+    if (options.connection == null) {
+        const protocol = http.Client.Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
+        const has_proxy = switch (protocol) {
+            .plain => c.http_proxy != null,
+            .tls => c.https_proxy != null,
+        };
+        if (has_proxy and shouldBypassProxy(env, uri)) {
+            if (protocol == .tls) try ensureCaBundle(c);
+            var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+            const host_name = Io.net.HostName.fromUri(uri, &host_buf) catch |err| switch (err) {
+                error.UriMissingHost => |e| return e,
+                error.NameTooLong, error.InvalidHostName => return error.InvalidHostName,
+            };
+            const conn = try c.connectTcp(host_name, uriPort(uri, protocol), protocol);
+            errdefer {
+                conn.closing = true;
+                c.connection_pool.release(conn, c.io);
+            }
+            options.connection = conn;
+            return c.request(method, uri, options);
+        }
+    }
+    return c.request(method, uri, options);
+}
+
+// ---- streamed requests -------------------------------------------------------
+
+/// Zero disables a limit.
+pub const Timeouts = struct {
+    /// From sending the request to the first useful event.
+    first_payload_ms: u32 = 0,
+    /// Between two reads after that.
+    idle_ms: u32 = 0,
+};
+
+pub const NetFailure = enum {
+    connection_refused,
+    /// Name resolution, routing and other connection problems.
+    connect,
+    /// The TLS handshake failed. `std` does not say why; almost always it is
+    /// the certificate, so repeating does not help.
+    tls,
+    first_payload_timeout,
+    idle_timeout,
+    closed,
+    /// A line or an event was larger than allowed.
+    protocol_limit,
+};
+
+pub const Outcome = union(enum) {
+    /// The stream ended or the handler stopped it.
+    done,
+    /// A status other than 2xx, with the start of its body.
+    status: struct { code: u16, body: []const u8 },
+    failed: struct { kind: NetFailure, detail: []const u8 },
+    canceled,
+};
+
+/// Progress of one request, shared with its watcher.
+pub const Activity = struct {
+    started_ms: i64,
+    last_ms: std.atomic.Value(i64),
+    payload: std.atomic.Value(bool) = .init(false),
+
+    pub fn init(io: Io) Activity {
+        const now = util.monoMs(io);
+        return .{ .started_ms = now, .last_ms = .init(now) };
+    }
+
+    /// The first useful event arrived; only the idle limit applies from here.
+    pub fn markPayload(act: *Activity) void {
+        act.payload.store(true, .release);
+    }
+};
+
+const Watched = enum { first_payload_timeout, idle_timeout, canceled };
+
+fn watch(io: Io, act: *const Activity, limits: Timeouts, cancel: *const Cancel) Io.Cancelable!Watched {
+    while (true) {
+        if (cancel.requested()) return .canceled;
+        const now = util.monoMs(io);
+        const waiting = !act.payload.load(.acquire);
+        const limit: i64 = if (waiting) limits.first_payload_ms else limits.idle_ms;
+        const since = if (waiting) act.started_ms else act.last_ms.load(.acquire);
+        var step: i64 = 50;
+        if (limit > 0) {
+            if (now - since >= limit) return if (waiting) .first_payload_timeout else .idle_timeout;
+            step = @min(step, limit - (now - since));
+        }
+        try Io.sleep(io, .fromMilliseconds(step), .awake);
+    }
+}
+
+pub const Post = struct {
+    url: []const u8,
+    headers: []const Header,
+    body: []const u8,
+    handler: sse.Handler,
+    limits: Timeouts = .{},
+};
+
+/// Sends one request and feeds a 2xx response to the SSE handler.
+/// Allocations go to `arena`.
+pub fn post(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: *const Cancel) Outcome {
+    if (cancel.requested()) return .canceled;
+    const U = union(enum) { http: Outcome, watch: Io.Cancelable!Watched };
+    var buf: [2]U = undefined;
+    var sel: Io.Select(U) = .init(hc.io, &buf);
+    sel.concurrent(.http, worker, .{ hc, arena, p, act, cancel }) catch return worker(hc, arena, p, act, cancel);
+    sel.concurrent(.watch, watch, .{ hc.io, act, p.limits, cancel }) catch {};
+    const first = sel.await() catch {
+        sel.cancelDiscard();
+        return .canceled;
+    };
+    sel.cancelDiscard(); // interrupts the request and waits for both tasks
+    return switch (first) {
+        .http => |o| o,
+        .watch => |w| switch (w catch return .canceled) {
+            .canceled => .canceled,
+            .first_payload_timeout => .{ .failed = .{ .kind = .first_payload_timeout, .detail = "" } },
+            .idle_timeout => .{ .failed = .{ .kind = .idle_timeout, .detail = "" } },
+        },
+    };
+}
+
+fn worker(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: *const Cancel) Outcome {
+    return exchange(hc, arena, p, act, cancel) catch |e| {
+        if (e == error.Canceled or cancel.requested()) return .canceled;
+        const kind: NetFailure = switch (e) {
+            error.ConnectionRefused => .connection_refused,
+            error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
+            error.ProtocolLimit => .protocol_limit,
+            error.HttpConnectionClosing, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer, error.HttpChunkInvalid, error.HttpChunkTruncated, error.HttpHeadersInvalid, error.HttpRequestTruncated => .closed,
+            else => .connect,
+        };
+        return .{ .failed = .{ .kind = kind, .detail = @errorName(e) } };
+    };
+}
+
+fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: *const Cancel) !Outcome {
+    const uri = try std.Uri.parse(p.url);
+    var extra: std.ArrayList(Header) = .empty;
+    var content_type: http.Client.Request.Headers.Value = .default;
+    var authorization: http.Client.Request.Headers.Value = .default;
+    for (p.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+            content_type = .{ .override = h.value };
+        } else if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            authorization = .{ .override = h.value };
+        } else try extra.append(arena, h);
+    }
+    var req = try openRequest(&hc.client, hc.env, .POST, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = true,
+        .headers = .{ .content_type = content_type, .authorization = authorization, .user_agent = .{ .override = user_agent } },
+        .extra_headers = extra.items,
+    });
+    // Only a fully read response leaves the connection reusable.
+    var reusable = false;
+    defer {
+        if (!reusable) if (req.connection) |conn| {
+            conn.closing = true;
+        };
+        req.deinit();
+    }
+    req.transfer_encoding = .{ .content_length = p.body.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(p.body);
+    try body.end();
+    try req.connection.?.flush();
+
+    var response = try req.receiveHead(&.{});
+    act.last_ms.store(util.monoMs(hc.io), .release);
+    const status: u16 = @backingInt(response.head.status);
+    const success = status >= 200 and status < 300;
+
+    const decompress_buf: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try hc.gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
+        .deflate, .gzip => try hc.gpa.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer if (decompress_buf.len > 0) hc.gpa.free(decompress_buf);
+    var transfer_buf: [16 * 1024]u8 = undefined;
+    var decompress: http.Decompress = undefined;
+    const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+
+    var parser: sse.Parser = .init(hc.gpa, p.handler);
+    defer parser.deinit();
+    var raw: std.ArrayList(u8) = .empty;
+    while (true) {
+        if (r.bufferedLen() == 0) {
+            r.fillMore() catch |e| switch (e) {
+                error.EndOfStream => break,
+                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            };
+            act.last_ms.store(util.monoMs(hc.io), .release);
+        }
+        const chunk = r.buffered();
+        if (success) {
+            parser.feed(chunk) catch |e| switch (e) {
+                error.HandlerStopped => return .done,
+                else => return e,
+            };
+        } else {
+            try raw.appendSlice(arena, chunk[0..@min(chunk.len, max_error_body - raw.items.len)]);
+            if (raw.items.len == max_error_body) break;
+        }
+        r.tossBuffered();
+        if (cancel.requested()) return error.Canceled;
+    }
+    if (!success) {
+        reusable = raw.items.len < max_error_body;
+        return .{ .status = .{ .code = status, .body = raw.items } };
+    }
+    parser.finish() catch |e| switch (e) {
+        error.HandlerStopped => {},
+        else => return e,
+    };
+    reusable = true;
+    return .done;
+}
+
+// ---- tests -------------------------------------------------------------------
+
+test "transport: configureClient parses proxy env vars" {
+    const testing = std.testing;
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Lowercase takes precedence over uppercase, auth is encoded, scheme defaults to http.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("HTTP_PROXY", "http://upper.proxy:8080");
+        try env.put("http_proxy", "http://alice:secret@lower.proxy:3128");
+        try env.put("HTTPS_PROXY", "secure.proxy:8443");
+
+        var c: http.Client = .{ .allocator = testing.allocator, .io = io };
+        defer c.deinit();
+        configureClient(&c, arena.allocator(), &env);
+
+        try testing.expect(c.http_proxy != null);
+        try testing.expectEqualStrings("lower.proxy", c.http_proxy.?.host.bytes);
+        try testing.expectEqual(@as(u16, 3128), c.http_proxy.?.port);
+        try testing.expectEqual(http.Client.Protocol.plain, c.http_proxy.?.protocol);
+        try testing.expectEqualStrings("Basic YWxpY2U6c2VjcmV0", c.http_proxy.?.authorization.?);
+
+        try testing.expect(c.https_proxy != null);
+        try testing.expectEqualStrings("secure.proxy", c.https_proxy.?.host.bytes);
+        try testing.expectEqual(@as(u16, 8443), c.https_proxy.?.port);
+        try testing.expect(c.https_proxy.?.authorization == null);
+    }
+
+    // ALL_PROXY fallback and resilience against malformed HTTP_PROXY.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("HTTP_PROXY", "://not-a-valid-uri");
+        try env.put("ALL_PROXY", "http://all.proxy:9090");
+
+        var c: http.Client = .{ .allocator = testing.allocator, .io = io };
+        defer c.deinit();
+        configureClient(&c, arena.allocator(), &env);
+
+        try testing.expect(c.http_proxy == null);
+        try testing.expect(c.https_proxy != null);
+        try testing.expectEqualStrings("all.proxy", c.https_proxy.?.host.bytes);
+        try testing.expectEqual(@as(u16, 9090), c.https_proxy.?.port);
+    }
+}
+
+test "transport: matchesNoProxy and shouldBypassProxy" {
+    const testing = std.testing;
+    try testing.expect(matchesNoProxy("*", "api.anthropic.com", 443));
+    try testing.expect(matchesNoProxy("localhost, 127.0.0.1", "localhost", 80));
+    try testing.expect(matchesNoProxy("localhost, 127.0.0.1", "LOCALHOST.", 8080));
+    try testing.expect(matchesNoProxy("localhost, 127.0.0.1", "127.0.0.1", 8080));
+    try testing.expect(!matchesNoProxy("localhost, 127.0.0.1", "127.0.0.2", 8080));
+
+    // Domain suffixes (plain, leading dot, wildcard prefix)
+    try testing.expect(matchesNoProxy("example.com", "example.com", 443));
+    try testing.expect(matchesNoProxy("example.com", "api.example.com", 443));
+    try testing.expect(!matchesNoProxy("example.com", "badexample.com", 443));
+    try testing.expect(matchesNoProxy(".corp.local", "svc.corp.local", 443));
+    try testing.expect(matchesNoProxy(".corp.local", "corp.local", 443));
+    try testing.expect(matchesNoProxy("*.corp.local", "a.b.corp.local", 443));
+    try testing.expect(!matchesNoProxy(".corp.local", "evilcorp.local", 443));
+
+    // Port-specific rules and IPv6
+    try testing.expect(matchesNoProxy("localhost:8080", "localhost", 8080));
+    try testing.expect(!matchesNoProxy("localhost:8080", "localhost", 8081));
+    try testing.expect(matchesNoProxy("::1", "[::1]", 443));
+    try testing.expect(matchesNoProxy("[::1]:8443", "::1", 8443));
+    try testing.expect(!matchesNoProxy("[::1]:8443", "::1", 443));
+    try testing.expect(matchesNoProxy("::1", "0:0:0:0:0:0:0:1", 80));
+
+    // CIDRs
+    try testing.expect(matchesNoProxy("10.0.0.0/8, 192.168.1.0/24", "10.23.45.67", 443));
+    try testing.expect(!matchesNoProxy("10.0.0.0/8, 192.168.1.0/24", "11.0.0.1", 443));
+    try testing.expect(matchesNoProxy("192.168.1.0/24", "192.168.1.99", 80));
+    try testing.expect(!matchesNoProxy("192.168.1.0/24", "192.168.2.1", 80));
+    try testing.expect(matchesNoProxy("fd00::/8", "fd12:3456::1", 443));
+    try testing.expect(!matchesNoProxy("fd00::/8", "fe80::1", 443));
+
+    // Env precedence: no_proxy over NO_PROXY
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("NO_PROXY", "upper.internal");
+    try env.put("no_proxy", "lower.internal");
+    try testing.expect(shouldBypassProxy(&env, try std.Uri.parse("https://api.lower.internal/v1")));
+    try testing.expect(!shouldBypassProxy(&env, try std.Uri.parse("https://api.upper.internal/v1")));
+}
