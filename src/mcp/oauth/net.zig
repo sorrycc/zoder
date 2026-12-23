@@ -70,7 +70,7 @@ fn send(n: *const Net, a: Allocator, first: fetch.Request, timeout_ms: i64, redi
             r.address = place;
             const x = fetch.fetch(n.http, a, r, n.cancel);
             // The next address of the same host.
-            if (x == .failed and x.failed.refused and i + 1 < places.len) continue;
+            if (x == .failed and notConnected(x.failed.detail) and i + 1 < places.len) continue;
             break x;
         } else unreachable; // there is at least one
         switch (o) {
@@ -84,6 +84,15 @@ fn send(n: *const Net, a: Allocator, first: fetch.Request, timeout_ms: i64, redi
             },
         }
     }
+}
+
+/// Whether a request failed before anything was sent: nobody listens there, or
+/// this machine has no way to that kind of address.
+fn notConnected(detail: []const u8) bool {
+    for ([_]anyerror{ error.ConnectionRefused, error.NetworkUnreachable, error.HostUnreachable, error.AddressUnavailable, error.AddressFamilyUnsupported }) |e| {
+        if (std.mem.eql(u8, detail, @errorName(e))) return true;
+    }
+    return false;
 }
 
 const Checked = union(enum) {
@@ -255,6 +264,12 @@ test "oauth net: addresses" {
     }) |x| try testing.expectEqual(x[1], classify(try .parse(x[0], 0)));
     for ([_][]const u8{ "localhost", "a.localhost", "127.1.1.1", "::1" }) |h| try testing.expect(isLocalName(h));
     for ([_][]const u8{ "localhost.example.com", "10.0.0.1", "example.com" }) |h| try testing.expect(!isLocalName(h));
+}
+
+test "oauth net: when the next address is tried" {
+    for ([_][]const u8{ "ConnectionRefused", "NetworkUnreachable", "HostUnreachable", "AddressUnavailable", "AddressFamilyUnsupported" }) |s| try testing.expect(notConnected(s));
+    // A code may have arrived: it is not sent twice.
+    for ([_][]const u8{ "ConnectionResetByPeer", "HttpConnectionClosing", "ReadFailed", "WriteFailed", "TlsInitializationFailed", "" }) |s| try testing.expect(!notConnected(s));
 }
 
 test "oauth net: forms" {

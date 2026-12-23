@@ -209,35 +209,59 @@ fn refresh(s: *TokenSource, a: Allocator, old: *const Credential, cancel: *const
 
 // ---- for sign-ins -----------------------------------------------------------
 
-/// The store has something new.
-pub fn changed(s: *TokenSource) void {
-    s.mutex.lockUncancelable(s.store.io);
-    defer s.mutex.unlock(s.store.io);
-    s.now = null;
-    s.fresh_until = 0;
-    s.only_here = false;
-    s.refused = "";
-}
-
 /// What there is to work with. In `a`.
 pub fn current(s: *TokenSource, a: Allocator) Allocator.Error!?Credential {
     s.mutex.lockUncancelable(s.store.io);
     defer s.mutex.unlock(s.store.io);
+    return s.look(a);
+}
+
+fn look(s: *TokenSource, a: Allocator) Allocator.Error!?Credential {
     if (!s.only_here) try s.reload(a);
     return if (s.now) |*c| try c.clone(a) else null;
 }
 
-/// Puts a credential in place, also when it cannot be saved. The caller holds
-/// the lock of the store.
-pub fn put(s: *TokenSource, a: Allocator, c: *const Credential) Allocator.Error!void {
+/// Keeps requests and other processes away while a credential is changed.
+pub fn hold(s: *TokenSource, a: Allocator, cancel: *const Cancel) Allocator.Error!Held {
+    // In the same order as a refresh, or each would wait for the other.
     s.mutex.lockUncancelable(s.store.io);
-    defer s.mutex.unlock(s.store.io);
-    s.only_here = !try s.store.save(a, s.key, c);
-    try s.keep(c);
-    s.refused = "";
-    s.fresh_until = 0;
-    if (s.only_here) if (s.warn) |w| w.func(w.ptr, try std.fmt.allocPrint(a, "[mcp] The credentials of \"{s}\" could not be saved; they are kept until the end of this session.", .{s.name}));
+    errdefer s.mutex.unlock(s.store.io);
+    return .{ .s = s, .file = try s.store.lock(a, s.key, Store.lock_wait_ms, cancel) };
 }
+
+pub const Held = struct {
+    s: *TokenSource,
+    file: ?Store.Lock,
+
+    pub fn release(h: Held) void {
+        if (h.file) |l| l.release();
+        h.s.mutex.unlock(h.s.store.io);
+    }
+
+    /// Like `TokenSource.current`.
+    pub fn current(h: Held, a: Allocator) Allocator.Error!?Credential {
+        return h.s.look(a);
+    }
+
+    pub fn remove(h: Held, a: Allocator) Allocator.Error!void {
+        const s = h.s;
+        _ = try s.store.remove(a, s.key);
+        s.now = null;
+        s.fresh_until = 0;
+        s.only_here = false;
+        s.refused = "";
+    }
+
+    /// Puts a credential in place, also when it cannot be saved.
+    pub fn put(h: Held, a: Allocator, c: *const Credential) Allocator.Error!void {
+        const s = h.s;
+        s.only_here = !try s.store.save(a, s.key, c);
+        try s.keep(c);
+        s.refused = "";
+        s.fresh_until = 0;
+        if (s.only_here) if (s.warn) |w| w.func(w.ptr, try std.fmt.allocPrint(a, "[mcp] The credentials of \"{s}\" could not be saved; they are kept until the end of this session.", .{s.name}));
+    }
+};
 
 /// Texts that must not be repeated anywhere; they live as long as the source.
 /// Does not wait for the network.
@@ -308,9 +332,69 @@ test "oauth tokens: refresh, refusal and what is left" {
     try testing.expectEqualStrings("plain", x.get(x.ptr, a, null, &never).token);
     try testing.expect(x.get(x.ptr, a, "plain", &never) == .none);
     try testing.expect(x.get(x.ptr, a, null, &never) == .none); // not tried again
-    s.changed();
+    // Put in place by a person: tried again.
+    {
+        const h = try s.hold(a, &never);
+        defer h.release();
+        try h.put(a, &c);
+    }
     try testing.expectEqualStrings("plain", x.get(x.ptr, a, null, &never).token);
     var list: std.ArrayList([]const u8) = .empty;
     try s.secrets(a, &list);
     try testing.expectEqual(5, list.items.len); // old ones too
+    {
+        const h = try s.hold(a, &never);
+        defer h.release();
+        try h.remove(a);
+    }
+    try testing.expect(x.get(x.ptr, a, null, &never) == .none);
+}
+
+test "oauth tokens: a change and a refresh do not wait for each other" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(a);
+    var hc: fetch.HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+    const store: Store = .{ .io = io, .dir = try std.fmt.allocPrint(a, "{s}/o", .{try tmp.dir.realPathFileAlloc(io, ".", a)}) };
+    // Nobody listens there: a refresh would fail.
+    const s = try create(testing.allocator, &store, &hc, &.{ .name = "x", .scope = .user, .source = "", .kind = .http, .url = "http://127.0.0.1:1" });
+    defer s.destroy();
+    const never: Cancel = .{};
+    const old: Credential = .{ .issuer = "i", .token_url = "http://127.0.0.1:1", .client_id = "c", .access_token = "old", .refresh_token = "r", .expires_at = 1 };
+    (try store.lock(a, s.key, 0, &never)).?.release(); // creates the directories
+    try testing.expect(try store.save(a, s.key, &old));
+
+    const Request = struct {
+        s: *TokenSource,
+        a: Allocator,
+        cancel: *const Cancel,
+        got: http.Bearer = .none,
+
+        fn run(r: *@This()) void {
+            r.got = get(r.s, r.a, null, r.cancel);
+        }
+    };
+    var r: Request = .{ .s = s, .a = a, .cancel = &never };
+    const begin = util.monoMs(io);
+    const thread = blk: {
+        const h = try s.hold(a, &never);
+        defer h.release();
+        const t = try std.Thread.spawn(.{}, Request.run, .{&r});
+        errdefer t.join();
+        try never.sleep(io, 200);
+        try testing.expectEqualStrings("old", (try h.current(a)).?.access_token);
+        try h.put(a, &.{ .access_token = "new" });
+        break :blk t;
+    };
+    thread.join();
+    try testing.expectEqualStrings("new", r.got.token);
+    try testing.expect(util.monoMs(io) - begin < Store.lock_wait_ms / 2);
 }

@@ -84,6 +84,10 @@ pub const Context = struct {
         x.stderr.flush() catch {};
     }
 
+    fn nobody(x: *Context, name: []const u8) void {
+        x.say("Error: cannot authorize \"{s}\" without a browser or a terminal; run this command on a machine with one", .{name});
+    }
+
     fn find(x: *Context, name: []const u8) ?*const Server {
         for (x.servers) |*s| if (std.mem.eql(u8, s.name, name)) return s;
         return null;
@@ -187,7 +191,12 @@ const Login = struct {
             // `finished` follows at once, unless there was no flow.
             .silent => {},
             .failed => |why| l.refused = l.x.a.dupe(u8, why) catch "Out of memory",
-            .needs_user => |y| l.show(y) catch l.cancel.set(),
+            .needs_user => |y| {
+                if (l.tty or l.browser) return l.show(y) catch l.cancel.set();
+                // There was a token, but it is of no use any more.
+                l.done = true;
+                l.x.nobody(l.name);
+            },
         }
     }
 
@@ -204,8 +213,10 @@ const Login = struct {
     fn finished(ctx: *anyopaque, _: *Runtime, r: auth.AuthDone) void {
         const l: *Login = @ptrCast(@alignCast(ctx));
         const x = l.x;
+        if (l.done) return;
         l.done = true;
         if (r == .failed) return x.say("Error: {s}", .{r.failed});
+        if (!l.saved()) return x.say("Error: signed in to \"{s}\", but the credentials could not be saved, so they are lost.", .{l.name});
         const e = x.manager.find(l.name).?;
         if (e.client.status != .connected) {
             return x.say("Signed in to \"{s}\", but the server cannot be used: {s}", .{ l.name, if (e.client.problem.len > 0) e.client.problem else "it did not connect" });
@@ -213,6 +224,14 @@ const Login = struct {
         const n = e.client.tools.len;
         x.say("{s} \"{s}\"; {d} tool{s} available.", .{ if (l.open) "Signed in to" else "Already signed in to", l.name, n, if (n == 1) " is" else "s are" });
         l.code = exit_code.success;
+    }
+
+    /// Whether a session will find the token.
+    fn saved(l: *Login) bool {
+        const x = l.x;
+        const k = Store.key(x.a, x.find(l.name).?) catch return false;
+        const got = x.sign_in.store.load(x.a, k) catch return false;
+        return got == .ok and got.ok.access_token.len > 0;
     }
 
     // ---- an address from the terminal ---------------------------------------
@@ -264,7 +283,7 @@ fn login(x: *Context, name: []const u8) Allocator.Error!u8 {
     if (!tty and !browser and s.isRemote() and s.header("authorization") == null) {
         const known = try x.sign_in.store.load(x.a, try Store.key(x.a, s));
         if (known != .ok or x.o.scope.len > 0) {
-            x.say("Error: cannot authorize \"{s}\" without a browser or a terminal; run this command on a machine with one", .{name});
+            x.nobody(name);
             return exit_code.failure;
         }
     }

@@ -81,7 +81,8 @@ pub const Found = union(enum) { ok: Metadata, failed: []const u8, canceled };
 /// `header` is the `WWW-Authenticate` of a refusal, or "" when there is none.
 pub fn discover(n: *const net.Net, a: Allocator, server_url: []const u8, header_: []const u8, c: *const Config) Allocator.Error!Found {
     var out: Metadata = .{ .authorization_url = c.authorization_url, .token_url = c.token_url, .registration_url = c.registration_url, .issuer = c.issuer, .scopes = c.scopes };
-    if (c.authorization_url.len > 0 and c.token_url.len > 0) return checked(n, a, out);
+    const complete = c.authorization_url.len > 0 and c.token_url.len > 0;
+    if (complete and out.scopes.len > 0) return checked(n, a, out);
 
     var header = header_;
     if (header.len == 0) switch (try net.probe(n, a, server_url)) {
@@ -89,6 +90,11 @@ pub fn discover(n: *const net.Net, a: Allocator, server_url: []const u8, header_
         .failed => {},
         .canceled => return .canceled,
     };
+    if (complete) {
+        // There is nothing to find out but what the server wants.
+        out.scopes = try challenge.param(a, header, "scope") orelse "";
+        return checked(n, a, out);
+    }
     const server = (try url_mod.parse(a, server_url)) orelse return .{ .failed = "the URL of the server is not valid" };
     var resource: ?json.Value = null;
     const hint = try challenge.param(a, header, "resource_metadata") orelse "";

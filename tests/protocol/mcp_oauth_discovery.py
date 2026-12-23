@@ -53,6 +53,17 @@ def test_known_client(model):
     equal((web.grants[0]["client_secret"], saved["auth_method"]), ("s3cret-client", "post"))
 
 
+def test_known_endpoints(model):
+    """Nothing to find out, but the server still says which rights it wants."""
+    for scopes, want in ((None, "read"), (["a"], "a")):
+        web = OAuth(["names=echo"])
+        with tempfile.TemporaryDirectory() as d:
+            oauth = {"clientId": "known", "authorizationUrl": web.origin + "/authorize", "tokenUrl": web.origin + "/token", **({"scopes": scopes} if scopes else {})}
+            code, _, err = Place(d, {"w": {"url": web.url, "oauth": oauth}}).run(BINARY, "login", "w")
+            equal(code, 0, err)
+        equal(web.authorized[0].get("scope"), want)
+
+
 def test_basic(model):
     web, saved, _ = login(["basic-only"])
     check("client_secret" not in web.grants[0], "the secret is in the body")

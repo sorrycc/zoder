@@ -118,6 +118,40 @@ def test_pasted(model):
         equal(len(place.saved()), 1)
 
 
+def test_pasted_in_vain(model):
+    """A sign-in that is over does not ask for another address."""
+    web = OAuth(["names=echo", "token-redirect=http://localhost:1/"])
+    with tempfile.TemporaryDirectory() as d:
+        place = place_of(d, web)
+        master, slave = os.openpty()
+        p = place.start(BINARY, "login", "w", "--no-browser", stdin=slave)
+        os.close(slave)
+        url = ""
+        while not url:
+            line = p.stderr.readline().strip()
+            check(line or p.poll() is None, "it ended")
+            url = line if line.startswith("http") else ""
+        os.write(master, follow(url).encode() + b"\n")
+        err = p.communicate(timeout=15)[1]
+        os.close(master)
+        equal(p.returncode, 1, err)
+        check("Error: " in err and "Try again" not in err, err)
+
+
+def test_not_saved(model):
+    """A token that ends with the command is not a sign-in."""
+    web = OAuth(["names=echo"])
+    with tempfile.TemporaryDirectory() as d:
+        place = place_of(d, web)
+        os.chmod(place.state, 0o500)
+        try:
+            code, _, err = place.run(BINARY, "login", "w")
+        finally:
+            os.chmod(place.state, 0o700)
+        equal((code, place.saved()), (1, []), err)
+        check("could not be saved" in err and "available" not in err, err)
+
+
 def test_redirect_port(model):
     web = OAuth(["names=echo"])
     with tempfile.TemporaryDirectory() as d:

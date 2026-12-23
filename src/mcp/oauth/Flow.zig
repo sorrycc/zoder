@@ -350,14 +350,11 @@ const Change = struct {
             }
             return;
         };
-        const l = try store.lock(a, source.key, Store.lock_wait_ms, &never);
-        defer if (l) |y| y.release();
-        var next: Store.Credential = try source.current(a) orelse .{};
+        const held = try source.hold(a, &never);
+        defer held.release();
+        var next: Store.Credential = try held.current(a) orelse .{};
         switch (x.what) {
-            .clear => {
-                _ = try store.remove(a, source.key);
-                return source.changed();
-            },
+            .clear => return held.remove(a),
             .rights => |wanted| next.pending_scope = try token.unite(a, try token.unite(a, next.scope, next.pending_scope), wanted),
             .token => |t| {
                 const conf = &x.config;
@@ -379,7 +376,7 @@ const Change = struct {
         }
         next.server_name = x.name;
         next.server_url = x.url;
-        try source.put(a, &next);
+        try held.put(a, &next);
     }
 
     fn applied(ctx: ?*anyopaque, rt: *Runtime, r: Runtime.Result) void {
@@ -557,11 +554,12 @@ const Flow = struct {
             f.starting = null;
             w.cont.func(w.cont.ctx, rt, if (how == .ok) .silent else .{ .failed = how.failed });
         }
+        // First, so that whoever sent the last answer knows that it is over.
+        if (f.finished) |k| k.func(k.ctx, rt, how);
         if (f.ending) |w| {
             f.ending = null;
             w.cont.func(w.cont.ctx, rt, how);
         }
-        if (f.finished) |k| k.func(k.ctx, rt, how);
         if (f.users == 0) f.free();
     }
 
@@ -582,8 +580,6 @@ const Flow = struct {
         if (f.before) |b| if (b.pending_scope.len > 0) return;
         const x = f.source.auth();
         f.usable = x.get(x.ptr, a, null, &f.cancel) == .token;
-        // It may have been refreshed.
-        if (f.usable) f.before = try f.source.current(a);
     }
 
     fn looked(f: *Flow) void {
@@ -621,6 +617,8 @@ const Flow = struct {
     fn prepare(f: *Flow) Allocator.Error!void {
         const a = f.arena.allocator();
         const io = f.s.rt.io;
+        // Trying the old token may have replaced or removed it.
+        f.before = try f.source.current(a);
         const n = try f.network(a, util.monoMs(io) + prepare_ms) orelse {
             f.problem = "the URL of the server is not valid";
             return;
@@ -772,17 +770,16 @@ const Flow = struct {
             },
             .canceled => return,
         };
-        const store = &f.s.store;
-        const l = try store.lock(a, f.source.key, Store.lock_wait_ms, &f.cancel);
-        defer if (l) |x| x.release();
-        const now: Store.Credential = try f.source.current(a) orelse .{};
+        const held = try f.source.hold(a, &f.cancel);
+        defer held.release();
+        const now: Store.Credential = try held.current(a) orelse .{};
         const old: Store.Credential = f.before orelse .{};
         if (!std.mem.eql(u8, now.access_token, old.access_token) or !std.mem.eql(u8, now.refresh_token, old.refresh_token)) {
             f.problem = "OAuth credentials changed during authorization";
             return;
         }
         if (f.cancel.requested()) return;
-        try f.source.put(a, &.{
+        try held.put(a, &.{
             .server_name = f.server.name,
             .server_url = f.server.url,
             .issuer = f.meta.issuer,

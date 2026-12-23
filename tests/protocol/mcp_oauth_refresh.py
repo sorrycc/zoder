@@ -155,3 +155,35 @@ def test_never_taken(model):
         equal(code, 1)
         check('Signed in to "w", but the server cannot be used' in err, err)
         check(len(web.grants) <= 2, "too many requests for tokens")
+
+
+def test_sign_in_again(model):
+    """The stored credential turns out to be dead during the sign-in itself."""
+    for expired in (True, False):
+        with signed_in("invalid-grant") as x:
+            x.web.tokens.clear()
+            if expired:
+                x.expire()
+            code, _, err = x.place.run(BINARY, "login", "w")
+            equal(code, 0, err)
+            equal((len(x.web.authorized), x.place.saved()[0]["access_token"]), (2, "acc3ss-2"))
+
+
+def test_sign_in_after_refresh(model):
+    """The server refuses the stored token and the one that replaces it."""
+    with signed_in("rotate") as x:
+        x.web.on["refuse-tokens"] = ""
+        code, _, err = x.place.run(BINARY, "login", "w")
+        equal((code, len(x.web.authorized)), (1, 2), err)
+        check('Signed in to "w", but the server cannot be used' in err, err)
+
+
+def test_nobody_to_ask(model):
+    """The stored credential is dead and there is nobody who could sign in."""
+    with signed_in("invalid-grant") as x:
+        x.expire()
+        started = time.monotonic()
+        code, _, err = x.place.run(BINARY, "login", "w", "--no-browser")
+        equal(code, 1, err)
+        check("without a browser or a terminal" in err and "Open this URL" not in err, err)
+        check(time.monotonic() - started < 15, "it waited")
