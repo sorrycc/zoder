@@ -9,11 +9,13 @@ const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const transcript = @import("transcript.zig");
+const text_file = @import("../tools/text_file.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const max_file_bytes = 512 << 20;
 const probe_bytes = 64 << 10;
+const missing_text = "[The start of this session could not be read.]";
 const interrupted_text = "Error: tool execution was interrupted (stream truncated)";
 
 pub const Loaded = struct {
@@ -98,6 +100,22 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     }
     std.mem.reverse(transcript.Record, chain.items);
     out.entries = try join(a, chain.items);
+    if (out.broken_chain and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
+    return out;
+}
+
+/// Stands in for the lost message `uuid`: a request has to start with the user.
+fn addStart(a: Allocator, entries: []const c.Entry, uuid: c.Uuid) Allocator.Error![]const c.Entry {
+    const out = try a.alloc(c.Entry, entries.len + 1);
+    @memcpy(out[1..], entries);
+    out[0] = .{
+        .uuid = uuid,
+        .parent = null,
+        .timestamp_ms = entries[0].timestamp_ms,
+        .message = .{ .role = .user, .blocks = try a.dupe(types.Block, &.{.{ .text = .{ .text = missing_text } }}) },
+        .meta = .{ .synthetic = true },
+    };
+    out[1].parent = uuid;
     return out;
 }
 
@@ -162,6 +180,8 @@ pub fn repairPairs(a: Allocator, messages: []const c.Message) Allocator.Error![]
 
 /// Restores what the agent knows about files from the calls it made.
 pub fn restoreFiles(state: *c.FileState, entries: []const c.Entry) error{OutOfMemory}!void {
+    var arena: std.heap.ArenaAllocator = .init(state.gpa);
+    defer arena.deinit();
     for (entries, 0..) |e, i| {
         if (e.message.role != .assistant) continue;
         for (e.message.blocks) |b| if (b == .tool_use) {
@@ -184,10 +204,10 @@ pub fn restoreFiles(state: *c.FileState, entries: []const c.Entry) error{OutOfMe
                 if (!whole) continue;
                 content = json.str(file, "content");
             }
-            var hash: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
+            // Hashed the way the file will be read back, as Write does.
+            if (kind == .Write) content = (try text_file.decode(arena.allocator(), content)).content;
             // The time of the message, because the time of the file is unknown.
-            try state.put(path, .{ .hash = hash, .mtime_ms = r.time_ms, .full = true });
+            try state.put(path, .{ .hash = text_file.hash(content), .mtime_ms = r.time_ms, .full = true });
         };
     }
 }
@@ -345,6 +365,14 @@ test "resume: chains, leaves and damage" {
     // The parent is missing.
     const lost = try parse(a, single.out.items[whole..]);
     try std.testing.expect(lost.broken_chain and lost.entries.len == 1);
+    // What is left starts with an answer.
+    var headless: Builder = .{ .a = a };
+    try headless.say(.user, "gone");
+    const cut = headless.out.items.len;
+    try headless.say(.assistant, "b");
+    const rest = try parse(a, headless.out.items[cut..]);
+    try std.testing.expect(rest.broken_chain and rest.entries.len == 2 and rest.entries[0].message.role == .user);
+    try std.testing.expectEqualStrings(&rest.entries[0].uuid, &rest.entries[1].parent.?);
 }
 
 test "resume: calls and results are paired" {
@@ -386,8 +414,8 @@ test "resume: file knowledge" {
         }
     }.call;
     try b.add(.assistant, &.{
-        try call(a, "1", "Read", "{\"file_path\":\"/a\"}"),                      try call(a, "2", "Read", "{\"file_path\":\"/part\"}"),
-        try call(a, "3", "Write", "{\"file_path\":\"/w\",\"content\":\"new\"}"), try call(a, "4", "Write", "{\"file_path\":\"/bad\",\"content\":\"\"}"),
+        try call(a, "1", "Read", "{\"file_path\":\"/a\"}"),                            try call(a, "2", "Read", "{\"file_path\":\"/part\"}"),
+        try call(a, "3", "Write", "{\"file_path\":\"/w\",\"content\":\"new\\r\\n\"}"), try call(a, "4", "Write", "{\"file_path\":\"/bad\",\"content\":\"\"}"),
     }, &.{});
     const whole = try json.parse(a, "{\"type\":\"text\",\"file\":{\"content\":\"x\\n\",\"startLine\":1,\"numLines\":2,\"totalLines\":2}}");
     const page = try json.parse(a, "{\"type\":\"text\",\"file\":{\"content\":\"x\",\"startLine\":1,\"numLines\":1,\"totalLines\":2}}");
@@ -402,6 +430,7 @@ test "resume: file knowledge" {
     std.crypto.hash.sha2.Sha256.hash("x\n", &want, .{});
     try std.testing.expectEqualSlices(u8, &want, &state.get("/a").?.hash);
     try std.testing.expectEqual(5, state.get("/w").?.mtime_ms);
+    try std.testing.expectEqualSlices(u8, &text_file.hash("new\n"), &state.get("/w").?.hash);
     try std.testing.expect(state.get("/part") == null and state.get("/bad") == null);
 }
 

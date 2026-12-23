@@ -17,6 +17,7 @@ const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
 const text_file = @import("../tools/text_file.zig");
+const unchanged_text = @import("../tools/read.zig").unchanged_text;
 const Store = @import("../session/store.zig").Store;
 const Allocator = std.mem.Allocator;
 const Message = types.Message;
@@ -173,6 +174,30 @@ fn tokenGap(message: []const u8) ?u64 {
         if (y.value > x.value and isTokens(message[y.end..]) and has(message[0..x.start], &.{"limit"}) and has(between, &.{ "result", "contain", "used" })) return y.value - x.value;
     };
     return null;
+}
+
+/// The files whose content a Read in `tail` returned. An answer that only
+/// refers to an earlier Read does not count: the summary replaces that one.
+fn shownFiles(a: Allocator, tail: []const Message, cwd: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (tail) |m| for (m.blocks) |b| if (b == .tool_use and std.mem.eql(u8, b.tool_use.name, "Read")) {
+        const path = json.str(b.tool_use.input, "file_path");
+        if (path.len > 0 and hasContent(tail, b.tool_use.id)) try out.append(a, try std.fs.path.resolve(a, &.{ cwd, path }));
+    };
+    return out.items;
+}
+
+fn hasContent(tail: []const Message, id: []const u8) bool {
+    for (tail) |m| for (m.blocks) |b| if (b == .tool_result and std.mem.eql(u8, b.tool_result.tool_use_id, id)) {
+        const r = b.tool_result;
+        return !r.is_error and !(r.content == .string and std.mem.startsWith(u8, r.content.string, unchanged_text));
+    };
+    return false;
+}
+
+fn listed(list: []const []const u8, path: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, path)) return true;
+    return false;
 }
 
 // ---- texts ------------------------------------------------------------------
@@ -429,6 +454,8 @@ const Job = struct {
     messages: std.ArrayList(Message) = .empty,
     note: ?[]const u8 = null,
     files: []File = &.{},
+    /// Files whose content the preserved messages show.
+    shown: []const []const u8 = &.{},
     access: ?Engine.Access = null,
     boundary: c.Uuid = undefined,
     after: u64 = 0,
@@ -589,9 +616,14 @@ const Job = struct {
         }
         // Tool calls are ignored; nothing runs during a compaction.
         var text: std.ArrayList(u8) = .empty;
-        for (j.response.?.blocks) |b| if (b == .text) try text.appendSlice(a, b.text.text);
-        j.summary = try parseSummary(a, text.items) orelse {
-            if (j.retried) return j.fail("The model returned an empty summary.");
+        const r = j.response.?;
+        // The history must not be replaced by an apology.
+        if (r.stop_reason == .refusal) return j.fail("The model refused to write a summary.");
+        for (r.blocks) |b| if (b == .text) try text.appendSlice(a, b.text.text);
+        // Cut off before the summary began: there is only a draft.
+        const only_draft = r.stop_reason == .max_tokens and std.mem.find(u8, text.items, "<summary>") == null;
+        j.summary = (if (only_draft) null else try parseSummary(a, text.items)) orelse {
+            if (j.retried) return j.fail(if (only_draft) "The summary was cut off by the output limit." else "The model returned an empty summary.");
             j.retried = true;
             return j.ask();
         };
@@ -616,23 +648,16 @@ const Job = struct {
         if (tokens.messages(j.messages.items) >= j.count) return j.fail("The summary is not shorter than the conversation.");
 
         // Files that the agent used last come back, unless it still sees them.
+        j.shown = try shownFiles(a, j.parts.tail, j.scope.cwd);
         var buf: [restore_files * 4][]const u8 = undefined;
         var files: std.ArrayList(File) = .empty;
         for (j.scope.read_state.recent(&buf)) |path| {
             if (files.items.len == restore_files) break;
-            if (!keeps(j.parts.tail, path)) try files.append(a, .{ .path = try a.dupe(u8, path) });
+            if (!listed(j.shown, path)) try files.append(a, .{ .path = try a.dupe(u8, path) });
         }
         j.files = files.items;
         j.access = .init(j.m.engine, j.scope);
         try j.m.rt.spawn(j.cont(commit), readFiles, j);
-    }
-
-    /// Whether one of the preserved calls read `path`.
-    fn keeps(tail: []const Message, path: []const u8) bool {
-        for (tail) |m| for (m.blocks) |b| if (b == .tool_use and std.mem.eql(u8, b.tool_use.name, "Read")) {
-            if (std.mem.endsWith(u8, path, std.mem.trimStart(u8, json.str(b.tool_use.input, "file_path"), "./"))) return true;
-        };
-        return false;
     }
 
     fn readFiles(_: Allocator, j: *Job) c.Runtime.Result {
@@ -770,10 +795,16 @@ const Job = struct {
         const Kept = struct { path: []const u8, state: c.FileState.State };
         var kept: std.ArrayList(Kept) = .empty;
         var it = known.map.iterator();
-        while (it.next()) |e| if (keeps(j.parts.tail, e.key_ptr.*)) try kept.append(a, .{ .path = try a.dupe(u8, e.key_ptr.*), .state = e.value_ptr.state });
+        while (it.next()) |e| if (listed(j.shown, e.key_ptr.*)) try kept.append(a, .{ .path = try a.dupe(u8, e.key_ptr.*), .state = e.value_ptr.state });
         known.clear();
+        // The latest goes in last, so that the order of use survives.
+        var i = j.files.len;
+        while (i > 0) {
+            i -= 1;
+            const f = j.files[i];
+            if (f.text != null) try known.put(f.path, f.state);
+        }
         for (kept.items) |k| try known.put(k.path, k.state);
-        for (j.files) |f| if (f.text != null) try known.put(f.path, f.state);
     }
 
     fn written(j: *Job) Allocator.Error!void {
@@ -855,6 +886,36 @@ test "compact: what is preserved" {
     try expect(manual.old.len == 3 and manual.tail.len == 3 and manual.unanswered.len == 0);
     const single = split(all[0..3], .auto);
     try expect(single.old.len == 3 and single.tail.len == 0 and single.unanswered.len == 0);
+}
+
+test "compact: files that the preserved messages show" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = struct {
+        fn read(al: Allocator, id: []const u8, input: []const u8) !Block {
+            return .{ .tool_use = .{ .id = id, .name = "Read", .input = try json.parse(al, input) } };
+        }
+    }.read;
+    const tail = [_]Message{
+        .{ .role = .assistant, .blocks = &.{
+            try read(a, "1", "{\"file_path\":\"/w/a\"}"),
+            try read(a, "2", "{\"file_path\":\"./sub/../b\"}"),
+            try read(a, "3", "{\"file_path\":\"/w/unchanged\"}"),
+            try read(a, "4", "{\"file_path\":\"/w/failed\"}"),
+            try read(a, "5", "{}"),
+        } },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .tool_use_id = "1", .content = .{ .string = "1\tx" } } },
+            .{ .tool_result = .{ .tool_use_id = "2", .content = .{ .string = "1\ty" } } },
+            .{ .tool_result = .{ .tool_use_id = "3", .content = .{ .string = unchanged_text } } },
+            .{ .tool_result = .{ .tool_use_id = "4", .content = .{ .string = "no" }, .is_error = true } },
+            .{ .tool_result = .{ .tool_use_id = "5", .content = .{ .string = "no" }, .is_error = true } },
+        } },
+    };
+    const got = try shownFiles(a, &tail, "/w");
+    try expectEqual(2, got.len);
+    try expect(listed(got, "/w/a") and listed(got, "/w/b") and !listed(got, "/w/other/b"));
 }
 
 test "compact: dropping rounds" {

@@ -706,6 +706,26 @@ test "compact: failures stop it until the next prompt" {
     try std.testing.expectEqual(3, x.k.scope.compaction.failures);
 }
 
+test "compact: a refusal or a draft does not replace the conversation" {
+    var x: Compacting = undefined;
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            const refusal: Reply = .{ .say = .{ .blocks = &.{text("I can't help with that.")}, .stop = .refusal } };
+            const draft: Reply = .{ .say = .{ .blocks = &.{text("<analysis>half")}, .stop = .max_tokens } };
+            return a.dupe(Reply, &.{
+                try useTool(a, "1", 10),     try useTool(a, "2", 99_000), refusal,
+                try useTool(a, "3", 99_000), draft,                       draft,
+                try answers(a, "fin"),
+            });
+        }
+    }.f);
+    defer x.deinit();
+    try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+    try std.testing.expectEqual(7, x.k.script.sent.items.len);
+    try std.testing.expectEqual(2, x.k.scope.compaction.failures);
+    try std.testing.expect(std.mem.find(u8, try x.k.sentText(6), "call:1") != null);
+}
+
 test "compact: a prompt that is too long" {
     const long: Reply = .{ .fail = .{ .kind = .prompt_too_long, .message = "too long" } };
     // The summary helps.

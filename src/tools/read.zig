@@ -12,7 +12,8 @@ const Allocator = std.mem.Allocator;
 const default_lines = 2000;
 const max_output_bytes = 256 * 1024;
 const max_output_tokens = 25_000;
-const unchanged_text = "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead.";
+/// Stands for content that is somewhere earlier in the conversation.
+pub const unchanged_text = "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead.";
 
 const vtable: c.Tool.VTable = .{
     .normalize = normalize,
