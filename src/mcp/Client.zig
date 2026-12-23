@@ -126,9 +126,9 @@ instructions: []const u8 = "",
 challenge: []const u8 = "",
 has_tools: bool = true,
 has_prompts: bool = false,
-/// Initial catalog requests (`tools/list`, `prompts/list`) still in flight
-/// before the connection settles.
-init_pending: u8 = 0,
+/// Initial catalog requests still in flight before the connection settles.
+init_tools: bool = false,
+init_prompts: bool = false,
 
 /// Owns the tools and what they point to.
 catalog: std.heap.ArenaAllocator,
@@ -284,12 +284,14 @@ fn drop(x: *Client, why: []const u8) void {
     x.stale_ms = null;
     x.list_again = false;
     x.prompts_again = false;
-    x.init_pending = 0;
+    x.init_tools = false;
+    x.init_prompts = false;
     x.stopRetry();
     if (x.fresh) |f| f.destroy();
     x.fresh = null;
     if (x.fresh_prompts) |f| f.destroy();
     x.fresh_prompts = null;
+    x.clearPrompts();
     x.dropping = true;
     defer x.dropping = false;
     while (x.pending.items.len > 0) x.pending.items[0].fail(.{ .kind = .not_connected, .text = why });
@@ -436,10 +438,12 @@ fn established(x: *Client, v: json.Value) Allocator.Error!void {
     // One that says nothing is still asked for tools; prompts only when declared.
     x.has_tools = abilities != .object or json.get(abilities, "tools") != null;
     x.has_prompts = abilities == .object and if (json.get(abilities, "prompts")) |p| p != .null else false;
+    if (!x.has_prompts) x.clearPrompts();
     if (x.link) |l| if (l.vtable.listen) |f| f(l.ptr, x.version);
     x.list_attempt = 0;
-    x.init_pending = @as(u8, @intFromBool(x.has_tools)) + @as(u8, @intFromBool(x.has_prompts));
-    if (x.init_pending == 0) {
+    x.init_tools = x.has_tools;
+    x.init_prompts = x.has_prompts;
+    if (!x.init_tools and !x.init_prompts) {
         x.status = .connected;
         x.set(&x.problem, "");
         x.settle();
@@ -448,6 +452,11 @@ fn established(x: *Client, v: json.Value) Allocator.Error!void {
     }
     if (x.has_tools) try x.list();
     if (x.has_prompts) try x.listPrompts();
+}
+
+fn clearPrompts(x: *Client) void {
+    x.prompts = &.{};
+    _ = x.prompt_catalog.reset(.free_all);
 }
 
 // ---- the list of tools ------------------------------------------------------
@@ -554,8 +563,8 @@ fn listed(x: *Client, problem: ?[]const u8) void {
         } else l.destroy();
     }
     const first = x.status == .connecting;
-    if (first and x.init_pending > 0) x.init_pending -= 1;
-    const ready = first and x.init_pending == 0;
+    if (first) x.init_tools = false;
+    const ready = first and !x.init_tools and !x.init_prompts;
     if (ready) x.status = .connected;
     x.stopRetry();
     if (problem) |why| {
@@ -573,7 +582,7 @@ fn listed(x: *Client, problem: ?[]const u8) void {
     if (ready or (!first and problem == null)) x.events.changed(x.events.ptr, x);
     if (x.list_again) {
         x.list_again = false;
-        x.list() catch {};
+        if (x.status == .connected) x.list() catch {};
     }
 }
 
@@ -678,8 +687,8 @@ fn promptsListed(x: *Client, problem: ?[]const u8) void {
     }
     if (problem) |why| if (!x.closed) if (x.events.warn) |f| f(x.events.ptr, x, why);
     const first = x.status == .connecting;
-    if (first and x.init_pending > 0) x.init_pending -= 1;
-    const ready = first and x.init_pending == 0;
+    if (first) x.init_prompts = false;
+    const ready = first and !x.init_tools and !x.init_prompts;
     if (ready) x.status = .connected;
     if (ready) x.settle();
     if (ready or (!first and problem == null)) x.events.changed(x.events.ptr, x);
@@ -872,7 +881,7 @@ fn look(x: *Client, rt: *c.Runtime) void {
 
 /// Whether a call has no answer yet.
 fn calling(x: *const Client) bool {
-    for (x.pending.items) |r| if (r.to == .call) return true;
+    for (x.pending.items) |r| if (r.to == .call or r.to == .prompt) return true;
     return false;
 }
 
@@ -1221,6 +1230,10 @@ test "mcp client: prompts discovery, paging, list_changed and getPrompt" {
     x.deliver(json.parseOrNull(a, "{\"id\":5,\"result\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"MCP-PROMPT-OK\"}}]}}").?);
     try testing.expect(got.done);
     try testing.expect(std.mem.find(u8, got.text, "MCP-PROMPT-OK") != null);
+
+    // Disconnecting clears cached prompts so a reconnect without prompts does not keep stale ones.
+    x.disconnect(.disconnected);
+    try testing.expectEqual(0, x.prompts.len);
 }
 
 test "fuzz mcp messages" {

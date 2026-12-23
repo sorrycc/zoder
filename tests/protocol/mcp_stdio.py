@@ -378,6 +378,7 @@ def test_prompts_errors_never_reach_model(model):
             ("/mcp__blocked__hi", "mcp.allowed"),
             ("/mcp__missing__hi", "not found"),
             ("/mcp__malformed", "Invalid MCP prompt"),
+            ("/mcp__t__", "Invalid MCP prompt"),
         ]
         for prompt_text, expected in cases:
             s.user(prompt_text)

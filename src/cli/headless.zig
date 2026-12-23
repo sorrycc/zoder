@@ -586,7 +586,8 @@ pub const Session = struct {
     /// Resolves and invokes `/mcp__<server>__<prompt> args`. Reports any
     /// error directly without sending raw text to the model.
     fn expandMcpPrompt(s: *Session, a: Allocator, full_name: []const u8, raw_args: []const u8) error{OutOfMemory}!?StartedMcp {
-        if (mcp_names.serverOf(full_name) == null) {
+        const seg_check = mcp_names.serverOf(full_name);
+        if (seg_check == null or 5 + seg_check.?.len + 2 >= full_name.len) {
             s.notStarted(try std.fmt.allocPrint(a, "Invalid MCP prompt command '/{s}': expected /mcp__<server>__<prompt>.", .{full_name}));
             return null;
         }
