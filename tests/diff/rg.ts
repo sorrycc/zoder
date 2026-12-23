@@ -57,7 +57,7 @@ const small: Record<string, string | Uint8Array> = {
   'ignored.log': 'end\n',
   'kept.log': 'end\n',
   '.ignore': '*.log\n!kept.log\n',
-  'dir/.gitignore': '/only-here\nsub/*.tmp\n',
+  'dir/.gitignore': '\uFEFF/only-here\nsub/*.tmp\n',
   'dir/only-here': 'end\n',
   'dir/deep/only-here': 'end\n',
   'dir/sub/a.tmp': 'end\n',
@@ -66,7 +66,7 @@ const small: Record<string, string | Uint8Array> = {
   '.git/config': 'end\n',
   '.git/HEAD': 'ref: refs/heads/x\n',
 };
-const smallRequests: Request[] = ['end', 'end$', '^end', '\\bend\\b', 'e.d', '\\w+ end', '^$', '', 'x', '[^e]nd', 'nd\\s'].flatMap((pattern) => [
+const smallRequests: Request[] = ['end', 'end$', '^end', '\\bend\\b', 'e.d', '\\w+ end', '^$', '', 'x', '[^e]nd', 'nd\\s', '[[a-z]&&[^n]]+', '[\\w--e]{1, 2}', '\\b{start}e'].flatMap((pattern) => [
   { pattern, mode: 'content' as const },
   { pattern, mode: 'content' as const, before: 1, after: 1 },
   { pattern, mode: 'files_with_matches' as const },
@@ -75,6 +75,9 @@ const smallRequests: Request[] = ['end', 'end$', '^end', '\\bend\\b', 'e.d', '\\
   { pattern, mode: 'content' as const, multiline: true },
   { pattern, mode: 'count' as const, multiline: true },
 ]);
+for (const glob of ['*.{txt}', '*.{txt,log}', '{dir}/**', '*a*i*n*.txt']) smallRequests.push({ pattern: 'end', mode: 'files_with_matches', glob });
+// After an empty match the search goes on behind a character, not inside it.
+smallRequests.push({ pattern: '\\W*', mode: 'content', only_matching: true, glob: 'cjk.txt' });
 
 /** Reasons to skip a request in a comparison. */
 const accepted = (r: Request, file: string): boolean =>

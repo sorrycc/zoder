@@ -11,7 +11,9 @@
 //! scalar value. A byte that does not start a valid UTF-8 sequence is a
 //! single unit that only `.` and negated classes match. `\d`, `\w`, `\s` and
 //! `\b` follow Unicode, the POSIX classes are ASCII-only; case-insensitive matching
-//! folds ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic letters.
+//! folds ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic letters. Classes
+//! nest and combine with `&&`, `--` and `~~`; if that leaves one unclosed, as
+//! in `[^[]`, each `[` in it is an ordinary member, as in other engines.
 //!
 //! A compiled `Regex` is immutable and can be shared between threads; each
 //! thread searches through its own `Matcher`, which owns all scratch memory
@@ -28,7 +30,8 @@ pub const Options = struct {
     multiline: bool = false,
     /// `.` also matches `\n`; `(?s)` inline.
     dot_all: bool = false,
-    /// With `multiline`: a line can also end in `\r\n` or `\r`.
+    /// With `multiline`: a line can also end in `\r\n` or `\r`. Without
+    /// `dot_all`, `.` does not match `\r` either.
     crlf: bool = false,
 };
 
@@ -68,7 +71,7 @@ fn r(lo: u32, hi: u32) Range {
 /// A character class: sorted, disjoint ranges plus an ASCII bitmap.
 const Class = struct { ascii: u128, off: u32, len: u32 };
 
-const Assert = enum { text_start, text_end, line_start, line_end, crlf_start, crlf_end, word, not_word, word_start, word_end };
+const Assert = enum { text_start, text_end, line_start, line_end, crlf_start, crlf_end, word, not_word, word_start, word_end, word_start_half, word_end_half };
 
 const Inst = union(enum) {
     /// Consume exactly this unit.
@@ -308,7 +311,7 @@ pub const Matcher = struct {
             while (it.pos <= it.hay.len) {
                 const mt = it.m.find(it.hay, it.pos) orelse break;
                 if (mt.start == mt.end and it.last_end == mt.end) {
-                    it.pos = mt.end + if (mt.end < it.hay.len) decode(it.hay, mt.end).len else 1;
+                    it.pos = after(it.hay, mt.end);
                     continue;
                 }
                 it.pos = mt.end;
@@ -421,6 +424,12 @@ pub const Matcher = struct {
     }
 };
 
+/// Where to search again after an empty match at `pos`: behind the next
+/// character, never inside it.
+pub fn after(hay: []const u8, pos: usize) usize {
+    return pos + if (pos < hay.len) decode(hay, pos).len else 1;
+}
+
 /// Whether the character that starts at `pos` belongs to `\w`.
 fn wordAt(hay: []const u8, pos: usize) bool {
     if (hay[pos] < 0x80) return std.ascii.isAlphanumeric(hay[pos]) or hay[pos] == '_';
@@ -451,14 +460,16 @@ fn check(a: Assert, hay: []const u8, pos: usize) bool {
         // Never between `\r` and `\n`.
         .crlf_start => pos == 0 or hay[pos - 1] == '\n' or (hay[pos - 1] == '\r' and (pos == hay.len or hay[pos] != '\n')),
         .crlf_end => pos == hay.len or hay[pos] == '\r' or (hay[pos] == '\n' and (pos == 0 or hay[pos - 1] != '\r')),
-        .word, .not_word, .word_start, .word_end => {
-            const before = pos > 0 and wordBefore(hay, pos);
-            const after = pos < hay.len and wordAt(hay, pos);
+        .word, .not_word, .word_start, .word_end, .word_start_half, .word_end_half => {
+            const left = pos > 0 and wordBefore(hay, pos);
+            const right = pos < hay.len and wordAt(hay, pos);
             return switch (a) {
-                .word => before != after,
-                .not_word => before == after,
-                .word_start => !before and after,
-                .word_end => before and !after,
+                .word => left != right,
+                .not_word => left == right,
+                .word_start => !left and right,
+                .word_end => left and !right,
+                .word_start_half => !left,
+                .word_end_half => !right,
                 else => unreachable,
             };
         },
@@ -511,7 +522,7 @@ fn appendUnit(gpa: Allocator, out: *std.ArrayList(u8), cp: u32) Allocator.Error!
 /// Highest code point `otherCase` maps.
 const fold_max: u32 = 0x45F;
 
-/// The simple other-case partner of `cp`, if it has exactly one.
+/// The simple other-case partner of `cp`; see `appendFolds` for a third form.
 fn otherCase(cp: u32) ?u32 {
     return switch (cp) {
         'A'...'Z', 0xC0...0xD6, 0xD8...0xDE, 0x391...0x3A1, 0x3A3...0x3A9, 0x410...0x42F => cp + 32,
@@ -522,8 +533,33 @@ fn otherCase(cp: u32) ?u32 {
         0x178 => 0xFF,
         0x100...0x12F, 0x132...0x137, 0x14A...0x177 => cp ^ 1,
         0x139...0x148, 0x179...0x17E => if (cp & 1 == 1) cp + 1 else cp - 1,
+        // Greek letters with accents, and final sigma.
+        0x386 => 0x3AC,
+        0x3AC => 0x386,
+        0x388...0x38A => cp + 37,
+        0x3AD...0x3AF => cp - 37,
+        0x38C => 0x3CC,
+        0x3CC => 0x38C,
+        0x38E, 0x38F => cp + 63,
+        0x3CD, 0x3CE => cp - 63,
+        0x3AA, 0x3AB => cp + 32,
+        0x3CA, 0x3CB => cp - 32,
+        0x3C2 => 0x3A3,
         else => null,
     };
+}
+
+/// Appends the other forms of `cp` when case does not matter.
+fn appendFolds(gpa: Allocator, out: *std.ArrayList(Range), cp: u32) Allocator.Error!void {
+    const o = otherCase(cp) orelse return;
+    try out.append(gpa, r(o, o));
+    // Sigma is the one letter here with two lowercase forms.
+    const third: u32 = switch (cp) {
+        0x3A3, 0x3C3 => 0x3C2,
+        0x3C2 => 0x3C3,
+        else => return,
+    };
+    try out.append(gpa, r(third, third));
 }
 
 // ── Built-in classes ────────────────────────────────────────────────────
@@ -593,6 +629,33 @@ fn normalize(set: *std.ArrayList(Range)) void {
     set.shrinkRetainingCapacity(w + 1);
 }
 
+const SetOp = enum { intersection, difference, symmetric_difference };
+
+/// `a op b` into the empty `out`; all three normalized.
+fn combine(gpa: Allocator, out: *std.ArrayList(Range), a: []const Range, op: SetOp, b: []const Range) Allocator.Error!void {
+    var not_b: std.ArrayList(Range) = .empty;
+    defer not_b.deinit(gpa);
+    if (op != .intersection) try appendSet(gpa, &not_b, b, true);
+    try intersect(gpa, out, a, if (op == .intersection) b else not_b.items);
+    if (op != .symmetric_difference) return;
+    var not_a: std.ArrayList(Range) = .empty;
+    defer not_a.deinit(gpa);
+    try appendSet(gpa, &not_a, a, true);
+    try intersect(gpa, out, b, not_a.items);
+    normalize(out);
+}
+
+fn intersect(gpa: Allocator, out: *std.ArrayList(Range), a: []const Range, b: []const Range) Allocator.Error!void {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        const lo = @max(a[i].lo, b[j].lo);
+        const hi = @min(a[i].hi, b[j].hi);
+        if (lo <= hi) try out.append(gpa, r(lo, hi));
+        if (a[i].hi < b[j].hi) i += 1 else j += 1;
+    }
+}
+
 // ── Parser ──────────────────────────────────────────────────────────────
 
 const Span = struct { off: u32, len: u32 };
@@ -629,6 +692,9 @@ const Parser = struct {
     ranges: std.ArrayList(Range) = .empty,
     /// The class under construction.
     set: std.ArrayList(Range) = .empty,
+    /// `[` opens a class inside a class, too.
+    nesting: bool = true,
+    unclosed_class: bool = false,
 
     const Error = CompileError;
 
@@ -713,6 +779,11 @@ const Parser = struct {
             '[' => return try p.parseClass(),
             '.' => {
                 p.pos += 1;
+                if (p.flags.crlf and !p.flags.s) {
+                    p.set.clearRetainingCapacity();
+                    try p.set.appendSlice(p.gpa, &.{ r('\n', '\n'), r('\r', '\r') });
+                    return try p.finishClass(true);
+                }
                 return try p.add(.{ .dot = p.flags.s });
             },
             '^' => {
@@ -746,6 +817,7 @@ const Parser = struct {
 
     /// Parses `{n}`, `{n,}` or `{n,m}` at `p.pos` without consuming it.
     fn counted(p: *Parser) Error!?Counted {
+        // Blanks around the numbers are allowed, as in Rust's `regex`.
         var i = p.pos + 1;
         const lo = (try p.number(&i)) orelse return null;
         var hi: ?u32 = lo;
@@ -758,6 +830,7 @@ const Parser = struct {
     }
 
     fn number(p: *Parser, i: *usize) Error!?u32 {
+        while (p.at(i.*) == ' ') i.* += 1;
         const start = i.*;
         var v: u32 = 0;
         while (p.at(i.*)) |c| {
@@ -766,7 +839,9 @@ const Parser = struct {
             if (v > max_count) return p.fail("repetition count too large", start);
             i.* += 1;
         }
-        return if (i.* == start) null else v;
+        if (i.* == start) return null;
+        while (p.at(i.*) == ' ') i.* += 1;
+        return v;
     }
 
     fn parseQuantifier(p: *Parser, atom: u32) Error!u32 {
@@ -902,6 +977,13 @@ const Parser = struct {
             'S' => .{ .perl = .not_space },
             'b', 'B', 'A', 'z' => {
                 if (in_class) return p.fail("assertions are not allowed in a class", start);
+                if (c == 'b') for ([_]struct { []const u8, Assert }{
+                    .{ "{start}", .word_start },           .{ "{end}", .word_end },
+                    .{ "{start-half}", .word_start_half }, .{ "{end-half}", .word_end_half },
+                }) |x| if (std.mem.startsWith(u8, p.src[p.pos..], x[0])) {
+                    p.pos += x[0].len;
+                    return .{ .assert = x[1] };
+                };
                 return .{ .assert = switch (c) {
                     'b' => .word,
                     'B' => .not_word,
@@ -958,12 +1040,13 @@ const Parser = struct {
 
     fn literal(p: *Parser, cp: u32) Error!u32 {
         var class: ?u32 = null;
-        if (p.flags.i) if (otherCase(cp)) |o| {
+        if (p.flags.i and otherCase(cp) != null) {
             p.set.clearRetainingCapacity();
-            try p.set.appendSlice(p.gpa, &.{ r(cp, cp), r(o, o) });
+            try p.set.append(p.gpa, r(cp, cp));
+            try appendFolds(p.gpa, &p.set, cp);
             normalize(&p.set);
             class = try p.storeClass(false);
-        };
+        }
         return p.add(.{ .lit = .{ .cp = cp, .class = class } });
     }
 
@@ -981,21 +1064,66 @@ const Parser = struct {
 
     fn parseClass(p: *Parser) Error!u32 {
         const open = p.pos;
+        p.nesting = true;
+        p.unclosed_class = false;
+        const negate = p.classSet() catch |e| retry: {
+            if (e != error.InvalidPattern or !p.unclosed_class) return e;
+            p.pos = open;
+            p.nesting = false;
+            break :retry try p.classSet();
+        };
+        p.diag.* = .{};
+        return p.finishClass(negate);
+    }
+
+    /// Reads the class at `p.pos` into `p.set`; returns whether it is negated.
+    fn classSet(p: *Parser) Error!bool {
+        const open = p.pos;
+        p.depth += 1;
+        defer p.depth -= 1;
+        if (p.depth > max_depth) return p.fail("pattern nested too deeply", open);
         p.pos += 1;
         const negate = p.eat('^');
         p.set.clearRetainingCapacity();
+        // What stands before the last operator, already combined.
+        var left: std.ArrayList(Range) = .empty;
+        defer left.deinit(p.gpa);
+        var pending: ?SetOp = null;
         var first = true;
         while (true) : (first = false) {
-            const c = p.peek() orelse return p.fail("unclosed character class", open);
+            const c = p.peek() orelse {
+                p.unclosed_class = true;
+                return p.fail("unclosed character class", open);
+            };
             if (c == ']' and !first) {
                 p.pos += 1;
                 break;
             }
             if (c == '[' and p.at(p.pos + 1) == ':' and try p.posixClass()) continue;
+            if (c == '[' and p.nesting) {
+                var outer = p.set;
+                p.set = .empty;
+                defer {
+                    p.set.deinit(p.gpa);
+                    p.set = outer;
+                }
+                const negated = try p.classSet();
+                try p.foldSet();
+                try appendSet(p.gpa, &outer, p.set.items, negated);
+                continue;
+            }
+            if (p.setOp(first)) |op| {
+                p.pos += 2;
+                try p.applyOp(&left, pending);
+                std.mem.swap(std.ArrayList(Range), &left, &p.set);
+                p.set.clearRetainingCapacity();
+                pending = op;
+                continue;
+            }
             const lo_at = p.pos;
             const lo = (try p.classAtom()) orelse continue;
             const d = p.at(p.pos + 1);
-            if (p.peek() == '-' and d != null and d != ']') {
+            if (p.peek() == '-' and d != null and d != ']' and p.setOp(false) == null) {
                 p.pos += 1;
                 const hi_at = p.pos;
                 if (p.peek() == '[' and p.at(p.pos + 1) == ':') return p.fail("invalid range in character class", hi_at);
@@ -1006,7 +1134,29 @@ const Parser = struct {
                 try p.set.append(p.gpa, r(lo, lo));
             }
         }
-        return p.finishClass(negate);
+        try p.applyOp(&left, pending);
+        return negate;
+    }
+
+    /// The set operator at `p.pos`. A class can start with an ordinary `-`.
+    fn setOp(p: *const Parser, first: bool) ?SetOp {
+        const c = p.peek() orelse return null;
+        if (p.at(p.pos + 1) != c) return null;
+        return switch (c) {
+            '&' => .intersection,
+            '-' => if (first) null else .difference,
+            '~' => .symmetric_difference,
+            else => null,
+        };
+    }
+
+    /// Folds and normalizes `p.set`, then makes it `left op p.set`.
+    fn applyOp(p: *Parser, left: *const std.ArrayList(Range), op: ?SetOp) Error!void {
+        try p.foldSet();
+        var out: std.ArrayList(Range) = .empty;
+        defer out.deinit(p.gpa);
+        try combine(p.gpa, &out, left.items, op orelse return, p.set.items);
+        std.mem.swap(std.ArrayList(Range), &out, &p.set);
     }
 
     /// One class member: a code point, or null after adding a `\d`-style set.
@@ -1046,18 +1196,21 @@ const Parser = struct {
     }
 
     fn finishClass(p: *Parser, negate: bool) Error!u32 {
+        try p.foldSet();
+        return p.add(.{ .class = try p.storeClass(negate) });
+    }
+
+    /// Adds the other case when it does not matter, and normalizes `p.set`.
+    fn foldSet(p: *Parser) Error!void {
         if (p.flags.i) {
             const n = p.set.items.len;
             for (0..n) |i| {
                 const x = p.set.items[i];
                 var cp = x.lo;
-                while (cp <= @min(x.hi, fold_max)) : (cp += 1) {
-                    if (otherCase(cp)) |o| try p.set.append(p.gpa, r(o, o));
-                }
+                while (cp <= @min(x.hi, fold_max)) : (cp += 1) try appendFolds(p.gpa, &p.set, cp);
             }
         }
         normalize(&p.set);
-        return p.add(.{ .class = try p.storeClass(negate) });
     }
 
     /// Stores the normalized `p.set` (or its complement) as a class.
@@ -1411,6 +1564,25 @@ test "character classes" {
     try expectFind("[<>]", "a>", .{ 1, 2 });
 }
 
+test "nested classes and set operations" {
+    try expectFind("[[a]b]+", "xabx", .{ 1, 3 });
+    try expectFind("[x[^a-z]]+", "abx-1a", .{ 2, 5 });
+    try expectFind("[a-z&&[^aeiou]]+", "aebcdi", .{ 2, 5 });
+    try expectFind("[a-z&&b-y&&[^m]]+", "abmyz", .{ 1, 2 });
+    try expectFind("[a-z--b]+", "bacb", .{ 1, 3 });
+    try expectFind("[a-c~~b-d]+", "bcda", .{ 2, 4 });
+    try expectFind("[^a-z&&[^b]]+", "ab1", .{ 1, 3 });
+    try expectFind("[\\w--\\d]+", "12ab3", .{ 2, 4 });
+    try expectFind("(?i)[a-z&&[B]]", "xb", .{ 1, 2 });
+    try expectFind("[+--]", "+", .{ 0, 1 });
+    try expectFind("[--a]+", "x-a", .{ 1, 3 });
+    try expectFind("[a&]+", "x&a", .{ 1, 3 });
+    // Without a `]` for each `[`, a `[` stands for itself.
+    try expectFind("[^[]+", "[ab[", .{ 1, 3 });
+    try expectFind("\\[[^[]+\\]", "[ab]", .{ 0, 4 });
+    try expectInvalid(&@as([5000]u8, @splat('[')), "pattern nested too deeply");
+}
+
 test "POSIX classes" {
     try expectFind("[[:alpha:]]+", "12ab3", .{ 2, 4 });
     try expectFind("[[:digit:]]+", "ab123c", .{ 2, 5 });
@@ -1459,6 +1631,13 @@ test "anchors" {
     try expectFindAt("x", .{}, "ab", 3, null);
 }
 
+test "CRLF line ends" {
+    const o: Options = .{ .multiline = true, .crlf = true };
+    try expectFindAt("a.*$", o, "abc\r\nx", 0, .{ 0, 3 });
+    try expectFindAt("c.", o, "abc\r\nx", 0, null);
+    try expectFindAt("(?s)c.", o, "abc\r\nx", 0, .{ 2, 4 });
+}
+
 test "word boundaries" {
     try expectFind("\\bfoo\\b", "foo", .{ 0, 3 });
     try expectFind("\\bfoo\\b", "a foo b", .{ 2, 5 });
@@ -1472,6 +1651,9 @@ test "word boundaries" {
     try expectFindAt("\\bfoo", .{}, "afoo bar foo", 1, .{ 9, 12 });
     try expectFindAt("\\bbar", .{}, "foo bar", 4, .{ 4, 7 });
     try expectFindAt("\\b", .{}, "ab", 1, .{ 2, 2 });
+    try expectFind("\\b{start}foo\\b{end}", "afoo foo", .{ 5, 8 });
+    try expectFind("\\b{start-half}-\\b{end-half}", "a- -b --", .{ 6, 7 });
+    try expectFind("\\b{1}a", "ba a", .{ 3, 4 });
 }
 
 test "groups and named groups" {
@@ -1531,6 +1713,8 @@ test "greedy and lazy quantifiers" {
     try expectFind("a{2,}?", "aaaa", .{ 0, 2 });
     try expectFind("a{0}b", "ab", .{ 1, 2 });
     try expectFind("a{3}", "aa", null);
+    try expectFind("a{ 1, 2 }b", "aaab", .{ 1, 4 });
+    try expectFind("a{ }", "a{ }", .{ 0, 4 });
     try expectFind("<.+>", "<a><b>", .{ 0, 6 });
     try expectFind("<.+?>", "<a><b>", .{ 0, 3 });
     try expectFind("<.*?>x", "<a><b>x", .{ 0, 7 });
@@ -1550,6 +1734,9 @@ test "case-insensitive literals and classes" {
     try expectFindAt("straße", ci, "STRAßE", 0, .{ 0, 7 });
     try expectFindAt("[à-å]", ci, "Ä", 0, .{ 0, 2 });
     try expectFindAt("σ", ci, "Σ", 0, .{ 0, 2 });
+    for ([_][]const u8{ "σ", "ς", "Σ", "[σ]", "[Σ]", "[ς]" }) |p| for ([_][]const u8{ "σ", "ς", "Σ" }) |h| try expectFindAt(p, ci, h, 0, .{ 0, 2 });
+    try expectFindAt("άέήίόύώϊϋ", ci, "ΆΈΉΊΌΎΏΪΫ", 0, .{ 0, 18 });
+    try expectFindAt("ΆΈΉΊΌΎΏΪΫ", ci, "άέήίόύώϊϋ", 0, .{ 0, 18 });
     try expectFindAt("ж", ci, "Ж", 0, .{ 0, 2 });
     try expectFindAt("foo\\d", ci, "xFOO1", 0, .{ 1, 5 });
     try expectFindAt("12-ab", ci, "12-AB", 0, .{ 0, 5 });

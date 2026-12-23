@@ -67,7 +67,7 @@ pub const Scanner = struct {
         if (s.multiline) {
             // Another match can start on the last line and reach further.
             while (true) {
-                s.at = @max(f.m.end, f.m.start + 1);
+                s.at = behind(s.text, f.m);
                 if (s.at > f.end) break;
                 const more = s.next() orelse {
                     s.at = s.text.len + 1;
@@ -89,12 +89,17 @@ pub const Scanner = struct {
     /// The next match itself; empty ones are left out.
     pub fn part(s: *Scanner) ?Part {
         while (s.next()) |f| {
-            s.at = if (f.m.end > f.m.start) f.m.end else f.m.end + 1;
+            s.at = behind(s.text, f.m);
             if (f.m.end > f.m.start) return .{ .line = s.lineAt(f.m.start), .text = s.text[f.m.start..f.m.end] };
         }
         return null;
     }
 };
+
+/// Where the search goes on after `m`.
+fn behind(text: []const u8, m: regex.Match) usize {
+    return if (m.end > m.start) m.end else regex.after(text, m.end);
+}
 
 /// The line that starts at `start`, and where the following one starts.
 pub fn lineFrom(text: []const u8, start: usize) struct { text: []const u8, next: usize } {
@@ -135,5 +140,11 @@ test "search lines" {
         std.debug.print("pattern: {s}\n", .{x[0]});
         return e;
     };
+    // The search never goes on inside a character.
+    var re: regex.Regex = try .compile(a, "\\W*", .{ .multiline = true });
+    var m = try re.matcher(a);
+    var s: Scanner = .{ .matcher = &m, .text = "é中-é\n", .multiline = false };
+    try std.testing.expectEqualStrings("-", s.part().?.text);
+    try std.testing.expectEqual(null, s.part());
     try std.testing.expectEqualStrings("a\nb\rc", try normalize(a, "a\r\nb\rc"));
 }

@@ -28,8 +28,8 @@ pub const MatchOptions = struct {
 /// `*` any run except '/', `?` one char except '/', `**` any number of path
 /// segments (`**/x`, `a/**/b`, `a/**`; only when it forms a whole segment,
 /// otherwise it acts like `*`), `[abc]`, `[!a-z]`/`[^a-z]`, `{a,b,c}`
-/// alternation (nestable; `{a}` without a comma is literal), `\` escapes.
-/// Matching is byte-wise.
+/// alternation (nestable; `{a}` is the same as `a`, as in ripgrep), `\`
+/// escapes. Matching is byte-wise.
 pub fn match(pattern: []const u8, path: []const u8) bool {
     return matchOpts(pattern, path, .{});
 }
@@ -37,7 +37,8 @@ pub fn match(pattern: []const u8, path: []const u8) bool {
 /// `match` with options; `opts.case_insensitive` folds ASCII.
 pub fn matchOpts(pattern: []const u8, path: []const u8, opts: MatchOptions) bool {
     const seg: Seg = .{ .s = pattern, .next = null };
-    return matchFrom(norm(.{ .seg = &seg, .i = 0 }), path, 0, opts);
+    var memo: Memo = .{ .pattern = pattern };
+    return matchFrom(norm(.{ .seg = &seg, .i = 0 }), path, 0, opts, &memo);
 }
 
 /// True when the pattern contains glob metacharacters, i.e. when it may match
@@ -47,7 +48,7 @@ pub fn hasMeta(pattern: []const u8) bool {
     while (i < pattern.len) : (i += 1) switch (pattern[i]) {
         '*', '?', '\\' => return true,
         '[' => if (classEnd(pattern, i) != null) return true,
-        '{' => if (braceEnd(pattern, i)) |b| if (b.alternation) return true,
+        '{' => if (braceEnd(pattern, i) != null) return true,
         else => {},
     };
     return false;
@@ -82,7 +83,39 @@ fn eqlByte(a: u8, b: u8, opts: MatchOptions) bool {
     return opts.case_insensitive and std.ascii.toLower(a) == std.ascii.toLower(b);
 }
 
-fn matchFrom(start: Cur, path: []const u8, start_si: usize, opts: MatchOptions) bool {
+/// Remembers from where matching failed, or several `*` would try every way to
+/// split the path between them. An entry may be overwritten by another one,
+/// which only costs time. Unused, and not even cleared, by ordinary patterns.
+const Memo = struct {
+    pattern: []const u8,
+    calls: usize = 0,
+    failed: [4096]u64 = undefined,
+
+    const free_calls = 512;
+
+    /// Never 0. The rest of the pattern follows from the offset alone.
+    fn key(m: *const Memo, c: Cur, si: usize) u64 {
+        const offset = if (c.seg) |seg| @intFromPtr(seg.s.ptr) + c.i - @intFromPtr(m.pattern.ptr) else m.pattern.len;
+        return (@as(u64, offset) << 32 | @as(u32, @truncate(si))) + 1;
+    }
+
+    fn slot(m: *Memo, k: u64) *u64 {
+        return &m.failed[@intCast((k *% 0x9E3779B97F4A7C15) >> 52)];
+    }
+};
+
+fn matchFrom(c: Cur, path: []const u8, si: usize, opts: MatchOptions, memo: *Memo) bool {
+    memo.calls += 1;
+    if (memo.calls < Memo.free_calls or path.len >= std.math.maxInt(u32)) return matchSteps(c, path, si, opts, memo);
+    if (memo.calls == Memo.free_calls) @memset(&memo.failed, 0);
+    const k = memo.key(c, si);
+    if (memo.slot(k).* == k) return false;
+    if (matchSteps(c, path, si, opts, memo)) return true;
+    memo.slot(k).* = k;
+    return false;
+}
+
+fn matchSteps(start: Cur, path: []const u8, start_si: usize, opts: MatchOptions, memo: *Memo) bool {
     var c = start;
     var si = start_si;
     while (true) {
@@ -100,10 +133,10 @@ fn matchFrom(start: Cur, path: []const u8, start_si: usize, opts: MatchOptions) 
                     if (nx.? == '/') {
                         // `**/`: zero or more whole segments.
                         const rest = advance(after, 1);
-                        if (matchFrom(rest, path, si, opts)) return true;
+                        if (matchFrom(rest, path, si, opts, memo)) return true;
                         var k = si;
                         while (k < path.len) : (k += 1) {
-                            if (path[k] == '/' and matchFrom(rest, path, k + 1, opts)) return true;
+                            if (path[k] == '/' and matchFrom(rest, path, k + 1, opts, memo)) return true;
                         }
                         return false;
                     }
@@ -111,7 +144,7 @@ fn matchFrom(start: Cur, path: []const u8, start_si: usize, opts: MatchOptions) 
                 if (after.seg == null) return std.mem.findScalar(u8, path[si..], '/') == null;
                 var k = si;
                 while (true) : (k += 1) {
-                    if (matchFrom(after, path, k, opts)) return true;
+                    if (matchFrom(after, path, k, opts, memo)) return true;
                     if (k == path.len or path[k] == '/') return false;
                 }
             },
@@ -131,14 +164,12 @@ fn matchFrom(start: Cur, path: []const u8, start_si: usize, opts: MatchOptions) 
                 c = advance(c, 1);
             },
             '{' => {
-                const b = if (opts.braces) braceEnd(s, c.i) else null;
-                if (b != null and b.?.alternation) {
-                    const end = b.?.end;
+                if (if (opts.braces) braceEnd(s, c.i) else null) |end| {
                     const rest: Seg = .{ .s = s[end + 1 ..], .next = seg.next };
                     var alts = AltIterator{ .body = s[c.i + 1 .. end] };
                     while (alts.next()) |alt| {
                         const alt_seg: Seg = .{ .s = alt, .next = &rest };
-                        if (matchFrom(norm(.{ .seg = &alt_seg, .i = 0 }), path, si, opts)) return true;
+                        if (matchFrom(norm(.{ .seg = &alt_seg, .i = 0 }), path, si, opts, memo)) return true;
                     }
                     return false;
                 }
@@ -212,13 +243,9 @@ fn inRange(ch: u8, lo: u8, hi: u8) bool {
     return lo <= ch and ch <= hi;
 }
 
-const Brace = struct { end: usize, alternation: bool };
-
-/// The matching `}` for the `{` at `s[i]`, skipping escapes and classes;
-/// `alternation` is set when a top-level comma separates alternatives.
-fn braceEnd(s: []const u8, i: usize) ?Brace {
+/// The matching `}` for the `{` at `s[i]`, skipping escapes and classes.
+fn braceEnd(s: []const u8, i: usize) ?usize {
     var depth: usize = 1;
-    var comma = false;
     var j = i + 1;
     while (j < s.len) : (j += 1) switch (s[j]) {
         '\\' => j += 1,
@@ -228,10 +255,7 @@ fn braceEnd(s: []const u8, i: usize) ?Brace {
         '{' => depth += 1,
         '}' => {
             depth -= 1;
-            if (depth == 0) return .{ .end = j, .alternation = comma };
-        },
-        ',' => if (depth == 1) {
-            comma = true;
+            if (depth == 0) return j;
         },
         else => {},
     };
@@ -271,7 +295,7 @@ const AltIterator = struct {
 // ---- gitignore --------------------------------------------------------------
 
 /// One .gitignore file's rules, parsed per gitignore(5): blank lines and `#`
-/// comments, `\#`/`\!` escapes, trailing-space trimming (unless escaped), `!`
+/// comments, `\#`/`\!` escapes, trailing-blank trimming (unless escaped), `!`
 /// negation, trailing `/` = directories only, a pattern containing a
 /// non-trailing `/` is anchored to the .gitignore's directory, otherwise it
 /// matches the basename at any depth; `**` semantics as in git. Matching is
@@ -303,7 +327,9 @@ pub const IgnoreFile = struct {
         if (std.mem.eql(u8, base, ".")) base = "";
 
         var rules: std.ArrayList(Rule) = .empty;
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        // Like git, not part of the first rule.
+        const bom = "\u{FEFF}";
+        var lines = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, text, bom)) text[bom.len..] else text, '\n');
         while (lines.next()) |raw| {
             if (parseLine(raw)) |r| try rules.append(aa, .{
                 .pattern = try aa.dupe(u8, r.pattern),
@@ -350,8 +376,9 @@ pub const IgnoreFile = struct {
     fn parseLine(raw: []const u8) ?Rule {
         var line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len == 0 or line[0] == '#') return null;
-        // Trailing spaces go unless the last one is backslash-escaped.
-        while (line.len > 0 and line[line.len - 1] == ' ') {
+        // Trailing blanks go unless the last one is backslash-escaped. Git
+        // keeps tabs, but ripgrep and the `ignore` package do not.
+        while (line.len > 0 and (line[line.len - 1] == ' ' or line[line.len - 1] == '\t')) {
             var bs: usize = 0;
             while (bs + 1 < line.len and line[line.len - 2 - bs] == '\\') bs += 1;
             if (bs % 2 == 1) break;
@@ -459,12 +486,12 @@ pub const Walker = struct {
     pub fn init(a: Allocator, io: Io, root: []const u8, opts: Options) !Walker {
         const real = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
         defer a.free(real);
-        const root_abs = try a.dupe(u8, real);
-        errdefer a.free(root_abs);
         // Fail on a root that is not a readable directory.
-        var probe = try Io.Dir.cwd().openDir(io, root_abs, .{ .iterate = true });
+        var probe = try Io.Dir.cwd().openDir(io, real, .{ .iterate = true });
         probe.close(io);
+        const root_abs = try a.dupe(u8, real);
 
+        // Owns `root_abs` from here on.
         var w: Walker = .{ .a = a, .io = io, .opts = opts, .root = root_abs };
         errdefer w.deinit();
         if (opts.respect_gitignore) try w.loadRepoIgnores();
@@ -841,12 +868,33 @@ test "match: braces" {
     try expectMatch("{[ab],c}x", "bx");
     try expectMatch("{a\\,b,c}", "a,b");
     try expectNoMatch("{a\\,b,c}", "a");
-    // No comma or no closing brace: literal.
-    try expectMatch("{a}", "{a}");
-    try expectNoMatch("{a}", "a");
+    // One alternative, as in ripgrep.
+    try expectMatch("*.{zig}", "a.zig");
+    try expectNoMatch("*.{zig}", "a.{zig}");
+    try expectMatch("{a{b}}c", "abc");
+    try expectMatch("{}a", "a");
+    // No closing brace: literal.
     try expectMatch("{a,b", "{a,b");
     try testing.expect(matchOpts("{a,b}", "{a,b}", .{ .braces = false }));
     try testing.expect(!matchOpts("{a,b}", "a", .{ .braces = false }));
+}
+
+fn times(comptime s: []const u8, comptime n: usize) []const u8 {
+    var out: []const u8 = "";
+    for (0..n) |_| out = out ++ s;
+    return out;
+}
+
+test "match: many stars stay fast" {
+    const path = "a/" ++ &@as([250]u8, @splat('a'));
+    try expectNoMatch(comptime "a/" ++ times("*a", 12) ++ "*b", path);
+    try expectMatch(comptime "a/" ++ times("*a", 12) ++ "*", path);
+    try expectNoMatch(comptime "a/" ++ times("*{a,aa}", 12) ++ "*b", path);
+    try expectMatch(comptime "a/" ++ times("*{b,a}", 12) ++ "*", path);
+    try expectNoMatch(comptime times("**/a/", 12) ++ "b", comptime times("a/", 100) ++ "c");
+    try expectMatch(comptime times("**/a/", 12) ++ "c", comptime times("a/", 100) ++ "c");
+    // An alternative that fits later must not be missed.
+    try expectMatch(comptime "a/" ++ times("*a", 12) ++ "*{abc,b}*c", path ++ "abc");
 }
 
 test "match: escapes and case folding" {
@@ -874,7 +922,7 @@ test hasMeta {
     try testing.expect(hasMeta("{a,b}"));
     try testing.expect(hasMeta("a\\b"));
     try testing.expect(!hasMeta("[abc"));
-    try testing.expect(!hasMeta("{a}"));
+    try testing.expect(hasMeta("{a}"));
     try testing.expect(!hasMeta("{a,b"));
 }
 
@@ -919,6 +967,17 @@ test "IgnoreFile: parsing" {
     try testing.expectEqual(.ignore, f.check("x/!bang", false));
     try testing.expectEqual(.ignore, f.check("esc ", false));
     try testing.expectEqual(.none, f.check("esc", false));
+}
+
+test "IgnoreFile: byte-order mark and blanks" {
+    var f = try IgnoreFile.parse(testing.allocator, "", "\u{FEFF}secret\ntab\t \r\nback\\\t\n");
+    defer f.deinit();
+    try testing.expectEqual(.ignore, f.check("secret", false));
+    try testing.expectEqual(.ignore, f.check("tab", false));
+    try testing.expectEqual(.ignore, f.check("back\t", false));
+    var comment = try IgnoreFile.parse(testing.allocator, "", "\u{FEFF}# *\n");
+    defer comment.deinit();
+    try testing.expectEqual(0, comment.rules.len);
 }
 
 test "IgnoreFile: semantics" {
@@ -1139,6 +1198,21 @@ test Walker {
 
     // A cwd-relative root works too and yields the same relative paths.
     try expectWalk(io, ".", .{ .respect_gitignore = false, .max_depth = 1, .skip_dir = rejectAll }, "");
+}
+
+test "Walker: running out of memory in init" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTree(io, tmp.dir, &.{ .{ ".git/HEAD", "" }, .{ ".gitignore", "x\n" }, .{ "sub/a", "" } });
+    const root = try tmp.dir.realPathFileAlloc(io, "sub", testing.allocator);
+    defer testing.allocator.free(root);
+    // The testing allocator reports leaks and double frees.
+    for (0..40) |n| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = n });
+        var w = Walker.init(failing.allocator(), io, root, .{}) catch continue;
+        w.deinit();
+    }
 }
 
 fn rejectAll(_: ?*anyopaque, _: []const u8) bool {
