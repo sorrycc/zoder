@@ -14,11 +14,15 @@ const process_only = [_][]const u8{ "QODER_INTEGRATION_ID", "QODER_AGENT_SDK_ENT
 
 /// Reads `<project_dir>/.env`, or `<user_root>/.env` when the project has
 /// none, and adds the variables that `env` lacks. Unreadable files are ignored.
-pub fn loadDotEnv(arena: Allocator, io: Io, env: *Environ.Map, project_dir: []const u8, user_root: []const u8) Allocator.Error!void {
-    const project = try std.fs.path.join(arena, &.{ project_dir, ".env" });
-    const file = if (util.exists(io, project)) project else try std.fs.path.join(arena, &.{ user_root, ".env" });
-    const text = util.readFile(arena, io, file, max_file_bytes) orelse return;
-    try applyDotEnv(arena, env, text);
+/// Returns the variables that do not come from the project; `project_dir` is
+/// null when the project directory is the user's own.
+pub fn loadDotEnv(arena: Allocator, io: Io, env: *Environ.Map, project_dir: ?[]const u8, user_root: []const u8) Allocator.Error!Environ.Map {
+    const before = try env.clone(arena);
+    const project = if (project_dir) |dir| try std.fs.path.join(arena, &.{ dir, ".env" }) else null;
+    const from_project = project != null and util.exists(io, project.?);
+    const file = if (from_project) project.? else try std.fs.path.join(arena, &.{ user_root, ".env" });
+    if (util.readFile(arena, io, file, max_file_bytes)) |text| try applyDotEnv(arena, env, text);
+    return if (from_project) before else env.clone(arena);
 }
 
 fn applyDotEnv(arena: Allocator, env: *Environ.Map, text: []const u8) Allocator.Error!void {
@@ -31,48 +35,77 @@ fn applyDotEnv(arena: Allocator, env: *Environ.Map, text: []const u8) Allocator.
     }
 }
 
-/// The dotenv grammar: `export`, `#` comments, quoted values that may span
-/// lines, and `\n` escapes inside double quotes. The last assignment wins.
-fn parseDotEnv(arena: Allocator, text: []const u8, out: *std.StringArrayHashMapUnmanaged([]const u8)) Allocator.Error!void {
+/// The grammar of the dotenv package: `export`, `KEY=value` or `KEY: value`,
+/// `#` comments, quoted values that may span lines, and `\n` escapes inside
+/// double quotes. The last assignment wins.
+fn parseDotEnv(arena: Allocator, raw_text: []const u8, out: *std.StringArrayHashMapUnmanaged([]const u8)) Allocator.Error!void {
+    const unmarked = if (std.mem.startsWith(u8, raw_text, "\xEF\xBB\xBF")) raw_text[3..] else raw_text;
+    const text = try std.mem.replaceOwned(u8, arena, unmarked, "\r\n", "\n");
+    std.mem.replaceScalar(u8, text, '\r', '\n');
     var i: usize = 0;
     while (i < text.len) {
         const line_end = std.mem.findScalarPos(u8, text, i, '\n') orelse text.len;
-        var line = std.mem.trimStart(u8, text[i..line_end], " \t\r");
-        if (std.mem.startsWith(u8, line, "export ")) line = std.mem.trimStart(u8, line[7..], " \t");
-        const eq = std.mem.findScalar(u8, line, '=') orelse {
-            i = line_end + 1;
-            continue;
-        };
-        const key = std.mem.trim(u8, line[0..eq], " \t");
-        const raw = std.mem.trimStart(u8, line[eq + 1 ..], " \t");
+        const line = text[i..line_end];
+        const line_start = i;
         i = line_end + 1;
-        if (!validKey(key)) continue;
-        if (raw.len > 0 and (raw[0] == '"' or raw[0] == '\'' or raw[0] == '`')) {
-            const start = @intFromPtr(raw.ptr) - @intFromPtr(text.ptr) + 1;
-            if (closingQuote(text, start, raw[0])) |end| {
-                const body = text[start..end];
-                try out.put(arena, key, if (raw[0] == '"') try unescape(arena, body) else body);
-                i = (std.mem.findScalarPos(u8, text, end, '\n') orelse text.len) + 1;
-                continue;
-            }
+        var at = skipBlanks(line, 0);
+        if (std.mem.startsWith(u8, line[at..], "export")) {
+            const next = skipBlanks(line, at + 6);
+            if (next > at + 6) at = next;
         }
-        const value = raw[0 .. std.mem.findScalar(u8, raw, '#') orelse raw.len];
-        try out.put(arena, key, std.mem.trim(u8, value, " \t\r"));
+        const key_start = at;
+        while (at < line.len and isKeyChar(line[at])) at += 1;
+        const key = line[key_start..at];
+        if (key.len == 0) continue;
+        const after = skipBlanks(line, at);
+        if (after < line.len and line[after] == '=') {
+            at = after + 1;
+        } else if (at + 1 < line.len and line[at] == ':' and isBlank(line[at + 1])) {
+            at += 1;
+        } else continue;
+        at = skipBlanks(line, at);
+
+        const quote: u8 = if (at < line.len) line[at] else 0;
+        const quoted = quote == '"' or quote == '\'' or quote == '`';
+        var value: []const u8 = undefined;
+        const start = line_start + at + 1;
+        if (if (quoted) closingQuote(text, start, quote) else null) |end| {
+            value = text[start..end];
+            i = (std.mem.findScalarPos(u8, text, end, '\n') orelse text.len) + 1;
+        } else {
+            const rest = line[at..];
+            value = std.mem.trim(u8, rest[0 .. std.mem.findScalar(u8, rest, '#') orelse rest.len], " \t");
+        }
+        try out.put(arena, key, if (quote == '"') try unescape(arena, value) else value);
     }
 }
 
-fn validKey(key: []const u8) bool {
-    if (key.len == 0) return false;
-    for (key) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.' and c != '-') return false;
-    return true;
+fn isBlank(c: u8) bool {
+    return c == ' ' or c == '\t';
 }
 
+fn skipBlanks(s: []const u8, from: usize) usize {
+    var i = from;
+    while (i < s.len and isBlank(s[i])) i += 1;
+    return i;
+}
+
+fn isKeyChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == '-';
+}
+
+/// The end of a quoted value. Only a comment may follow it on its line;
+/// otherwise the quote does not count, and the value ends with its line. A
+/// quote behind a backslash closes only if no later one does.
 fn closingQuote(text: []const u8, start: usize, quote: u8) ?usize {
+    var found: ?usize = null;
     var i = start;
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '\\') i += 1 else if (text[i] == quote) return i;
+    while (std.mem.findScalarPos(u8, text, i, quote)) |at| : (i = at + 1) {
+        const next = skipBlanks(text, at + 1);
+        if (next == text.len or text[next] == '\n' or text[next] == '#') found = at;
+        if (at == start or text[at - 1] != '\\') break;
     }
-    return null;
+    return found;
 }
 
 fn unescape(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
@@ -101,22 +134,21 @@ pub fn expand(arena: Allocator, env: *const Environ.Map, s: []const u8) Allocato
     return out.items;
 }
 
-const Reference = struct { name: []const u8, default: ?[]const u8 = null, len: usize };
+pub const Reference = struct { name: []const u8, default: ?[]const u8 = null, len: usize };
 
-/// Parses the reference at the start of `s`, which begins with `$`.
-fn reference(s: []const u8) ?Reference {
-    const braced = s.len > 1 and s[1] == '{';
-    const start: usize = if (braced) 2 else 1;
-    var end = start;
+/// Parses the reference at the start of `s`, which begins with `$`. Names in
+/// braces can have any character, as in `${my.key}`.
+pub fn reference(s: []const u8) ?Reference {
+    if (s.len > 1 and s[1] == '{') {
+        const close = std.mem.findScalarPos(u8, s, 2, '}') orelse return null;
+        const inner = s[2..close];
+        if (inner.len == 0) return null;
+        const mark = std.mem.findPos(u8, inner, 1, ":-") orelse return .{ .name = inner, .len = close + 1 };
+        return .{ .name = inner[0..mark], .default = inner[mark + 2 ..], .len = close + 1 };
+    }
+    var end: usize = 1;
     while (end < s.len and (s[end] == '_' or std.ascii.isAlphanumeric(s[end]))) end += 1;
-    if (end == start) return null;
-    const name = s[start..end];
-    if (!braced) return .{ .name = name, .len = end };
-    if (end >= s.len) return null;
-    if (s[end] == '}') return .{ .name = name, .len = end + 1 };
-    if (!std.mem.startsWith(u8, s[end..], ":-")) return null;
-    const close = std.mem.findScalarPos(u8, s, end, '}') orelse return null;
-    return .{ .name = name, .default = s[end + 2 .. close], .len = close + 1 };
+    return if (end > 1) .{ .name = s[1..end], .len = end } else null;
 }
 
 /// A copy of `v` with every string expanded.
@@ -144,11 +176,13 @@ test "settings env: expansion" {
     const a = arena.allocator();
     var env = Environ.Map.init(a);
     try env.put("KEY", "v");
+    try env.put("my.key-2", "w");
     const cases = [_][2][]const u8{
         .{ "a$KEY-b", "av-b" },   .{ "${KEY}", "v" },          .{ "${KEY:-d}", "v" },
         .{ "${NO:-d e}", "d e" }, .{ "${NO:-}", "" },          .{ "${NO}", "${NO}" },
         .{ "$NO", "$NO" },        .{ "$", "$" },               .{ "${", "${" },
         .{ "$$KEY", "$v" },       .{ "${KEY:x}", "${KEY:x}" }, .{ "plain", "plain" },
+        .{ "${my.key-2}", "w" },  .{ "${no.key:-d}", "d" },    .{ "${}$KEY", "${}v" },
     };
     for (cases) |c| try std.testing.expectEqualStrings(c[1], try expand(a, &env, c[0]));
 }
@@ -179,4 +213,47 @@ test "settings env: dotenv only fills gaps" {
     try std.testing.expectEqualStrings("spans\nlines", env.get("D").?);
     try std.testing.expectEqualStrings("2", env.get("E").?);
     try std.testing.expect(env.get("QODER_INTEGRATION_ID") == null);
+}
+
+test "settings env: dotenv edge cases follow the dotenv package" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = Environ.Map.init(a);
+    try applyDotEnv(a, &env, "\xEF\xBB\xBFFIRST=1\r\n" ++
+        "OPEN=\"no end\r\nNEXT=\"x\"\r\n" ++
+        "YAML: v # c\nNOYAML:v\n" ++
+        "export\tTAB=t\nexport=word\n" ++
+        "LINES=\"a\r\nb\"\r\n" ++
+        "SLASH='C:\\'\nESCAPED=\"a \\\" b\" # c\n" ++
+        "TAIL=\"a\" b\nEMPTY=\nLAST='z'");
+    const want = [_][2][]const u8{
+        .{ "FIRST", "1" }, .{ "OPEN", "\"no end" }, .{ "NEXT", "x" },           .{ "YAML", "v" },
+        .{ "TAB", "t" },   .{ "export", "word" },   .{ "LINES", "a\nb" },       .{ "SLASH", "C:\\" },
+        .{ "EMPTY", "" },  .{ "LAST", "z" },        .{ "ESCAPED", "a \\\" b" }, .{ "TAIL", "\"a\" b" },
+    };
+    for (want) |x| try std.testing.expectEqualStrings(x[1], env.get(x[0]) orelse return error.TestMissingVariable);
+    try std.testing.expectEqual(want.len, env.count());
+}
+
+test "settings env: variables of a project are told apart" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const project = try std.fs.path.join(a, &.{ root, "p" });
+    const user = try std.fs.path.join(a, &.{ root, "u" });
+    try util.writeFile(io, try std.fs.path.join(a, &.{ project, ".env" }), "X=project\n");
+    try util.writeFile(io, try std.fs.path.join(a, &.{ user, ".env" }), "X=user\n");
+    var env = Environ.Map.init(a);
+    var trusted = try loadDotEnv(a, io, &env, project, user);
+    try std.testing.expectEqualStrings("project", env.get("X").?);
+    try std.testing.expect(trusted.get("X") == null);
+    env = Environ.Map.init(a);
+    trusted = try loadDotEnv(a, io, &env, null, user);
+    try std.testing.expectEqualStrings("user", env.get("X").?);
+    try std.testing.expectEqualStrings("user", trusted.get("X").?);
 }

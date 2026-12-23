@@ -4,6 +4,7 @@ const std = @import("std");
 const json = @import("../base/json.zig");
 const jsonc = @import("../base/jsonc.zig");
 const util = @import("../base/util.zig");
+const env_mod = @import("env.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = json.Value;
@@ -15,6 +16,7 @@ pub const Source = enum { user, project, local };
 pub const Layer = enum { defaults, user, project, local, flag };
 
 pub const Settings = struct {
+    /// With environment variables expanded, except in `hooks`.
     merged: Value,
     /// As written in each file, before environment expansion.
     layers: std.EnumArray(Layer, Value),
@@ -38,7 +40,33 @@ pub const Settings = struct {
     pub fn string(s: Settings, keys: []const []const u8) ?[]const u8 {
         return json.asStr(s.get(keys) orelse return null);
     }
+
+    /// The environment variables that hold the keys of providers. Commands that
+    /// the agent runs must not see them.
+    pub fn secretNames(s: Settings, arena: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for ([_]Layer{ .user, .flag }) |layer| {
+            const block = json.get(s.layers.get(layer), "providers") orelse continue;
+            if (block != .object) continue;
+            for (block.object.values()) |p| {
+                if (json.str(p, "envKey").len > 0) try out.append(arena, json.str(p, "envKey"));
+                try variables(arena, json.str(p, "apiKey"), &out);
+                const headers = json.get(p, "headers") orelse continue;
+                if (headers == .object) for (headers.object.values()) |h| if (h == .string) try variables(arena, h.string, &out);
+            }
+        }
+        return out.items;
+    }
 };
+
+fn variables(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, text, i, '$')) |at| {
+        const ref = env_mod.reference(text[at..]);
+        if (ref) |r| try out.append(arena, r.name);
+        i = at + if (ref) |r| r.len else 1;
+    }
+}
 
 pub const LoadOptions = struct {
     user_root: []const u8,
@@ -51,6 +79,7 @@ pub const LoadOptions = struct {
     /// Value of `--settings`: inline JSON or a path relative to `process_cwd`.
     flag: ?[]const u8 = null,
     process_cwd: []const u8,
+    env: *const std.process.Environ.Map,
     /// Receives the text to print when `load` returns `error.InvalidFlag`.
     diagnostic: *[]const u8,
 };
@@ -66,7 +95,7 @@ pub fn load(arena: Allocator, io: Io, opts: LoadOptions) LoadError!Settings {
     if (enabled(opts, .user)) layers.set(.user, try readLayer(arena, io, user_file, &warnings));
     // In the home directory the project files are the user's own.
     const project_file = try path.join(arena, &.{ opts.project_dir, "settings.json" });
-    if (!std.mem.eql(u8, opts.cwd, opts.home) and !std.mem.eql(u8, project_file, user_file)) {
+    if (!try ownsProject(arena, io, .{ .cwd = opts.cwd, .home = opts.home, .project_dir = opts.project_dir, .user_root = opts.user_root })) {
         if (enabled(opts, .project)) layers.set(.project, try readLayer(arena, io, project_file, &warnings));
         if (enabled(opts, .local)) {
             const local = try path.join(arena, &.{ opts.project_dir, "settings.local.json" });
@@ -75,9 +104,34 @@ pub fn load(arena: Allocator, io: Io, opts: LoadOptions) LoadError!Settings {
     }
     if (opts.flag) |f| layers.set(.flag, try readFlag(arena, io, f, opts));
 
-    var merged = json.emptyObject();
-    for (std.enums.values(Layer)) |l| try mergeInto(arena, &merged, layers.get(l), "");
-    return .{ .merged = merged, .layers = layers, .warnings = warnings.items };
+    var out: Settings = .{ .merged = json.emptyObject(), .layers = layers, .warnings = warnings.items };
+    // A project must not be able to pass the keys of providers on.
+    var project_env = try opts.env.clone(arena);
+    for (try out.secretNames(arena)) |name| _ = project_env.swapRemove(name);
+    for (std.enums.values(Layer)) |l| {
+        const env = if (l == .project or l == .local) &project_env else opts.env;
+        try mergeInto(arena, &out.merged, try expandLayer(arena, env, layers.get(l)), "");
+    }
+    return out;
+}
+
+pub const Directories = struct { cwd: []const u8, home: []const u8, project_dir: []const u8, user_root: []const u8 };
+
+/// Whether the project directory is the one of the user, as in the home
+/// directory.
+pub fn ownsProject(arena: Allocator, io: Io, opts: Directories) Allocator.Error!bool {
+    return try util.samePath(arena, io, opts.cwd, opts.home) or try util.samePath(arena, io, opts.project_dir, opts.user_root);
+}
+
+/// Hooks expand their variables themselves.
+fn expandLayer(arena: Allocator, env: *const std.process.Environ.Map, layer: Value) Allocator.Error!Value {
+    var out = json.emptyObject();
+    var it = layer.object.iterator();
+    while (it.next()) |e| {
+        const raw = std.mem.eql(u8, e.key_ptr.*, "hooks");
+        try out.object.put(arena, e.key_ptr.*, if (raw) e.value_ptr.* else try env_mod.expandValue(arena, env, e.value_ptr.*));
+    }
+    return out;
 }
 
 fn enabled(opts: LoadOptions, source: Source) bool {
@@ -208,6 +262,8 @@ const Fixture = struct {
     tmp: std.testing.TmpDir,
     root: []const u8,
     diagnostic: []const u8 = "",
+    env: ?std.process.Environ.Map = null,
+    home: []const u8 = "home",
 
     fn init() !Fixture {
         var f: Fixture = .{ .arena = .init(std.testing.allocator), .tmp = std.testing.tmpDir(.{}), .root = undefined };
@@ -226,14 +282,16 @@ const Fixture = struct {
 
     fn load(f: *Fixture, sources: ?[]const Source, flag: ?[]const u8) LoadError!Settings {
         const a = f.arena.allocator();
+        const env = f.env orelse std.process.Environ.Map.init(a);
         return settingsLoad(a, std.testing.io, .{
-            .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+            .user_root = try path.join(a, &.{ f.root, f.home, ".qoder" }),
             .project_dir = try path.join(a, &.{ f.root, "ws/.qoder" }),
             .cwd = try path.join(a, &.{ f.root, "ws" }),
-            .home = try path.join(a, &.{ f.root, "home" }),
+            .home = try path.join(a, &.{ f.root, f.home }),
             .sources = sources,
             .flag = flag,
             .process_cwd = f.root,
+            .env = &env,
             .diagnostic = &f.diagnostic,
         });
     }
@@ -286,4 +344,31 @@ test "settings: damaged files warn, a damaged flag fails" {
     try std.testing.expect(std.mem.startsWith(u8, f.diagnostic, "Error: Invalid JSON provided to --settings: "));
     try std.testing.expectError(error.InvalidFlag, f.load(null, "missing.json"));
     try std.testing.expect(std.mem.endsWith(u8, f.diagnostic, "/missing.json"));
+}
+
+test "settings: variables are expanded, but projects do not see provider keys" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    f.env = std.process.Environ.Map.init(f.arena.allocator());
+    try f.env.?.put("NAME", "n");
+    try f.env.?.put("MYKEY", "secret");
+    try f.write("home/.qoder/settings.json", "{\"providers\":{\"p\":{\"apiKey\":\"${MYKEY}\"}},\"model\":{\"name\":\"p/${NAME}\"},\"env\":{\"A\":\"$MYKEY\"},\"hooks\":{\"x\":\"$NAME\"}}");
+    try f.write("ws/.qoder/settings.json", "{\"env\":{\"B\":\"$MYKEY\",\"C\":\"$NAME\"}}");
+    const s = try f.load(null, null);
+    try std.testing.expectEqualStrings("p/n", s.string(&.{ "model", "name" }).?);
+    try std.testing.expectEqualStrings("secret", s.string(&.{ "env", "A" }).?);
+    try std.testing.expectEqualStrings("$MYKEY", s.string(&.{ "env", "B" }).?);
+    try std.testing.expectEqualStrings("n", s.string(&.{ "env", "C" }).?);
+    try std.testing.expectEqualStrings("$NAME", s.string(&.{ "hooks", "x" }).?);
+    try std.testing.expectEqualStrings("p/${NAME}", json.str(json.get(s.layers.get(.user), "model").?, "name"));
+}
+
+test "settings: the home directory is recognized through a link" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("ws/.qoder/settings.json", "{\"a\":1}");
+    try f.tmp.dir.symLink(std.testing.io, "ws", "link", .{});
+    f.home = "link";
+    const s = try f.load(null, null);
+    try std.testing.expectEqual(Layer.user, s.origin(&.{"a"}).?);
 }

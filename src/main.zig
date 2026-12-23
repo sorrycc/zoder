@@ -46,6 +46,8 @@ const App = struct {
     arena: Allocator,
     io: Io,
     env: *Environ.Map,
+    /// `env` without what the `.env` of a project added.
+    trusted_env: Environ.Map = undefined,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
     code: u8 = exit_code.failure,
@@ -77,7 +79,8 @@ const App = struct {
             error.InvalidDirName => return app.fail(1, "Error: {s}\n", .{q.paths.invalid_dir_name_message}),
         };
         const project_dir = try paths.projectDir(a, cwd);
-        try q.env.loadDotEnv(a, app.io, app.env, project_dir, paths.user_root);
+        const own = try q.settings.ownsProject(a, app.io, .{ .cwd = cwd, .home = paths.home, .project_dir = project_dir, .user_root = paths.user_root });
+        app.trusted_env = try q.env.loadDotEnv(a, app.io, app.env, if (own) null else project_dir, paths.user_root);
         args = try app.parseArgs(argv) orelse return app.code;
         if (args.debug) for (args.ignored) |name| app.warn("{s} has no effect in headless mode.", .{name});
 
@@ -90,6 +93,7 @@ const App = struct {
             .sources = args.setting_sources,
             .flag = args.settings,
             .process_cwd = process_cwd,
+            .env = app.env,
             .diagnostic = &diagnostic,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -220,7 +224,7 @@ const App = struct {
         };
         const enabled = plan.settings.get(&(redaction ++ .{"enabled"}));
         return .{
-            .hidden = try q.providers.secretNames(a, plan.settings),
+            .hidden = try plan.settings.secretNames(a),
             .redact = enabled != null and enabled.? == .bool and enabled.?.bool,
             .allowed = try app.settingList(plan.settings, &(redaction ++ .{"allowed"})),
             .blocked = try app.settingList(plan.settings, &(redaction ++ .{"blocked"})),
@@ -301,7 +305,7 @@ const App = struct {
             wire_model = f.model.id;
         } else {
             var warnings: std.ArrayList([]const u8) = .empty;
-            catalog = try q.providers.load(a, app.env, plan.settings, &warnings);
+            catalog = try q.providers.load(a, app.env, &app.trusted_env, plan.settings, &warnings);
             for (warnings.items) |w| app.warn("{s}", .{w});
             model_key = args.model orelse loaded.model orelse plan.settings.string(&.{ "model", "name" }) orelse "";
             if (catalog.find(model_key)) |ref| {

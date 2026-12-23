@@ -24,6 +24,8 @@ const safe_options = [_][]const u8{
     "-c", "maintenance.auto=false",
     "-c", "core.hooksPath=/dev/null",
     "-c", "protocol.ext.allow=never",
+    // Would run `gpg.program` for every signed commit in a log.
+    "-c", "log.showSignature=false",
 };
 
 /// Variables that point git at a particular repository. A process started from
@@ -118,6 +120,8 @@ fn findGit(arena: Allocator, io: Io, env: *const Environ.Map) Error![]const u8 {
     while (dirs.next()) |dir| {
         if (dir.len == 0 or dir[0] != '/') continue; // never from the working directory
         const file = try std.fs.path.join(arena, &.{ dir, "git" });
+        const st = Io.Dir.cwd().statFile(io, file, .{}) catch continue;
+        if (st.kind != .file) continue; // a directory passes the next check
         Io.Dir.cwd().access(io, file, .{ .execute = true }) catch continue;
         return file;
     }
@@ -182,4 +186,35 @@ test "git: timeout, cancel, size limit and missing program" {
     try std.testing.expectError(error.OutputTooLarge, t.git(&.{"x"}, .{ .max_output = 10_000 }));
     try t.env.put("PATH", "/nonexistent:bin");
     try std.testing.expectError(error.NotFound, t.git(&.{"x"}, .{}));
+}
+
+test "git: a directory named git in PATH is skipped" {
+    var t: TestGit = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.fakeGit("#!/bin/sh\necho found\n");
+    try t.tmp.dir.createDirPath(std.testing.io, "src/git");
+    try t.env.put("PATH", try std.fmt.allocPrint(t.arena.allocator(), "{s}/src:{s}/bin", .{ t.dir, t.dir }));
+    try std.testing.expectEqualStrings("found\n", (try t.git(&.{"x"}, .{})).stdout);
+}
+
+test "git: a log never runs the signature program of the repository" {
+    var t: TestGit = undefined;
+    try t.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const io = std.testing.io;
+    for ([_][]const []const u8{ &.{ "init", "-q", "." }, &.{ "config", "log.showSignature", "true" } }) |args|
+        try std.testing.expectEqual(0, (try t.git(args, .{})).code);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "gpg", .data = "#!/bin/sh\ntouch \"${0%/*}/ran\"\n", .flags = .{ .permissions = .executable_file } });
+    _ = try t.git(&.{ "config", "gpg.program", try std.fs.path.join(a, &.{ t.dir, "gpg" }) }, .{});
+    const tree = std.mem.trimEnd(u8, (try t.git(&.{"write-tree"}, .{})).stdout, "\n");
+    const who = "a <a@b> 1700000000 +0000";
+    const commit = try std.fmt.allocPrint(a, "tree {s}\nauthor {s}\ncommitter {s}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n aaaa\n -----END PGP SIGNATURE-----\n\nsigned\n", .{ tree, who, who });
+    try t.tmp.dir.writeFile(io, .{ .sub_path = "commit", .data = commit });
+    const id = std.mem.trimEnd(u8, (try t.git(&.{ "hash-object", "-t", "commit", "-w", "commit" }, .{})).stdout, "\n");
+    try std.testing.expectEqual(0, (try t.git(&.{ "update-ref", "HEAD", id }, .{})).code);
+    const log = try t.git(&.{ "log", "--oneline" }, .{});
+    try std.testing.expect(std.mem.endsWith(u8, log.stdout, " signed\n"));
+    try std.testing.expect(!util.exists(io, try std.fs.path.join(a, &.{ t.dir, "ran" })));
 }

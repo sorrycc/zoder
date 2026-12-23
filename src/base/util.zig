@@ -147,12 +147,29 @@ pub fn basename(p: []const u8) []const u8 {
     return path.basename(p);
 }
 
-/// $HOME, or the user profile directory on Windows ("" when unknown).
+/// $HOME, or the user profile directory on Windows. Without it, the home
+/// directory in the user database, or "/". Never "", which callers would
+/// resolve to the working directory and so trust the files of a project.
 pub fn homeDir(env: *const std.process.Environ.Map) []const u8 {
     if (builtin.os.tag == .windows) {
         if (env.get("USERPROFILE")) |h| return h;
     }
-    return env.get("HOME") orelse "";
+    if (env.get("HOME")) |h| if (h.len > 0) return h;
+    if (builtin.os.tag != .windows) if (std.c.getpwuid(std.c.getuid())) |user| if (user.dir) |dir| {
+        const h = std.mem.span(dir);
+        if (h.len > 0) return h;
+    };
+    return "/";
+}
+
+test homeDir {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(path.isAbsolute(homeDir(&env)));
+    try env.put("HOME", "");
+    try std.testing.expect(path.isAbsolute(homeDir(&env)));
+    try env.put("HOME", "/h");
+    try std.testing.expectEqualStrings("/h", homeDir(&env));
 }
 
 /// The value of an environment variable, "" when unset.
@@ -198,6 +215,17 @@ pub fn writeFile(io: Io, p: []const u8, data: []const u8) !void {
 pub fn exists(io: Io, p: []const u8) bool {
     Io.Dir.cwd().access(io, p, .{}) catch return false;
     return true;
+}
+
+/// Whether both paths lead to the same place, also through symbolic links.
+pub fn samePath(a: Allocator, io: Io, x: []const u8, y: []const u8) Allocator.Error!bool {
+    if (std.mem.eql(u8, x, y)) return true;
+    var real: [2][]const u8 = undefined;
+    for (&real, [_][]const u8{ x, y }) |*r, p| r.* = Io.Dir.cwd().realPathFileAlloc(io, p, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.mem.eql(u8, real[0], real[1]);
 }
 
 test truncateMiddle {

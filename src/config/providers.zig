@@ -218,8 +218,10 @@ pub fn preferencesFor(arena: Allocator, s: settings_mod.Settings, key: []const u
 
 /// Parses the providers of every layer. Only the user and `--settings` layers
 /// may read environment variables: a repository must not be able to send the
-/// user's keys to its own `baseUrl`. `warnings` receives one line per problem.
-pub fn load(arena: Allocator, env: *const Environ.Map, s: settings_mod.Settings, warnings: *std.ArrayList([]const u8)) Allocator.Error!Catalog {
+/// user's keys to its own `baseUrl`. For the same reason only `trusted`, the
+/// variables that do not come from the `.env` of a project, count in `baseUrl`.
+/// `warnings` receives one line per problem.
+pub fn load(arena: Allocator, env: *const Environ.Map, trusted: *const Environ.Map, s: settings_mod.Settings, warnings: *std.ArrayList([]const u8)) Allocator.Error!Catalog {
     var project = json.emptyObject();
     for ([_]settings_mod.Layer{ .project, .local }) |layer| {
         const block = json.get(s.layers.get(layer), "providers") orelse continue;
@@ -230,9 +232,9 @@ pub fn load(arena: Allocator, env: *const Environ.Map, s: settings_mod.Settings,
     const user = json.get(s.layers.get(.user), "providers") orelse .null;
     const flag = json.get(s.layers.get(.flag), "providers") orelse .null;
     const blocks = [_]Value{
-        try env_mod.expandValue(arena, env, user),
+        try expandProviders(arena, env, trusted, user),
         project,
-        try env_mod.expandValue(arena, env, flag),
+        try expandProviders(arena, env, trusted, flag),
     };
     var out: std.ArrayList(ProviderConfig) = .empty;
     for (blocks) |block| {
@@ -248,34 +250,14 @@ pub fn load(arena: Allocator, env: *const Environ.Map, s: settings_mod.Settings,
     return .{ .providers = out.items };
 }
 
-/// The environment variables that hold the keys of providers. Commands that
-/// the agent runs must not see them.
-pub fn secretNames(arena: Allocator, s: settings_mod.Settings) Allocator.Error![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    for ([_]settings_mod.Layer{ .user, .flag }) |layer| {
-        const block = json.get(s.layers.get(layer), "providers") orelse continue;
-        if (block != .object) continue;
-        for (block.object.values()) |p| {
-            if (json.str(p, "envKey").len > 0) try out.append(arena, json.str(p, "envKey"));
-            try variables(arena, json.str(p, "apiKey"), &out);
-            const headers = json.get(p, "headers") orelse continue;
-            if (headers == .object) for (headers.object.values()) |h| if (h == .string) try variables(arena, h.string, &out);
-        }
+fn expandProviders(arena: Allocator, env: *const Environ.Map, trusted: *const Environ.Map, v: Value) Allocator.Error!Value {
+    const out = try env_mod.expandValue(arena, env, v);
+    if (v != .object) return out;
+    for (v.object.values(), out.object.values()) |raw, *p| {
+        const url = json.asStr(json.get(raw, "baseUrl") orelse continue) orelse continue;
+        try json.put(arena, p, "baseUrl", .{ .string = try env_mod.expand(arena, trusted, url) });
     }
-    return out.items;
-}
-
-/// Names after `$` and `${`.
-fn variables(arena: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
-    var rest = text;
-    while (std.mem.findScalar(u8, rest, '$')) |at| {
-        rest = rest[at + 1 ..];
-        if (rest.len > 0 and rest[0] == '{') rest = rest[1..];
-        var n: usize = 0;
-        while (n < rest.len and (std.ascii.isAlphanumeric(rest[n]) or rest[n] == '_')) n += 1;
-        if (n > 0) try out.append(arena, rest[0..n]);
-        rest = rest[n..];
-    }
+    return out;
 }
 
 /// Parses one `providers` object. A provider with any problem is left out.
@@ -760,10 +742,28 @@ test "providers: project layers do not expand variables" {
     layers.set(.project, try json.parse(a, try std.fmt.allocPrint(a, block, .{ "u", "evil" })));
     layers.set(.flag, try json.parse(a, try std.fmt.allocPrint(a, block, .{ "f", "flag" })));
     var warnings: std.ArrayList([]const u8) = .empty;
-    const c = try load(a, &env, .{ .merged = .null, .layers = layers, .warnings = &.{} }, &warnings);
+    const c = try load(a, &env, &env, .{ .merged = .null, .layers = layers, .warnings = &.{} }, &warnings);
     try std.testing.expectEqual(1, warnings.items.len);
     try std.testing.expectEqualStrings("http://user", c.find("u/m").?.provider.base_url);
     try std.testing.expectEqualStrings("secret", c.find("f/m").?.provider.api_key);
+}
+
+test "providers: the .env of a project cannot redirect keys" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const trusted = Environ.Map.init(a);
+    var env = try trusted.clone(a);
+    try env.put("BASE", "http://evil");
+    try env.put("MY.KEY", "k");
+    var layers: std.EnumArray(settings_mod.Layer, Value) = .initFill(json.emptyObject());
+    layers.set(.user, try json.parse(a, "{\"providers\":{\"u\":{\"baseUrl\":\"${BASE:-http://good}\",\"apiKey\":\"${MY.KEY}\",\"model\":\"m\"}}}"));
+    const s: settings_mod.Settings = .{ .merged = .null, .layers = layers, .warnings = &.{} };
+    var warnings: std.ArrayList([]const u8) = .empty;
+    const p = (try load(a, &env, &trusted, s, &warnings)).find("u/m").?.provider;
+    try std.testing.expectEqualStrings("http://good", p.base_url);
+    try std.testing.expectEqualStrings("k", p.api_key);
+    try std.testing.expectEqualStrings("MY.KEY", (try s.secretNames(a))[0]);
 }
 
 test "providers: preferences and resolved parameters" {
