@@ -594,6 +594,8 @@ pub const Session = struct {
         for (attached.blocks) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         if (!s.scope.cancel.requested()) {
             for (attached.reads) |r| s.scope.read_state.put(r.path, r.state) catch {};
+            for (attached.mentioned_paths) |p| try s.jit_rules.noteAccess(p, s.scope.workspace.write_roots);
+            if (try s.jit_rules.drain(a)) |text| try blocks.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "{s}\n", .{text}) } });
         }
         if (has_bypass) try blocks.append(a, about[before_bypass]);
         if (started) |x|
@@ -1348,7 +1350,7 @@ const Context = struct {
     fn wait(x: *Context, s: *Session, arena: Allocator) Allocator.Error![]const Block {
         s.rt.pumpUntil(&x.done);
         for (x.warnings.items) |w| s.say("{s}", .{w});
-        try s.jit_rules.seedStartup(x.collected.loaded_paths, x.collected.rule_bytes_used);
+        try s.jit_rules.seedStartup(x.collected.loaded_paths, x.collected.rule_bytes_used, x.collected.agents_md_bytes_used);
         s.o.agents.shareInstructions(x.collected.instructions);
         return prompt.context(arena, .{
             .cwd = s.o.cwd,

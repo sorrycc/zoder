@@ -14,12 +14,12 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const path = std.fs.path;
 
-const file_name = "AGENTS.md";
-const local_file_name = "AGENTS.local.md";
+pub const file_name = "AGENTS.md";
+pub const local_file_name = "AGENTS.local.md";
 pub const rules_dir_name = "rules";
 const max_import_depth = 5;
-const project_file_budget = 24 * 1024;
-const project_total_budget = 32 * 1024;
+pub const project_file_budget = 24 * 1024;
+pub const project_total_budget = 32 * 1024;
 pub const rule_file_budget = 8 * 1024;
 pub const rule_total_budget = 16 * 1024;
 /// Larger files are not instructions.
@@ -73,6 +73,8 @@ pub const Collected = struct {
     model_decision_rules: ?[]const u8 = null,
     /// Canonical paths of all files loaded at startup (including `@import` children).
     loaded_paths: []const []const u8 = &.{},
+    /// Bytes consumed from the shared `project_total_budget` at startup.
+    agents_md_bytes_used: usize = 0,
     /// Bytes consumed from the shared `rule_total_budget` at startup.
     rule_bytes_used: usize = 0,
 };
@@ -163,6 +165,7 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
         .instructions = try renderInstructions(arena, files.items, budget),
         .model_decision_rules = try renderModelDecisionBlock(arena, model_decisions.items),
         .loaded_paths = loaded.items,
+        .agents_md_bytes_used = budget.agents_md_bytes_used,
         .rule_bytes_used = budget.rule_bytes_used,
     };
 }
@@ -669,6 +672,7 @@ fn hintOmitted(arena: Allocator, out: *std.ArrayList(u8), omitted: []const []con
 const BudgetResult = struct {
     omitted_user: []const []const u8 = &.{},
     omitted_project: []const []const u8 = &.{},
+    agents_md_bytes_used: usize = 0,
     rule_bytes_used: usize = 0,
 };
 
@@ -723,6 +727,7 @@ fn applyBudget(arena: Allocator, files: []File) Allocator.Error!BudgetResult {
     return .{
         .omitted_user = omitted_user.items,
         .omitted_project = omitted_project.items,
+        .agents_md_bytes_used = project_total_budget - remaining_docs,
         .rule_bytes_used = rule_total_budget - remaining_rules,
     };
 }
@@ -862,6 +867,77 @@ const Loader = struct {
         return out.items;
     }
 };
+
+/// Optional gate invoked before reading each `@import` target.
+pub const ImportFilter = struct {
+    ctx: *const anyopaque,
+    allow: *const fn (*const anyopaque, Allocator, []const u8) Allocator.Error!bool,
+};
+
+/// Discovers transitive `@path` import targets referenced by `text` in `file`,
+/// matching `Loader.expandImports` (code-span skipping, depth 5, cycle guard,
+/// and `project_root` boundary). Returned paths are in DFS encounter order.
+pub fn collectImportPaths(
+    a: Allocator,
+    io: Io,
+    file: []const u8,
+    text: []const u8,
+    project_root: ?[]const u8,
+    filter: ?ImportFilter,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try walkImports(a, io, text, .{
+        .file = file,
+        .root = project_root,
+        .stack = &.{file},
+    }, filter, &out);
+    return out.items;
+}
+
+fn walkImports(
+    a: Allocator,
+    io: Io,
+    text: []const u8,
+    from: Loader.From,
+    filter: ?ImportFilter,
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    if (from.stack.len > max_import_depth) return;
+    const code = try codeRegions(a, text);
+    const dir = path.dirname(from.file) orelse "/";
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, text, i, '@')) |at| {
+        if (at > 0 and !isSpace(text[at - 1])) {
+            i = at + 1;
+            continue;
+        }
+        var end = at + 1;
+        while (end < text.len and !isSpace(text[end])) end += 1;
+        i = end;
+        const target = text[at + 1 .. end];
+        if (!isImportPath(target) or inRegion(code, at)) continue;
+        const full = try path.resolve(a, &.{ dir, target });
+        const url = std.mem.startsWith(u8, target, "file://") or std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://");
+        const outside = if (from.root) |r| !isBelow(r, full) else false;
+        if (url or outside) continue;
+        const again = for (from.stack) |s| {
+            if (std.mem.eql(u8, s, full)) break true;
+        } else false;
+        if (again) continue;
+        if (filter) |f| if (!try f.allow(f.ctx, a, full)) continue;
+        const imported = Io.Dir.cwd().readFileAlloc(io, full, a, .limited(max_file_bytes)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (!std.unicode.utf8ValidateSlice(imported)) continue;
+        try out.append(a, full);
+        try walkImports(a, io, imported, .{
+            .file = full,
+            .root = from.root,
+            .stack = try std.mem.concat(a, []const u8, &.{ from.stack, &.{full} }),
+        }, filter, out);
+    }
+}
 
 fn isSpace(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r';
@@ -1102,7 +1178,37 @@ test "instructions: rules discovery, order, triggers and frontmatter stripping" 
     const md = try std.mem.replaceOwned(u8, f.arena.allocator(), detailed.model_decision_rules.?, f.root, "$");
     try std.testing.expect(std.mem.find(u8, md, "# modelDecisionRules\n") != null);
     try std.testing.expect(std.mem.find(u8, md, "- $/repo/.qoder/rules/model.md: API conventions") != null);
-    try std.testing.expect(detailed.rule_bytes_used == "u-rule".len + "RULE-55".len + "NESTED-MDC".len);
+    try std.testing.expectEqual("u-rule".len + "RULE-55".len + "NESTED-MDC".len, detailed.rule_bytes_used);
+    try std.testing.expectEqual("p-agents".len, detailed.agents_md_bytes_used);
+}
+
+test "instructions: collectImportPaths follows imports with filter, cycles and depth limit" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    try f.write("repo/.git/HEAD", "");
+    try f.write("repo/sub/AGENTS.md", "@./a.md\n`@./code.md`\n@./blocked.md\n");
+    try f.write("repo/sub/a.md", "A @./b.md @./AGENTS.md\n");
+    try f.write("repo/sub/b.md", "B\n");
+    try f.write("repo/sub/code.md", "CODE\n");
+    try f.write("repo/sub/blocked.md", "BLOCKED\n");
+
+    const Filter = struct {
+        fn allow(_: *const anyopaque, _: Allocator, p: []const u8) Allocator.Error!bool {
+            return !std.mem.endsWith(u8, p, "/blocked.md");
+        }
+    };
+    const root_file = try path.join(a, &.{ f.root, "repo/sub/AGENTS.md" });
+    const repo_root = try path.join(a, &.{ f.root, "repo" });
+    const dummy: u8 = 0;
+    const found = try collectImportPaths(a, std.testing.io, root_file, "@./a.md\n`@./code.md`\n@./blocked.md\n", repo_root, .{
+        .ctx = &dummy,
+        .allow = Filter.allow,
+    });
+    try std.testing.expectEqual(@as(usize, 2), found.len);
+    try std.testing.expect(std.mem.endsWith(u8, found[0], "/repo/sub/a.md"));
+    try std.testing.expect(std.mem.endsWith(u8, found[1], "/repo/sub/b.md"));
 }
 
 test "instructions: rule frontmatter and glob matching" {

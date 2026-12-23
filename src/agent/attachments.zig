@@ -51,6 +51,8 @@ pub const Result = struct {
     blocks: []const []const u8 = &.{},
     /// Read baselines to apply to `scope.read_state` on the main thread.
     reads: []const RecordedRead = &.{},
+    /// Successfully resolved file and directory paths for JIT instruction discovery.
+    mentioned_paths: []const []const u8 = &.{},
 };
 
 pub const CollectOptions = struct {
@@ -301,6 +303,8 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
     const deadline_ns = util.nowNs(io) + @as(i128, opts.budget_ms) * std.time.ns_per_ms;
     var blocks: std.ArrayList([]const u8) = .empty;
     var reads: std.ArrayList(RecordedRead) = .empty;
+    var mentioned_paths: std.ArrayList([]const u8) = .empty;
+    var seen_mentioned: std.StringHashMapUnmanaged(void) = .empty;
     var newly_full: std.StringHashMapUnmanaged(i64) = .empty;
 
     for (opts.mentions, 0..) |m, idx| {
@@ -314,19 +318,26 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
 
         const st = Io.Dir.cwd().statFile(io, m.path, .{}) catch continue;
         if (st.kind == .directory) {
-            if (try formatDirectory(a, io, m.path, opts.access)) |block| try blocks.append(a, block);
+            if (try formatDirectory(a, io, m.path, opts.access)) |block| {
+                try blocks.append(a, block);
+                try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+            }
             continue;
         }
         if (st.kind != .file) continue;
 
         const mtime_ms = st.mtime.toMilliseconds();
         const prior = newly_full.get(m.path) orelse opts.already_read[idx];
-        if (prior) |known_mtime| if (mtime_ms <= known_mtime) continue;
+        if (prior) |known_mtime| if (mtime_ms <= known_mtime) {
+            try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+            continue;
+        };
 
         const ext = std.fs.path.extension(m.path);
         if (read_tool.listed(&read_tool.unsupported_extensions, ext)) {
             const msg = try std.fmt.allocPrint(a, "Reading {s} files is not supported by qodercli-zig.", .{ext});
             try blocks.append(a, try formatFileBlock(a, m.path, null, msg));
+            try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             continue;
         }
         if (read_tool.listed(&read_tool.binary_extensions, ext)) continue;
@@ -343,6 +354,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
             const page = read_tool.slice(t.content, r.offset - 1, r.limit);
             if (tokens.text(page.text) > read_tool.max_output_tokens) continue;
             try blocks.append(a, try formatFileBlock(a, m.path, r, page.text));
+            try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             try reads.append(a, .{
                 .path = m.path,
                 .state = .{
@@ -358,6 +370,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
 
         if (tokens.text(t.content) <= read_tool.max_output_tokens) {
             try blocks.append(a, try formatFileBlock(a, m.path, null, t.content));
+            try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             try reads.append(a, .{
                 .path = m.path,
                 .state = .{
@@ -377,6 +390,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         const partial = truncateAutoPartial(t.content) orelse continue;
         const truncated = partial.lines < partial.total;
         try blocks.append(a, try formatFileBlock(a, m.path, null, partial.text));
+        try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
         if (truncated) {
             try blocks.append(a, try std.fmt.allocPrint(
                 a,
@@ -397,7 +411,17 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         if (!truncated) try newly_full.put(a, m.path, timestamp);
     }
 
-    return .{ .blocks = blocks.items, .reads = reads.items };
+    return .{ .blocks = blocks.items, .reads = reads.items, .mentioned_paths = mentioned_paths.items };
+}
+
+fn recordMentionedPath(
+    a: Allocator,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList([]const u8),
+    file_path: []const u8,
+) Allocator.Error!void {
+    if ((try seen.getOrPut(a, file_path)).found_existing) return;
+    try out.append(a, file_path);
 }
 
 fn formatFileBlock(a: Allocator, abs_path: []const u8, range: ?Range, content: []const u8) Allocator.Error![]const u8 {
@@ -819,6 +843,14 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     const from_extra = try runOne(a, io, engine, extra_scope, home, "@../outside/private.txt");
     try std.testing.expectEqual(1, from_extra.blocks.len);
     try std.testing.expect(std.mem.find(u8, from_extra.blocks[0], "OUTSIDE-SECRET") != null);
+    try std.testing.expectEqual(1, from_extra.mentioned_paths.len);
+    try std.testing.expect(std.mem.endsWith(u8, from_extra.mentioned_paths[0], "/outside/private.txt"));
+
+    // Resolved directory and file mentions record deduplicated `mentioned_paths`; denied/missing do not.
+    const mixed = try runOne(a, io, engine, scope, home, "@docs @docs/other.txt @docs/other.txt#L1 @missing.txt @../outside/private.txt");
+    try std.testing.expectEqual(2, mixed.mentioned_paths.len);
+    try std.testing.expect(std.mem.endsWith(u8, mixed.mentioned_paths[0], "/docs"));
+    try std.testing.expect(std.mem.endsWith(u8, mixed.mentioned_paths[1], "/docs/other.txt"));
 }
 
 test "fuzz attachments parseMentions" {

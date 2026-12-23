@@ -47,8 +47,8 @@ request; anything not listed here is a failure.
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
 | `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
-| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
-| `rules-compact` | Re-injected conditional rules appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
+| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 | `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
@@ -83,6 +83,7 @@ request; anything not listed here is a failure.
 | `WebFetch` refuses binary and other non-text content types instead of decoding them as UTF-8 | Raw binary bytes are not readable page text |
 | `WebFetch` converts HTML with a built-in converter instead of Turndown, and always returns direct readable content without a secondary model request | No Turndown dependency, and no remote QCS `webfetch_model_policy` gate (matches headless QC without a Qoder login) |
 | `WebFetch` permission rules also accept `WebFetch(domain:<host>)` in addition to QC's `WebFetch(<host>)` and `WebFetch(<host><path>)` | Matches common `domain:` rule syntax for allow, ask, and deny rules |
+| Subdirectory `AGENTS.md`, `AGENTS.local.md`, and their `@import` targets are never loaded when their real path escapes the workspace or additional directories, and their 32 KiB budget is allocated in discovery order rather than re-ranked per request | QC checks only lexical paths (letting symlinks escape the workspace) and re-projects history per request around the latest accessed file |
 
 ## Hooks
 
@@ -149,7 +150,7 @@ request; anything not listed here is a failure.
 | `permissionMode: auto` is ignored with a warning; an unknown mode is ignored with a warning, too | There is no classifier model; QC says nothing about the second |
 | `permissionMode: plan` fails | There is no plan mode |
 | `TaskStop` with a name that several agents have finds none of them | QC stops the first one |
-| `AGENTS.md` in subdirectories is not loaded while working there | Not planned; the main conversation does the same |
+| Subagents do not load `AGENTS.md` in subdirectories while working there | On-demand instruction loading runs only in the main conversation; subagents do not track per-agent JIT instructions yet |
 | A conversation kept only in memory starts with a note when its start was dropped | A request has to start with the user |
 | Agents that had to be stopped at the end, because waiting took too long, start no turn | QC answers once more when one had just been resumed |
 | A refusal with `interrupt` ends an agent in the background as failed, with the words of the user | In QC the refusal stops the turn of the main conversation (D6) |

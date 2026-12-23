@@ -14,6 +14,7 @@ const types = @import("../model/types.zig");
 const history = @import("../model/history.zig");
 const tokens = @import("../model/tokens.zig");
 const attachments = @import("attachments.zig");
+const jit_instructions = @import("jit_instructions.zig");
 const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
@@ -287,6 +288,7 @@ fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]cons
             if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.truncated_note_prefix)) i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, text, jit_instructions.memory_reminder_prefix)) continue;
         if (!std.mem.startsWith(u8, text, "<system-reminder>")) break;
         try out.append(a, blocks[i]);
     }
