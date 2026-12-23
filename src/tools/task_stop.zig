@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Host = @import("Host.zig");
@@ -34,22 +35,59 @@ fn permissionTarget(_: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
 
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const tasks: *Tasks = @ptrCast(@alignCast(ptr));
-    const result = stop(tasks, call) catch Host.failure(call.arena, "Out of memory", false);
+    var stopped: ?*Tasks.Task = null;
+    const result = stop(tasks, call, &stopped) catch Host.failure(call.arena, "Out of memory", false);
+    if (stopped) |x| if (x.kind == .local_agent) if (Waiting.create(tasks, call, x, result, cont) catch null) |w| return w.look();
     cont.func(cont.ctx, call.scope.rt, &result);
 }
 
-fn stop(tasks: *Tasks, call: *c.ToolCall) Allocator.Error!c.ToolResult {
+const agent_limit_ms = 10_000;
+const poll_ms = 20;
+
+/// An agent can still change files while it winds down, so the answer comes
+/// after that, or after a while.
+const Waiting = struct {
+    tasks: *Tasks,
+    call: *c.ToolCall,
+    key: []const u8,
+    run: u64,
+    result: c.ToolResult,
+    cont: c.ToolCont,
+    until: i64,
+
+    fn create(tasks: *Tasks, call: *c.ToolCall, x: *const Tasks.Task, result: c.ToolResult, cont: c.ToolCont) Allocator.Error!*Waiting {
+        const w = try call.arena.create(Waiting);
+        w.* = .{ .tasks = tasks, .call = call, .key = try call.arena.dupe(u8, x.key), .run = x.run, .result = result, .cont = cont, .until = util.monoMs(call.scope.rt.io) + agent_limit_ms };
+        return w;
+    }
+
+    fn look(w: *Waiting) void {
+        const rt = w.call.scope.rt;
+        if (w.tasks.ending(w.key, w.run) and !w.call.cancel.requested() and util.monoMs(rt.io) < w.until) {
+            if (rt.after(poll_ms, .{ .ctx = w, .func = again })) |_| return else |_| {}
+        }
+        w.cont.func(w.cont.ctx, rt, &w.result);
+    }
+
+    fn again(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+        const w: *Waiting = @ptrCast(@alignCast(ctx.?));
+        w.look();
+    }
+};
+
+fn stop(tasks: *Tasks, call: *c.ToolCall, stopped: *?*Tasks.Task) Allocator.Error!c.ToolResult {
     const a = call.arena;
     const id = json.str(call.input, "task_id");
     const task = tasks.stop(id, call.scope.agent_id, .task_stop) catch |e| {
         const known = tasks.find(id);
         const text = switch (e) {
             error.NotFound => try std.fmt.allocPrint(a, "No task found with ID: {s}", .{id}),
-            error.NotRunning => try std.fmt.allocPrint(a, "Task {s} is not running (status: {t})", .{ id, known.?.status }),
-            error.NotOwner => try std.fmt.allocPrint(a, "Task {s} is owned by {s}; agent {s} cannot stop it.", .{ id, known.?.owner_agent_id orelse "main session", call.scope.agent_id.? }),
+            error.NotRunning => try std.fmt.allocPrint(a, "Task {s} is not running (status: {t})", .{ known.?.public_id, known.?.status }),
+            error.NotOwner => try std.fmt.allocPrint(a, "Task {s} is owned by {s}; agent {s} cannot stop it.", .{ known.?.public_id, known.?.owner_agent_id orelse "main session", call.scope.agent_id.? }),
         };
         return .{ .content = .{ .string = try std.fmt.allocPrint(a, "<tool_use_error>{s}</tool_use_error>", .{text}) }, .is_error = true };
     };
+    stopped.* = task;
     const command = if (task.kind == .local_bash) task.command else task.description;
     const v = try json.object(a, .{
         .message = try std.fmt.allocPrint(a, "Successfully stopped task: {s} ({s})", .{ task.public_id, command }),

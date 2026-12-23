@@ -14,7 +14,7 @@ const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
 const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
 /** Tools that both sides have; the list of agents names those one must not use. */
-const SHARED_TOOLS = new Set(['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Skill', 'TaskStop', 'Write']);
+const SHARED_TOOLS = new Set(['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'SendMessage', 'Skill', 'TaskStop', 'Write']);
 
 export interface Paths {
   cwd: string;
@@ -66,6 +66,7 @@ function text(raw0: string, p: Paths): string {
   return s
     .replace(TASK, '<task>')
     .replace(AGENT, '<agent>')
+    .replace(/<duration_ms>\d+</g, '<duration_ms>0<')
     .replaceAll(p.cwd, '<ws>')
     .replaceAll(p.home, '<home>')
     .replaceAll(`127.0.0.1:${p.port}`, '<mock>')
@@ -132,6 +133,9 @@ function parse(stdout: string, p: Paths): any[] {
         out.skills = out.skills.filter((n: string) => !QC_SKILLS.has(n)).sort();
       }
       if (out.tool_use_result) delete out.tool_use_result.telemetryExecutionId;
+      // Agents that one message starts are registered in any order by QC.
+      if (out.subtype === 'background_tasks_changed') out.tasks.sort((a: any, b: any) => (a.description < b.description ? -1 : 1));
+      if (out.subtype === 'task_started' && out.tools) out.tools = out.tools.filter((n: string) => SHARED_TOOLS.has(n)).sort();
       // A hook that prints its input shows what it was told.
       if (HOOK_FRAMES.has(out.subtype)) for (const k of ['stdout', 'output']) if (out[k]?.startsWith('{"session_id"')) out[k] = hookInput(f[k], p);
       return out;
@@ -146,7 +150,7 @@ export function opening(stdout: string): string[] {
     if (line[0] !== '{') return [];
     const f = JSON.parse(line);
     // Their position depends on timing.
-    if (SKIPPED_FRAMES.has(f.subtype) || HOOK_FRAMES.has(f.subtype) || TASK_FRAMES.has(f.subtype) || f.subtype === 'status') continue;
+    if (f.parent_tool_use_id || SKIPPED_FRAMES.has(f.subtype) || HOOK_FRAMES.has(f.subtype) || TASK_FRAMES.has(f.subtype) || f.subtype === 'status') continue;
     out.push(f.type === 'system' ? f.subtype : f.type);
     if (out[out.length - 2] === 'hook_diagnostics') return out;
   }

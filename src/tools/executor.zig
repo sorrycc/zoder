@@ -373,7 +373,7 @@ const CallRun = struct {
             },
             .deny => {
                 const reason = x.call.arena.dupe(u8, o.reason) catch return x.fail("Out of memory");
-                if (o.permission.interrupt) x.interrupt();
+                if (o.permission.interrupt) x.interrupt(reason);
                 return x.denied(reason, "hook", reason, "permission-rule", null);
             },
             .none, .ask => {},
@@ -403,9 +403,11 @@ const CallRun = struct {
     }
 
     /// Stops the agent that made the call.
-    fn interrupt(x: *CallRun) void {
-        x.call.scope.cancel.set();
-        if (x.run.e.asker) |asker| asker.withdrawScope(asker.ptr, x.call.scope);
+    fn interrupt(x: *CallRun, why: []const u8) void {
+        const scope = x.call.scope;
+        scope.cancel.set();
+        if (scope.agent_id != null and scope.refusal == null and why.len > 0) scope.refusal = scope.arena.allocator().dupe(u8, why) catch null;
+        if (x.run.e.asker) |asker| asker.withdrawScope(asker.ptr, scope);
     }
 
     fn applyUpdates(x: *CallRun, list: []const c.PermissionUpdate) Allocator.Error!void {
@@ -468,7 +470,7 @@ const CallRun = struct {
             .withdrawn => x.failError(withdrawn_text),
             .deny => |d| {
                 const message = x.call.arena.dupe(u8, d.message) catch return x.fail("Out of memory");
-                if (d.interrupt) x.interrupt();
+                if (d.interrupt) x.interrupt(message);
                 x.denied(message, x.pending.ask.reason.wireName(), message, "user-rejected", null);
             },
             .allow => |a| {

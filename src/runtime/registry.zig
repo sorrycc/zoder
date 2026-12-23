@@ -178,6 +178,19 @@ pub const ToolView = struct {
         return v;
     }
 
+    /// A copy that depends on nothing else.
+    pub fn clone(v: *const ToolView, a: Allocator) error{OutOfMemory}!*ToolView {
+        const out = try a.create(ToolView);
+        out.* = .{ .names = try dupeList(a, v.names), .denied_agent_types = try dupeList(a, v.denied_agent_types) };
+        return out;
+    }
+
+    fn dupeList(a: Allocator, list: []const []const u8) error{OutOfMemory}![]const []const u8 {
+        const out = try a.alloc([]const u8, list.len);
+        for (out, list) |*x, s| x.* = try a.dupe(u8, s);
+        return out;
+    }
+
     /// The declarations sent to the model; deferred tools are left out.
     pub fn specs(v: *const ToolView, registry: anytype, arena: Allocator) error{OutOfMemory}![]const types.ToolSpec {
         var out: std.ArrayList(types.ToolSpec) = .empty;

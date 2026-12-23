@@ -104,9 +104,7 @@ fn copy(gpa: Allocator, m: UserInput) Allocator.Error!*Item {
     out.blocks = cloned.blocks;
     if (m.uuid) |id| out.uuid = try a.dupe(u8, id);
     if (m.problem) |text| out.problem = try a.dupe(u8, text);
-    if (m.origin) |o| if (o == .peer) {
-        out.origin = .{ .peer = try a.dupe(u8, o.peer) };
-    };
+    if (m.origin) |o| out.origin = try o.clone(a);
     item.* = .{ .arena = arena, .input = out };
     return item;
 }
@@ -304,11 +302,11 @@ test "InputQueue inbox: which notifications share a turn" {
     const long = try a.alloc(u8, max_merged_chars - 2);
     @memset(long, 'x');
     for ([_]T{
-        .{ .text = "b1", .origin = bash },              .{ .text = "b2", .origin = bash },
-        .{ .text = "a1", .origin = agent },             .{ .text = "a2", .origin = agent },
-        .{ .text = "p", .origin = .{ .peer = "ann" } }, .{ .text = "b3", .origin = bash },
-        .{ .text = "hi", .origin = null },              .{ .text = "b4", .origin = bash },
-        .{ .text = "h", .origin = .hook },              .{ .text = "b5", .origin = bash },
+        .{ .text = "b1", .origin = bash },                           .{ .text = "b2", .origin = bash },
+        .{ .text = "a1", .origin = agent },                          .{ .text = "a2", .origin = agent },
+        .{ .text = "p", .origin = .{ .peer = .{ .name = "ann" } } }, .{ .text = "b3", .origin = bash },
+        .{ .text = "hi", .origin = null },                           .{ .text = "b4", .origin = bash },
+        .{ .text = "h", .origin = .hook },                           .{ .text = "b5", .origin = bash },
         .{ .text = long, .origin = bash },
         .{ .text = "é", .origin = bash },
     }) |x| if (x.origin) |o| try m.push(&q, .{ .target_agent_id = null, .text = x.text, .origin = o }) else {
@@ -319,7 +317,7 @@ test "InputQueue inbox: which notifications share a turn" {
         const i = q.pop().?;
         defer i.destroy(q.gpa);
         if (i.input.origin) |o| {
-            if (o == .peer) try testing.expectEqualStrings("ann", o.peer);
+            if (o == .peer) try testing.expectEqualStrings("ann", o.peer.name);
             try testing.expectEqualStrings(want, try std.mem.join(a, "\n", try q.merged(a, i)));
         } else try testing.expectEqualStrings(want, i.input.blocks[0].text.text);
     }

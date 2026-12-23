@@ -7,10 +7,11 @@
 //! Whatever happens after the task was registered goes through `Child.end`,
 //! the only place that gives back what the agent holds.
 //!
-//! Agents cannot run in the background yet: those that should run in the
-//! foreground instead, and the result says so. Worktrees, preloaded skills, own
-//! MCP servers and hooks of a definition do not work yet either; the first is
-//! an error, the others are left out with a warning.
+//! In the background the call is answered as soon as the agent has its output
+//! file; the task table tells about the end. `background.zig` wakes agents that
+//! ended. Worktrees, preloaded skills, own MCP servers and hooks of a definition
+//! do not work yet; the first is an error, the others are left out with a
+//! warning.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -42,6 +43,7 @@ const git_context = @import("git_context.zig");
 const task_record = @import("task_record.zig");
 const activity = @import("activity.zig");
 const origin = @import("origin.zig");
+const resume_session = @import("../session/resume.zig");
 const Allocator = std.mem.Allocator;
 const Runtime = c.Runtime;
 const Block = types.Block;
@@ -51,7 +53,6 @@ pub const sessions_env = "QODER_ENABLE_AGENT_SESSIONS";
 const shell_limit_ms = 10_000;
 const shell_poll_ms = 20;
 
-const foreground_note = "Note: agents cannot run in the background yet, so this one ran in the foreground and has finished.";
 const no_worktree_text = "Agents in a worktree of their own are not supported yet. Retry with isolation: \"default\" to share the current directory.";
 const nothing_said = "Agent execution completed.";
 
@@ -79,6 +80,8 @@ pub const Agents = struct {
     /// False with `QODER_ENABLE_AGENT_SESSIONS=0`: nobody asks for the
     /// background then.
     sessions: bool = true,
+    /// There is a SendMessage tool.
+    messages: bool = false,
     include_partial: bool = false,
     /// `--forward-subagent-text`
     forward_text: bool = false,
@@ -91,6 +94,8 @@ pub const Agents = struct {
     warn: struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void },
     /// Gets what an agent used, once, when it ends.
     used: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *const c.UsageByModel) void } = null,
+    /// Hears about the end of every agent, after everybody else.
+    ended: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *const Ended) void } = null,
     warned: std.StringHashMapUnmanaged(void) = .empty,
 
     /// No agent may be running.
@@ -108,7 +113,7 @@ pub const Agents = struct {
     }
 
     pub fn tool(s: *Agents, arena: Allocator) Allocator.Error!c.Tool {
-        var spec = if (s.sessions) try ToolHost.spec(arena, "Agent") else try ToolHost.spec(arena, "Agent without sessions");
+        var spec = if (!s.sessions) try ToolHost.spec(arena, "Agent without sessions") else if (s.messages) try ToolHost.spec(arena, "Agent with messages") else try ToolHost.spec(arena, "Agent");
         spec.name = "Agent";
         return .{ .ptr = s, .spec = spec, .vtable = &vtable };
     }
@@ -194,7 +199,7 @@ fn isFork(name: []const u8) bool {
 }
 
 /// One call that waits for its agent.
-const Waiting = struct { call: *c.ToolCall, cont: c.ToolCont, note: ?[]const u8 };
+const Waiting = struct { s: *Agents, call: *c.ToolCall, cont: c.ToolCont };
 
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     start(of(ptr), call, cont) catch cont.func(cont.ctx, call.scope.rt, &ToolHost.failure(call.arena, "Out of memory", true));
@@ -219,10 +224,10 @@ fn start(s: *Agents, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
     };
     const asked = json.get(call.input, "run_in_background");
     const background = s.sessions and (d.background or asked == null or asked.? != .bool or asked.?.bool);
-    if (background) s.warnOnce("Agents cannot run in the background yet; they run in the foreground.", .{});
     const isolation = json.str(call.input, "isolation");
     const w = try a.create(Waiting);
-    w.* = .{ .call = call, .cont = cont, .note = if (background) foreground_note else null };
+    w.* = .{ .s = s, .call = call, .cont = cont };
+    const done: OutcomeCont = .{ .ctx = w, .func = finished };
     try launch(s, .{
         .parent = call.scope,
         .definition = d,
@@ -232,17 +237,49 @@ fn start(s: *Agents, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
         .model_key = key,
         .slot = slot,
         .worktree = std.mem.eql(u8, isolation, "worktree") or (d.worktree and isolation.len == 0),
-    }, .{ .ctx = w, .func = finished });
+        .background = background,
+        .started = if (background) .{ .ctx = w, .func = launched } else null,
+    }, if (background) null else done);
 }
 
 fn finished(ctx: *anyopaque, rt: *Runtime, o: *const Outcome) void {
     const w: *Waiting = @ptrCast(@alignCast(ctx));
-    const result = report(w.call.arena, o, w.note) catch ToolHost.failure(w.call.arena, "Out of memory", true);
+    const result = report(w.call.arena, o) catch ToolHost.failure(w.call.arena, "Out of memory", true);
     w.cont.func(w.cont.ctx, rt, &result);
 }
 
+fn launched(ctx: *anyopaque, rt: *Runtime, x: *const Started) void {
+    const w: *Waiting = @ptrCast(@alignCast(ctx));
+    const result = launchReport(w, x) catch ToolHost.failure(w.call.arena, "Out of memory", true);
+    w.cont.func(w.cont.ctx, rt, &result);
+}
+
+/// The answer to a call whose agent runs in the background.
+fn launchReport(w: *Waiting, x: *const Started) Allocator.Error!c.ToolResult {
+    const a = w.call.arena;
+    const view = w.call.scope.tools;
+    const readable = x.output_path.len > 0 and (view.contains("Read") or view.contains("Bash"));
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: {s} (internal ID - do not mention to user.", .{x.agent_id});
+    if (w.s.data != null and view.contains("SendMessage")) try out.print(a, " Use SendMessage with to: '{s}', summary: '<5-10 word recap>' to continue this agent.", .{x.agent_id});
+    try out.appendSlice(a, ")\nThe agent is working in the background. You will be notified automatically when it completes.\nContinue with independent work if available. If you need this result and have nothing else to do, end your turn and continue when notified. Do not sleep or poll for progress.\n");
+    if (readable) {
+        try out.print(a, "Do not duplicate this agent's work — avoid working with the same files or topics it is using.\noutput_file: {s}\nDo NOT read or tail this file via the shell tool — it is the full subagent JSONL transcript and reading it will overflow your context. If the user asks for progress, say the agent is still running; you will get a completion notification.", .{x.output_path});
+    } else try out.appendSlice(a, "In your own words, briefly tell the user what you launched — do not echo this tool result. Agent results will arrive in a subsequent message. If the user asks for progress, say the agent is still running.");
+    return .{ .content = .{ .string = out.items }, .structured = try json.object(a, .{
+        .isAsync = true,
+        .status = "async_launched",
+        .agentId = try a.dupe(u8, x.agent_id),
+        .description = json.str(w.call.input, "description"),
+        .resolvedModel = try a.dupe(u8, x.model_key),
+        .prompt = json.str(w.call.input, "prompt"),
+        .outputFile = try a.dupe(u8, x.output_path),
+        .canReadOutputFile = readable,
+    }) };
+}
+
 /// What the model that made the call gets to read.
-fn report(a: Allocator, o: *const Outcome, note: ?[]const u8) Allocator.Error!c.ToolResult {
+fn report(a: Allocator, o: *const Outcome) Allocator.Error!c.ToolResult {
     const text = try modelText(a, o);
     const is_error = switch (o.terminate) {
         .goal, .max_turns, .not_started => false,
@@ -266,8 +303,7 @@ fn report(a: Allocator, o: *const Outcome, note: ?[]const u8) Allocator.Error!c.
         .outputPath = o.output_path,
         .transcriptPath = @as(?[]const u8, if (o.transcript_path.len > 0) o.transcript_path else null),
     });
-    const shown = if (note != null and completed) try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ text, note.? }) else text;
-    return .{ .content = .{ .string = shown }, .is_error = is_error, .structured = structured };
+    return .{ .content = .{ .string = text }, .is_error = is_error, .structured = structured };
 }
 
 fn reasonName(t: Terminate) []const u8 {
@@ -306,6 +342,39 @@ pub const LaunchOptions = struct {
     model_key: []const u8 = "",
     slot: ?Tasks.Slot = null,
     worktree: bool = false,
+    /// It goes on when its parent ends or is interrupted.
+    background: bool = false,
+    /// Runs once, when the output file is there or the start failed.
+    started: ?StartedCont = null,
+    /// An agent that ended before; `prompt` is what it gets to read now.
+    earlier: ?*Earlier = null,
+};
+
+/// What an agent goes on from.
+pub const Earlier = struct {
+    agent_id: [17]u8,
+    /// null for a new one.
+    task_id: ?[17]u8,
+    name: []const u8,
+    /// Its conversation, in `arena`, which `launch` takes over.
+    entries: []const c.Entry,
+    arena: std.heap.ArenaAllocator,
+};
+
+/// Valid only during the call.
+pub const Started = struct { agent_id: []const u8, model_key: []const u8, output_path: []const u8 };
+pub const StartedCont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, *Runtime, *const Started) void,
+};
+
+/// Valid only during the call.
+pub const Ended = struct {
+    agent_id: []const u8,
+    /// Written to it after its last request.
+    messages: []const c.Item,
+    /// Its conversation, when no file has it.
+    history: []const c.Message,
 };
 
 pub const Terminate = enum {
@@ -343,8 +412,8 @@ pub const OutcomeCont = struct {
 };
 
 /// Never blocks. Without an error `done` runs, maybe before this returns, and
-/// the slot belongs to the agent. Strings are copied.
-pub fn launch(s: *Agents, o: LaunchOptions, done: OutcomeCont) error{OutOfMemory}!void {
+/// the slot and `earlier` belong to the agent. Strings are copied.
+pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemory}!void {
     const x = try s.rt.gpa.create(Child);
     errdefer s.rt.gpa.destroy(x);
     var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
@@ -357,13 +426,17 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: OutcomeCont) error{OutOfMemory
         .d = o.definition,
         .parent = o.parent,
         .done = done,
+        .started = o.started,
+        .background = o.background,
+        .resumed = o.earlier != null,
+        .caught_up = o.earlier == null,
         .slot = null,
         .prompt = try a.dupe(u8, o.prompt),
         .description = try a.dupe(u8, o.description),
         .tool_use_id = if (o.tool_use_id) |id| try a.dupe(u8, id) else null,
         .model_key = try a.dupe(u8, o.model_key),
-        .agent_id = Tasks.newAgentId(s.rt.io),
-        .task_id = Tasks.newAgentId(s.rt.io),
+        .agent_id = if (o.earlier) |e| e.agent_id else Tasks.newAgentId(s.rt.io),
+        .task_id = (if (o.earlier) |e| e.task_id else null) orelse Tasks.newAgentId(s.rt.io),
         .started_ms = util.monoMs(s.rt.io),
         .created_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
         .svc = s.svc.*,
@@ -374,6 +447,10 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: OutcomeCont) error{OutOfMemory
     }
     x.key = try std.fmt.allocPrint(a, "a-{s}", .{x.agent_id});
     x.svc.output = .{ .ptr = x, .emit = Child.emit };
+    const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try toolsFor(s, a, o.definition, o.parent, o.background)) {
+        .ok => |b| b.view.names,
+        .bad => null, // `begin` tells
+    };
     x.task = try s.tasks.register(.{
         .key = x.key,
         .public_id = &x.task_id,
@@ -382,11 +459,13 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: OutcomeCont) error{OutOfMemory
         .tool_use_id = x.tool_use_id,
         .description = x.description,
         .output_path = x.output_path,
-        .backgrounded = false,
+        .backgrounded = o.background,
         .started_ms = x.created_ms,
         .agent = .{
             .agent_id = &x.agent_id,
-            .name = o.definition.name,
+            .resumed = x.resumed,
+            .tools = tools,
+            .name = if (o.earlier) |e| e.name else o.definition.name,
             .agent_type = o.definition.name,
             .model_key = if (x.model_key.len > 0) x.model_key else o.parent.modelKey(),
             .prompt = x.prompt,
@@ -397,11 +476,38 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: OutcomeCont) error{OutOfMemory
     });
     // From here on `end` cleans up.
     x.run = x.task.run;
+    if (o.earlier) |e| {
+        x.entries = e.entries;
+        x.history = e.arena;
+    }
     x.slot = o.slot;
     x.arena = arena;
     o.parent.retain();
     x.begin(o.worktree) catch x.failStart("Out of memory");
 }
+
+/// From what the parent has now.
+fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool) Allocator.Error!toolset.Built {
+    return toolset.build(a, .{
+        .definition = d,
+        .parent = parent.tools,
+        .registry = s.tools,
+        .depth = parent.depth + 1,
+        .max_depth = s.limits.depth,
+        .background = background,
+    }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotPrivate => unreachable, // there are no private tools
+    };
+}
+
+fn inBackground(scope: *const c.Scope) bool {
+    var next: ?*const c.Scope = scope;
+    while (next) |x| : (next = x.parent) if (x.background) return true;
+    return false;
+}
+
+const no_tools: c.ToolView = .{};
 
 const Child = struct {
     s: *Agents,
@@ -409,7 +515,17 @@ const Child = struct {
     arena: std.heap.ArenaAllocator,
     d: *const Definition,
     parent: *c.Scope,
-    done: OutcomeCont,
+    done: ?OutcomeCont,
+    started: ?StartedCont,
+    background: bool,
+    /// It ran before; `entries` are its conversation, in `history`.
+    resumed: bool,
+    entries: []const c.Entry = &.{},
+    history: ?std.heap.ArenaAllocator = null,
+    /// Else `news` can repeat what is in the conversation already.
+    caught_up: bool,
+    /// Keeps the tools of MCP servers alive.
+    holding: bool = false,
     slot: ?Tasks.Slot,
     prompt: []const u8,
     description: []const u8,
@@ -448,6 +564,10 @@ const Child = struct {
     final_text: ?[]const u8 = null,
     error_text: ?[]const u8 = null,
     shells_until: i64 = 0,
+    /// Its commands go on, and wake it when they end.
+    parking: bool = false,
+    /// For a later run, when nothing is on disk.
+    kept: []const c.Message = &.{},
 
     /// Collected on a worker.
     const Ready = struct { is_git: bool = false, git_status: ?[]const u8 = null, instructions: ?[]const u8 = null, branch: ?[]const u8 = null, output_path: ?[]const u8 = null };
@@ -502,27 +622,55 @@ const Child = struct {
             .parent_tool_use_id = x.tool_use_id,
             .agent_id = &x.agent_id,
             .agent_type = d.name,
+            .background = x.background,
         });
+        if (x.background) {
+            s.mcp.hold();
+            x.holding = true;
+        }
         try x.save(.running, null, .{ .ctx = x, .func = saved });
-        try s.recorder.saveMeta(&x.agent_id, &.{ .agent_type = d.name, .tool_use_id = x.tool_use_id, .description = x.description }, .{ .ctx = x, .func = saved });
+        if (!x.resumed) try s.recorder.saveMeta(&x.agent_id, &.{ .agent_type = d.name, .tool_use_id = x.tool_use_id, .description = x.description }, .{ .ctx = x, .func = saved });
         if (d.timeout_minutes) |n| x.timer = try s.rt.after(@as(u64, n) * 60_000, .{ .ctx = x, .func = expired });
+        // Whoever waits for the start should not wait for git as well.
+        if (x.started != null) return s.rt.spawn(.{ .ctx = x, .func = linked }, linkFirst, x);
         try s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x);
     }
 
-    /// From what the parent has now.
+    /// On a worker.
+    fn linkFirst(_: Allocator, x: *Child) Runtime.Result {
+        x.link();
+        return .{};
+    }
+
+    fn link(x: *Child) void {
+        const s = x.s;
+        if (s.data) |data| x.ready.output_path = task_record.linkOutput(x.arena.allocator(), s.rt.io, data, x.parent.session_id, &x.task_id, &x.agent_id) catch null;
+    }
+
+    fn linked(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
+        const x = cast(ctx.?);
+        x.takeLink();
+        x.tellStarted();
+        if (x.scope.?.cancel.requested()) return x.canceled();
+        x.s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x) catch x.failStart("Out of memory");
+    }
+
+    fn takeLink(x: *Child) void {
+        const path = x.ready.output_path orelse return;
+        if (std.mem.eql(u8, path, x.output_path)) return;
+        x.output_path = path;
+        x.s.tasks.redirect(x.task, path);
+    }
+
+    fn tellStarted(x: *Child) void {
+        const cont = x.started orelse return;
+        x.started = null;
+        cont.func(cont.ctx, x.s.rt, &.{ .agent_id = &x.agent_id, .model_key = if (x.model_key.len > 0) x.model_key else x.parent.modelKey(), .output_path = x.output_path });
+    }
+
     fn buildTools(x: *Child) Allocator.Error!toolset.Built {
         const s = x.s;
-        const built = toolset.build(x.arena.allocator(), .{
-            .definition = x.d,
-            .parent = x.parent.tools,
-            .registry = s.tools,
-            .depth = x.parent.depth + 1,
-            .max_depth = s.limits.depth,
-            .background = false,
-        }) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NotPrivate => unreachable, // there are no private tools
-        };
+        const built = try toolsFor(s, x.arena.allocator(), x.d, x.parent, x.background);
         x.generation = s.tools.generation();
         x.parent_tools = x.parent.tools;
         return built;
@@ -584,8 +732,8 @@ const Child = struct {
         const cwd = x.scope.?.cwd;
         x.ready.is_git = (instructions.gitRoot(a, io, cwd) catch null) != null;
         x.ready.branch = instructions.gitBranch(a, io, cwd) catch null;
-        if (s.data) |data| x.ready.output_path = task_record.linkOutput(a, io, data, x.parent.session_id, &x.task_id, &x.agent_id) catch null;
-        if (x.d.bare) return .{};
+        if (x.ready.output_path == null) x.link();
+        if (x.d.bare or x.resumed) return .{};
         // Collected anew: the session may be old, and the directory another.
         x.ready.git_status = git_context.collect(a, io, s.env, cwd, &x.scope.?.cancel);
         if (s.has_instructions) {
@@ -600,7 +748,7 @@ const Child = struct {
 
     fn prepared(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
         const x = cast(ctx.?);
-        if (x.ready.output_path) |path| x.output_path = path;
+        x.takeLink();
         if (x.scope.?.cancel.requested()) return x.canceled();
         x.talk() catch x.failStart("Out of memory");
     }
@@ -627,6 +775,13 @@ const Child = struct {
             .retell = .{ .ptr = x, .func = retell },
         };
         x.before_request = .{x.compactor.beforeRequest()};
+        const task: Block = .{ .text = .{ .text = x.prompt } };
+        if (x.resumed) {
+            try x.side.?.restore(x.entries);
+            try resume_session.restoreFiles(&scope.read_state, x.entries);
+            // It knows the rest.
+            return x.ask(task, system, try a.dupe(Block, &.{task}));
+        }
 
         const about = try prompt.context(a, .{
             .cwd = scope.cwd,
@@ -643,9 +798,14 @@ const Child = struct {
         try blocks.appendSlice(a, about[0..prompt.general_blocks]);
         for (try x.news(a)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         try blocks.appendSlice(a, about[prompt.general_blocks..]);
-        const task: Block = .{ .text = .{ .text = x.prompt } };
         try blocks.append(a, task);
-        const messages = try a.dupe(c.PendingInput, &.{.{ .message = .{ .role = .user, .blocks = blocks.items } }});
+        try x.ask(task, system, blocks.items);
+    }
+
+    fn ask(x: *Child, task: Block, system: []const Block, blocks: []const Block) Allocator.Error!void {
+        const s = x.s;
+        const scope = x.scope.?;
+        const messages = try x.arena.allocator().dupe(c.PendingInput, &.{.{ .message = .{ .role = .user, .blocks = blocks } }});
         x.svc.output.emit(x, scope, .{ .user = .{ .block = task, .uuid = ids.newUuid(s.rt.io), .timestamp_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds() } });
         Turn.start(s.rt, &x.svc, scope, x.side.?.log(), .{
             .user = messages,
@@ -679,6 +839,17 @@ const Child = struct {
         if (try s.reminder(a, scope)) |text| try out.append(a, text);
         if (scope.tools.contains("Skill")) if (try s.skills.reminder(a, s.skill_budget, scope.agent_id)) |text| try out.append(a, text);
         try out.appendSlice(a, try s.mcp.reminders(a, scope.agent_id, scope.tools));
+        if (!x.caught_up) {
+            const log = x.side.?.log();
+            const before = try log.vtable.messages(log.ptr, a, null);
+            var kept: usize = 0;
+            for (out.items) |text| if (!compact.mentions(before, text)) {
+                out.items[kept] = text;
+                kept += 1;
+            };
+            out.shrinkRetainingCapacity(kept);
+            x.caught_up = true;
+        }
         return out.items;
     }
 
@@ -687,6 +858,7 @@ const Child = struct {
         const x = cast(ptr);
         const s = x.s;
         const id = x.scope.?.agent_id;
+        x.caught_up = true;
         s.registry.forget(id);
         s.mcp.forget(id);
         s.skills.forget(id);
@@ -767,14 +939,25 @@ const Child = struct {
     fn canceled(x: *Child) void {
         x.terminate = if (x.timed_out) .timeout else if (x.broken) .failed else .aborted;
         x.error_text = if (x.timed_out) "Agent timed out." else if (x.broken) x.broken_buf[0..x.broken_len] else "Operation cancelled by user";
+        // Nobody sees the call that was refused, so the report has the reason.
+        if (x.terminate == .aborted and x.background and !x.stopped()) if (x.scope.?.refusal) |why| {
+            x.error_text = why;
+        };
         x.end();
+    }
+
+    /// By its task id, or together with what it belongs to. An interrupted
+    /// parent does not concern an agent in the background.
+    fn stopped(x: *const Child) bool {
+        return x.task.stop_reason != null or if (x.background) x.s.rt.root_cancel.requested() else x.parent.cancel.requested();
     }
 
     fn turnDone(ctx: *anyopaque, _: *Runtime, r: *const c.TurnResult) void {
         const x = cast(ctx);
         const s = x.s;
         const a = x.arena.allocator();
-        if (s.used) |u| u.func(u.ptr, &r.usage);
+        // As in QC, no result counts what agents in the background use.
+        if (s.used) |u| if (!inBackground(x.scope.?)) u.func(u.ptr, &r.usage);
         switch (r.outcome) {
             .aborted => return x.canceled(),
             .end_turn, .max_turns => {
@@ -823,23 +1006,32 @@ const Child = struct {
         const s = x.s;
         if (x.timer) |id| s.rt.cancelTimer(id);
         if (x.scope) |scope| if (s.executor.asker) |asker| asker.withdrawScope(asker.ptr, scope);
+        x.tellStarted();
+        x.parking = x.background and x.terminate == .goal and !x.stopped() and s.tasks.waitsForShell(&x.agent_id);
         // Nobody would hear what they report.
-        s.tasks.stopOwnedShells(&x.agent_id);
+        if (!x.parking) s.tasks.stopOwnedShells(&x.agent_id);
         x.shells_until = util.monoMs(s.rt.io) + shell_limit_ms;
         x.awaitShells();
     }
 
     fn awaitShells(x: *Child) void {
         const s = x.s;
-        if (s.tasks.ownsLiveShell(&x.agent_id) and util.monoMs(s.rt.io) < x.shells_until) {
+        if (!x.parking and s.tasks.ownsLiveShell(&x.agent_id) and util.monoMs(s.rt.io) < x.shells_until) {
             if (s.rt.after(shell_poll_ms, .{ .ctx = x, .func = lookAgain })) |_| return else |_| {}
         }
-        s.tasks.inbox.purge(&x.agent_id);
         const side = x.side orelse return x.record();
         x.side = null;
         const log = side.log();
+        if (s.data == null and s.ended != null) x.kept = keepHistory(x.arena.allocator(), log) catch &.{};
         log.vtable.mark.?(log.ptr, null) catch {}; // without it the latest message counts
         side.close(.{ .ctx = x, .func = closed });
+    }
+
+    fn keepHistory(a: Allocator, log: c.SessionLog) Allocator.Error![]const c.Message {
+        const latest = try task_record.keepLatest(a, try log.vtable.messages(log.ptr, a, null));
+        const out = try a.alloc(c.Message, latest.len);
+        for (out, latest) |*to, *m| to.* = try m.clone(a);
+        return out;
     }
 
     fn lookAgain(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
@@ -851,7 +1043,7 @@ const Child = struct {
     }
 
     fn record(x: *Child) void {
-        const killed = x.terminate == .aborted;
+        const killed = if (x.background) x.stopped() else x.terminate == .aborted;
         const text = std.fmt.allocPrint(x.arena.allocator(), "Agent \"{s}\" {s}", .{
             if (util.trimSpace(x.description).len > 0) x.description else x.d.name,
             switch (x.terminate) {
@@ -886,15 +1078,23 @@ const Child = struct {
             .tool_uses = if (x.scope) |scope| scope.tool_uses else 0,
             .duration_ms = @intCast(util.monoMs(s.rt.io) - x.started_ms),
         };
-        // Together with its parent, or by its task id. A refused question that
-        // stops only the agent is a failure of its own.
-        const killed = x.terminate == .aborted and (x.parent.cancel.requested() or x.task.stop_reason != null);
+        // A refused question that stops only the agent is a failure of its own.
+        const killed = x.terminate == .aborted and x.stopped();
+        // Stopped after the record of its end was written.
+        if (x.background and x.task.status == .killed) x.save(.cancelled, null, .{}) catch {};
+        const messages = s.tasks.inbox.takeKind(&x.agent_id, .messages, x.arena.allocator()) catch &.{};
+        const waiting = x.parking and !x.stopped() and s.tasks.waitsForShell(&x.agent_id);
+        if (!waiting) s.tasks.inbox.purge(&x.agent_id);
+        const mine = !killed and x.task.status == .running and !s.tasks.closing;
+        const full: ?[]const u8 = if (x.background and (o.terminate == .goal or o.terminate == .max_turns)) modelText(x.arena.allocator(), &o) catch null else null;
         _ = s.tasks.settle(x.key, x.run, .{
+            .waiting_for_shell = waiting,
             .status = if (killed) .killed else switch (x.terminate) {
                 .goal, .max_turns => .completed,
                 else => .failed,
             },
-            .result = x.final_text orelse x.error_text,
+            // As in a tool result, only the error counts then.
+            .result = full orelse if (x.background) x.error_text else x.final_text orelse x.error_text,
             .max_turns = if (x.terminate == .max_turns) x.d.max_turns else null,
             .usage = .{ .tokens = o.tokens, .tool_uses = o.tool_uses, .duration_ms = o.duration_ms },
         });
@@ -902,10 +1102,16 @@ const Child = struct {
         s.registry.dropAgent(&x.agent_id);
         s.skills.dropAgent(&x.agent_id);
         s.mcp.dropAgent(&x.agent_id);
-        const done = x.done;
-        done.func(done.ctx, s.rt, &o);
-        if (x.scope) |scope| scope.release();
+        if (x.holding) s.mcp.letGo();
+        if (x.done) |done| done.func(done.ctx, s.rt, &o);
+        if (mine) if (s.ended) |f| f.func(f.ptr, &.{ .agent_id = &x.agent_id, .messages = messages, .history = x.kept });
+        if (x.scope) |scope| {
+            // Agents that it started can go on, and look at what it had.
+            if (scope.refs > 1) scope.tools = scope.tools.clone(scope.arena.allocator()) catch &no_tools;
+            scope.release();
+        }
         x.parent.release();
+        if (x.history) |*h| h.deinit();
         x.arena.deinit();
         s.rt.gpa.destroy(x);
     }
@@ -920,24 +1126,24 @@ test "subagent: what the parent reads" {
     const a = arena.allocator();
     const base: Outcome = .{ .terminate = .goal, .agent_id = "a1", .agent_type = "Explore", .output_path = "/o", .transcript_path = "", .tokens = 0, .tool_uses = 0, .duration_ms = 0, .max_turns = 3 };
     var o = base;
-    try std.testing.expectEqualStrings(nothing_said, (try report(a, &o, null)).content.string);
+    try std.testing.expectEqualStrings(nothing_said, (try report(a, &o)).content.string);
     o.final_text = "found";
-    const good = try report(a, &o, foreground_note);
-    try std.testing.expect(!good.is_error and std.mem.startsWith(u8, good.content.string, "found\n\nNote: "));
+    const good = try report(a, &o);
+    try std.testing.expect(!good.is_error and std.mem.eql(u8, good.content.string, "found"));
     try std.testing.expectEqualStrings("found", json.str(good.structured.?, "content"));
     o.terminate = .max_turns;
-    const cut = try report(a, &o, null);
+    const cut = try report(a, &o);
     try std.testing.expect(!cut.is_error and std.mem.endsWith(u8, cut.content.string, "\n\nPartial result:\nfound"));
     try std.testing.expectEqual(3, json.int(json.get(cut.structured.?, "terminationDetails").?, "maxTurns"));
     o = base;
     o.terminate = .failed;
     o.error_text = "no";
-    const bad = try report(a, &o, foreground_note);
+    const bad = try report(a, &o);
     try std.testing.expect(bad.is_error and json.get(bad.structured.?, "transcriptPath") == null);
     try std.testing.expectEqualStrings("Agent did not complete its task (ERROR).\n\nno", bad.content.string);
     try std.testing.expectEqualStrings("no", json.str(bad.structured.?, "apiError"));
     o.terminate = .not_started;
-    const never = try report(a, &o, null);
+    const never = try report(a, &o);
     try std.testing.expect(!never.is_error and json.get(never.structured.?, "agentId") == null);
     try std.testing.expectEqualStrings("Agent 'Explore' failed. Error: no", never.content.string);
     for ([_][]const u8{ "fork", "Fo-rk", " FORK" }) |s| try std.testing.expect(isFork(s));

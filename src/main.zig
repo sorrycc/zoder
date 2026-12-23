@@ -436,7 +436,10 @@ const App = struct {
         // The rest follows when everything it needs exists.
         var agents: q.subagent.Agents = undefined;
         agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
+        agents.messages = agents.sessions and q.send_message.enabled(app.env);
+        var background: q.background = undefined;
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
+        if (agents.messages) try builtin.append(a, try q.send_message.tool(a, &background));
         try builtin.appendSlice(a, &.{
             try agents.tool(a),
             try skill_tool.tool(a),
@@ -621,6 +624,7 @@ const App = struct {
             .limits = .fromEnv(app.env),
             .compaction = .fromEnv(app.env),
             .sessions = agents.sessions,
+            .messages = agents.messages,
             .instruction_files = .{
                 .user_root = plan.paths.user_root,
                 .cwd = plan.cwd,
@@ -630,6 +634,8 @@ const App = struct {
             .warn = .{ .ptr = app, .func = warnText },
         };
         defer if (!app.leave_now) agents.deinit();
+        background.init(&agents, scope);
+        defer if (!app.leave_now) background.deinit();
 
         const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
         var session: q.headless.Session = undefined;
@@ -653,6 +659,7 @@ const App = struct {
             .skill_tool = &skill_tool,
             .skill_budget = skill_budget,
             .agents = &agents,
+            .background = &background,
             .hidden_tools = never_shown,
             .hooks = &hooks,
             .hook_diagnostics = hook_problems,
@@ -685,13 +692,13 @@ const App = struct {
         mcp.close();
         // Servers get the time to end that `mcp/stdio.zig` allows, also when the
         // rest of the program is not taken down in order.
-        const until = q.util.monoMs(app.io) + mcp_close_ms;
+        const until = q.util.monoMs(app.io) + @as(i64, if (session.stuck) 500 else mcp_close_ms);
         while (mcp.running() and q.util.monoMs(app.io) < until) {
             const id = try rt.after(50, .{});
             rt.pumpOnce();
             rt.cancelTimer(id);
         }
-        if (session.abandoned_reader or (controlled and !control.finishInput())) {
+        if (session.abandoned_reader or session.stuck or (controlled and !control.finishInput())) {
             app.leave_now = true;
             return code;
         }

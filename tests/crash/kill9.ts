@@ -228,6 +228,39 @@ async function manyTasks() {
   if (seen.size !== count || [...seen.values()].some((n) => n !== 1)) problems.push(`many tasks: ${seen.size} of ${count} reported, ${[...seen.values()].filter((n) => n > 1).length} more than once`);
 }
 
+/** An agent that a killed process ran goes on by the id of its task. */
+async function resumeAgent(n: number) {
+  const marker = `crash-${crypto.randomUUID()}`;
+  const steps = 3;
+  const work = (more: Reply[]) => ({ work: [...Array.from({ length: steps }, (_, i) => call(100 + i, 'Bash', { command: `echo ${i} >> ran.txt; sleep 0.05 # ${marker}` })), ...more] });
+  const d = setup(`agent${n}`, []);
+  mock.register(d.key, [call(0, 'Agent', { description: 'Work', prompt: 'work' }), say('waiting')], work([say('done')]));
+  const child = start(d, 'go', '--session-id', d.id);
+  const agents = join(projectDir(d), d.id, 'subagents');
+  while (!existsSync(join(d.ws, 'ran.txt')) && child.exitCode === null) await Bun.sleep(5);
+  await Bun.sleep(n * 40);
+  child.kill('SIGKILL');
+  await child.exited;
+  await commandsEnded([marker, d.id], d.key);
+  const before = readFileSync(join(d.ws, 'ran.txt'), 'utf8');
+  const task = readdirSync(agents).find((f) => f.startsWith('task-'))!.slice('task-'.length, -'.json'.length);
+  mock.register(d.key, [call(1, 'SendMessage', { to: task, summary: 'more', message: 'go on please' }), say('sent'), say('heard')], { work: [say('again')] });
+  const second = Bun.spawn([binary, '-p', 'more', '-m', 'p/m', '--yolo', '--output-format', 'stream-json', '--resume', d.id], {
+    cwd: d.ws, env: { PATH: process.env.PATH!, HOME: d.home, SHELL: '/bin/bash', QODER_AGENT_TEAMS: '1' }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+  const out = await new Response(second.stdout).text();
+  await second.exited;
+  if (second.exitCode !== 0 || !/was stopped \((failed|completed)\); resumed it/.test(out) || !out.includes('<result>again</result>')) return void problems.push(`${d.key}: not resumed: ${out.slice(-600)}`);
+  const asked = mock.requests(d.key).filter((r) => r.route === 'work');
+  if (asked.length !== 1) return void problems.push(`${d.key}: ${asked.length} requests of the agent`);
+  checkPairs(asked[0].body.messages, d.key);
+  if (!JSON.stringify(asked[0].body.messages).includes('go on please')) problems.push(`${d.key}: the message is missing`);
+  if (readFileSync(join(d.ws, 'ran.txt'), 'utf8') !== before) problems.push(`${d.key}: a command ran again`);
+  const files = readdirSync(agents).filter((f) => f.endsWith('.jsonl'));
+  const roots = files.length === 1 ? readFileSync(join(agents, files[0]), 'utf8').split('"parentUuid":null').length - 1 : 0;
+  if (roots !== 1) problems.push(`${d.key}: ${files.length} conversations, ${roots} roots`);
+}
+
 /** A task that is far longer than the context window still ends. */
 async function smallWindow() {
   const steps = 40;
@@ -255,7 +288,7 @@ async function each<T>(list: T[], f: (x: T) => Promise<void>) {
 const started = Date.now();
 await each(Array.from({ length: rounds }, (_, i) => i), (i) => killOnce(i).catch((e) => void problems.push(`k${i}: ${e}`)));
 const cuts = await truncateTail();
-await Promise.all([twoProcesses(), noProcessLeft(), manyTasks(), smallWindow()]);
+await Promise.all([twoProcesses(), noProcessLeft(), manyTasks(), smallWindow(), ...[0, 1, 2, 3].map((n) => resumeAgent(n).catch((e) => void problems.push(`agent${n}: ${e}`)))]);
 mock.stop();
 if (problems.length === 0) rmSync(root, { recursive: true, force: true });
 else appendFileSync(join(root, 'problems.txt'), problems.join('\n'));

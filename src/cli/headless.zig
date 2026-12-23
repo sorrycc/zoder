@@ -26,6 +26,8 @@ const origin = @import("../agent/origin.zig");
 const instructions = @import("../agent/instructions.zig");
 const git_context = @import("../agent/git_context.zig");
 const Agents = @import("../agent/subagent.zig").Agents;
+const Background = @import("../agent/background.zig");
+const wind_down = @import("../agent/wind_down.zig");
 const HookEngine = @import("../hooks/Engine.zig");
 const hook_types = @import("../hooks/types.zig");
 const McpManager = @import("../mcp/Manager.zig");
@@ -83,6 +85,7 @@ pub const Options = struct {
     skill_tool: *SkillTool,
     skill_budget: listing.Budget = .{},
     agents: *Agents,
+    background: *Background,
     /// Tools that exist but must not be shown to the model.
     hidden_tools: []const []const u8 = &.{},
     hooks: *HookEngine,
@@ -166,6 +169,8 @@ pub const Session = struct {
     /// The input thread may still be blocked in a read that nothing can
     /// interrupt: the process must exit without tearing down the runtime.
     abandoned_reader: bool = false,
+    /// Background tasks did not end in time: the same.
+    stuck: bool = false,
 
     pub fn init(s: *Session, rt: *Runtime, svc: *const c.Services, emitter: *Emitter, scope: *c.Scope, o: Options) void {
         s.* = .{
@@ -488,6 +493,7 @@ pub const Session = struct {
 
     /// Runs one prompt to its result.
     pub fn submit(s: *Session, user: []const Block) error{OutOfMemory}!void {
+        s.hopeless = false; // the user may have done something about it
         s.announce();
         if (s.driver) |d| d.announced(d.ptr);
         try s.begin();
@@ -751,7 +757,7 @@ pub const Session = struct {
         s.keep(r) catch {
             s.result = .{ .outcome = .err, .err = .{ .kind = .unknown, .message = "Out of memory." } };
         };
-        if (r.outcome != .end_turn) s.failed = true;
+        if (r.outcome != .end_turn) s.failed = true else s.hopeless = false;
         if (r.note.len > 0) s.say("{s}", .{r.note});
         if (r.err) |e| switch (e.kind) {
             .auth, .quota_exhausted, .model_not_found => s.hopeless = true,
@@ -776,7 +782,10 @@ pub const Session = struct {
         _ = s.result_arena.reset(.retain_capacity);
         const a = s.result_arena.allocator();
         var out = r.*;
-        out.origin = s.answering;
+        out.origin = if (s.answering) |kind| switch (kind) {
+            .peer => |p| .{ .peer = try p.clone(a) },
+            .@"task-notification" => kind,
+        } else null;
         out.note = "";
         out.text = try a.dupe(u8, r.text);
         out.last_request_id = try a.dupe(u8, r.last_request_id);
@@ -864,7 +873,8 @@ pub const Session = struct {
     /// another one now.
     pub fn admit(s: *Session, a: Allocator, text: []const u8, from: c.Item.Origin, how: origin.Options) Allocator.Error!c.PendingInput {
         const blocks = try a.dupe(Block, &.{.{ .text = .{ .text = try origin.wrap(a, text, from, how) } }});
-        s.emitter.emit(s.scope, .{ .user = .{
+        // As in QC, only the result of its own turn names what an agent wrote.
+        if (from != .peer) s.emitter.emit(s.scope, .{ .user = .{
             .block = if (how.mid_turn) .{ .text = .{ .text = text } } else blocks[0],
             .uuid = ids.newUuid(s.rt.io),
             .timestamp_ms = Io.Clock.real.now(s.rt.io).toMilliseconds(),
@@ -902,6 +912,10 @@ pub const Session = struct {
     fn answerNext(s: *Session) error{OutOfMemory}!void {
         const item = s.queue.pop() orelse return;
         defer item.destroy(s.rt.gpa);
+        defer s.o.tasks.retry(); // there is room for another one
+        if (isReport(item)) {
+            if (s.hopeless) return;
+        } else s.hopeless = false;
         try s.answer(&s.queue, item);
     }
 
@@ -922,66 +936,57 @@ pub const Session = struct {
     /// After the last input: answers what background tasks report until none
     /// is left or waiting took too long, then stops the rest.
     fn windDown(s: *Session) error{OutOfMemory}!void {
-        const tasks = s.o.tasks;
-        const ceiling = waitCeiling(s.o.env);
-        var idle_since = util.monoMs(s.rt.io);
-        while (!s.rt.root_cancel.requested() and !s.hopeless and s.fatal == null) {
-            const more = if (s.driver) |d| d.waiting(d.ptr) else s.queue.items.items.len > 0;
-            if (more) {
-                if (s.driver) |d| try d.next(d.ptr) else try s.answerNext();
-                idle_since = util.monoMs(s.rt.io);
-                continue;
+        const Host = struct {
+            fn of(ptr: *anyopaque) *Session {
+                return @ptrCast(@alignCast(ptr));
             }
-            if (tasks.running() == 0) {
-                // A background hook may still ask the model to go on.
-                if (s.o.hooks.rewaking == 0 or util.monoMs(s.rt.io) - idle_since >= HookEngine.rewake_flush_ms) break;
-                try s.pumpFor(100);
-                continue;
+            fn waiting(ptr: *anyopaque) bool {
+                const x = of(ptr);
+                return if (x.driver) |d| d.waiting(d.ptr) else x.queue.items.items.len > 0;
             }
-            if (ceiling > 0 and util.monoMs(s.rt.io) - idle_since >= ceiling) {
-                // A command that will end by itself soon enough may do so.
-                const until = tasks.lastDeadline() orelse 0;
-                if (Io.Clock.real.now(s.rt.io).toMilliseconds() > until + deadline_slack_ms) break;
+            fn next(ptr: *anyopaque) error{OutOfMemory}!void {
+                const x = of(ptr);
+                return if (x.driver) |d| d.next(d.ptr) else x.answerNext();
             }
-            try s.pumpFor(500);
-        }
-        tasks.closing = true;
-        tasks.stopAll(.shutdown);
-        // The SDK kills the process five seconds after SIGTERM.
-        const limit = util.monoMs(s.rt.io) + @as(i64, if (s.driver != null) driven_stop_limit_ms else stop_limit_ms);
-        while (tasks.running() > 0 and util.monoMs(s.rt.io) < limit) try s.pumpFor(100);
-    }
-
-    /// Handles events, but for no longer than `ms` when there are none.
-    fn pumpFor(s: *Session, ms: u64) error{OutOfMemory}!void {
-        const id = try s.rt.after(ms, .{});
-        s.rt.pumpOnce();
-        s.rt.cancelTimer(id);
+            fn hopeless(ptr: *anyopaque) bool {
+                return of(ptr).hopeless;
+            }
+            fn over(ptr: *anyopaque) bool {
+                return of(ptr).fatal != null;
+            }
+            fn lingers(ptr: *anyopaque, idle_ms: i64) bool {
+                return of(ptr).o.hooks.rewaking > 0 and idle_ms < HookEngine.rewake_flush_ms;
+            }
+        };
+        const clean = try wind_down.run(s.rt, s.o.tasks, s.o.background, &s.o.agents.recorder, .{
+            .ptr = s,
+            .waiting = Host.waiting,
+            .next = Host.next,
+            .hopeless = Host.hopeless,
+            .over = Host.over,
+            .lingers = Host.lingers,
+        }, wind_down.waitCeiling(s.o.env));
+        if (!clean) s.stuck = true;
     }
 };
 
 fn kindOf(o: c.Item.Origin) c.InputKind {
     return switch (o) {
         .task_notification, .hook => .@"task-notification",
-        .coordinator, .peer => .peer,
+        .peer => |p| .{ .peer = p },
+        .coordinator => unreachable, // the main conversation does not write to itself
     };
+}
+
+/// Whether a report that nobody wrote brings `item`. After an error that will
+/// come again it starts no turn.
+pub fn isReport(item: *const InputQueue.Item) bool {
+    const from = item.input.origin orelse return false;
+    return from != .peer;
 }
 
 /// `error_code` of a prompt that a hook refused.
 const hook_blocked_code = 48716;
-const deadline_slack_ms = 5_000;
-const stop_limit_ms = 10_000;
-const driven_stop_limit_ms = 2_000;
-const default_wait_ceiling_ms = 600_000;
-
-/// How long an idle session waits for background tasks; 0 has no limit. Only
-/// digits count.
-fn waitCeiling(env: *const std.process.Environ.Map) i64 {
-    const text = util.getenv(env, "QODERCLI_PRINT_BG_WAIT_CEILING_MS");
-    for (text) |ch| if (!std.ascii.isDigit(ch)) return default_wait_ceiling_ms;
-    const n = std.fmt.parseInt(u53, text, 10) catch return default_wait_ceiling_ms;
-    return n;
-}
 
 const LineSource = struct {
     r: input.LineReader,
@@ -1087,16 +1092,6 @@ test "headless: flag combinations" {
     try std.testing.expect(incompatibility(.{ .include_partial_messages = true }, .text) != null);
     try std.testing.expect(incompatibility(.{ .replay_user_messages = true }, .@"stream-json") != null);
     try std.testing.expect(incompatibility(.{ .replay_user_messages = true, .input_format = .@"stream-json", .include_partial_messages = true }, .@"stream-json") == null);
-}
-
-test "headless: how long to wait for tasks" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try std.testing.expectEqual(600_000, waitCeiling(&env));
-    for ([_]struct { []const u8, i64 }{ .{ "0", 0 }, .{ "2500", 2500 }, .{ "-1", 600_000 }, .{ "1e3", 600_000 }, .{ " 5", 600_000 }, .{ "+5", 600_000 }, .{ "1_0", 600_000 }, .{ "99999999999999999999", 600_000 } }) |x| {
-        try env.put("QODERCLI_PRINT_BG_WAIT_CEILING_MS", x[0]);
-        try std.testing.expectEqual(x[1], waitCeiling(&env));
-    }
 }
 
 test "headless: slash commands" {

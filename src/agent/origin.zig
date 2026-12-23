@@ -116,9 +116,9 @@ test "inbox origin: wrapping" {
     try std.testing.expect(std.mem.find(u8, try wrap(a, "T", .hook, .{ .with_user = true }), "that message IS real user input") != null);
     const order = try wrap(a, "T", .coordinator, .{});
     try std.testing.expect(std.mem.startsWith(u8, order, "The coordinator sent a message while you were working:\nT\n\nAddress this"));
-    const peer = try wrap(a, "T", .{ .peer = "x" }, .{});
+    const peer = try wrap(a, "T", .{ .peer = .{ .name = "x" } }, .{});
     try std.testing.expect(std.mem.startsWith(u8, peer, "Another Qoder session sent a message:\nT\n\nThis came from") and std.mem.endsWith(u8, peer, "permission laundering."));
-    const mid = try wrap(a, "T", .{ .peer = "x" }, .{ .mid_turn = true });
+    const mid = try wrap(a, "T", .{ .peer = .{ .name = "x" } }, .{ .mid_turn = true });
     try std.testing.expect(std.mem.startsWith(u8, mid, "Another Qoder session sent a message while you were working:\nT") and std.mem.endsWith(u8, mid, "`from=` address)."));
 }
 

@@ -27,7 +27,7 @@ pub fn deinit(q: *Inbox) void {
 fn free(q: *Inbox, i: Item) void {
     q.gpa.free(i.target_agent_id.?);
     q.gpa.free(i.text);
-    if (i.origin == .peer) q.gpa.free(i.origin.peer);
+    if (i.origin == .peer) i.origin.peer.free(q.gpa);
 }
 
 /// Copies the item. The caller keeps its message under `max_item_bytes`.
@@ -40,35 +40,67 @@ pub fn push(q: *Inbox, item: Item) error{ OutOfMemory, Full }!void {
     errdefer q.gpa.free(copy.target_agent_id.?);
     copy.text = try q.gpa.dupe(u8, item.text);
     errdefer q.gpa.free(copy.text);
-    if (item.origin == .peer) copy.origin = .{ .peer = try q.gpa.dupe(u8, item.origin.peer) };
+    copy.origin = try item.origin.clone(q.gpa);
     copy.seq = q.next_seq;
     q.next_seq += 1;
     q.items.appendAssumeCapacity(copy);
 }
 
+pub const Kind = enum {
+    any,
+    /// Reports about background tasks.
+    notices,
+    /// What somebody wrote.
+    messages,
+
+    fn matches(k: Kind, i: *const Item) bool {
+        return switch (k) {
+            .any => true,
+            .notices => i.origin == .task_notification,
+            .messages => i.origin != .task_notification,
+        };
+    }
+};
+
+fn isFor(i: *const Item, target: []const u8, kind: Kind) bool {
+    return std.mem.eql(u8, i.target_agent_id.?, target) and kind.matches(i);
+}
+
 /// Removes everything for `target`, oldest first.
 pub fn take(q: *Inbox, target: []const u8, arena: Allocator) error{OutOfMemory}![]Item {
+    return q.takeKind(target, .any, arena);
+}
+
+pub fn takeKind(q: *Inbox, target: []const u8, kind: Kind, arena: Allocator) error{OutOfMemory}![]Item {
     var out: std.ArrayList(Item) = .empty;
-    for (q.items.items) |i| if (std.mem.eql(u8, i.target_agent_id.?, target)) {
-        var copy = i;
+    for (q.items.items) |*i| if (isFor(i, target, kind)) {
+        var copy = i.*;
         copy.target_agent_id = try arena.dupe(u8, i.target_agent_id.?);
         copy.text = try arena.dupe(u8, i.text);
-        if (i.origin == .peer) copy.origin = .{ .peer = try arena.dupe(u8, i.origin.peer) };
+        copy.origin = try i.origin.clone(arena);
         try out.append(arena, copy);
     };
-    q.purge(target);
+    q.purgeKind(target, kind);
     return out.items;
 }
 
 pub fn hasFor(q: *const Inbox, target: []const u8) bool {
-    for (q.items.items) |i| if (std.mem.eql(u8, i.target_agent_id.?, target)) return true;
+    return q.has(target, .any);
+}
+
+pub fn has(q: *const Inbox, target: []const u8, kind: Kind) bool {
+    for (q.items.items) |*i| if (isFor(i, target, kind)) return true;
     return false;
 }
 
 pub fn purge(q: *Inbox, target: []const u8) void {
+    q.purgeKind(target, .any);
+}
+
+pub fn purgeKind(q: *Inbox, target: []const u8, kind: Kind) void {
     var kept: usize = 0;
     for (q.items.items) |i| {
-        if (std.mem.eql(u8, i.target_agent_id.?, target)) {
+        if (isFor(&i, target, kind)) {
             q.free(i);
         } else {
             q.items.items[kept] = i;
@@ -84,8 +116,14 @@ test "tasks inbox: order, targets and limit" {
     var q: Inbox = .init(std.testing.allocator);
     defer q.deinit();
     try q.push(.{ .target_agent_id = "a", .text = "1", .origin = .{ .task_notification = .local_agent } });
-    try q.push(.{ .target_agent_id = "b", .text = "2", .origin = .{ .peer = "x" } });
+    try q.push(.{ .target_agent_id = "b", .text = "2", .origin = .{ .peer = .{ .name = "x", .task_id = "t", .body = "2" } } });
     try q.push(.{ .target_agent_id = "a", .text = "3", .origin = .coordinator });
+    try std.testing.expect(q.has("a", .notices) and q.has("a", .messages) and !q.has("b", .notices));
+    try q.push(.{ .target_agent_id = "c", .text = "4", .origin = .{ .task_notification = .local_bash } });
+    try q.push(.{ .target_agent_id = "c", .text = "5", .origin = .{ .peer = .{ .name = "y" } } });
+    const written = try q.takeKind("c", .messages, arena.allocator());
+    try std.testing.expect(written.len == 1 and std.mem.eql(u8, written[0].origin.peer.name, "y") and q.has("c", .notices));
+    q.purge("c");
     const got = try q.take("a", arena.allocator());
     try std.testing.expectEqual(2, got.len);
     try std.testing.expectEqualStrings("3", got[1].text);

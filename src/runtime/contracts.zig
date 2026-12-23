@@ -97,6 +97,8 @@ pub const Scope = struct {
     compaction: CompactionState = .{},
     /// A Turn is running in this scope.
     busy: bool = false,
+    /// What the user said when a refusal stopped this agent; in `arena`.
+    refusal: ?[]const u8 = null,
 
     pub fn retain(s: *Scope) void {
         s.refs += 1;
@@ -524,13 +526,36 @@ pub const Item = struct {
         hook,
         /// The main conversation wrote to an agent.
         coordinator,
-        /// The name of the agent that wrote.
-        peer: []const u8,
+        /// Another agent wrote.
+        peer: Peer,
+
+        pub fn clone(o: Origin, a: std.mem.Allocator) error{OutOfMemory}!Origin {
+            return if (o == .peer) .{ .peer = try o.peer.clone(a) } else o;
+        }
+    };
+
+    pub const Peer = struct {
+        name: []const u8,
+        task_id: []const u8 = "",
+        /// What it wrote, for the host; `text` can have a tag around it.
+        body: []const u8 = "",
+
+        pub fn clone(p: Peer, a: std.mem.Allocator) error{OutOfMemory}!Peer {
+            const name = try a.dupe(u8, p.name);
+            errdefer a.free(name);
+            const task_id = try a.dupe(u8, p.task_id);
+            errdefer a.free(task_id);
+            return .{ .name = name, .task_id = task_id, .body = try a.dupe(u8, p.body) };
+        }
+
+        pub fn free(p: Peer, a: std.mem.Allocator) void {
+            for ([_][]const u8{ p.name, p.task_id, p.body }) |s| a.free(s);
+        }
     };
 };
 
-/// `origin.kind` in frames, for input that is not from the user.
-pub const InputKind = enum { @"task-notification", peer };
+/// `origin` in frames, for input that is not from the user.
+pub const InputKind = union(enum) { @"task-notification", peer: Item.Peer };
 
 /// Delivers to the main conversation. `Full` means: try again later.
 pub const MainInput = struct {

@@ -316,6 +316,7 @@ pub const ControlSession = struct {
         m.priority = std.meta.stringToEnum(InputQueue.Priority, json.str(v, "priority")) orelse .next;
         m.should_query = json.boolOr(v, "shouldQuery", true);
         if (m.blocks.len > 0) m.command = std.mem.startsWith(u8, util.trimSpace(m.blocks[0].text.text), "/");
+        s.session.hopeless = false; // reports that wait may be answered again
         switch (try s.queue.push(m)) {
             .accepted => if (m.uuid) |uuid| s.lifecycle(uuid, .queued),
             .duplicate => if (s.session.o.args.replay_user_messages) s.replay(a, m) catch {},
@@ -342,6 +343,12 @@ pub const ControlSession = struct {
         const item = s.queue.pop() orelse return;
         defer item.destroy(s.rt.gpa);
         const m = &item.input;
+        defer s.session.o.tasks.retry(); // there is room for another one
+        // The host may have chosen another model since the last failure, but only
+        // a message says so.
+        if (headless.isReport(item)) {
+            if (s.session.hopeless) return;
+        } else s.session.hopeless = false;
         try s.describeServers(s.arena.allocator());
         s.joined.clearRetainingCapacity();
         s.running = true;
@@ -353,8 +360,6 @@ pub const ControlSession = struct {
         }
         // The exit code follows the last result.
         s.session.failed = false;
-        // The host may have chosen another model since the last failure.
-        s.session.hopeless = false;
         if (m.origin != null) return s.session.answer(&s.queue, item);
         if (m.uuid) |id| s.session.message_uuid = id[0..36].*;
         if (m.problem) |text| {

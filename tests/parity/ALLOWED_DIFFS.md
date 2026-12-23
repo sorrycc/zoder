@@ -20,6 +20,7 @@ request; anything not listed here is a failure.
 | Session files are in `~/.qodercli-zig`, output of background commands too | QC's directories are never written; its background output goes to `/tmp/qwen-code-<uid>` |
 | No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
 | Frames about tasks and compaction are compared without their position, and those of agents that run at the same time agent by agent (`unordered`) | In QC they overtake the messages; here they come when it happens |
+| `tools` of `task_started` has only the names that both sides have, and the tasks of `background_tasks_changed` are sorted | QC has more tools, and registers agents of one message in any order |
 | `status: null` once at the end of a compaction | QC can send it twice |
 | The list of agents lacks `statusline-setup`, and names only tools that exist here | See "Agents" |
 | The system prompt lacks the lines in `omitted-prompt-lines.txt` | They describe tools that are not registered yet |
@@ -131,7 +132,12 @@ request; anything not listed here is a failure.
 | `TaskStop` with a name that several agents have finds none of them | QC stops the first one |
 | `AGENTS.md` in subdirectories is not loaded while working there | Not planned; the main conversation does the same |
 | A conversation kept only in memory starts with a note when its start was dropped | A request has to start with the user |
-| Until phase 5 part 3, an agent that should run in the background runs in the foreground, and its result and stderr say so | There is nothing yet that could wake the conversation |
+| Agents that had to be stopped at the end, because waiting took too long, start no turn | QC answers once more when one had just been resumed |
+| A refusal with `interrupt` ends an agent in the background as failed, with the words of the user | In QC the refusal stops the turn of the main conversation (D6) |
+| The result of a call that is cut off by stopping an agent says `[Request interrupted by user for tool use]`, without `tool_use_result` (`subagent-stop-tool`) | QC says that the user rejected the call, which nobody did |
+| An agent goes on, as a new task, with a message that arrived after its last request | It must not get lost; what QC does is not known |
+| An agent whose conversation cannot be read is not resumed | QC starts it without its conversation |
+| `SendMessage` has no teammates, structured messages, files or other sessions, and its description asks for the `agentId` | There are no teams, and the name of an agent is its type, which several can have |
 | Until phase 5 part 4, `isolation: worktree` fails, and `skills`, `mcpServers` and `hooks` of a definition are left out with a warning | Not there yet; sharing the directory instead would be worse than failing |
 | A deny rule such as `Agent(plan)` refuses the type `Plan` before any hook runs, like `Agent(Plan)` | QC lets the call go as far as the permission check when only the case differs |
 | Frames of an agent that another agent started name the call that started it, and there are frames about its task | In QC the agent in between takes these events: messages name the outermost call, and nothing tells about the task |

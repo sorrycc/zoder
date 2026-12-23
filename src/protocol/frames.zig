@@ -66,6 +66,13 @@ pub const Encoder = struct {
         return o;
     }
 
+    fn originOf(e: Encoder, kind: c.InputKind) Allocator.Error!Value {
+        return switch (kind) {
+            .@"task-notification" => json.object(e.arena, .{ .kind = "task-notification" }),
+            .peer => |p| json.object(e.arena, .{ .kind = "peer", .from = p.name, .senderTaskId = p.task_id, .name = p.name, .body = p.body }),
+        };
+    }
+
     fn parent(e: Encoder) Value {
         return if (e.scope.parent_tool_use_id) |id| .{ .string = id } else .null;
     }
@@ -182,7 +189,7 @@ pub const Encoder = struct {
             try json.object(e.arena, .{ .type = "text", .text = u.block.text.text })
         else
             try e.block(u.block);
-        const origin: ?Value = if (u.origin) |kind| try json.object(e.arena, .{ .kind = @as([]const u8, @tagName(kind)) }) else null;
+        const origin: ?Value = if (u.origin) |kind| try e.originOf(kind) else null;
         var meta: ?Value = null;
         if (u.denial_kind) |kind| if (u.block == .tool_result) {
             meta = json.emptyArray(e.arena);
@@ -310,7 +317,7 @@ pub const Encoder = struct {
             if (err.provider_message) |m| try json.put(a, &v, "error_message", .{ .string = m });
         }
         if (!r.not_started or r.refused) try json.put(a, &v, "fast_mode_state", .{ .string = "off" });
-        if (r.origin) |kind| try json.put(a, &v, "origin", try json.object(a, .{ .kind = @as([]const u8, @tagName(kind)) }));
+        if (r.origin) |kind| try json.put(a, &v, "origin", try e.originOf(kind));
         return e.identify(v);
     }
 };

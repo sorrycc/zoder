@@ -94,6 +94,20 @@ needs_auth: ?auth.NeedsAuthCallback = null,
 on_scope: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *Client, []const u8) bool } = null,
 acquiring: std.ArrayList(*Acquire) = .empty,
 closed: bool = false,
+/// Agents in the background. They run while the main conversation brings the
+/// registry up to date, so what they may use must not be freed.
+holds: usize = 0,
+/// Tools that were replaced in the meantime.
+replaced: std.ArrayList(std.heap.ArenaAllocator) = .empty,
+
+/// Until `letGo`, nothing that the registry had is freed.
+pub fn hold(m: *Manager) void {
+    m.holds += 1;
+}
+
+pub fn letGo(m: *Manager) void {
+    m.holds -= 1;
+}
 
 pub fn init(rt: *Runtime, o: Options) Allocator.Error!*Manager {
     const m = try rt.gpa.create(Manager);
@@ -123,6 +137,8 @@ pub fn deinit(m: *Manager) void {
         for (list.items) |e| m.destroyEntry(e);
         list.deinit(gpa);
     }
+    for (m.replaced.items) |*x| x.deinit();
+    m.replaced.deinit(gpa);
     m.told.deinit(gpa);
     for (m.agents.keys(), m.agents.values()) |k, *t| {
         gpa.free(k);
@@ -305,9 +321,13 @@ pub fn sync(m: *Manager) Allocator.Error!bool {
         try m.publish(e);
         changed = true;
     };
-    for (m.entries.items) |e| if (e.owners.items.len == 0) e.client.dropRetired();
-    for (m.graveyard.items) |e| m.destroyEntry(e);
-    m.graveyard.clearRetainingCapacity();
+    if (m.holds == 0) {
+        for (m.entries.items) |e| if (e.owners.items.len == 0) e.client.dropRetired();
+        for (m.graveyard.items) |e| m.destroyEntry(e);
+        m.graveyard.clearRetainingCapacity();
+        for (m.replaced.items) |*x| x.deinit();
+        m.replaced.clearRetainingCapacity();
+    }
 
     var any = false;
     for (m.o.registry.entries.items) |*x| any = any or (x.tool.deferred and tools.bound(&x.tool) != null);
@@ -328,6 +348,7 @@ pub fn sync(m: *Manager) Allocator.Error!bool {
 fn publish(m: *Manager, e: *Entry) Allocator.Error!void {
     e.dirty = false;
     const x = e.client;
+    try m.replaced.ensureUnusedCapacity(m.rt.gpa, 1);
     var fresh: std.heap.ArenaAllocator = .init(m.rt.gpa);
     errdefer fresh.deinit();
     const a = fresh.allocator();
@@ -355,7 +376,7 @@ fn publish(m: *Manager, e: *Entry) Allocator.Error!void {
             return;
         },
     };
-    e.listed.deinit();
+    if (m.holds > 0) m.replaced.appendAssumeCapacity(e.listed) else e.listed.deinit();
     e.listed = fresh;
 }
 

@@ -100,10 +100,20 @@ You review code. Report only what you are sure of.
 ```
 
 `model`, `effort`, `disallowedTools`, `permissionMode`, `timeoutMins` and
-`temperature` work, too. Not yet: agents in the background (they run in the
-foreground and say so), in a git worktree of their own (`isolation: worktree`
-fails), and `skills`, `mcpServers` and `hooks` of an agent (left out with a
-warning).
+`temperature` and `background` work, too. Not yet: agents in a git worktree of
+their own (`isolation: worktree` fails), and `skills`, `mcpServers` and `hooks`
+of an agent (left out with a warning).
+
+Agents run in the background unless the model asks for the result at once, and
+the model gets a turn when one has finished. An interrupt does not stop them;
+`TaskStop` and `stop_task` do. One that leaves a command running goes on by
+itself when that ends. With `QODER_AGENT_TEAMS=1` there is a `SendMessage` tool:
+it writes to an agent, which goes on where it was, also after `--resume`.
+
+After the last turn the program waits up to ten minutes for agents and commands,
+then stops them. `QODERCLI_PRINT_BG_WAIT_CEILING_MS` changes that; 0 waits for
+as long as it takes. `QODER_ENABLE_AGENT_SESSIONS=0` keeps every agent in the
+foreground.
 
 At most 20 agents run at once (`QODER_CLI_MAX_CONCURRENT_SUBAGENTS`), and agents
 cannot start others unless `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` is more than 1.

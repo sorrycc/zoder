@@ -29,6 +29,7 @@ const dropped = [
   /reading images|read PDF files|Jupyter notebooks|screenshots/,
   /use Monitor with an until-loop/,
   /agent-team teammate|agent spawned with a name/,
+  /^- (To create a teammate|A session has one implicit team|Teammates form)/,
 ];
 
 async function sentTools(env: Record<string, string> = {}): Promise<any[]> {
@@ -51,12 +52,44 @@ async function sentTools(env: Record<string, string> = {}): Promise<any[]> {
   return sent;
 }
 
+/** Without teammates, their protocol, and other sessions. Agents have no names here. */
+function sendMessage(t: any): any {
+  const { to, summary } = t.parameters.properties;
+  return {
+    name: t.name,
+    description: t.description
+      .split('\n## Protocol responses')[0]
+      .trimEnd()
+      .replace('"to": "researcher"', '"to": "a1b2c3d4e5f60718a"')
+      .replace('| `"researcher"` | Teammate by name |', '| `"a1b2c3d4e5f60718a"` | Agent by the `agentId` from its spawn result |')
+      .replace(/Messages from teammates[^.]*\. /, "Messages are delivered automatically; you don't check an inbox. ")
+      .replace(/Refer to agents by name.*?\(latest wins\)\. /, 'Refer to agents by `agentId`. It keeps working after an agent completes (a send resumes it from its transcript). '),
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        to: { ...to, description: 'Recipient: the agentId of an agent, or "main"' },
+        summary: { type: summary.type, description: 'A 5-10 word summary shown as a preview in the UI' },
+        message: { type: 'string', description: 'Plain text message content.' },
+      },
+      required: ['to', 'message'],
+    },
+  };
+}
+
 async function tools() {
   const sent = await sentTools();
   // Without sessions agents never run in the background, and the tool says so.
   const alone = (await sentTools({ QODER_ENABLE_AGENT_SESSIONS: '0' })).find((t) => t.name === 'Agent');
   sent.push({ ...alone, name: 'Agent without sessions' });
-  const names = ['Agent', 'Agent without sessions', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Skill', 'TaskStop', 'Write'];
+  // SendMessage comes with teams, which do not exist here otherwise.
+  const team = await sentTools({ QODER_AGENT_TEAMS: '1' });
+  const plain = sent.find((t) => t.name === 'Agent');
+  // The name of an agent is its type here, which several can have.
+  const about = team.find((t) => t.name === 'Agent').description.replace("with the agent's ID or name;", "with the agent's ID;");
+  sent.push({ name: 'Agent with messages', description: about, parameters: plain.parameters });
+  sent.push(sendMessage(team.find((t) => t.name === 'SendMessage')));
+  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'SendMessage', 'Skill', 'TaskStop', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

@@ -24,6 +24,8 @@ const SystemTmp = @import("../test_util.zig").SystemTmp;
 const task_record = @import("task_record.zig");
 const Registry = @import("registry.zig");
 const Agents = @import("subagent.zig").Agents;
+const Background = @import("background.zig");
+const wind_down = @import("wind_down.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -53,6 +55,11 @@ const World = struct {
     frames: std.ArrayList(u8) = .empty,
     warnings: std.ArrayList(u8) = .empty,
     used: types.UsageByModel = .{},
+    background: Background = undefined,
+    /// What the main conversation was told.
+    told: std.ArrayList([]const u8) = .empty,
+    /// Written to the first agent as soon as its last answer is there.
+    late: ?[]const u8 = null,
 
     fn init(w: *World, main: []const u8) !void {
         w.* = .{ .t = try .init(), .arena = .init(testing.allocator), .tmp = try .init(), .fake = undefined, .tools = .init(testing.allocator), .inbox = .init(testing.allocator) };
@@ -99,6 +106,39 @@ const World = struct {
         try w.tools.setOwned(.builtin, &.{ try w.agents.tool(a), try w.bash.tool(a), try @import("../tools/write.zig").tool(a, &w.host) });
         w.scope = try Scope.create(rt, .{ .session_id = "s", .model_key = "fake/fake", .cwd = ws, .tools = try c.ToolView.mainView(a, &w.tools, .{}) });
         w.log = .init(rt);
+        w.background.init(&w.agents, w.scope);
+        w.tasks.main_input = .{ .ptr = w, .push = push };
+    }
+
+    fn push(ptr: *anyopaque, i: c.Item) error{ OutOfMemory, Full }!void {
+        const w = cast(ptr);
+        try w.told.append(w.arena.allocator(), try w.arena.allocator().dupe(u8, i.text));
+    }
+
+    /// Until nothing runs and nobody is about to go on.
+    fn settle(w: *World) !void {
+        const end = util.monoMs(testing.io) + 20_000;
+        while (!w.done or w.tasks.running() > 0 or w.background.busy()) {
+            if (util.monoMs(testing.io) > end) return error.TooLate;
+            const id = try w.t.rt.after(20, .{});
+            w.t.rt.pumpOnce();
+            w.t.rt.cancelTimer(id);
+        }
+    }
+
+    /// The conversation of the only agent, in one text per message.
+    fn conversation(w: *World) ![]const []const u8 {
+        const a = w.arena.allocator();
+        const id = w.tasks.recipient("general-purpose").one.agent.?.agent_id;
+        const side = (try Sidechain.load(a, testing.io, w.agents.data.?, "s", id)).?;
+        const out = try a.alloc([]const u8, side.entries.len);
+        for (out, side.entries) |*to, e| {
+            const last = e.message.blocks[e.message.blocks.len - 1];
+            to.* = if (last == .text) last.text.text else @tagName(last);
+        }
+        const text = util.readFile(a, testing.io, try Sidechain.file(a, w.agents.data.?, "s", id), 1 << 20).?;
+        try testing.expectEqual(1, std.mem.count(u8, text, "\"parentUuid\":null"));
+        return out;
     }
 
     fn deinit(w: *World) !void {
@@ -106,7 +146,10 @@ const World = struct {
         while (w.t.rt.busy()) w.t.rt.pumpOnce();
         // Nothing may be left of any agent.
         try testing.expect(w.tasks.slots == 0 and w.tasks.running() == 0 and w.inbox.items.items.len == 0);
-        try testing.expect(w.registry.agents.count() == 0 and w.mcp.agents.count() == 0);
+        try testing.expect(w.registry.agents.count() == 0 and w.mcp.agents.count() == 0 and w.mcp.holds == 0);
+        w.background.close();
+        w.background.deinit();
+        w.tasks.deinit(); // agents that ended keep their parent
         try testing.expectEqual(1, w.scope.refs);
         w.log.deinit();
         w.scope.release();
@@ -114,7 +157,6 @@ const World = struct {
         w.registry.destroy();
         w.skills.destroy();
         w.mcp.deinit();
-        w.tasks.deinit();
         w.inbox.deinit();
         w.hooks.deinit();
         w.engine.deinit();
@@ -133,11 +175,16 @@ const World = struct {
     }
 
     fn count(ptr: *anyopaque, u: *const types.UsageByModel) void {
-        for (u.entries.items) |e| cast(ptr).used.add(cast(ptr).arena.allocator(), e.model, e.usage) catch {};
+        const w = cast(ptr);
+        for (u.entries.items) |e| w.used.add(w.arena.allocator(), e.model, e.usage) catch {};
     }
 
     fn emit(ptr: *anyopaque, scope: *const c.Scope, f: c.Frame) void {
         const w = cast(ptr);
+        if (w.late) |text| if (f == .assistant and scope.agent_id != null) {
+            w.late = null;
+            w.inbox.push(.{ .target_agent_id = scope.agent_id, .text = text, .origin = .coordinator }) catch {};
+        };
         const name = switch (f) {
             .system => |v| json.str(v, "subtype"),
             else => @tagName(f),
@@ -310,17 +357,270 @@ test "subagent: its background commands end with it" {
 
 test "subagent: what does not work yet is told" {
     var w: World = undefined;
-    try w.init(answer(agent("one", "") ++ "," ++ agent("two", wait_for_it ++ ",\"isolation\":\"worktree\"")) ++ say("done"));
+    try w.init(answer(agent("two", wait_for_it ++ ",\"isolation\":\"worktree\"") ++ "," ++ agent("two", ",\"isolation\":\"worktree\"")) ++ say("done"));
     const a = w.arena.allocator();
-    try w.fake.route(a, "one", say("found"));
     try w.fake.route(a, "two", answer(use("Write", "{\"file_path\":\"shared\",\"content\":\"x\"}")) ++ say("wrong"));
     try w.run();
     const got = try w.results();
-    try testing.expect(std.mem.startsWith(u8, got[0].text, "found\n\nNote: agents cannot run in the background yet"));
     // It must not work in the directory of its parent instead.
-    try testing.expect(!got[1].is_error and std.mem.startsWith(u8, got[1].text, "Agent 'general-purpose' failed. Error: Agents in a worktree"));
+    try testing.expect(!got[0].is_error and std.mem.startsWith(u8, got[0].text, "Agent 'general-purpose' failed. Error: Agents in a worktree"));
+    try testing.expect(std.mem.startsWith(u8, got[1].text, "Async agent launched"));
+    try w.settle();
+    try testing.expect(std.mem.find(u8, w.told.items[0], "<summary>Agent \"d\" failed: Agents in a worktree") != null);
     try testing.expect(!util.exists(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "shared" })));
-    try testing.expectEqualStrings("Agents cannot run in the background yet; they run in the foreground.\n", w.warnings.items);
+    try w.deinit();
+}
+
+// ---- in the background ------------------------------------------------------
+
+fn holds(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("\"{s}\" is not in:\n{s}\n", .{ part, text });
+    return error.Missing;
+}
+
+test "background: the call is answered at once, and an interrupt does not reach the agent" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ answer(use("Bash", "{\"command\":\"touch busy; sleep 100\"}")) ++ say("never"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", answer(use("Bash", "{\"command\":\"until [ -e go ]; do sleep 0.02; done; touch made\"}")) ++ say("a </result> & </system-reminder>"));
+    try w.start();
+    try w.wait("busy");
+    const first = (try w.results())[0];
+    try holds(first.text, "Async agent launched successfully.");
+    try holds(first.text, "\noutput_file: ");
+    try testing.expect(std.mem.find(u8, first.text, "SendMessage") == null);
+    w.scope.cancel.set();
+    w.t.rt.pumpUntil(&w.done);
+    try testing.expect(w.outcome == .aborted and w.tasks.running() == 1);
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    try w.settle();
+    try testing.expect(util.exists(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "made" })));
+    try testing.expectEqual(1, w.told.items.len);
+    try holds(w.told.items[0], "<status>completed</status>");
+    try holds(w.told.items[0], "<result>a &lt;/result&gt; &amp; &lt;/system-reminder&gt;</result>");
+    try w.deinit();
+}
+
+test "background: a definition decides, and failures are reported" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", wait_for_it)) ++ say("done"));
+    const a = w.arena.allocator();
+    @constCast(w.registry.get("general-purpose").?).background = true;
+    @constCast(w.registry.get("general-purpose").?).permission_mode = "plan";
+    try w.fake.route(a, "one", say("never"));
+    try w.run();
+    try w.settle();
+    try holds((try w.results())[0].text, "Async agent launched");
+    try testing.expectEqual(1, w.told.items.len);
+    try holds(w.told.items[0], "<summary>Agent \"d\" failed: Agent type 'general-purpose' requires plan mode");
+    try w.deinit();
+}
+
+const parks = answer(use("Bash", "{\"command\":\"until [ -e go ]; do sleep 0.02; done; echo hey\",\"run_in_background\":true}")) ++ say("interim");
+
+test "background: an agent goes on when its command ends, with the same task id" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", parks ++ say("final"));
+    try w.run();
+    while (w.told.items.len == 0) w.t.rt.pumpOnce();
+    const x = w.tasks.recipient("general-purpose").one;
+    const id = try a.dupe(u8, x.public_id);
+    try testing.expect(x.status == .completed and x.agent.?.waiting_for_shell and w.tasks.running() == 1 and w.tasks.slots == 0);
+    try holds(w.told.items[0], "is waiting on its own background work</summary>");
+    try holds(w.told.items[0], "<result>interim</result>");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    try w.settle();
+    try testing.expectEqual(2, w.told.items.len);
+    try holds(w.told.items[1], try std.fmt.allocPrint(a, "<task-id>{s}</task-id>", .{id}));
+    try holds(w.told.items[1], "\" finished</summary>");
+    try holds(w.told.items[1], "<result>final</result>");
+    try testing.expectEqualStrings(id, w.tasks.recipient("general-purpose").one.public_id);
+    const said = try w.conversation();
+    try testing.expectEqual(6, said.len);
+    try holds(said[4], "[SYSTEM NOTIFICATION - NOT USER INPUT]");
+    try testing.expect(w.inbox.items.items.len == 0);
+    try w.deinit();
+}
+
+test "background: stopping an agent that waits for its command" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", parks ++ say("never"));
+    try w.run();
+    while (w.told.items.len == 0) w.t.rt.pumpOnce();
+    const x = try w.tasks.stop("general-purpose", null, .task_stop);
+    try w.settle();
+    try testing.expect(x.status == .killed and w.told.items.len == 1);
+    // Its command and the agent, once each.
+    try testing.expectEqual(2, std.mem.count(u8, w.frames.items, "task_notification (stopped)"));
+    var flushed = false;
+    try w.agents.recorder.barrier(.{ .ctx = &flushed, .func = struct {
+        fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+            @as(*bool, @ptrCast(ctx.?)).* = true;
+        }
+    }.on });
+    w.t.rt.pumpUntil(&flushed);
+    try testing.expect((try task_record.read(a, testing.io, w.agents.data.?, "s", x.public_id)).?.status == .cancelled);
+    try w.deinit();
+}
+
+test "background: stopping an agent while its command wakes it" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", parks ++ say("never"));
+    try w.run();
+    while (w.told.items.len == 0) w.t.rt.pumpOnce();
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    while (w.background.starting.count() == 0) w.t.rt.pumpOnce();
+    const x = try w.tasks.stop("general-purpose", null, .task_stop);
+    try w.settle();
+    try testing.expect(x.status == .killed and w.told.items.len == 1 and w.warnings.items.len == 0);
+    try testing.expectEqual(1, std.mem.count(u8, w.frames.items, "task_notification (stopped)"));
+    try w.deinit();
+}
+
+test "background: two messages start an agent once, as a new task" {
+    for ([_]bool{ true, false }) |persistent| {
+        var w: World = undefined;
+        try w.init(answer(agent("one", "")) ++ say("done"));
+        const a = w.arena.allocator();
+        if (!persistent) {
+            w.agents.data = null;
+            w.agents.recorder.data = null;
+        }
+        try w.fake.route(a, "one", say("first") ++ say("second"));
+        try w.run();
+        try w.settle();
+        const x = w.tasks.recipient("general-purpose").one;
+        const id = try a.dupe(u8, x.public_id);
+        const agent_id = try a.dupe(u8, x.agent.?.agent_id);
+        const T = struct {
+            resumed: usize = 0,
+            joined: usize = 0,
+            fn on(ctx: *anyopaque, _: *c.Runtime, r: Background.Answer) void {
+                const t: *@This() = @ptrCast(@alignCast(ctx));
+                switch (r) {
+                    .resumed => t.resumed += 1,
+                    .joined => t.joined += 1,
+                    .failed => {},
+                }
+            }
+        };
+        var t: T = .{};
+        // Also with every slot taken.
+        w.tasks.slots = 20;
+        for ([_][]const u8{ "m1", "m2" }) |m| try w.background.wake(Background.targetOf(x), m, .{ .ctx = &t, .func = T.on });
+        try testing.expect(w.background.isStarting(agent_id));
+        try w.settle();
+        w.tasks.slots = 0;
+        try testing.expect(t.resumed == 1 and t.joined == 1 and w.told.items.len == 2);
+        try holds(w.told.items[1], "<result>second</result>");
+        const now = w.tasks.recipient(agent_id).one;
+        try testing.expect(!std.mem.eql(u8, id, now.public_id) and std.mem.eql(u8, now.agent.?.prompt, "m1\n\nm2"));
+        if (persistent) {
+            const said = try w.conversation();
+            try testing.expect(said.len == 4 and std.mem.eql(u8, said[2], "m1\n\nm2"));
+        }
+        try w.deinit();
+    }
+}
+
+test "background: a message after the last request is not lost" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", say("first") ++ say("second"));
+    w.late = "one more thing";
+    w.agents.forward_text = true;
+    try w.run();
+    try w.settle();
+    try testing.expectEqual(2, w.told.items.len);
+    try holds(w.told.items[1], "<result>second</result>");
+    try holds((try w.conversation())[2], "The coordinator sent a message while you were working:\none more thing\n");
+    try w.deinit();
+}
+
+test "background: an agent that cannot go on is given up after three attempts" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", parks ++ say("never"));
+    try w.run();
+    while (w.told.items.len == 0) w.t.rt.pumpOnce();
+    const gone = w.registry.active.fetchSwapRemove("general-purpose").?;
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    try w.settle();
+    try testing.expect(w.told.items.len == 1 and !w.tasks.recipient("general-purpose").one.agent.?.waiting_for_shell);
+    try holds(w.warnings.items, "is not available for local resume.");
+    try testing.expectEqual(1, std.mem.count(u8, w.warnings.items, "\n"));
+    try w.registry.active.put(testing.allocator, gone.key, gone.value);
+    try w.deinit();
+}
+
+test "background: agents take slots until they end" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "") ++ "," ++ agent("one", "") ++ "," ++ agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    w.agents.limits.concurrent = 2;
+    try w.fake.route(a, "one", answer(use("Bash", "{\"command\":\"until [ -e go ]; do sleep 0.02; done\"}") ++ "," ++ use("Bash", "{\"command\":\"true\"}")) ++ say("x") ++ say("x") ++ say("x"));
+    try w.run();
+    const got = try w.results();
+    try testing.expect(!got[0].is_error and !got[1].is_error and got[2].is_error);
+    try holds(got[2].text, "You can run 2 subagents at once.");
+    try testing.expectEqual(2, w.tasks.slots);
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    try w.settle();
+    try testing.expect(w.tasks.slots == 0 and w.told.items.len == 2);
+    try w.deinit();
+}
+
+test "background: an agent outlives the one that started it" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", wait_for_it)) ++ say("done"));
+    const a = w.arena.allocator();
+    w.agents.limits.depth = 2;
+    try w.fake.route(a, "one", answer(agent("two", "")) ++ say("first"));
+    try w.fake.route(a, "two", answer(use("Bash", "{\"command\":\"until [ -e go ]; do sleep 0.02; done\"}")) ++ answer(use("Bash", "{\"command\":\"touch made\"}")) ++ say("second"));
+    try w.run();
+    try testing.expectEqualStrings("first", (try w.results())[0].text);
+    try testing.expectEqual(1, w.tasks.running());
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    try w.settle();
+    try testing.expect(util.exists(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "made" })));
+    // Nobody is left who would read its report.
+    try testing.expect(w.told.items.len == 0 and !w.tasks.hasUndelivered());
+    try w.deinit();
+}
+
+test "wind down: agents are stopped when waiting takes too long" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", answer(use("Bash", "{\"command\":\"touch started; sleep 100\"}")) ++ say("never"));
+    try w.run();
+    try w.wait("started");
+    const T = struct {
+        fn no(_: *anyopaque) bool {
+            return false;
+        }
+        fn next(_: *anyopaque) error{OutOfMemory}!void {
+            unreachable;
+        }
+        fn lingers(_: *anyopaque, _: i64) bool {
+            return false;
+        }
+    };
+    const begin = util.monoMs(testing.io);
+    try testing.expect(try wind_down.run(w.t.rt, &w.tasks, &w.background, &w.agents.recorder, .{ .ptr = &w, .waiting = T.no, .next = T.next, .hopeless = T.no, .over = T.no, .lingers = T.lingers }, 300));
+    const took = util.monoMs(testing.io) - begin;
+    try testing.expect(took >= 300 and took < 5_000);
+    try testing.expect(w.told.items.len == 0 and w.tasks.running() == 0);
+    try testing.expect(std.mem.endsWith(u8, w.frames.items, "background_tasks_changed task_updated task_notification (stopped) .user "));
     try w.deinit();
 }
 

@@ -15,8 +15,10 @@ pub const Kind = c.TaskKind;
 pub const Status = enum { running, completed, failed, killed };
 pub const StopReason = enum { task_stop, sdk_stop, wait_ceiling, owner_exit, shutdown, time_limit };
 
-/// How long a finished task can still be looked up.
+/// How long a finished command can still be looked up. Agents stay, because a
+/// message can wake them at any time.
 const keep_ms = 30_000;
+const max_kept_agents = 1000;
 /// Of a description or an error in a summary. Results have more room.
 const max_summary_part = 64 << 10;
 
@@ -62,7 +64,8 @@ pub const Task = struct {
     /// Idempotent. The end arrives later through `settle`.
     stop_ctx: *anyopaque,
     stop_fn: *const fn (*anyopaque, *c.Runtime, StopReason) void,
-    /// For frames; retained until the task settled.
+    /// For frames; retained until the task settled. That of an agent is the
+    /// parent, which it needs again when it is resumed.
     scope: *c.Scope,
 };
 
@@ -73,8 +76,11 @@ pub const AgentPart = struct {
     agent_type: []const u8,
     model_key: []const u8,
     prompt: []const u8 = "",
-    /// Resumed by a message: the summary of a failure leaves out its text.
+    /// Not its first run: the summary of a failure leaves out its text, and as
+    /// in QC there are fewer frames.
     resumed: bool = false,
+    /// Told to the host when it is resumed.
+    tools: ?[]const []const u8 = null,
     /// What the model reads: the final text, or the error.
     result: ?[]const u8 = null,
     /// Stopped, but its own background commands will wake it.
@@ -119,16 +125,25 @@ listed: ?u64 = null,
 closing: bool = false,
 /// Called when a task ended or a notification was delivered.
 changed: ?c.Runtime.Cont = null,
+/// Called when an agent was stopped that had ended and waited for a command.
+parked_stop: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *const Task) void } = null,
 
 /// Owns the strings of its task.
 const Entry = struct {
     arena: std.heap.ArenaAllocator,
     task: Task,
-    /// Whoever runs it is done, so the scope was released.
+    /// Whoever runs it is done.
     settled: bool = false,
+    holds_scope: bool = true,
     /// Another run has the same key; lookups find only that one.
     superseded: bool = false,
     stop_claimed: bool = false,
+
+    fn dropScope(e: *Entry) void {
+        if (!e.holds_scope) return;
+        e.holds_scope = false;
+        e.task.scope.release();
+    }
 };
 
 pub fn deinit(t: *Tasks) void {
@@ -137,7 +152,7 @@ pub fn deinit(t: *Tasks) void {
 }
 
 fn free(t: *Tasks, e: *Entry) void {
-    if (!e.settled) e.task.scope.release();
+    e.dropScope();
     e.arena.deinit();
     t.rt.gpa.destroy(e);
 }
@@ -204,18 +219,28 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     if (x.agent) |*g| {
         inline for (.{ "agent_id", "name", "agent_type", "model_key", "prompt" }) |name| @field(g, name) = try a.dupe(u8, @field(g, name));
         inline for (.{ "result", "worktree_path", "worktree_branch" }) |name| @field(g, name) = try dupeOptional(a, @field(g, name));
+        if (g.tools) |list| {
+            const own = try a.alloc([]const u8, list.len);
+            for (own, list) |*to, s| to.* = try a.dupe(u8, s);
+            g.tools = own;
+        }
     }
+    x.scope.retain();
     for (t.list.items) |old| if (std.mem.eql(u8, old.task.key, x.key)) {
         x.run = @max(x.run, old.task.run + 1);
         old.superseded = true;
+        if (old.settled) old.dropScope();
         // The new run takes over what the old one waited for.
         if (old.task.agent) |*g| g.waiting_for_shell = false;
     };
-    x.scope.retain();
     t.list.appendAssumeCapacity(e);
     t.evict();
     if (x.silent) return x;
-    if (x.kind == .local_bash) t.emitList(x.scope);
+    if (x.kind == .local_bash) {
+        t.emitList(x.scope);
+        // As in QC, the list and the result of the call have to do.
+        if (x.scope.agent_id != null and x.scope.background) return x;
+    }
     t.emit(x.scope, .{
         .type = "system",
         .subtype = "task_started",
@@ -225,9 +250,21 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
         .task_type = @as([]const u8, @tagName(x.kind)),
         .subagent_type = if (x.agent) |g| @as(?[]const u8, g.agent_type) else null,
         .prompt = if (x.agent) |g| @as(?[]const u8, g.prompt) else null,
+        .tools = if (x.agent) |g| g.tools else null,
     });
-    if (x.kind == .local_agent and x.backgrounded) t.emitList(x.scope);
+    if (x.kind == .local_agent and x.backgrounded and !resumed(x)) t.emitList(x.scope);
     return x;
+}
+
+fn resumed(x: *const Task) bool {
+    return if (x.agent) |g| g.resumed else false;
+}
+
+/// The output of a running task is somewhere else after all.
+pub fn redirect(t: *Tasks, x: *Task, path: []const u8) void {
+    _ = t;
+    const e: *Entry = @fieldParentPtr("task", x);
+    x.output_path = e.arena.allocator().dupe(u8, path) catch return;
 }
 
 /// A running agent called a tool. `what` tells about the call; null when nothing
@@ -261,6 +298,48 @@ pub fn find(t: *Tasks, id: []const u8) ?*Task {
         found = &e.task;
     };
     return found;
+}
+
+pub const Recipient = union(enum) { none, many, one: *Task };
+
+/// The agent that a message goes to, by agent id or name.
+pub fn recipient(t: *Tasks, to: []const u8) Recipient {
+    var found: Recipient = .none;
+    for (t.list.items) |e| if (!e.superseded and !e.task.silent) if (e.task.agent) |g| {
+        if (std.mem.eql(u8, g.agent_id, to)) return .{ .one = &e.task };
+        if (!std.mem.eql(u8, g.name, to)) continue;
+        found = if (found == .none) .{ .one = &e.task } else .many;
+    };
+    return found;
+}
+
+/// The latest run of an agent.
+pub fn agentById(t: *const Tasks, agent_id: []const u8) ?*Task {
+    for (t.list.items) |e| if (!e.superseded) if (e.task.agent) |g| if (std.mem.eql(u8, g.agent_id, agent_id)) return &e.task;
+    return null;
+}
+
+/// Whether a run, or a command that its agent owns, has not ended yet.
+pub fn ending(t: *const Tasks, key: []const u8, run: u64) bool {
+    const e = t.entry(key, run) orelse return false;
+    return !e.settled or (if (e.task.agent) |g| t.commandsOf(g.agent_id) else false);
+}
+
+/// Also those that were told to stop.
+fn commandsOf(t: *const Tasks, agent_id: []const u8) bool {
+    for (t.list.items) |e| if (!e.settled and ownedBy(&e.task, agent_id)) return true;
+    return false;
+}
+
+fn ownedBy(x: *const Task, agent_id: []const u8) bool {
+    const owner = x.owner_agent_id orelse return false;
+    return x.kind == .local_bash and std.mem.eql(u8, owner, agent_id);
+}
+
+/// Whether a command of the agent still runs, or ended and it does not know.
+pub fn waitsForShell(t: *const Tasks, agent_id: []const u8) bool {
+    for (t.list.items) |e| if (ownedBy(&e.task, agent_id) and (e.task.status == .running or undelivered(&e.task))) return true;
+    return t.inbox.has(agent_id, .notices);
 }
 
 fn entry(t: *const Tasks, key: []const u8, run: u64) ?*Entry {
@@ -297,8 +376,7 @@ pub fn ownsLiveShell(t: *const Tasks, agent_id: []const u8) bool {
 }
 
 fn ownedShell(x: *const Task, agent_id: []const u8) bool {
-    const owner = x.owner_agent_id orelse return false;
-    return x.kind == .local_bash and x.status == .running and std.mem.eql(u8, owner, agent_id);
+    return x.status == .running and ownedBy(x, agent_id);
 }
 
 /// The latest deadline of the running shells, or null when one has none.
@@ -319,7 +397,7 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
     e.settled = true;
     const x = &e.task;
     defer {
-        x.scope.release();
+        if (x.agent == null or x.silent or e.superseded or x.status == .killed) e.dropScope();
         if (t.changed) |cont| t.rt.complete(cont, .{});
     }
     if (x.status != .running) return false; // stopped, and that was told
@@ -365,6 +443,10 @@ pub fn retry(t: *Tasks) void {
 }
 
 fn deliver(t: *Tasks, x: *Task) void {
+    if (x.owner_agent_id) |id| if (t.agentById(id)) |owner| if (owner.status != .running and !owner.agent.?.waiting_for_shell) {
+        x.notified = true; // nobody reads it any more
+        return;
+    };
     var arena: std.heap.ArenaAllocator = .init(t.rt.gpa);
     defer arena.deinit();
     const text = notification(arena.allocator(), x) catch return; // tried again by `retry`
@@ -374,6 +456,7 @@ fn deliver(t: *Tasks, x: *Task) void {
     } else if (t.main_input) |m| {
         m.push(m.ptr, item) catch return;
     } else return;
+    if (x.owner_agent_id != null) if (t.changed) |cont| t.rt.complete(cont, .{});
     x.notified = true;
 }
 
@@ -392,8 +475,12 @@ pub fn stop(t: *Tasks, id: []const u8, caller: ?[]const u8, reason: StopReason) 
     return x;
 }
 
+/// Includes agents that wait for a command.
 pub fn stopAll(t: *Tasks, reason: StopReason) void {
-    for (t.list.items) |e| if (e.task.status == .running) t.end(e, reason);
+    for (t.list.items) |e| {
+        const parked = if (e.task.agent) |g| g.waiting_for_shell else false;
+        if (e.task.status == .running or parked) t.end(e, reason);
+    }
 }
 
 /// Those of an agent that will not read what they report.
@@ -404,7 +491,8 @@ pub fn stopOwnedShells(t: *Tasks, agent_id: []const u8) void {
 fn end(t: *Tasks, e: *Entry, reason: StopReason) void {
     const x = &e.task;
     x.stop_reason = x.stop_reason orelse reason;
-    if (x.status == .running) x.stop_fn(x.stop_ctx, t.rt, reason);
+    const parked = x.status != .running;
+    if (!parked) x.stop_fn(x.stop_ctx, t.rt, reason);
     if (x.agent == null) return;
     // What it was told while it worked has no reader any more.
     t.inbox.purge(x.agent.?.agent_id);
@@ -412,6 +500,14 @@ fn end(t: *Tasks, e: *Entry, reason: StopReason) void {
     x.status = .killed;
     x.ended_ms = std.Io.Clock.real.now(t.rt.io).toMilliseconds();
     t.told(e);
+    if (!parked) return;
+    if (t.parked_stop) |f| f.func(f.ptr, x);
+    e.dropScope();
+}
+
+/// The session stopped it, nobody asked for that.
+fn forced(x: *const Task) bool {
+    return x.stop_reason == .wait_ceiling or x.stop_reason == .shutdown;
 }
 
 /// The frames of an agent that was stopped. The model is not notified.
@@ -422,6 +518,7 @@ fn told(t: *Tasks, e: *Entry) void {
     if (!t.claimStopped(x.key, x.run) or x.silent) return;
     // Canceled together with the call that waits for it.
     if (!x.backgrounded and x.stop_reason == null) return t.emitNotification(x);
+    if (forced(x)) t.emitList(x.scope);
     t.emitUpdated(x);
     t.emitNotification(x);
     t.emitList(x.scope);
@@ -429,15 +526,24 @@ fn told(t: *Tasks, e: *Entry) void {
 
 fn evict(t: *Tasks) void {
     const now = std.Io.Clock.real.now(t.rt.io).toMilliseconds();
+    var agents: usize = 0;
+    for (t.list.items) |e| agents += @intFromBool(reachable(e));
     var i: usize = 0;
     while (i < t.list.items.len) {
         const e = t.list.items[i];
         const waiting = if (e.task.agent) |g| g.waiting_for_shell else false;
-        if (e.settled and !waiting and !undelivered(&e.task) and now - e.task.ended_ms.? > keep_ms) {
+        const kept = reachable(e) and agents <= max_kept_agents;
+        if (e.settled and !waiting and !kept and !undelivered(&e.task) and now - e.task.ended_ms.? > keep_ms) {
+            agents -= @intFromBool(reachable(e));
             t.free(e);
             _ = t.list.orderedRemove(i);
         } else i += 1;
     }
+}
+
+/// An agent that messages can name.
+fn reachable(e: *const Entry) bool {
+    return e.task.agent != null and !e.superseded and !e.task.silent;
 }
 
 // ---- frames and texts -------------------------------------------------------
@@ -451,7 +557,7 @@ fn emit(t: *Tasks, scope: *c.Scope, fields: anytype) void {
 
 /// The order differs, as in QC.
 fn emitEnd(t: *Tasks, x: *const Task) void {
-    if (!x.backgrounded) return t.emitNotification(x);
+    if (!x.backgrounded or resumed(x)) return t.emitNotification(x);
     if (x.kind == .local_agent) t.emitList(x.scope);
     t.emitUpdated(x);
     t.emitNotification(x);
@@ -493,17 +599,17 @@ fn emitNotification(t: *Tasks, x: *const Task) void {
     defer arena.deinit();
     const a = arena.allocator();
     // These have shorter texts.
-    const plain = x.kind == .local_agent and (x.status == .killed or !x.backgrounded);
+    const plain = if (x.kind == .local_agent) x.status == .killed or !x.backgrounded else x.status == .killed and x.stop_reason == .owner_exit;
     const limit = if (x.agent) |g| g.max_turns else null;
     const text = if (!plain) summary(a, x) else if (limit) |n| std.fmt.allocPrint(a, "{s}: " ++ limit_text, .{ x.description, n }) else x.description;
     t.emit(x.scope, .{
         .type = "system",
         .subtype = "task_notification",
         .task_id = x.public_id,
-        .tool_use_id = x.tool_use_id,
+        .tool_use_id = if (x.agent != null and forced(x)) null else x.tool_use_id,
         // The SDK calls it "stopped".
         .status = @as([]const u8, if (x.status == .killed) "stopped" else @tagName(x.status)),
-        .output_file = if (x.backgrounded) x.output_path else "",
+        .output_file = if (x.backgrounded and !(x.agent != null and forced(x))) x.output_path else "",
         .summary = text catch return,
     });
 }
@@ -836,6 +942,37 @@ test "tasks: stopping an agent" {
     try testing.expect(w.stopped == 1 and t.find("a2").?.status == .killed);
     _ = t.settle("b2", 1, .{ .status = .killed });
     try testing.expect(!w.inbox.hasFor("a2"));
+    try w.deinit();
+}
+
+test "tasks: agents that the session stops, and those that were resumed" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    _ = try t.register(w.agent("a1", "t1", "Explore"));
+    var parked = w.agent("a2", "t2", "Explore");
+    parked.agent.?.resumed = true;
+    parked.agent.?.tools = &.{"Read"};
+    _ = try t.register(parked);
+    _ = try t.register(w.shell("b2", "a2"));
+    try testing.expect(t.waitsForShell("a2") and !t.waitsForShell("a1"));
+    try testing.expect(t.settle("a-a2", 1, .{ .status = .completed, .waiting_for_shell = true }));
+    try w.expectFrames("task_started background_tasks_changed [1] task_started background_tasks_changed [3] task_started task_notification:completed ");
+    t.stopAll(.wait_ceiling);
+    // The command is still there until it ended.
+    try w.expectFrames("background_tasks_changed [1] task_updated:killed task_notification:stopped task_updated:killed task_notification:stopped ");
+    try testing.expect(json.get(w.last, "tool_use_id") == null);
+    try testing.expectEqualStrings("", json.str(w.last, "output_file"));
+    try testing.expect(t.ending("a-a2", 1));
+    _ = t.settle("a-a1", 1, .{ .status = .killed });
+    _ = t.settle("b2", 1, .{ .status = .killed });
+    try testing.expect(!t.ending("a-a2", 1) and t.running() == 0 and w.got.items.len == 1);
+
+    try testing.expect(t.recipient("Explore") == .many and t.recipient("t1") == .none and t.recipient("a1") == .one);
+    // Agents can still be reached after a long time, commands cannot.
+    for (t.list.items) |e| e.task.ended_ms = 0;
+    t.evict();
+    try testing.expect(t.agentById("a1") != null and t.find("b2") == null);
     try w.deinit();
 }
 
