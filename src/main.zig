@@ -10,6 +10,7 @@ const exit_code = q.exit_code;
 
 const max_prompt_file_bytes = 4 << 20;
 const max_fake_file_bytes = 64 << 20;
+const mcp_close_ms = 4_500;
 
 pub fn main(init: std.process.Init) !u8 {
     q.platform.ignoreSigpipe();
@@ -52,6 +53,8 @@ const App = struct {
     stderr: *Io.Writer,
     code: u8 = exit_code.failure,
     leave_now: bool = false,
+    /// Set when the arguments ask for `mcp login` and the like.
+    mcp: ?q.mcp_command.Options = null,
 
     const Error = error{ OutOfMemory, Exit };
 
@@ -101,6 +104,8 @@ const App = struct {
         };
         for (settings.warnings) |w| app.warn("{s}", .{w});
         const data: q.paths.DataPaths = try .init(a, app.env, process_cwd, cwd);
+        if (args.proxy) |url| for ([_][]const u8{ "http_proxy", "https_proxy" }) |name| try app.env.put(name, url);
+        if (app.mcp) |o| return app.runMcp(.{ .args = args, .settings = settings, .format = .text, .cwd = cwd, .paths = paths, .data = data }, o);
         if (args.list_sessions) {
             app.stdout.writeAll(try q.choose.listing(a, app.io, data, cwd)) catch {};
             return exit_code.success;
@@ -112,7 +117,6 @@ const App = struct {
         };
         if (q.headless.incompatibility(args, format)) |message| return app.fail(1, "{s}\n", .{message});
 
-        if (args.proxy) |url| for ([_][]const u8{ "http_proxy", "https_proxy" }) |name| try app.env.put(name, url);
         return app.runSession(.{ .args = args, .settings = settings, .format = format, .cwd = cwd, .paths = paths, .data = data });
     }
 
@@ -121,10 +125,14 @@ const App = struct {
         switch (try q.args.parse(app.arena, argv, app.env)) {
             .ok => |args| return args,
             .version => app.stdout.print("{s}\n", .{q.version}) catch {},
-            .help => app.stdout.writeAll(q.args.usage) catch {},
-            .mcp => |cmd| {
-                app.code = q.mcp_command.run(.{ .stderr = app.stderr }, cmd);
-                return null;
+            .help => app.stdout.writeAll(if (app.mcp != null) q.mcp_command.usage else q.args.usage) catch {},
+            .mcp => |cmd| switch (try q.mcp_command.parse(app.arena, cmd)) {
+                .fail => |message| return app.fail(exit_code.failure, "{s}\n", .{message}),
+                .ok => |o| {
+                    app.mcp = o;
+                    // They know the options that say where servers are.
+                    return app.parseArgs(try std.mem.concat(app.arena, []const u8, &.{ &.{"-p"}, o.rest }));
+                },
             },
             .fail => |message| return app.fail(exit_code.failure, "{s}\n", .{message}),
         }
@@ -255,6 +263,64 @@ const App = struct {
         return out.items;
     }
 
+    fn oauthStore(app: *App, data: q.paths.DataPaths) Error!q.oauth_store {
+        return .{ .io = app.io, .dir = try std.fmt.allocPrint(app.arena, "{s}/mcp-oauth", .{data.root}) };
+    }
+
+    fn callbackPort(app: *App) ?u16 {
+        const port = std.fmt.parseInt(u16, q.util.trimSpace(q.util.getenv(app.env, "OAUTH_CALLBACK_PORT")), 10) catch return null;
+        return if (port > 0) port else null;
+    }
+
+    fn runMcp(app: *App, plan: Plan, o: q.mcp_command.Options) Error!u8 {
+        const servers = try app.mcpServers(plan);
+        const rt = try q.Runtime.init(app.gpa, app.io, .{ .env = app.env });
+        defer rt.deinit();
+        var net: q.fetch.HttpClient = undefined;
+        net.init(app.gpa, app.io, app.env);
+        defer net.deinit();
+        var registry: q.contracts.Registry = .init(app.gpa);
+        defer registry.deinit();
+        var sign_in: q.oauth_flow.SignIn = .{
+            .rt = rt,
+            .manager = undefined,
+            .store = try app.oauthStore(plan.data),
+            .client = &net,
+            .warn = .{ .ptr = app, .func = warnText },
+            .callback_port = app.callbackPort(),
+        };
+        defer sign_in.deinit();
+        const manager = try q.McpManager.init(rt, .{
+            .registry = &registry,
+            .client = .{
+                .rt = rt,
+                .http = &net,
+                .child_env = try app.childEnv(plan),
+                .cwd = plan.cwd,
+                .roots = &.{},
+                .version = q.version,
+                .auth = .{ .ptr = &sign_in, .func = q.oauth_flow.SignIn.sourceFor },
+            },
+            .host = .{ .registry = &registry, .data = plan.data },
+            .selection = try app.mcpSelection(plan),
+        });
+        defer manager.deinit();
+        sign_in.manager = manager;
+        var command: q.mcp_command.Context = .{
+            .rt = rt,
+            .a = app.arena,
+            .env = app.env,
+            .stdout = app.stdout,
+            .stderr = app.stderr,
+            .o = o,
+            .name = plan.args.prompt,
+            .servers = servers,
+            .manager = manager,
+            .sign_in = &sign_in,
+        };
+        return q.mcp_command.run(&command);
+    }
+
     fn runSession(app: *App, plan: Plan) Error!u8 {
         const a = app.arena;
         const args = plan.args;
@@ -282,11 +348,10 @@ const App = struct {
             return app.fail(exit_code.failure, "Error: --permission-prompt-tool=stdio requires --output-format=stream-json.\n", .{});
         if (controlled and !lines and (args.prompt == null or args.prompt.?.len == 0))
             return app.fail(exit_code.input, "Error: --permission-prompt-tool=stdio needs the prompt as an argument, because stdin carries the answers.\n", .{});
-        const declared_servers = switch (try q.mcp_config.load(a, app.io, plan.cwd, args.deferred.mcp_config)) {
-            .ok => |names| names,
-            .fail => |message| return app.fail(exit_code.failure, "{s}\n", .{message}),
-        };
-        if (declared_servers.len > 0 and !(sdk and lines))
+        const servers = try app.mcpServers(plan);
+        var declared: std.ArrayList([]const u8) = .empty;
+        for (servers) |s| if (s.kind == .sdk) try declared.append(a, s.name);
+        if (declared.items.len > 0 and !(sdk and lines))
             return app.fail(exit_code.failure, "Error: MCP servers of type \"sdk\" need an SDK that runs them.\n", .{});
         const loaded = choice.loaded orelse q.resume_session.Loaded{};
         if (loaded.bad_lines > 0) app.warn("Warning: {d} damaged lines of the session were skipped.", .{loaded.bad_lines});
@@ -324,11 +389,15 @@ const App = struct {
             custom.init(rt, app.env, .{ .catalog = catalog, .settings = plan.settings, .overrides = args.overrides });
             provider = custom.provider();
         }
+        // For everything but the model.
+        var net: q.fetch.HttpClient = undefined;
+        net.init(app.gpa, app.io, app.env);
         // Runs before `rt.deinit`: jobs must end while their client exists.
-        defer if (fake == null and !app.leave_now) {
+        defer if (!app.leave_now) {
             rt.root_cancel.set();
             while (rt.inflight > 0) rt.pumpOnce();
-            custom.deinit();
+            if (fake == null) custom.deinit();
+            net.deinit();
         };
 
         var registry: q.contracts.Registry = .init(app.gpa);
@@ -344,8 +413,24 @@ const App = struct {
             .env = try app.childEnv(plan),
             .background_timeout_ms = if (args.input_format == .text) 600_000 else 1_800_000,
         };
+        const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk));
+        defer if (!app.leave_now) skills.destroy();
+        for (skills.warnings) |w| app.warn("[skills] {s}", .{w});
+        const no_shell = plan.settings.get(&.{ "skills", "disableShellExecution" });
+        var skill_body: q.skill_body.Host = .{
+            .rt = rt,
+            .engine = null,
+            .bash = &bash,
+            .no_shell = no_shell != null and no_shell.? == .bool and no_shell.?.bool,
+            .config_dir_name = plan.paths.dir_name,
+            .user_root = plan.paths.user_root,
+        };
+        var hooks: q.HookEngine = .{ .rt = rt };
+        defer if (!app.leave_now) hooks.deinit();
+        var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
         try builtin.appendSlice(a, &.{
+            try skill_tool.tool(a),
             try bash.tool(a),
             try q.edit_tool.tool(a, &host),
             try q.glob_tool.tool(a, &host),
@@ -371,21 +456,43 @@ const App = struct {
             // The history of a copied session still points at these files.
             .readable = if (choice.source) |id| try a.dupe([]const u8, &.{try plan.data.toolResults(a, id)}) else &.{},
             .mode = mode,
+            .local = try app.alwaysAllowed(servers),
         });
         defer if (!app.leave_now) engine.deinit();
         host.engine = engine;
+        skill_body.engine = engine;
         if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_RECHECK_MS"), 10) catch 0;
         const names = try a.alloc([]const u8, builtin.items.len);
         for (names, builtin.items) |*n, t| n.* = t.spec.name;
         for (try engine.warnings(a, names)) |w| app.warn("{s}", .{w});
         const prompt_tool = if (stdio_prompts) null else args.deferred.permission_prompt_tool;
-        const hidden = try std.mem.concat(a, []const u8, &.{ try engine.hiddenTools(a, names), if (prompt_tool) |t| try a.dupe([]const u8, &.{t}) else &.{} });
+        // It answers permission questions, so the model must not see it.
+        const never_shown: []const []const u8 = if (prompt_tool) |t| try a.dupe([]const u8, &.{t}) else &.{};
+        const hidden = try std.mem.concat(a, []const u8, &.{ try engine.hiddenTools(a, names), never_shown });
         const view = try q.contracts.ToolView.mainView(a, &registry, .{ .deny = hidden });
 
-        var hooks: q.HookEngine = .{ .rt = rt };
-        defer if (!app.leave_now) hooks.deinit();
         hooks.session.engine_mode = .{ .ptr = engine, .get = modeOf };
-        if (!args.no_session_persistence) hooks.session.transcript_path = try plan.data.transcript(a, choice.id);
+        hooks.session.model = .{ .ptr = @ptrCast(&display), .get = textOf };
+        // Also without a file, like QC.
+        hooks.session.transcript_path = try plan.data.transcript(a, choice.id);
+        hooks.talk = plan.format == .text;
+        hooks.env = bash.env;
+        hooks.client = &net;
+        hooks.provider = provider;
+        hooks.warn = .{ .ptr = app, .func = warnText };
+        hooks.overflow_dir = try std.fmt.allocPrint(a, "{s}/tmp/{s}", .{ plan.data.root, choice.id });
+        const hook_problems = try app.configureHooks(plan, &hooks);
+        var session_env: q.SessionEnv = .{
+            .gpa = app.gpa,
+            .root = try std.fmt.allocPrint(a, "{s}/session-env", .{plan.data.root}),
+            .session_id = choice.id,
+            .inherited = app.inheritedEnv(),
+        };
+        defer if (!app.leave_now) session_env.deinit();
+        q.SessionEnv.cleanUp(app.io, a, session_env.root, null);
+        defer q.SessionEnv.cleanUp(app.io, a, session_env.root, choice.id);
+        hooks.session_env = &session_env;
+        bash.session_env = .{ .ctx = &session_env, .script = sessionScript };
         var executor: q.executor.Executor = .{
             .registry = &registry,
             .hooks = hooks.hooks(),
@@ -410,6 +517,7 @@ const App = struct {
             .output = emitter.output(),
         };
         executor.output = emitter.output();
+        if (args.deferred.include_hook_events and plan.format == .@"stream-json") hooks.frames = emitter.output();
         var named: q.named_asker.NamedAsker = .{ .rt = rt, .registry = &registry, .name = prompt_tool orelse "" };
         if (prompt_tool != null) executor.asker = named.asker();
         tasks.output = emitter.output();
@@ -441,7 +549,46 @@ const App = struct {
         try app.restore(&store, choice.source, loaded.entries);
         try q.resume_session.restoreFiles(&scope.read_state, loaded.entries);
 
-        const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root };
+        var sign_in: q.oauth_flow.SignIn = .{
+            .rt = rt,
+            .manager = undefined,
+            .store = try app.oauthStore(plan.data),
+            .client = &net,
+            .warn = .{ .ptr = app, .func = warnText },
+            .callback_port = app.callbackPort(),
+            .one_shot = !lines,
+        };
+        defer if (!app.leave_now) sign_in.deinit();
+        const mcp = try q.McpManager.init(rt, .{
+            .registry = &registry,
+            .client = .{
+                .rt = rt,
+                .http = &net,
+                .child_env = bash.env,
+                .cwd = plan.cwd,
+                .roots = scope.workspace.write_roots,
+                .version = q.version,
+                .auth = .{ .ptr = &sign_in, .func = q.oauth_flow.SignIn.sourceFor },
+            },
+            .host = .{
+                .registry = &registry,
+                .data = plan.data,
+                .secrets = .{ .ptr = &sign_in, .get = q.oauth_flow.SignIn.secrets },
+                .max_tokens = app.positive("QODER_MAX_MCP_OUTPUT_TOKENS"),
+                .max_description = app.positive("QODER_MAX_MCP_DESCRIPTION_LENGTH"),
+            },
+            .selection = try app.mcpSelection(plan),
+            .lazy = app.lazyMcp(plan.settings),
+            .say = .{ .ptr = app, .func = warnText },
+            .sign_in_tool = q.oauth_flow.signInTool,
+            .sign_in_ptr = &sign_in,
+        });
+        defer if (!app.leave_now) mcp.deinit();
+        sign_in.manager = mcp;
+        mcp.on_scope = .{ .ptr = &sign_in, .func = q.oauth_flow.SignIn.missingRights };
+        try mcp.configure(servers);
+
+        const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
         var session: q.headless.Session = undefined;
         session.init(rt, &services, &emitter, scope, .{
             .args = args,
@@ -456,7 +603,20 @@ const App = struct {
             .store = &store,
             .tasks = &tasks,
             .resumed = loaded.entries.len > 0,
+            .mcp = mcp,
+            .mcp_budget_ms = app.mcpBudget(),
+            .registry = &registry,
+            .skills = skills,
+            .skill_tool = &skill_tool,
+            .skill_budget = try app.skillBudget(plan, if (catalog.find(model_key)) |ref| ref.model.context_window else null, wire_model),
+            .hidden_tools = never_shown,
+            .hooks = &hooks,
+            .hook_diagnostics = hook_problems,
+            .hooks_incomplete = plan.settings.warnings.len > 0,
         });
+        host.touched = .{ .ctx = &session, .func = q.headless.Session.touched };
+        // Only then can another Turn follow.
+        if (lines) hooks.rewake = .{ .ptr = &session, .func = q.headless.Session.rewake };
         var fake_manager: q.fake_manager.FakeManager = .{ .rt = rt };
         const with_manager = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_MCP_MANAGER"), "1");
         var control: q.control_session.ControlSession = undefined;
@@ -468,16 +628,25 @@ const App = struct {
             .catalog = catalog,
             .hooks = &hooks,
             .custom = if (fake == null) &custom else null,
-            .registry = &registry,
-            .manager = if (with_manager) fake_manager.manager() else null,
+            .manager = if (with_manager) fake_manager.manager() else sign_in.vtable(),
+            .fake_manager = with_manager,
             .oauth_limit_ms = (if (test_tools) std.fmt.parseInt(u64, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_OAUTH_LIMIT_MS"), 10) catch null else null) orelse q.OAuth.default_limit_ms,
             .python = std.mem.eql(u8, q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT"), "sdk-py"),
-            .declared_servers = declared_servers,
-            .prompt_tool = prompt_tool,
+            .declared_servers = declared.items,
             .prompt = system,
         });
         const code = try session.run();
         q.process.killLingering(app.io);
+        sign_in.close();
+        mcp.close();
+        // Servers get the time to end that `mcp/stdio.zig` allows, also when the
+        // rest of the program is not taken down in order.
+        const until = q.util.monoMs(app.io) + mcp_close_ms;
+        while (mcp.running() and q.util.monoMs(app.io) < until) {
+            const id = try rt.after(50, .{});
+            rt.pumpOnce();
+            rt.cancelTimer(id);
+        }
         if (session.abandoned_reader or (controlled and !control.finishInput())) {
             app.leave_now = true;
             return code;
@@ -488,6 +657,181 @@ const App = struct {
         if (controlled) control.deinit();
         session.deinit();
         return code;
+    }
+
+    fn skillOptions(app: *App, plan: Plan, add_dirs: []const []const u8, sdk: bool) Error!q.SkillCatalog.LoadOptions {
+        const s = plan.settings;
+        const Source = q.settings.Source;
+        const agents = s.get(&.{ "skills", "loadFromAgentsDirectory" });
+        const from = struct {
+            fn from(list: ?[]const Source, wanted: Source) bool {
+                return std.mem.findScalar(Source, list orelse return true, wanted) != null;
+            }
+        }.from;
+        var layers: std.ArrayList(q.SkillCatalog.LoadOptions.Layer) = .empty;
+        for ([_]q.settings.Layer{ .flag, .local, .project, .user }) |l| {
+            const v = s.layers.get(l);
+            try layers.append(app.arena, .{
+                .states = q.json.get(v, "skillOverrides") orelse .null,
+                .disabled = q.json.get(q.json.get(v, "skills") orelse .null, "disabled") orelse .null,
+            });
+        }
+        return .{
+            .cwd = plan.cwd,
+            .config_dir_name = plan.paths.dir_name,
+            .user_root = plan.paths.user_root,
+            .home = plan.paths.home,
+            .add_dirs = add_dirs,
+            .project = from(plan.args.setting_sources, .project),
+            .user = from(plan.args.setting_sources, .user),
+            .agents_dir = if (agents) |v| v != .bool or v.bool else !sdk,
+            .builtin = plan.args.deferred.enable_builtin_skills orelse if (plan.args.deferred.disable_builtin_skills) &.{} else null,
+            .overrides = layers.items,
+        };
+    }
+
+    fn skillBudget(app: *App, plan: Plan, context: ?u32, model: []const u8) Error!q.skill_listing.Budget {
+        var out: q.skill_listing.Budget = .{ .columns_per_token = try q.skill_listing.columnsPerToken(app.arena, model) };
+        if (context) |n| out.context_tokens = n;
+        if (plan.settings.get(&.{"skillListingMaxDescChars"})) |v| if (v == .integer and v.integer > 0) {
+            out.max_chars = std.math.lossyCast(usize, v.integer);
+        };
+        if (plan.settings.get(&.{"skillListingBudgetFraction"})) |v| switch (v) {
+            .float => |f| out.fraction = f,
+            .integer => |n| out.fraction = @floatFromInt(n),
+            else => {},
+        };
+        return out;
+    }
+
+    /// The MCP servers of every source, those inside the SDK host included.
+    fn mcpServers(app: *App, plan: Plan) Error![]const q.mcp_config.Server {
+        const a = app.arena;
+        const s = plan.settings;
+        var project_env = try app.env.clone(a);
+        for (try s.secretNames(a)) |name| _ = project_env.swapRemove(name);
+        const with_project = if (plan.args.setting_sources) |list| std.mem.findScalar(q.settings.Source, list, .project) != null else true;
+        const of = struct {
+            fn of(x: q.settings.Settings, layer: q.settings.Layer) q.json.Value {
+                return q.json.get(x.expanded.get(layer), "mcpServers") orelse .null;
+            }
+        }.of;
+        switch (try q.mcp_config.collect(a, app.io, .{
+            .user = of(s, .user),
+            .project = of(s, .project),
+            .local = of(s, .local),
+            .flag = of(s, .flag),
+            .project_file = if (with_project) try std.fs.path.join(a, &.{ plan.cwd, ".mcp.json" }) else null,
+            .environment = q.util.getenv(app.env, "QODER_MCP_CONFIG"),
+            .arguments = plan.args.deferred.mcp_config,
+            .cwd = plan.cwd,
+            .strict = plan.args.deferred.strict_mcp_config,
+            .env = app.env,
+            .project_env = &project_env,
+        })) {
+            .ok => |x| {
+                for (x.warnings) |w| app.warn("{s}", .{w});
+                return x.servers;
+            },
+            .fail => |message| return app.fail(exit_code.failure, "{s}\n", .{message}),
+        }
+    }
+
+    fn mcpSelection(app: *App, plan: Plan) Error!q.mcp_config.Selection {
+        const s = plan.settings;
+        return .{
+            .only = plan.args.deferred.allowed_mcp_server_names,
+            .allowed = try app.settingList(s, &.{ "mcp", "allowed" }),
+            .excluded = try app.settingList(s, &.{ "mcp", "excluded" }),
+            .rejected = try app.settingList(s, &.{ "mcp", "disabledProjectMcpServers" }),
+        };
+    }
+
+    /// `alwaysAllow` of the servers, as rules.
+    fn alwaysAllowed(app: *App, servers: []const q.mcp_config.Server) Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (servers) |s| for (s.always_allow) |t| {
+            const full = std.mem.startsWith(u8, t, "mcp__");
+            try out.append(app.arena, if (full) try q.mcp_names.rule(app.arena, t) else try q.mcp_names.qualified(app.arena, s.name, t));
+        };
+        return out.items;
+    }
+
+    fn lazyMcp(app: *App, s: q.settings.Settings) bool {
+        if (std.mem.eql(u8, q.util.getenv(app.env, "QODER_MCP_LAZY"), "1")) return true;
+        const v = s.get(&.{ "mcp", "lazyLoad" }) orelse return true;
+        return v != .bool or v.bool;
+    }
+
+    fn mcpBudget(app: *App) u64 {
+        const raw = q.util.trimSpace(q.util.getenv(app.env, "QODERCLI_MCP_INIT_BUDGET_MS"));
+        return @min(std.fmt.parseInt(u64, raw, 10) catch q.McpManager.default_budget_ms, 600_000);
+    }
+
+    fn positive(app: *App, name: []const u8) ?usize {
+        const n = std.fmt.parseInt(usize, q.util.trimSpace(q.util.getenv(app.env, name)), 10) catch return null;
+        return if (n > 0) n else null;
+    }
+
+    /// Reads the hooks of every settings file and says what is odd about them.
+    fn configureHooks(app: *App, plan: Plan, hooks: *q.HookEngine) Error![]const q.hook_types.Diagnostic {
+        const a = app.arena;
+        const s = plan.settings;
+        const fast = s.get(&.{ "hooksConfig", "headlessFastMode" });
+        if (plan.args.deferred.headless_fast_hooks or truthy(q.util.getenv(app.env, "QODER_HEADLESS_FAST_HOOKS")) or (fast != null and fast.? == .bool and fast.?.bool)) {
+            hooks.enabled = false;
+            app.warn("[hooks] Headless fast hook mode enabled; user hooks are disabled for this headless session.", .{});
+        }
+        if (q.json.boolean(s.merged, "disableAllHooks")) hooks.enabled = false;
+        if (s.get(&.{ "hooksConfig", "enabled" })) |v| if (v == .bool and !v.bool) {
+            hooks.enabled = false;
+        };
+        if (s.get(&.{"allowedHttpHookUrls"}) != null) hooks.allowed_urls = try app.settingList(s, &.{"allowedHttpHookUrls"});
+
+        var loaded: q.hook_config.Loaded = .{};
+        for ([_]q.settings.Layer{ .project, .local, .user, .flag }, [_]q.hook_types.Source{ .project, .local, .user, .flag }) |layer, source| {
+            const before = loaded.hooks.items.len;
+            try q.hook_config.read(a, &loaded, q.json.get(s.layers.get(layer), "hooks") orelse .null, source);
+            const n = loaded.hooks.items.len - before;
+            if (n > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ n, if (n == 1) "" else "s", layer });
+        }
+        try hooks.add(loaded.hooks.items);
+        if (loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] qodercli-zig never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
+        const n = loaded.diagnostics.items.len;
+        if (n > 0) app.warn("{d} error{s} loading hook configs.", .{ n, if (n == 1) "" else "s" });
+        for (loaded.hooks.items) |h| {
+            const m = try q.hook_matcher.matches(a, h.event, h.matcher, "x");
+            if (m.unsupported) try loaded.diagnostics.append(a, .{ .event = @tagName(h.event), .field = "matcher", .message = "The pattern uses features this program does not support; the hook runs for every tool." });
+        }
+        try loaded.diagnostics.appendSlice(a, loaded.late.items);
+        return loaded.diagnostics.items;
+    }
+
+    fn truthy(s: []const u8) bool {
+        for ([_][]const u8{ "1", "true", "yes", "on" }) |x| if (std.ascii.eqlIgnoreCase(q.util.trimSpace(s), x)) return true;
+        return false;
+    }
+
+    /// `export` lines that the program that started this one wants commands
+    /// to see.
+    fn inheritedEnv(app: *App) []const u8 {
+        const file = q.util.getenv(app.env, "QODER_ENV_FILE");
+        return if (file.len > 0) q.util.readFile(app.arena, app.io, file, 1 << 20) orelse "" else "";
+    }
+
+    fn sessionScript(ptr: *anyopaque, session_id: []const u8) ?[]const u8 {
+        const s: *q.SessionEnv = @ptrCast(@alignCast(ptr));
+        return s.script(session_id);
+    }
+
+    fn textOf(ptr: *const anyopaque) []const u8 {
+        const s: *const []const u8 = @ptrCast(@alignCast(ptr));
+        return s.*;
+    }
+
+    fn warnText(ptr: *anyopaque, text: []const u8) void {
+        const app: *App = @ptrCast(@alignCast(ptr));
+        app.warn("{s}", .{text});
     }
 
     fn modeOf(ptr: *const anyopaque, scope: *const q.contracts.Scope) q.contracts.PermissionMode {

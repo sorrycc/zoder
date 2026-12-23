@@ -32,12 +32,16 @@ pub const Options = struct {
     drain_input: ?c.DrainInput = null,
     before_request: []const c.BeforeRequest = &.{},
     on_overflow: ?c.OnOverflow = null,
+    /// Of a skill that the user started. Copied.
+    overlay: ?c.QueryOverlay = null,
 };
 
 pub const StartError = error{ OutOfMemory, Busy };
 
 const max_restarts = 3;
 const max_stream_recoveries = 2;
+/// QC lets Stop hooks go on for ever.
+const max_stop_continuations = 50;
 const max_raised_output_tokens = 128_000;
 const synthetic_model = "<synthetic>";
 
@@ -77,6 +81,10 @@ context_usage_ratio: ?f64 = null,
 denials: std.ArrayList(json.Value) = .empty,
 /// Set by tool results, and gone with the Turn.
 overlay: ?c.QueryOverlay = null,
+/// How often Stop hooks made the model go on.
+continuations: u32 = 0,
+/// The text of the latest answer, for hooks.
+last_answer: std.ArrayList(u8) = .empty,
 started_ms: i64,
 request_ms: i64 = 0,
 api_ms: u64 = 0,
@@ -112,6 +120,7 @@ pub fn start(rt: *Runtime, svc: *const c.Services, scope: *c.Scope, log: c.Sessi
         .started_ms = util.monoMs(rt.io),
     };
     errdefer t.arena.deinit();
+    if (opts.overlay) |o| t.overlay = try o.clone(t.arena.allocator());
     for (opts.user) |u| try t.append(u.message, .{ .synthetic = u.synthetic });
     const compaction = &scope.compaction;
     compaction.failures = 0;
@@ -177,11 +186,16 @@ fn emitSynthetic(t: *Turn, text: []const u8) error{OutOfMemory}!void {
 fn prepare(t: *Turn) error{OutOfMemory}!void {
     if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
     const limit = t.scope.max_turns;
-    if (limit > 0 and t.num_turns >= limit) return t.finish(.{ .outcome = .max_turns, .max_turns = limit, .stop_reason = t.last_stop });
+    if (limit > 0 and t.num_turns >= limit) return t.fireStop(struct {
+        /// Hooks are only told: there is no turn left to go on with.
+        fn after(x: *Turn, _: *const c.HookOutcome) error{OutOfMemory}!void {
+            x.finish(.{ .outcome = .max_turns, .max_turns = x.scope.max_turns, .stop_reason = x.last_stop });
+        }
+    }.after);
     _ = t.step.reset(.retain_capacity);
-    if (t.after_tools) if (t.opts.drain_input) |d| {
-        for (try d.func(d.ptr, t.scope, t.step.allocator())) |i| try t.append(i.message, .{ .synthetic = i.synthetic });
-    };
+    if (t.opts.drain_input) |d| {
+        for (try d.func(d.ptr, t.scope, t.step.allocator(), t.after_tools)) |i| try t.append(i.message, .{ .synthetic = i.synthetic });
+    }
     t.after_tools = false;
     // The conversation must be durable before the model acts on it.
     t.log.vtable.barrier(t.log.ptr, t.cont(select));
@@ -195,6 +209,8 @@ fn select(t: *Turn) error{OutOfMemory}!void {
         .session_id = t.scope.session_id,
         .agent_id = t.scope.agent_id,
         .turn_index = t.num_turns,
+        .requested_key = if (t.overlay) |o| o.model_key else null,
+        .effort = if (t.overlay) |o| o.effort else null,
         .main_key = t.scope.model_key,
     }, &t.scope.cancel, .{ .ctx = t, .func = onSelect });
 }
@@ -214,7 +230,11 @@ fn selectFailed(t: *Turn, f: c.SelectFailure) error{OutOfMemory}!void {
     const a = t.step.allocator();
     const kind: types.ErrorKind, const fallback: []const u8 = switch (f.err) {
         error.Canceled => return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming }),
-        error.ModelNotFound => .{ .model_not_found, try std.fmt.allocPrint(a, "Model \"{s}\" is not available.", .{t.scope.model_key}) },
+        // Another prompt can still work.
+        error.ModelNotFound => if (t.overlay != null and t.overlay.?.model_key != null)
+            .{ .invalid_request, try std.fmt.allocPrint(a, "Skill model \"{s}\" is not available in the current model list. Load the model through the model list before activating the Skill.", .{t.overlay.?.model_key.?}) }
+        else
+            .{ .model_not_found, try std.fmt.allocPrint(a, "Model \"{s}\" is not available.", .{t.scope.model_key}) },
         error.NoModelConfigured => .{ .model_not_found, "No model is configured." },
         error.PolicyFailed => .{ .unknown, "Model policy request failed." },
         error.OutOfMemory => .{ .unknown, oom.message },
@@ -337,8 +357,10 @@ fn stream(t: *Turn, e: types.Event) error{OutOfMemory}!void {
 /// Emits the blocks of `r` that were not streamed, and accounts for it.
 fn deliver(t: *Turn, r: *const types.Response, aborted: bool) error{OutOfMemory}!void {
     const skip = t.streamed.items.len;
+    t.last_answer.clearRetainingCapacity();
     for (r.blocks, 0..) |b, i| {
         if (b == .text) try t.text.appendSlice(t.arena.allocator(), b.text.text);
+        if (b == .text) try t.last_answer.appendSlice(t.arena.allocator(), b.text.text);
         if (i < skip) continue;
         const index: u32 = @intCast(i);
         t.emit(.{ .assistant = .{
@@ -379,7 +401,33 @@ fn answered(t: *Turn) error{OutOfMemory}!void {
     }
     for (r.blocks) |b| if (b == .tool_use) return t.log.vtable.barrier(t.log.ptr, t.cont(runTools));
     if (r.stop_reason == .max_tokens) return t.raiseOutputLimit();
-    t.finish(.{ .outcome = .end_turn, .stop_reason = r.stop_reason });
+    t.fireStop(afterStop);
+}
+
+const AfterHook = fn (*Turn, *const c.HookOutcome) error{OutOfMemory}!void;
+
+/// Tells Stop hooks that the main agent is about to stop. Other agents have
+/// an event of their own.
+fn fireStop(t: *Turn, comptime next: AfterHook) void {
+    if (t.scope.agent_id != null) return next(t, &.{}) catch t.fail(oom);
+    const input = json.object(t.step.allocator(), .{ .stop_hook_active = t.continuations > 0, .last_assistant_message = t.last_answer.items }) catch return t.fail(oom);
+    const h = t.svc.hooks;
+    h.fire(h.ptr, t.scope, .Stop, input, .{ .ctx = t, .func = struct {
+        fn on(ctx: ?*anyopaque, _: *Runtime, o: *const c.HookOutcome) void {
+            const x: *Turn = @ptrCast(@alignCast(ctx.?));
+            next(x, o) catch x.fail(oom);
+        }
+    }.on });
+}
+
+fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
+    const reason = t.last_stop;
+    if (o.stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .terminal = "hook_stopped" });
+    if (o.decision != .deny or t.canceled()) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason });
+    if (t.continuations >= max_stop_continuations) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .note = "Stop hooks asked for more too often; the session went on without them." });
+    t.continuations += 1;
+    try t.addSyntheticUser(if (o.reason.len > 0) o.reason else "A Stop hook asked to continue.", true);
+    t.goto(prepare);
 }
 
 /// The answer was cut off: ask for the rest once, with a higher limit.
@@ -605,7 +653,8 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
     for (t.batch.results) |r| if (r) |x| {
         for (x.followup) |m| try t.append(m, .{ .synthetic = true });
         if (x.denial) |d| try t.denials.append(t.arena.allocator(), try json.clone(t.arena.allocator(), d));
-        if (x.query_overlay) |o| t.overlay = try o.clone(t.arena.allocator()); // outlives the step
+        // Outlives the step.
+        if (x.query_overlay) |o| t.overlay = try (t.overlay orelse c.QueryOverlay{}).with(o, t.arena.allocator());
         stop = stop orelse x.stop;
         hook_stop = hook_stop or x.hook_stop;
     };
@@ -637,6 +686,12 @@ fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) 
             .structured = structured,
         } });
     }
+    if (results) |rs| for (rs) |result| if (result) |r| for (r.followup[0..r.followup_shown]) |m| for (m.blocks) |x| t.emit(.{ .user = .{
+        .block = x,
+        .uuid = ids.newUuid(t.rt.io),
+        .timestamp_ms = nowMs(t),
+        .synthetic = true,
+    } });
     const structured = try t.step.allocator().alloc(?json.Value, blocks.len);
     for (structured, 0..) |*s, i| s.* = if (results) |rs| (if (rs[i]) |r| r.structured else null) else null;
     try t.append(.{ .role = .user, .blocks = blocks }, .{ .structured = structured });
@@ -649,7 +704,42 @@ fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) 
 /// Reports `e` as the model's answer and ends the Turn.
 fn fail(t: *Turn, e: types.ModelError) void {
     t.emitSynthetic(e.message) catch {};
-    t.finish(.{ .outcome = .err, .err = e });
+    t.failure = e;
+    if (t.scope.agent_id != null) return t.failed();
+    // `e` lives in the step arena, which stays until the Turn is over.
+    const input = json.object(t.step.allocator(), .{
+        .@"error" = failureName(e.kind),
+        .error_details = e.message,
+        .last_assistant_message = @as(?[]const u8, if (t.last_answer.items.len > 0) t.last_answer.items else null),
+    }) catch return t.failed();
+    const h = t.svc.hooks;
+    h.fire(h.ptr, t.scope, .StopFailure, input, .{
+        .ctx = t,
+        .func = struct {
+            fn on(ctx: ?*anyopaque, _: *Runtime, _: *const c.HookOutcome) void {
+                const x: *Turn = @ptrCast(@alignCast(ctx.?));
+                x.failed(); // whatever the hook says
+            }
+        }.on,
+    });
+}
+
+fn failed(t: *Turn) void {
+    t.finish(.{ .outcome = .err, .err = t.failure });
+}
+
+/// The names QC has for hooks.
+fn failureName(kind: types.ErrorKind) []const u8 {
+    return switch (kind) {
+        .auth => "authentication_failed",
+        .quota_exhausted => "billing_error",
+        .rate_limited => "rate_limit",
+        .invalid_request, .prompt_too_long => "invalid_request",
+        .model_not_found => "model_not_found",
+        .server => "server_error",
+        .empty_completion => "empty_response",
+        else => "unknown",
+    };
 }
 
 fn finish(t: *Turn, partial_result: c.TurnResult) void {

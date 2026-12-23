@@ -63,6 +63,12 @@ pub fn Registry(comptime Tool: type) type {
             r.changes += 1;
         }
 
+        /// Whether anybody but `owner` has a tool with this name.
+        pub fn takenFrom(r: *const Self, owner: Owner, name: []const u8) bool {
+            for (r.entries.items) |e| if (!e.owner.eql(owner) and std.mem.eql(u8, e.tool.spec.name, name)) return true;
+            return false;
+        }
+
         /// Resolves aliases. The pointer is valid until the next `setOwned`.
         pub fn find(r: *const Self, name: []const u8) ?*const Tool {
             const canonical = canonicalName(name);

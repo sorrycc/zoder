@@ -32,11 +32,17 @@ def no_offer(s):
     s.quiet(lambda f: f["type"] == "control_request", "request to the host")
 
 
-def test_unsupported_without_a_manager(model):
+def test_real_manager(model):
+    """The one of normal sessions; more about it is in `tests/protocol`."""
     with Session(model) as s:
         s.init()
-        for name in ("mcp_authenticate", "mcp_oauth_callback_url", "mcp_inject_token", "mcp_clear_auth", "mcp_reconnect", "mcp_toggle"):
-            equal(s.error(name, serverName="x"), 'Unsupported control request type: "%s"' % name)
+        unknown = 'unknown MCP server "x"'
+        for name in ("mcp_authenticate", "mcp_reconnect"):
+            equal(s.error(name, serverName="x"), unknown)
+        equal(s.error("mcp_inject_token", serverName="x", token={"accessToken": "t"}), unknown)
+        equal(s.error("mcp_toggle", serverName="x", enabled=True), unknown)
+        equal(s.error("mcp_oauth_callback_url", serverName="x", callbackUrl=CALLBACK), 'no OAuth flow in progress for "x"')
+        equal(s.ok("mcp_clear_auth", serverName="x"), None)
 
 
 def test_errors(model):

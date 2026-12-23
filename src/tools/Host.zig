@@ -19,7 +19,7 @@ config_dir_name: []const u8,
 /// Held while a file is compared and replaced, so that two agents cannot
 /// overwrite each other's change.
 write_lock: std.Io.Mutex = .init,
-/// Tells skills which files the agent touched. Phase 4.
+/// Tells skills which files the agent touched.
 touched: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
 
 const definitions_text = @embedFile("definitions.json");

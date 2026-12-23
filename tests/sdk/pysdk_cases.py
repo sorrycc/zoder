@@ -79,7 +79,7 @@ async def test_permission_answers(tmp_path):
             await client.query('Probe value "%s".' % word)
             assert not (await result_of(client)).is_error
     assert calls == ["yes", "changed"]
-    assert seen[0] == ("mcp__box__probe_value", "probe_value (box)", "yes")
+    assert seen[0] == ("mcp__box__probe_value", "probe_value (box MCP Server)", "yes")
 
 
 async def test_hook(tmp_path):

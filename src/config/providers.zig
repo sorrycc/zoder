@@ -33,6 +33,8 @@ pub const ModelInfo = struct {
     context_window: u32 = default_context_window,
     max_output_tokens: ?u32 = null,
     cache_control: bool = false,
+    /// Accepts pictures.
+    vision: bool = false,
     thinking_modes: []const ThinkingMode = &.{},
     efforts: []const Effort = &.{},
 
@@ -327,6 +329,7 @@ const Parser = struct {
             .display_name = "Qwen 3.8 Max",
             .context_window = 1_000_000,
             .cache_control = true,
+            .vision = true,
             .thinking_modes = &.{.enabled},
             .efforts = all_efforts,
         });
@@ -483,6 +486,7 @@ const Parser = struct {
             info.max_output_tokens = positiveInt(json.get(m, "maxOutputTokens"));
             if (json.get(m, "capabilities")) |c| {
                 info.cache_control = boolean(json.get(c, "cacheControl")) orelse info.cache_control;
+                info.vision = boolean(json.get(c, "vision")) orelse info.vision;
                 if (json.get(c, "thinking")) |t| try p.thinking(t, i, &info);
             }
             if (slot) |b| b.* = info else try models.append(p.arena, info);

@@ -83,9 +83,21 @@ fn encodeMessages(arena: Allocator, sel: types.Selection, req: types.Request) Al
                 .text => |t| try json.push(&parts, try textPart(arena, t.text, mark)),
                 .tool_result => |r| {
                     if (r.tool_use_id.len == 0) continue;
-                    const text = try types.resultText(arena, r.content, "");
+                    const seen = try common.visible(arena, sel, r.content);
+                    const text = try types.resultText(arena, seen, "");
                     var content: Value = .{ .string = text };
-                    if (mark) {
+                    if (common.hasImage(seen)) {
+                        content = json.emptyArray(arena);
+                        const list = json.items(seen);
+                        for (list, 0..) |x, i| {
+                            var part = if (types.isImage(x))
+                                try json.object(arena, .{ .type = "image_url", .image_url = .{ .url = try common.imageUrl(arena, x) } })
+                            else
+                                try textPart(arena, json.str(x, "text"), false);
+                            if (mark and i + 1 == list.len) try json.put(arena, &part, "cache_control", try json.object(arena, .{ .type = "ephemeral" }));
+                            try json.push(&content, part);
+                        }
+                    } else if (mark) {
                         content = json.emptyArray(arena);
                         try json.push(&content, try textPart(arena, text, true));
                     }

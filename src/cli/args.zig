@@ -12,16 +12,20 @@ const eql = std.mem.eql;
 pub const OutputFormat = enum { text, json, @"stream-json" };
 pub const InputFormat = enum { text, @"stream-json" };
 
-/// Accepted now, used by later phases.
+/// For extensions and the SDK.
 pub const DeferredArgs = struct {
     include_hook_events: bool = false,
     headless_fast_hooks: bool = false,
     disable_builtin_skills: bool = false,
+    /// The only built-in skills to load; wins over the flag above.
+    enable_builtin_skills: ?[]const []const u8 = null,
     strict_mcp_config: bool = false,
     /// "stdio" or the name of a tool that answers permission questions.
     permission_prompt_tool: ?[]const u8 = null,
     /// JSON or files, one per flag.
     mcp_config: []const []const u8 = &.{},
+    /// The only servers that may run; null leaves it to the settings.
+    allowed_mcp_server_names: ?[]const []const u8 = null,
 };
 
 pub const Args = struct {
@@ -86,7 +90,7 @@ const Id = enum {
     setting_sources, max_turns, max_output_tokens, reasoning_effort, thinking, thinking_budget,
     context_window, session_id, include_partial_messages, replay_user_messages, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
-    add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, strict_mcp_config,
+    add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
     permission_prompt_tool, mcp_config, allowed_mcp_server_names,
     no_session_persistence, continue_latest, resume_session, fork_session, list_sessions,
     ignored, later, unsupported,
@@ -137,22 +141,21 @@ const options = [_]Option{
     .{ .long = "allowed-tools", .arity = .value, .id = .allowed_tools },
     .{ .long = "disallowed-tools", .arity = .value, .id = .disallowed_tools },
     .{ .long = "add-dir", .arity = .value, .id = .add_dir },
-    // Already true of this version, so accepting them is honest.
     .{ .long = "include-hook-events", .id = .include_hook_events },
     .{ .long = "headless-fast-hooks", .id = .headless_fast_hooks },
     .{ .long = "disable-builtin-skills", .id = .disable_builtin_skills },
+    .{ .long = "enable-builtin-skills", .arity = .value, .id = .enable_builtin_skills },
     .{ .long = "strict-mcp-config", .id = .strict_mcp_config },
     // The SDK control protocol.
     .{ .long = "permission-prompt-tool", .arity = .value, .id = .permission_prompt_tool },
     .{ .long = "mcp-config", .arity = .value, .id = .mcp_config },
-    // It never limits the servers inside the SDK, the only ones there are yet.
+    // Servers inside the SDK are not limited by it.
     .{ .long = "allowed-mcp-server-names", .arity = .value, .id = .allowed_mcp_server_names },
     // Planned for later phases.
     .{ .long = "resume-session-at", .arity = .value, .id = .later },
     .{ .long = "resume-drops-turn", .arity = .value, .id = .later },
     .{ .long = "name", .short = 'n', .arity = .value, .id = .later },
     .{ .long = "delete-session", .arity = .value, .id = .later },
-    .{ .long = "enable-builtin-skills", .arity = .value, .id = .later },
     .{ .long = "agent", .arity = .value, .id = .later },
     .{ .long = "agents", .arity = .value, .id = .later },
     .{ .long = "forward-subagent-text", .id = .later },
@@ -233,6 +236,8 @@ const Parser = struct {
     allowed: std.ArrayList([]const u8) = .empty,
     disallowed: std.ArrayList([]const u8) = .empty,
     add_dirs: std.ArrayList([]const u8) = .empty,
+    mcp_names: std.ArrayList([]const u8) = .empty,
+    builtin_skills: std.ArrayList([]const u8) = .empty,
     mcp_config: std.ArrayList([]const u8) = .empty,
     ignored: std.ArrayList([]const u8) = .empty,
     max_output_tokens: ?[]const u8 = null,
@@ -376,10 +381,17 @@ const Parser = struct {
             .include_hook_events => o.deferred.include_hook_events = true,
             .headless_fast_hooks => o.deferred.headless_fast_hooks = true,
             .disable_builtin_skills => o.deferred.disable_builtin_skills = true,
+            .enable_builtin_skills => {
+                try p.commaSeparated(&p.builtin_skills, v);
+                o.deferred.enable_builtin_skills = p.builtin_skills.items;
+            },
             .strict_mcp_config => o.deferred.strict_mcp_config = true,
             .permission_prompt_tool => o.deferred.permission_prompt_tool = if (v.len > 0) v else null,
             .mcp_config => try p.mcp_config.append(p.arena, v),
-            .allowed_mcp_server_names => {},
+            .allowed_mcp_server_names => {
+                try p.commaSeparated(&p.mcp_names, v);
+                o.deferred.allowed_mcp_server_names = p.mcp_names.items;
+            },
             .no_session_persistence => o.no_session_persistence = true,
             .continue_latest => o.continue_latest = true,
             .resume_session => o.resume_id = v,
@@ -553,7 +565,7 @@ pub fn permissionMode(raw: []const u8) ?[]const u8 {
 
 pub const usage =
     \\Usage: qodercli-zig -p [options] [prompt...]
-    \\       qodercli-zig mcp login|logout|status [args...]
+    \\       qodercli-zig mcp login|logout|status [name]
     \\
     \\Headless coding agent. Reads the prompt from the arguments, stdin, or both.
     \\
@@ -586,7 +598,11 @@ pub const usage =
     \\      --add-dir <dirs>              More directories the agent may use
     \\      --permission-prompt-tool <t>  Who answers permission questions: stdio, or a
     \\                                    tool of an SDK program
-    \\      --mcp-config <json|file>      MCP servers inside the SDK program
+    \\      --mcp-config <json|file>      More MCP servers
+    \\      --strict-mcp-config           Only the servers of --mcp-config
+    \\      --allowed-mcp-server-names <names>
+    \\                                    The only MCP servers that may run
+    \\      --include-hook-events         Report hooks in stream-json output
     \\  -c, --continue                    Continue the latest session here
     \\  -r, --resume <id>                 Continue a session by id or list number
     \\      --fork-session                Continue in a copy of the session

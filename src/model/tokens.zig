@@ -50,9 +50,20 @@ fn block(b: types.Block) Quarters {
         .thinking => |t| quarters(t.text),
         .redacted_thinking => |t| quarters(t.data),
         .tool_use => |t| quarters(t.name) + value(t.input),
-        .tool_result => |t| if (t.content == .string) quarters(t.content.string) else value(t.content),
+        .tool_result => |t| switch (t.content) {
+            .string => |s| quarters(s),
+            .array => |list| blk: {
+                var n: Quarters = 2;
+                for (list.items) |x| n += if (types.isImage(x)) image_tokens * 4 else value(x) + 1;
+                break :blk n;
+            },
+            else => value(t.content),
+        },
     };
 }
+
+/// Of any picture; its data says nothing about what it costs.
+const image_tokens = 3000;
 
 pub fn blocks(list: []const types.Block) u64 {
     var n: Quarters = 0;

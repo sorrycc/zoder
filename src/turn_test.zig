@@ -456,7 +456,8 @@ test "turn: an overlay outlives the step that set it" {
             done.func(done.ctx, rt, b);
         }
         /// The first to allocate after the step was reset.
-        fn drain(_: *anyopaque, _: *c.Scope, a: Allocator) Allocator.Error![]const c.PendingInput {
+        fn drain(_: *anyopaque, _: *c.Scope, a: Allocator, after_tools: bool) Allocator.Error![]const c.PendingInput {
+            if (!after_tools) return &.{};
             for (0..64) |_| @memset(try a.alloc(u8, 256), '#');
             return &.{};
         }
@@ -725,8 +726,9 @@ test "compact: a refusal or a draft does not replace the conversation" {
     var x: Compacting = undefined;
     try x.init(struct {
         fn f(a: Allocator) ![]const Reply {
-            const refusal: Reply = .{ .say = .{ .blocks = &.{text("I can't help with that.")}, .stop = .refusal } };
-            const draft: Reply = .{ .say = .{ .blocks = &.{text("<analysis>half")}, .stop = .max_tokens } };
+            // Not `&.{...}`: that would point into this function.
+            const refusal: Reply = .{ .say = .{ .blocks = try a.dupe(c.Block, &.{text("I can't help with that.")}), .stop = .refusal } };
+            const draft: Reply = .{ .say = .{ .blocks = try a.dupe(c.Block, &.{text("<analysis>half")}), .stop = .max_tokens } };
             return a.dupe(Reply, &.{
                 try useTool(a, "1", 10),     try useTool(a, "2", 99_000), refusal,
                 try useTool(a, "3", 99_000), draft,                       draft,
@@ -816,7 +818,8 @@ test "turn: waiting input joins after tool results only" {
     defer k.deinit();
     var drained: u32 = 0;
     k.options.drain_input = .{ .ptr = &drained, .func = struct {
-        fn f(ptr: *anyopaque, _: *c.Scope, a: Allocator) Allocator.Error![]const c.PendingInput {
+        fn f(ptr: *anyopaque, _: *c.Scope, a: Allocator, after_tools: bool) Allocator.Error![]const c.PendingInput {
+            if (!after_tools) return &.{};
             @as(*u32, @ptrCast(@alignCast(ptr))).* += 1;
             return a.dupe(c.PendingInput, &also_input);
         }

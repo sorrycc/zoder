@@ -124,10 +124,10 @@ def test_denied_tools_are_hidden(model):
 
 def test_errors_and_other_content(model):
     results = [
-        ({"content": [{"type": "text", "text": "bad"}], "isError": True}, "Error: bad"),
+        ({"content": [{"type": "text", "text": "bad"}], "isError": True}, "bad"),
         ({"content": [{"type": "text", "text": "x"}], "structuredContent": {"a": 1}}, '{"a":1}'),
         ({"content": [{"type": "text", "text": "a"}, {"type": "image", "mimeType": "image/png", "data": "x"}]},
-         "a\n[image from tool 'mcp__probe__ping' (mime-type: image/png) is not supported by qodercli-zig]"),
+         "a\n[image from tool 'ping' (mime-type: image/png) could not be processed: invalid base64 data]"),
         ({"content": []}, "(mcp__probe__ping completed with no output)"),
     ]
     left = [r for r, _ in results]
@@ -189,9 +189,16 @@ def test_rules_cover_an_exposed_name(model):
 
 
 def test_name_conflict(model):
-    s, _ = begin(model, {"probe": [PING]}, text("done"), init={"sdkMcpToolOverrides": {"probe": {"ping": {"exposedName": "Bash"}}}})
+    """Only the tool that has the name of another one is hidden."""
+    s, _ = begin(model, {"probe": [PING, {**PING, "name": "pong"}]}, text("done"), init={"sdkMcpToolOverrides": {"probe": {"ping": {"exposedName": "Bash"}}}})
     with s:
-        equal(s.ok("mcp_status")["servers"][0]["status"], "failed")
+        equal(s.ok("mcp_status")["servers"][0]["status"], "connected")
+        s.user("go")
+        s.result()
+        offered = {t["function"]["name"]: t["function"]["description"] for t in s.requests()[0]["body"]["tools"]}
+        check(offered["Bash"] != "Answers pong", "the tool of the server took over")
+        check("mcp__probe__pong" in offered and "mcp__probe__ping" not in offered, "wrong tools")
+        check('the tool "ping" of "probe" is hidden' in s.stderr(), "not told")
 
 
 def test_named_permission_tool(model):
@@ -216,11 +223,14 @@ def test_named_permission_tool(model):
         check("mcp__probe__decide" not in json.dumps(s.requests()[0]["body"]["tools"]), "the model sees it")
 
 
-def test_only_servers_in_the_sdk(model):
+def test_other_servers(model):
+    """One that ends at once does not stop the session."""
     config = json.dumps({"mcpServers": {"x": {"command": "true"}}})
-    with Session(model, args=["--mcp-config", config]) as s:
-        s.exit(1)
-        equal(s.stderr(), 'Error: MCP server "x" is not supported yet by qodercli-zig; only servers of type "sdk" are.\n')
+    with Session(model, [text("done")], args=["--mcp-config", config]) as s:
+        s.init()
+        equal({x["name"]: x["status"] for x in s.ok("mcp_status")["servers"]}, {"x": "failed"})
+        s.user("go")
+        s.result()
 
 
 def test_server_that_the_host_does_not_offer(model):

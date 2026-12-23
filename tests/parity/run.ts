@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { startMock } from './mock.ts';
-import { frames, plain, request, type Paths } from './normalize.ts';
+import { frames, opening, plain, request, type Paths } from './normalize.ts';
 import { scenarios, type Scenario } from './scenarios.ts';
 
 const CONCURRENCY = 4;
@@ -27,6 +27,7 @@ interface Outcome {
   stdout: any;
   stderr: string;
   requests: ReturnType<typeof request>[];
+  opening: string[];
 }
 
 async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
@@ -39,7 +40,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
   const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider, ...(s.other && { [`${s.name}-other`]: { ...provider, ...s.other } }) } }), ...s.settings };
-  writeFileSync(join(paths.home, '.qoder/settings.json'), JSON.stringify(settings));
+  writeFileSync(join(paths.home, '.qoder/settings.json'), JSON.stringify(settings).replaceAll('<fixtures>', join(import.meta.dir, '../fixtures')));
   for (const [name, body] of Object.entries(s.files ?? {})) {
     const file = name.startsWith('~/') ? join(paths.home, name.slice(2)) : join(paths.cwd, name);
     mkdirSync(dirname(file), { recursive: true });
@@ -85,6 +86,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
         stdout: (s.format ?? 'stream-json') === 'text' ? plain(outcomes.map((o) => o.stdout).join(''), paths) : outcomes.flatMap((o) => frames(o.stdout, paths, s.unordered)),
         stderr: plain(outcomes.map((o) => o.stderr).join(''), paths),
         requests: mock.requests(key).map((r) => request(r, paths)),
+        opening: (s.format ?? 'stream-json') === 'stream-json' ? opening(outcomes[0].stdout) : [],
       }),
     ),
   );
@@ -134,7 +136,9 @@ function diffSystem(qc: string[], zig: string[], out: string[], more: string[] =
   diff(strip(qc), strip(zig), 'system', out);
 }
 
-const selected = scenarios.filter((s) => filters.length === 0 || filters.some((f) => s.name.includes(f)));
+/** PARITY_EXACT=1: filters are whole names, to split the suite between processes. */
+const exact = process.env.PARITY_EXACT === '1';
+const selected = scenarios.filter((s) => filters.length === 0 || filters.some((f) => (exact ? s.name === f : s.name.includes(f))));
 const cacheFile = process.env.PARITY_CACHE;
 const cache: Record<string, Outcome> = cacheFile && existsSync(cacheFile) ? JSON.parse(readFileSync(cacheFile, 'utf8')) : {};
 const dump = process.env.PARITY_DUMP;
@@ -147,8 +151,10 @@ await Promise.all(
     for (let s = queue.shift(); s; s = queue.shift()) {
       const problems: string[] = [];
       try {
-        const qc = cache[s.name] ?? (await runSide(s, 'qc'));
-        if (cacheFile) cache[s.name] = qc;
+        // A changed scenario needs a new run.
+        const entry = `${s.name} ${Bun.hash(JSON.stringify(s))}`;
+        const qc = cache[entry] ?? (await runSide(s, 'qc'));
+        if (cacheFile) cache[entry] = qc;
         if (dump) writeFileSync(join(dump, `${s.name}.qc.json`), JSON.stringify(qc, null, 1));
         if (qc.exit !== s.exit) problems.push(`qc exit ${qc.exit}, scenario expects ${s.exit}`);
         if (s.requests !== undefined && qc.requests.length !== s.requests) problems.push(`qc sent ${qc.requests.length} requests, scenario expects ${s.requests}`);
@@ -156,6 +162,7 @@ await Promise.all(
           const zig = await runSide(s, 'zig');
           if (dump) writeFileSync(join(dump, `${s.name}.zig.json`), JSON.stringify(zig, null, 1));
           diff(qc.exit, zig.exit, 'exit', problems);
+          diff(qc.opening, zig.opening, 'opening', problems, s.differs);
           diff(qc.stdout, zig.stdout, 'stdout', problems, s.differs);
           diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
           const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);

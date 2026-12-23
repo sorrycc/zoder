@@ -135,7 +135,7 @@ def main():
         expected = json.load(f)
     base = prepare(options.version)
     sdk = os.path.join(base, "sdk")
-    files = [f for f in expected["must_pass"] if os.path.exists(os.path.join(sdk, f))]
+    files = [f for f in expected["must_pass"] if os.path.exists(os.path.join(sdk, f.split("::")[0]))]
     either = expected["either"]
 
     model = FakeModel()

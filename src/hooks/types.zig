@@ -1,0 +1,158 @@
+//! What a hook is, wherever it comes from. Pure data.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const c = @import("../runtime/contracts.zig");
+const output = @import("output.zig");
+const Effect = output.Effect;
+const Allocator = std.mem.Allocator;
+
+pub const default_timeout_ms = 600_000;
+pub const default_prompt_timeout_ms = 30_000;
+
+/// In the order they run: a lower one comes first.
+pub const Source = enum { runtime, flag, project, local, user, builtin };
+
+pub const Command = struct {
+    command: []const u8,
+    /// Runs `command` directly, without a shell.
+    args: ?[]const []const u8 = null,
+    shell: enum { bash, powershell } = .bash,
+};
+pub const Http = struct {
+    url: []const u8,
+    headers: []const [2][]const u8 = &.{},
+    /// null: every variable may appear in the headers.
+    allowed_env: ?[]const []const u8 = null,
+};
+pub const Prompt = struct { prompt: []const u8, model: ?[]const u8 = null };
+
+pub const Action = union(enum) {
+    command: Command,
+    http: Http,
+    prompt: Prompt,
+    /// The id of a callback in the SDK host.
+    callback: []const u8,
+};
+
+pub const Rewake = struct { message: ?[]const u8 = null, summary: ?[]const u8 = null };
+
+pub const Hook = struct {
+    event: c.HookEvent,
+    source: Source,
+    matcher: ?[]const u8 = null,
+    /// `Tool` or `Tool(pattern)`
+    condition: ?[]const u8 = null,
+    sequential: bool = false,
+    background: bool = false,
+    /// Runs in the background and may start another Turn.
+    rewake: ?Rewake = null,
+    /// Gone after its first success. Only for hooks with an owner.
+    once: bool = false,
+    timeout_ms: u64 = default_timeout_ms,
+    /// What people see: `statusMessage`, or else the command, URL or prompt.
+    name: []const u8,
+    action: Action,
+
+    /// Equal for hooks that do the same.
+    pub fn key(h: *const Hook, a: Allocator) Allocator.Error![]const u8 {
+        const condition = h.condition orelse "";
+        return switch (h.action) {
+            .command => |x| if (x.args) |args| blk: {
+                var list = json.emptyArray(a);
+                for (args) |s| try json.push(&list, .{ .string = s });
+                break :blk std.fmt.allocPrint(a, "exec\x00{s}\x00{s}\x00{s}", .{ x.command, try json.stringify(a, list), condition });
+            } else std.fmt.allocPrint(a, "command\x00{t}\x00{s}\x00{s}", .{ x.shell, x.command, condition }),
+            .http => |x| std.fmt.allocPrint(a, "http\x00{s}\x00{s}", .{ x.url, condition }),
+            .prompt => |x| std.fmt.allocPrint(a, "prompt\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
+            .callback => std.fmt.allocPrint(a, "runtime\x00{s}", .{h.name}),
+        };
+    }
+};
+
+pub const Diagnostic = struct {
+    code: []const u8 = "hook_validation_error",
+    event: ?[]const u8 = null,
+    field: ?[]const u8 = null,
+    hook_ref: ?[]const u8 = null,
+    message: []const u8,
+};
+
+/// How one hook ended. Valid until its continuation returns.
+pub const Ended = struct {
+    /// null when it could not do its job; that blocks nothing.
+    effect: ?Effect = null,
+    /// Why there is no effect, for people.
+    failure: []const u8 = "",
+    /// Of a command that ran to its end.
+    exit_code: ?i32 = null,
+    /// For output frames; null when none is due.
+    response: ?Response = null,
+};
+
+pub const Response = struct {
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
+    /// Both in the order they arrived.
+    output: []const u8 = "",
+    exit_code: ?i32 = null,
+    outcome: enum { success, @"error", cancelled } = .success,
+};
+
+/// Reads what a hook printed. Shared by the kinds that answer with text.
+pub const Reader = struct {
+    event: c.HookEvent,
+    /// Background hooks may print anything.
+    lenient: bool = false,
+    http: bool = false,
+
+    pub const Result = union(enum) { effect: Effect, bad: []const u8 };
+
+    pub fn read(r: Reader, a: Allocator, raw: []const u8) Allocator.Error!Result {
+        const text = std.mem.trim(u8, raw, " \t\r\n");
+        if (text.len == 0) return .{ .effect = .{} };
+        const plain: Result = .{ .effect = .{ .text = text } };
+        if (text[0] != '{' and (r.http or text[0] != '"')) return plain;
+        var v = json.parse(a, text) catch |e| return r.malformed(a, plain, e);
+        // JSON inside a JSON string.
+        if (v == .string) {
+            const inner = std.mem.trim(u8, v.string, " \t\r\n");
+            if (inner.len == 0 or inner[0] != '{') return plain;
+            v = json.parse(a, inner) catch |e| return r.malformed(a, plain, e);
+        }
+        if (v != .object) return plain;
+        return switch (try output.check(a, r.event, v, .{})) {
+            .ok => |x| .{ .effect = x },
+            .bad => |why| if (r.event == .PreToolUse)
+                r.refuse(a, if (r.http) "PreToolUse HTTP hook output failed schema validation, denying tool" else "PreToolUse hook returned invalid JSON output", why)
+            else if (r.lenient)
+                plain
+            else if (r.http)
+                .{ .bad = try std.fmt.allocPrint(a, "HTTP hook output for {t} failed schema validation: {s}", .{ r.event, why }) }
+            else
+                .{ .bad = why },
+        };
+    }
+
+    fn malformed(r: Reader, a: Allocator, plain: Result, e: anyerror) Allocator.Error!Result {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        const why = try std.fmt.allocPrint(a, "JSON Parse error: {t}", .{e});
+        if (r.event == .PreToolUse) return r.refuse(a, if (r.http) "PreToolUse HTTP hook returned malformed JSON output" else "PreToolUse hook returned malformed JSON output", why);
+        if (!r.http) return plain;
+        return .{ .bad = try std.fmt.allocPrint(a, "HTTP hook output for {t} looks like JSON but failed to parse: {s}", .{ r.event, why }) };
+    }
+
+    fn refuse(_: Reader, a: Allocator, what: []const u8, why: []const u8) Allocator.Error!Result {
+        return .{ .effect = blocking(try std.fmt.allocPrint(a, "{s}: {s}", .{ what, why })) };
+    }
+};
+
+pub fn blocking(reason: []const u8) Effect {
+    return .{ .outcome = .{ .ran = true, .decision = .deny, .reason = reason } };
+}
+
+/// Main thread, exactly once, never from inside the call that takes it.
+pub const EndedCont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, *c.Runtime, *const Ended) void,
+};

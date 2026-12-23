@@ -61,6 +61,11 @@ pub const Message = struct {
     }
 };
 
+/// Whether a block of a tool result is a picture.
+pub fn isImage(v: json.Value) bool {
+    return std.mem.eql(u8, json.str(v, "type"), "image");
+}
+
 /// The text of a tool result's content, blocks joined with `sep`.
 pub fn resultText(a: Allocator, content: json.Value, sep: []const u8) Allocator.Error![]const u8 {
     switch (content) {
@@ -69,7 +74,7 @@ pub fn resultText(a: Allocator, content: json.Value, sep: []const u8) Allocator.
             var out: std.ArrayList(u8) = .empty;
             for (xs.items, 0..) |x, i| {
                 if (i > 0) try out.appendSlice(a, sep);
-                try out.appendSlice(a, json.str(x, "text"));
+                try out.appendSlice(a, if (isImage(x)) "[image result omitted]" else json.str(x, "text"));
             }
             return out.items;
         },

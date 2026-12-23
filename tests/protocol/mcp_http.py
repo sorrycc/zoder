@@ -1,0 +1,157 @@
+"""MCP servers behind a URL."""
+
+import json
+import time
+
+import server
+from harness import check, equal, text, tools
+from mcp_stdio import begin, offered, server_of, settled, statuses
+
+
+def remote(web, **more):
+    return {"url": web.url, **more}
+
+
+def echo(name, value="hi"):
+    return "mcp__%s__echo" % name, {"text": value}
+
+
+def test_all_kinds(model):
+    kinds = {"json": [], "sse": ["sse"], "modern": ["modern"], "modern-sse": ["modern", "sse"], "old": ["old"], "plain": ["no-sessions"]}
+    webs = {n: server.Web(words + ["names=echo"]) for n, words in kinds.items()}
+    s = begin(model, {n: remote(w) for n, w in webs.items()}, tools(*[echo(n, n) for n in kinds]), text("done"))
+    with s:
+        equal(statuses(s), {n: "connected" for n in kinds})
+        s.user("go")
+        for n in kinds:
+            equal(s.tool_result()["content"], n)
+        s.result()
+        # What goes along with every request.
+        post = next(h for m, _, h in webs["json"].seen if m == "POST" and "mcp-session-id" in h)
+        equal((post["mcp-session-id"], post["mcp-protocol-version"]), ("session-1", "2025-11-25"))
+        call = [h for m, _, h in webs["modern"].seen if h.get("mcp-method") == "tools/call"][0]
+        equal((call["mcp-name"], call["mcp-protocol-version"]), ("echo", "2026-07-28"))
+        meta = webs["modern"].posts[-1]["params"]["_meta"]
+        equal(meta["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
+
+
+def test_explicit_types(model):
+    """`type` decides; only a guessed one falls back."""
+    new, old = server.Web(["names=echo"]), server.Web(["old", "names=echo"])
+    s = begin(model, {"a": remote(new, type="http"), "b": remote(old, type="sse"), "c": remote(old, type="http"), "d": {"httpUrl": new.url}}, tools(echo("a"), echo("b"), echo("d")), text("done"))
+    with s:
+        equal(statuses(s), {"a": "connected", "b": "connected", "c": "failed", "d": "connected"})
+        s.user("go")
+        equal([s.tool_result()["content"] for _ in range(3)], ["hi"] * 3)
+
+
+def test_session_is_lost(model):
+    """The call did not run, so it is sent again after a new handshake."""
+    web = server.Web(["names=echo,forget"])
+    s = begin(model, {"w": remote(web)}, tools(("mcp__w__forget", {})), tools(echo("w")), text("done"))
+    with s:
+        s.user("go")
+        equal(s.tool_result()["content"], "remembered")
+        equal(s.tool_result()["content"], "hi")
+        equal(sum(p.get("method") == "initialize" for p in web.posts), 2)
+        s.result()
+
+
+def test_needs_auth(model):
+    web = server.Web(["token=t0ken", "names=echo"])
+    old = server.Web(["old", "token=t0ken"])
+    s = begin(model, {"w": remote(web), "old": remote(old, type="sse"), "good": remote(web, headers={"Authorization": "Bearer ${T}"}), "wrong": remote(web, headers={"authorization": "Bearer no-such-token"})},
+              tools(echo("good")), text("done"), env={"T": "t0ken"})
+    with s:
+        equal(statuses(s), {"w": "needs-auth", "old": "needs-auth", "good": "connected", "wrong": "failed"})
+        check("static Authorization header" in server_of(s, "wrong")["error"], "the reason is missing")
+        s.user("go")
+        equal(s.tool_result()["content"], "hi")
+        s.result()
+        told = json.dumps(s.frames) + s.stderr()
+        check("t0ken" not in told and "no-such-token" not in told, "a token leaked")
+
+
+def test_redirects(model):
+    """The token stays with the server it is for."""
+    other = server.Web(["names=echo"])
+    first = server.Web(["names=echo"], lambda h, body: first.reply(h, 307, location=other.url) or True)
+    loop = server.Web([], lambda h, body: loop.reply(h, 308, location=loop.url) or True)
+    down = server.Web([], lambda h, body: down.reply(h, 302, location=other.url) or True)
+    s = begin(model, {"first": remote(first, headers={"Authorization": "Bearer t0ken", "X-Other": "1"}), "loop": remote(loop), "down": remote(down)})
+    with s:
+        equal(statuses(s), {"first": "connected", "loop": "failed", "down": "failed"})
+        check("redirects too often" in server_of(s, "loop")["error"], "the reason is missing")
+        check(first.seen[0][2]["authorization"] == "Bearer t0ken" and other.seen, "not sent")
+        check(not any("authorization" in h for _, _, h in other.seen), "the token went to another server")
+
+
+def test_broken_servers(model):
+    """None of them stops the session or another server."""
+    fine = server.Web(["names=echo"])
+    error = server.Web([], lambda h, body: error.reply(h, 503, b"overloaded", "text/plain") or True)
+    page = server.Web([], lambda h, body: page.reply(h, 200, b"<html>hello</html>", "text/html") or True)
+    away = server.Web(["old"], lambda h, body: (away.stream(h), away.event(h, "http://localhost:1/x", "endpoint"), True)[2] if body is None else False)
+    gone = server.Web()
+    gone.close()
+    s = begin(model, {"fine": remote(fine), "error": remote(error), "page": remote(page), "away": remote(away, type="sse"), "gone": remote(gone), "bad": {"url": "nonsense"}, "ftp": {"url": "ftp://x/"}}, tools(echo("fine")), text("done"))
+    with s:
+        got = {x["name"]: x for x in s.ok("mcp_status")["servers"]}
+        equal({n: x["status"] for n, x in got.items()}, {"fine": "connected", "error": "failed", "page": "failed", "away": "failed", "gone": "failed", "bad": "failed", "ftp": "failed"})
+        check("overloaded" in got["error"]["error"], got["error"])
+        check("another origin" in got["away"]["error"], got["away"])
+        check("ECONNREFUSED" in got["gone"]["error"], got["gone"])
+        s.user("go")
+        equal(s.tool_result()["content"], "hi")
+        s.result()
+
+
+def test_unasked_messages(model):
+    """The stream of the server is read as well."""
+    web = server.Web(["sse", "names=echo"])
+    with begin(model, {"w": remote(web)}, text("one"), text("two")) as s:
+        end = time.monotonic() + 5
+        while not web.streams:
+            check(time.monotonic() < end, "no stream")
+            time.sleep(0.02)
+        web.fake.extra = [server.tool("later")]
+        web.push({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        while len(server_of(s, "w")["tools"]) != 2:
+            check(time.monotonic() < end, "the list is old")
+            time.sleep(0.02)
+        s.user("go")
+        s.result()
+        check("mcp__w__later" in offered(s), "the tool is missing")
+
+
+def test_a_call_that_waits(model):
+    """Progress keeps it alive, and an interrupt ends it at once."""
+    web = server.Web(["sse", "names=slow"])
+    s = begin(model, {"w": remote(web)}, tools(("mcp__w__slow", {"seconds": 1.6, "progress": True})), tools(("mcp__w__slow", {"seconds": 9})), text("done"), env={"QODER_MCP_TOOL_IDLE_TIMEOUT": "1000"})
+    with s:
+        s.user("go")
+        equal(s.tool_result()["content"], "finally")
+        s.asked(2)
+        while web.fake.calls < 2:
+            time.sleep(0.01)
+        began = time.monotonic()
+        s.ask("interrupt")
+        equal(s.result()["terminal_reason"], "aborted_tools")
+        check(time.monotonic() - began < 1, "took too long")
+
+
+def test_works_again(model):
+    """A server that could not be reached is tried again by hand."""
+    down = [True]
+    web = server.Web(["names=echo"], lambda h, body: web.reply(h, 503) or True if down[0] else False)
+    with begin(model, {"w": remote(web)}, tools(echo("w")), text("done")) as s:
+        settled(s, "w", "failed")
+        down[0] = False
+        s.ok("mcp_reconnect", serverName="w")
+        equal(statuses(s), {"w": "connected"})
+        s.ok("mcp_toggle", serverName="w", enabled=False)
+        equal(statuses(s), {"w": "disabled"})
+        s.ok("mcp_toggle", serverName="w", enabled=True)
+        s.user("go")
+        equal(s.tool_result()["content"], "hi")
+        s.result()

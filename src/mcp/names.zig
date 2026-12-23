@@ -27,6 +27,25 @@ pub fn segment(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(a, "{s}_{x}", .{ if (slug.len > 0) slug else "u", digest[0..6] });
 }
 
+/// The server part of a qualified name.
+pub fn serverOf(name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, name, "mcp__")) return null;
+    const end = std.mem.find(u8, name[5..], "__") orelse return null;
+    return if (end > 0) name[5..][0..end] else null;
+}
+
+/// The same mapping for names that people write in permission rules.
+pub fn rule(a: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    if (!std.mem.startsWith(u8, name, "mcp__")) return name;
+    for (name) |ch| {
+        if (ch >= 0x80) break;
+    } else return name;
+    const rest = name[5..];
+    const at = std.mem.find(u8, rest, "__") orelse return std.fmt.allocPrint(a, "mcp__{s}", .{try segment(a, rest)});
+    const tool = rest[at + 2 ..];
+    return std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ try segment(a, rest[0..at]), if (std.mem.eql(u8, tool, "*")) tool else try segment(a, tool) });
+}
+
 test "mcp names" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -36,4 +55,8 @@ test "mcp names" {
     const x = try segment(a, "搜索");
     const y = try segment(a, "搜素");
     try std.testing.expect(std.mem.startsWith(u8, x, "u_") and x.len == 14 and !std.mem.eql(u8, x, y));
+    try std.testing.expectEqualStrings(try qualified(a, "搜索", "x"), try rule(a, "mcp__搜索__x"));
+    try std.testing.expectEqualStrings("mcp__a.b__*", try rule(a, "mcp__a.b__*"));
+    try std.testing.expectEqualStrings("a_b", serverOf("mcp__a_b__c").?);
+    try std.testing.expect(serverOf("mcp__a") == null and serverOf("Bash") == null);
 }

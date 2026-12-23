@@ -72,7 +72,32 @@ const switched = (name: string, provider: object, first: string, other: object, 
   name, provider: { ...provider }, other: { ...other }, args: ['-p', 'first', '--session-id', sessionId], replies: [{ body: first }, second],
   then: [['-p', 'second', '--resume', sessionId, '-m', `${name}-other/m1`]], exit: 0, requests: 2,
 });
-const commits = 'for i in 1 2 3 4 5 6 7; do echo $i > a; git add a; git commit -qm "commit $i"; done';
+/** Settings with one group of hooks per event. */
+const hooks = (events: Record<string, object[]>) => ({ hooks: Object.fromEntries(Object.entries(events).map(([e, list]) => [e, [{ hooks: list }]])) });
+const sh = (command: string) => ({ type: 'command', command });
+/** A hook that prints JSON. */
+const json = (o: object) => sh(`echo '${JSON.stringify(o)}'`);
+const out = (hookEventName: string, fields: object, more: object = {}) => json({ ...more, hookSpecificOutput: { hookEventName, ...fields } });
+const hooked = ['-p', 'hi', '--include-hook-events'];
+/** `tests/fixtures/mcp/server.py` with these options. */
+const fake = (...words: string[]) => ({ command: 'python3', args: ['<fixtures>/mcp/server.py', ...words] });
+const eager = { mcp: { lazyLoad: false } };
+const md = (front: string, body: string) => `---\n${front}\n---\n${body}\n`;
+const skillFiles = {
+  '.qoder/skills/release/SKILL.md': md('description: Prepare a release\nwhen-to-use: The user asks to cut a release\narguments:\n  - name: version\nallowed-tools: Read, Bash(git tag *)', 'Release $version. Args: $ARGUMENTS. Dir ${QODER_SKILL_DIR}, ${QODER_CONFIG_DIR} !`echo now` $7'),
+  '.qoder/skills/plain/SKILL.md': md('name: Plain One\ndescription: plain', 'Just do it.'),
+  '~/.qoder/skills/plain/SKILL.md': md('description: user: plain', 'User version in ~/${QODER_USER_CONFIG_DIR}.'),
+  '.qoder/commands/git/commit.md': '# Make a commit\ntext',
+  '.qoder/skills/scoped/SKILL.md': md('description: for ts\npaths: "src/**/*.ts"', 'TS'),
+  '.agents/skills/category/deep/SKILL.md': md(`description: ${'long text '.repeat(60)}`, 'Deep'),
+  '.qoder/skills/hidden/SKILL.md': md('description: hidden\ndisable-model-invocation: true', 'hidden body'),
+  '.qoder/skills/over/SKILL.md': md('description: name only', 'over body'),
+  '.qoder/skills/offed/SKILL.md': md('description: off', 'off body'),
+  '.qoder/skills/denied/SKILL.md': md('description: denied', 'x !`npm publish` y'),
+  '.qoder/skills/tool/SKILL.md': md('description: needs tools\nallowed-tools: Bash(echo *)\nhooks:\n  PostToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo from-skill-hook', 'tool body'),
+  'src/a.ts': 'x\n',
+};
+const commits ='for i in 1 2 3 4 5 6 7; do echo $i > a; git add a; git commit -qm "commit $i"; done';
 
 export const scenarios: Scenario[] = [
   { name: 'chat-text', args: ['-p', 'hi'], format: 'text', replies: [hello], exit: 0 },
@@ -199,7 +224,7 @@ export const scenarios: Scenario[] = [
   { name: 'effort-invalid', differs: ['stderr'], args: ['-p', 'hi', '--reasoning-effort', 'zzz'], replies: [hello], exit: 1 },
   { name: 'max-tokens-16k', args: ['-p', 'hi', '--max-output-tokens', '16k'], replies: [{ body: chat.text('one ') + chat.end('length') }], exit: 1, requests: 1 },
   { name: 'settings-flag', args: ['-p', 'hi', '--settings', '{"output":{"format":"json"}}'], format: 'settings', replies: [hello], exit: 0 },
-  { name: 'slash-unknown', differs: ['request[0].body.messages[1].content[4].text'], args: ['-p', '/foo bar'], replies: [hello], exit: 0 },
+  { name: 'slash-unknown', args: ['-p', '/foo bar'], replies: [hello], exit: 0 },
   { name: 'slash-path', args: ['-p', '/usr/bin is a dir'], replies: [hello], exit: 0 },
   { name: 'stream-input-image', args: streamIn, stdin: user([{ type: 'audio' }]), replies: [hello], exit: 42, requests: 0 },
   { name: 'cut-thinking-only', args: ['-p', 'hi'], replies: [{ body: chat.thinking('hmm') }], exit: 1 },
@@ -230,7 +255,8 @@ export const scenarios: Scenario[] = [
     use(['Edit', { file_path: '<ws>/old.txt', old_string: 'a', new_string: 'c', replace_all: true }]), use(['Edit', { file_path: '<ws>/old.txt', old_string: 'nothing', new_string: 'c' }]),
     use(['Edit', { file_path: '<ws>/none.txt', old_string: 'x', new_string: 'y' }]), use(['Write', { file_path: '<ws>/old.txt', content: 'all new\n' }]), hello], exit: 0 },
   { name: 'search', args: ['-p', 'hi'], files: { 'a.ts': 'const x = 1;\nlet y;\n', 'sub/b.ts': 'const z = 2;\n', 'c.md': 'const\n' }, replies: [
-    use(['Grep', { pattern: 'const' , type: 'ts', output_mode: 'content', '-n': true }]), use(['Grep', { pattern: 'const', output_mode: 'count', glob: 'sub/*' }]), use(['Grep', { pattern: 'none' }]), use(['Glob', { pattern: 'sub/*.ts' }]), use(['Glob', { pattern: '*.zz' }]), hello], exit: 0 },
+    // One match: QC lists files in the order its threads finish.
+    use(['Grep', { pattern: 'const x' , type: 'ts', output_mode: 'content', '-n': true }]), use(['Grep', { pattern: 'const', output_mode: 'count', glob: 'sub/*' }]), use(['Grep', { pattern: 'none' }]), use(['Glob', { pattern: 'sub/*.ts' }]), use(['Glob', { pattern: '*.zz' }]), hello], exit: 0 },
   { name: 'bash-exit', args: ['-p', 'hi', '--yolo'], replies: [
     use(['Bash', { command: 'echo out; echo err >&2; exit 3' }]), use(['Bash', { command: 'echo x | grep y' }]), use(['Bash', { command: 'true' }]), use(['Bash', { command: 'printf "\\n a \\n\\n"' }]), use(['Bash', { command: 'kill -9 $$' }]), use(['Bash', { command: 'sleep 30' }]), hello], exit: 0 },
   { name: 'bash-large', args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'seq 1 20000' }]), hello], exit: 0 },
@@ -270,4 +296,72 @@ export const scenarios: Scenario[] = [
   ], then: [['-p', '/compact', '--resume', sessionId, '--reasoning-effort', 'low', '--max-output-tokens', '1000']], exit: 0, requests: 2 },
   { name: 'compact-nothing', args: ['-p', '/compact'], replies: [hello], exit: 0, requests: 0 },
   { name: 'thinking-no-budget', differs: ['stderr'], args: ['-p', 'hi', '--thinking', 'enabled'], replies: [hello], exit: 1, requests: 0 },
+  // ---- hooks
+  { name: 'hooks_command-inputs', unordered: true, args: hooked, settings: hooks(Object.fromEntries(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'Stop', 'SessionEnd'].map((e) => [e, [sh('cat')]]))), replies: [
+    use(['Bash', { command: 'echo a' }]), use(['Read', { file_path: '<ws>/none' }]), use(['Bash', { command: 'npm publish' }]), say('done')], exit: 0, requests: 4 },
+  { name: 'hooks_command-outputs', unordered: true, args: hooked, settings: hooks({
+    SessionStart: [sh('echo start text'), out('SessionStart', { additionalContext: 'start ctx' })],
+    UserPromptSubmit: [sh('echo prompt text'), out('UserPromptSubmit', { additionalContext: 'prompt ctx' })],
+    PreToolUse: [out('PreToolUse', { additionalContext: 'pre ctx' }), { ...sh('echo no way >&2; exit 2'), if: 'Bash(echo two*)' }],
+    PostToolUse: [sh('echo post text'), out('PostToolUse', { additionalContext: 'post ctx' }, { decision: 'block', reason: 'post why' }), sh('echo oops >&2; exit 3')],
+    Stop: [sh(`grep -q '"stop_hook_active":true' && exit 0; echo go on >&2; exit 2`)],
+  }), replies: [use(['Bash', { command: 'echo one' }]), use(['Bash', { command: 'echo two' }]), say('one'), say('two')], exit: 0, requests: 4 },
+  { name: 'hooks_command-prompt-blocked', args: ['-p', 'hi'], settings: hooks({ UserPromptSubmit: [sh('echo denied >&2; exit 2')] }), differs: ['stderr'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'hooks_command-prompt-stopped', args: ['-p', 'hi'], settings: hooks({ UserPromptSubmit: [json({ continue: false, stopReason: 'enough' })] }), replies: [hello], exit: 1, requests: 0 },
+  { name: 'hooks_command-stop', args: ['-p', 'hi'], settings: hooks({ Stop: [json({ continue: false, stopReason: 'enough', decision: 'block', reason: 'r' })] }), replies: [hello], exit: 0, requests: 1 },
+  { name: 'hooks_command-after-stop', args: ['-p', 'hi', '--session-id', sessionId], settings: hooks({ PostToolUse: [json({ continue: false, stopReason: 'enough' })] }), replies: [use(['Bash', { command: 'echo a' }]), hello], then: [['-p', 'more', '--resume', sessionId]], exit: 0, requests: 2 },
+  { name: 'hooks_command-replace', args: ['-p', 'hi'], settings: hooks({
+    PreToolUse: [out('PreToolUse', { updatedInput: { command: 'echo changed' }, permissionDecision: 'allow' })],
+    PostToolUse: [out('PostToolUse', { updatedToolOutput: { a: [1, 'two'] } })],
+  }), replies: [use(['Bash', { command: 'npm publish' }]), hello], exit: 0 },
+  { name: 'hooks_command-schema', args: ['-p', 'hi'], settings: hooks({ PreToolUse: [json({ decision: 3 })], PostToolUse: [json({ decision: 3 })] }), replies: [use(['Bash', { command: 'ls' }]), hello], exit: 0 },
+  { name: 'hooks_command-diagnostics', args: ['-p', 'hi'], differs: ['stderr'], settings: { hooks: { Nope: [], PreToolUse: [{ hooks: [{ type: 'zzz' }, { type: 'command' }] }, {}], Stop: 3, FileChanged: [{ hooks: [{ type: 'command', command: 'true' }] }] } }, replies: [hello], exit: 0 },
+  { name: 'hooks_command-order', unordered: true, args: hooked, files: { '.qoder/settings.json': JSON.stringify(hooks({ PreToolUse: [out('PreToolUse', { additionalContext: 'project' })] })), '.qoder/settings.local.json': JSON.stringify(hooks({ PreToolUse: [out('PreToolUse', { additionalContext: 'local' })] })) }, differs: ['stderr'],
+    settings: { hooks: { PreToolUse: [{ matcher: 'Bash|Read', sequential: true, hooks: [out('PreToolUse', { additionalContext: 'user' }), out('PreToolUse', { additionalContext: 'user' })] }, { matcher: 'Write', hooks: [out('PreToolUse', { additionalContext: 'never' })] }] } }, replies: [use(['Bash', { command: 'ls' }]), hello], exit: 0 },
+  { name: 'hooks_command-env', args: ['-p', 'hi', '--yolo'], settings: hooks({ SessionStart: [sh('echo "export FROM_HOOK=yes" > "$QODER_ENV_FILE"')] }), replies: [use(['Bash', { command: 'echo "$FROM_HOOK"' }]), hello], exit: 0 },
+  { name: 'hooks_command-off', args: ['-p', 'hi', '--headless-fast-hooks'], differs: ['stderr'], settings: hooks({ UserPromptSubmit: [sh('exit 2')] }), replies: [hello], exit: 0 },
+  { name: 'hooks_command-compact', unordered: true, differs: [...counts(4), 'stdout[7].usage.input_tokens', 'stdout[7].usage.output_tokens'], args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId], settings: hooks({ PreCompact: [out('PreCompact', { additionalContext: 'pre ctx' })], SessionStart: [sh('echo again')] }), replies: [say('one'), say('<summary>S</summary>'), say('two')], then: [['-p', '/compact', '--resume', sessionId], ['-p', 'second', '--resume', sessionId]], exit: 0, requests: 3 },
+  { name: 'hooks_http-prompt', differs: [1, 3, 4].flatMap((i) => [`request[${i}].headers.session-id`, `request[${i}].body.messages[0].content`, `request[${i}].body.messages[1].content`]), args: ['-p', 'hi'], settings: hooks({ Stop: [{ type: 'prompt', prompt: 'Done?' }] }), replies: [say('one'), say('{"ok": false, "reason": "not yet"}'), say('two'), say('nonsense'), say('{"ok": true}')], exit: 0, requests: 5 },
+  { name: 'hooks_http-refused', args: hooked, unordered: true, settings: { ...hooks({ PreToolUse: [{ type: 'http', url: 'http://127.0.0.1:9/x' }, { type: 'http', url: 'ftp://x/' }] }), allowedHttpHookUrls: ['http://localhost'] }, replies: [use(['Bash', { command: 'echo a' }]), hello], differs: ['stderr'], exit: 0 },
+  // ---- MCP servers
+  { name: 'mcp_stdio', args: ['-p', 'hi', '--yolo'], settings: { ...eager, mcpServers: { fake: fake('instructions=Use the fake.\nIt is good.') } }, replies: [
+    use(['mcp__fake__echo', { text: 'hey' }], ['mcp__fake__add', { a: '2', b: 3, list: ['4'] }], ['mcp__fake__odd_keys', { a_b: 'x' }]),
+    use(['mcp__fake__fail', {}], ['mcp__fake__refuse', {}], ['mcp__fake__empty', {}], ['mcp__fake__add', { a: 'x' }], ['mcp__fake__none', {}]), hello], exit: 0, requests: 3 },
+  { name: 'mcp_stdio-content', args: ['-p', 'hi', '--yolo'], settings: { ...eager, mcpServers: { fake: fake('modern', 'names=structured,picture,mixed,big') } }, replies: [
+    use(['mcp__fake__structured', {}]), use(['mcp__fake__picture', {}]), use(['mcp__fake__mixed', {}]), use(['mcp__fake__big', {}]), use(['mcp__fake__big', { json: true }]), hello], exit: 0, requests: 6 },
+  ...[
+    { name: 'chat', provider: {}, replies: [use(['mcp__fake__picture', {}], ['mcp__fake__structured', {}]), hello] },
+    { name: 'claude', provider: claude, replies: [{ body: messages.start() + messages.tool(0, 'c1', 'mcp__fake__structured', '{}') + messages.end('tool_use') }, { body: messages.start() + messages.text(0, 'hi') + messages.end() }] },
+    { name: 'gpt', provider: gpt, replies: [{ body: responses.start() + responses.tool(0, 'c1', 'mcp__fake__structured', '{}') + responses.end() }, { body: responses.start() + responses.text(0, 'hi') + responses.end() }] },
+    { name: 'gemini', provider: google, replies: [{ body: gemini.parts([{ functionCall: { name: 'mcp__fake__structured', args: {} } }], 'STOP') }, { body: gemini.parts([{ text: 'hi' }], 'STOP') }] },
+  ].map((x): Scenario => ({
+    name: `mcp_picture-${x.name}`, args: ['-p', 'hi', '--yolo'], settings: { ...eager, mcpServers: { fake: fake('names=picture,structured') } }, exit: 0, requests: 2,
+    differs: x.name === 'gemini' ? ['stdout[1].message.content[0].id', 'stdout[2].message.content[0].tool_use_id'] : [],
+    provider: { ...x.provider, models: [{ model: 'm1', capabilities: { vision: true } }] }, replies: x.replies,
+  })),
+  { name: 'mcp_stdio-refused', args: hooked, settings: { ...eager, permissions: { allow: ['mcp__a__echo'], deny: ['mcp__a__add'] }, mcpServers: { a: fake('names=echo,add,fail'), b: fake('names=echo') } }, replies: [use(['mcp__a__echo', { text: 'x' }]), use(['mcp__b__echo', { text: 'x' }]), hello], exit: 0 },
+  { name: 'mcp_stdio-broken', args: ['-p', 'hi', '--yolo'], differs: ['stderr', 'stdout[2].message.content[0].content', 'request[1].body.messages[3].content', 'request[1].body.mcp_tools'], settings: { ...eager, mcpServers: { crash: fake('crash'), gone: { command: '/no/such/program' }, off: { ...fake(), disabled: true }, fine: fake('names=die,echo') } }, replies: [use(['mcp__fine__die', {}]), hello], exit: 0 },
+  { name: 'mcp_lazy', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: { ...fake('names=echo,add,odd keys,fail,later'), description: 'Does things' }, 'other one': fake('names=echo,slow', 'instructions=Other instructions') } }, replies: [
+    use(['mcp_list', {}], ['mcp_list', { keyword: 'echo', includeDescription: true }], ['mcp_list', { server: 'other one' }], ['mcp_list', { keyword: 'add numbers', limit: 1 }]),
+    use(['mcp_get', { toolName: 'mcp__fake__odd_keys' }], ['mcp_get', { toolName: 'mcp__fake__ech' }]),
+    use(['mcp_call', { toolName: 'mcp__fake__echo', arguments: { text: 'lazy' } }], ['mcp_call', { toolName: 'mcp__fake__echo' }], ['mcp_call', { toolName: 'nope' }], ['mcp_call', { toolName: 'mcp__fake__fail' }]), hello], exit: 0, requests: 4 },
+  { name: 'mcp_lazy-mixed', args: hooked, settings: { ...hooks({ PreToolUse: [{ ...sh('cat'), if: 'mcp__a__*' }], PostToolUse: [sh('cat')] }), permissions: { allow: ['mcp__a'] }, mcpServers: { a: { ...fake('names=echo,add'), toolOverrides: { echo: { alwaysLoad: true } } }, b: fake('names=echo') } }, unordered: true, replies: [
+    use(['mcp_call', { toolName: 'mcp__a__add', arguments: { a: 1, b: 2 } }]), use(['mcp_call', { toolName: 'mcp__b__echo', arguments: { text: 'x' } }]), hello], exit: 0 },
+  { name: 'mcp_lazy-many', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { big: fake('many=400', 'instructions=' + 'words and '.repeat(600)), small: fake('names=echo') } }, replies: [hello], exit: 0 },
+  // ---- skills
+  { name: 'skills', args: ['-p', 'hi', '--yolo'], files: skillFiles, settings: { skillOverrides: { over: 'name-only', offed: 'off' }, mcpServers: { fake: fake('names=echo', 'instructions=Use it') } }, differs: ['stderr'], replies: [
+    use(['Skill', { skill: 'release', args: '1.2 "x y"' }]), use(['Skill', { skill: 'plain' }]), use(['Skill', { skill: 'nope' }]), use(['Read', { file_path: '<ws>/src/a.ts' }]), use(['Skill', { skill: 'scoped' }]),
+    use(['Skill', { skill: 'hidden' }], ['Skill', { skill: 'offed' }], ['Skill', { skill: '/plain' }], ['Skill', { skill: 'git:commit' }], ['Skill', {}]), hello], exit: 0, requests: 7 },
+  { name: 'skills-permission', args: hooked, unordered: true, files: skillFiles, settings: { ...hooks({ PreToolUse: [sh('cat')], PostToolUse: [sh('cat')], PostToolUseFailure: [sh('cat')] }), permissions: { allow: ['Skill(tool)'] } }, differs: ['stderr'], replies: [
+    use(['Skill', { skill: 'release' }]), use(['Skill', { skill: 'tool' }]), use(['Bash', { command: 'npm publish' }]), use(['Skill', { skill: 'denied' }]), hello], exit: 0 },
+  { name: 'skills-slash', args: ['-p', '/release 1.2 b', '--include-hook-events', '--yolo'], unordered: true, files: skillFiles, differs: ['stderr'], settings: hooks({ PreToolUse: [sh('cat')], PostToolUse: [sh('cat')], UserPromptSubmit: [sh('cat')] }), replies: [hello], exit: 0 },
+  // Run from its source, QC does not know its own variables in these files.
+  { name: 'skills-slash-builtin', args: ['-p', '/skill-creator'], differs: ['request[0].body.messages[1].content[5].text'], replies: [hello], exit: 0 },
+  { name: 'skills-slash-output', args: ['-p', '/bad', '--yolo'], files: { '.qoder/skills/bad/SKILL.md': md('allowed-tools: Bash(echo *)', 'x !`echo out; echo err >&2; exit 3` y\n```!\necho "$PWD"\n```') }, replies: [hello], exit: 0 },
+  { name: 'skills-slash-denied', args: ['-p', '/denied'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'skills-slash-close', args: ['-p', '/relase now'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 0 },
+  { name: 'skills-slash-hidden', args: ['-p', '/hidden'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 0 },
+  { name: 'skills-only', args: ['-p', 'hi', '--enable-builtin-skills', 'hook-config,skill-creator', '--setting-sources', 'user', '--add-dir', '<ws>/more'], files: { ...skillFiles, 'more/.qoder/skills/added/SKILL.md': 'Added' }, differs: ['stderr'], replies: [hello], exit: 0 },
+  { name: 'skills-resume', args: ['-p', 'hi', '--session-id', sessionId], files: { '.qoder/skills/one/SKILL.md': 'One' }, settings: { mcpServers: { fake: fake('names=echo', 'instructions=Use it') } }, replies: [say('one'), say('two')], then: [['-p', 'more', '--resume', sessionId]], exit: 0, requests: 2 },
+  { name: 'hooks_async', args: ['-p', 'hi', '--yolo'], settings: { hooks: { PreToolUse: [{ async: true, hooks: [sh('echo from the background')] }] } }, replies: [use(['Bash', { command: 'sleep 0.7' }]), hello], exit: 0 },
 ];

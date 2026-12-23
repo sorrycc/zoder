@@ -4,15 +4,17 @@ const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 const ZERO_KEYS = new Set(['duration_ms', 'duration_api_ms', 'retry_delay_ms', 'pid', 'end_time', 'durationMs']);
 const TIME_KEYS = new Set(['timestamp', 'checked_at']);
 /** init lists whose contents depend on features of later phases. */
-const TYPE_ONLY = new Set(['tools', 'slash_commands', 'agents', 'skills']);
+const TYPE_ONLY = new Set(['tools', 'slash_commands', 'agents']);
+/** Skills that QC generates in code. */
+const QC_SKILLS = new Set(['simplify', 'review', 'debug', 'quest', 'batch', 'mcp-config', 'loop', 'run', 'verify', 'run-skill-generator', 'workflow-authoring', 'deep-research']);
 /** Frames that ALLOWED_DIFFS.md says one side does not send. */
-const SKIPPED_FRAMES = new Set(['artifacts_update', 'hook_diagnostics', 'agents_md_size_warning']);
+const SKIPPED_FRAMES = new Set(['artifacts_update', 'agents_md_size_warning']);
+const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
+/** What QC adds to the input of hooks for its own server. */
+const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
 /** Context blocks added by later phases. */
-const SKIPPED_BLOCKS = [
-  '<system-reminder>\nAvailable agent types for the Agent tool:',
-  '<system-reminder>\nThe following skills are available for use with the Skill tool:',
-];
+const SKIPPED_BLOCKS = ['<system-reminder>\nAvailable agent types for the Agent tool:'];
 
 export interface Paths {
   cwd: string;
@@ -22,6 +24,8 @@ export interface Paths {
 
 /** Where each side keeps its own files. */
 const OWN_FILES: [RegExp, string][] = [
+  [/\/tmp\/(?:qwen-code-mcp-blobs|qwen-mcp-outputs)\/[^.\s]+/g, '<blob>'],
+  [/<home>\/\.qodercli-zig\/projects\/[^/\s]+\/<uuid>\/tool-results\/mcp__[^.\s]+/g, '<blob>'],
   [/(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
   [/<home>\/\.qodercli-zig\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
@@ -33,8 +37,20 @@ const OWN_FILES: [RegExp, string][] = [
 /** Ids of background commands. */
 const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)|$)/g;
 
-function text(raw: string, p: Paths): string {
-  let s = raw.replaceAll(p.cwd, '<ws>').replaceAll(p.home, '<home>').replace(UUID, '<uuid>');
+/** Lists of skills without those of QC alone. QC's order is that of the file system. */
+function skills(s: string): string {
+  const shared = (names: string[]) => names.filter((n) => !QC_SKILLS.has(n.replace(/^(- |\/)/, '').replace(/:( .*)?$/, ''))).sort();
+  return s
+    .replace(/(available for use with the Skill tool[^\n]*\n\n)((?:- [^\n]*\n)+)/g, (_, head, list) => `${head}${shared(list.trimEnd().split('\n')).join('\n')}\n`)
+    .replace(/(Available skills are: )([^\n"]*)/g, (_, head, list) => head + shared(list.split(', ')).join(', '))
+    .replace(/The closest available command is \/([\w-]+)\. Ask the user before running it\. /g, (whole, name) => (QC_SKILLS.has(name) ? '' : whole))
+    .replace(/(Slash commands available in this session: )([^.]*), and \d+ more\./g, (_, head, list) => `${head}${shared(list.split(', ')).join(', ')}, and more.`);
+}
+
+function text(raw0: string, p: Paths): string {
+  const raw = raw0.includes('ession') || raw0.includes('kill') ? skills(raw0) : raw0;
+  // The build of QC puts the product name in.
+  let s = raw.replaceAll('Qwen Code', 'Qoder CLI').replaceAll(p.cwd, '<ws>').replaceAll(p.home, '<home>').replace(UUID, '<uuid>');
   for (const [pattern, name] of OWN_FILES) s = s.replace(pattern, name);
   return s
     .replace(TASK, '<task>')
@@ -69,7 +85,7 @@ const TASK_FRAMES = new Set(['background_tasks_changed', 'task_started', 'task_u
 export function frames(stdout: string, p: Paths, unordered = false): any[] {
   const all = parse(stdout, p);
   if (!unordered) return all;
-  const late = (f: any) => f.type === 'system' && (TASK_FRAMES.has(f.subtype) || f.subtype === 'status');
+  const late = (f: any) => f.type === 'system' && (TASK_FRAMES.has(f.subtype) || HOOK_FRAMES.has(f.subtype) || f.subtype === 'status');
   return [...all.filter((f) => !late(f)), ...all.filter(late).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))];
 }
 
@@ -84,17 +100,48 @@ function parse(stdout: string, p: Paths): any[] {
         return { unparsed: line };
       }
     })
-    .filter((f) => !(f.type === 'system' && SKIPPED_FRAMES.has(f.subtype)))
+    // QC prints a line that is not JSON when the user starts a skill.
+    .filter((f) => !f.unparsed?.startsWith?.('Skill **') && !(f.type === 'system' && SKIPPED_FRAMES.has(f.subtype)))
+    // `opening` checks that it comes; here an empty one would only shift every index.
+    .filter((f) => !(f.subtype === 'hook_diagnostics' && f.diagnostics.length === 0))
     // QC can report the end of a compaction twice.
     .filter((f, i, all) => !(f.subtype === 'status' && f.status === null && all[i - 1]?.subtype === 'status' && all[i - 1].status === null))
     .map((f) => {
       const out = walk(f, p);
       if (out.type === 'system' && out.subtype === 'init') {
         for (const k of TYPE_ONLY) out[k] = Array.isArray(out[k]) ? '<list>' : out[k];
+        out.skills = out.skills.filter((n: string) => !QC_SKILLS.has(n)).sort();
       }
       if (out.tool_use_result) delete out.tool_use_result.telemetryExecutionId;
+      // A hook that prints its input shows what it was told.
+      if (HOOK_FRAMES.has(out.subtype)) for (const k of ['stdout', 'output']) if (out[k]?.startsWith('{"session_id"')) out[k] = hookInput(f[k], p);
       return out;
     });
+}
+
+/** The kinds of frames up to the one after `hook_diagnostics`. */
+export function opening(stdout: string): string[] {
+  const out: string[] = [];
+  for (const line of stdout.split('\n').filter(Boolean)) {
+    if (line.startsWith('Skill **')) continue;
+    if (line[0] !== '{') return [];
+    const f = JSON.parse(line);
+    // Their position depends on timing.
+    if (SKIPPED_FRAMES.has(f.subtype) || HOOK_FRAMES.has(f.subtype) || TASK_FRAMES.has(f.subtype) || f.subtype === 'status') continue;
+    out.push(f.type === 'system' ? f.subtype : f.type);
+    if (out[out.length - 2] === 'hook_diagnostics') return out;
+  }
+  return out;
+}
+
+function hookInput(raw: string, p: Paths): any {
+  const v = walk(JSON.parse(raw), p);
+  for (const k of HOOK_EXTRAS) delete v[k];
+  // QC does not know the model yet when the user starts a skill.
+  if (v.tool_use_id?.startsWith('skill-')) delete v.model;
+  if (v.mcp_context) delete v.mcp_context.plugin;
+  if (v.tool_response) delete v.tool_response.telemetryExecutionId;
+  return v;
 }
 
 export const plain = (s: string, p: Paths) => text(s, p);
@@ -107,7 +154,10 @@ export function request(r: Recorded, p: Paths): { path: string; headers: any; bo
   }
   const body = structuredClone(r.body);
   if (!body || typeof body !== 'object') return { path: r.path, headers, body, system: [] };
+  // Those of MCP servers are the same on both sides; QC has more of the others.
+  const mcp = (body.tools ?? []).filter((t: any) => t.function?.name.startsWith('mcp__'));
   delete body.tools;
+  if (mcp.length > 0) body.mcp_tools = mcp;
   const system: string[] = [];
   const textOf = (c: any): string[] =>
     typeof c === 'string' ? [c] : (c ?? []).filter((b: any) => typeof b.text === 'string').map((b: any) => b.text);

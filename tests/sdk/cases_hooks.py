@@ -31,7 +31,7 @@ def test_input(model):
         equal((q["callback_id"], q["tool_use_id"]), ("hook_0", "call_1_0"))
         v = q["input"]
         equal((v["hook_event_name"], v["tool_name"], v["tool_input"], v["tool_use_id"]), ("PreToolUse", "Bash", {"command": "touch a"}, "call_1_0"))
-        equal((v["cwd"], v["permission_mode"], v["model"]), (s.cwd, "bypassPermissions", "m1"))
+        equal((v["cwd"], v["permission_mode"], v["model"]), (s.cwd, "yolo", "m1"))
         equal(v["session_id"], s.frames[0]["session_id"])
         check(v["transcript_path"].endswith(v["session_id"] + ".jsonl"), v["transcript_path"])
         check(not os.path.exists(s.path("a")), "ran before the hook")
@@ -145,11 +145,57 @@ def test_context_for_the_model(model):
 
 def test_events_that_never_happen(model):
     with Session(model, [text("done")]) as s:
-        s.init(hooks={**on("UserPromptSubmit", "h"), **on("PreToolUse", "p")})
+        s.init(hooks={**on("FileChanged", "h"), **on("PreToolUse", "p")})
         s.user("go")
         s.result()
-        check("UserPromptSubmit hooks are not supported yet" in s.stderr(), "no warning")
+        check("FileChanged hooks are not supported yet" in s.stderr(), "no warning")
         check("PreToolUse" not in s.stderr(), "a warning too many")
+
+
+def test_prompt_and_stop(model):
+    with Session(model, [text("one"), text("two")]) as s:
+        s.init(hooks={**on("UserPromptSubmit", "p"), **on("Stop", "s")})
+        s.user("go")
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["input"]["prompt"], "go")
+        s.reply(q, specific("UserPromptSubmit", additionalContext="note one"))
+        q = s.incoming_request("hook_callback")
+        equal((q["request"]["input"]["stop_hook_active"], q["request"]["input"]["last_assistant_message"]), (False, "one"))
+        s.reply(q, {"decision": "block", "reason": "go on"})
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["input"]["stop_hook_active"], True)
+        s.reply(q)
+        equal(s.result()["num_turns"], 2)
+        check("note one" in said(s, 0) and "go on" in said(s, 1), said(s, 1))
+
+
+def test_refused_prompt(model):
+    """The session goes on with the next message."""
+    with Session(model, [text("one")]) as s:
+        s.init(hooks=on("UserPromptSubmit", "p"))
+        s.user("bad")
+        s.reply(s.incoming_request("hook_callback"), {"decision": "block", "reason": "no"})
+        r = s.result()
+        equal((r["is_error"], r["errors"]), (True, ["Agent execution blocked by hook"]))
+        s.user("good")
+        s.reply(s.incoming_request("hook_callback"))
+        equal(s.result()["result"], "one")
+        check("bad" not in said(s, 0), "the model saw it")
+
+
+def test_permission_request_interrupts(model):
+    with begin(model, on("PermissionRequest", "h"), bash("touch a"), text("never"), args=()) as s:
+        s.reply(s.incoming_request("hook_callback"), specific("PermissionRequest", decision={"behavior": "deny", "message": "never", "interrupt": True}))
+        s.result()
+        equal(len(s.requests()), 1)
+
+
+def test_permission_request_changes_rules(model):
+    update = {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}], "behavior": "allow", "destination": "session"}
+    with begin(model, on("PermissionRequest", "h"), bash("touch a"), bash("touch b"), text("done"), args=()) as s:
+        s.reply(s.incoming_request("hook_callback"), specific("PermissionRequest", decision={"behavior": "allow", "updatedPermissions": [update]}))
+        s.result()
+        equal(sorted(os.listdir(s.cwd)), ["a", "b"])
 
 
 def test_large_result(model):

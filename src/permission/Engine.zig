@@ -51,6 +51,8 @@ pub const Options = struct {
     /// Rules of `--allowed-tools` and `--disallowed-tools`, split.
     allowed: []const []const u8 = &.{},
     disallowed: []const []const u8 = &.{},
+    /// Further allow rules that count as local settings.
+    local: []const []const u8 = &.{},
     /// Must outlive the engine.
     readable: []const []const u8 = &.{},
     mode: c.PermissionMode = .default,
@@ -86,6 +88,8 @@ pub fn init(rt: *c.Runtime, o: Options) error{OutOfMemory}!*Engine {
             list.* = try std.mem.concat(a, []const u8, &.{ list.*, saved.get(b) });
         }
     }
+    const local = e.sources.getPtr(.local).getPtr(.allow);
+    local.* = try std.mem.concat(a, []const u8, &.{ local.*, try dupe(a, o.local) });
     e.sources.getPtr(.cli).set(.allow, try dupe(a, o.allowed));
     e.sources.getPtr(.cli).set(.deny, try dupe(a, o.disallowed));
     e.snapshot = try Snapshot.create(rt.gpa, .{ .home = "", .data_root = "", .config_dir_name = "" });
@@ -370,6 +374,7 @@ fn finished(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
 }
 
 fn decide(a: Allocator, x: *Check) Allocator.Error!c.Decision {
+    if (x.target.refusal) |why| return .{ .deny = .{ .kind = .other, .message = why } };
     // Overlay rules act like session rules, for this call only.
     var view = x.s.*;
     if (x.overlay.len > 0) {

@@ -19,6 +19,8 @@ pub const SystemOptions = struct {
     append: ?[]const u8 = null,
     tools: *const c.ToolView,
     user_root: []const u8,
+    /// There is a skill that the model may start.
+    skills: bool = false,
 };
 
 /// A stable block, which providers can cache, and a dynamic one.
@@ -51,7 +53,8 @@ fn render(arena: Allocator, template: []const u8, o: SystemOptions) Allocator.Er
         var line = raw;
         if (std.mem.startsWith(u8, line, open)) {
             const end = std.mem.find(u8, line, "}}") orelse continue;
-            if (!o.tools.contains(line[open.len..end])) continue;
+            const name = line[open.len..end];
+            if (!o.tools.contains(name) or (!o.skills and std.mem.eql(u8, name, "Skill"))) continue;
             line = line[end + 2 ..];
         }
         if (!first) try out.append(arena, '\n');
@@ -63,6 +66,7 @@ fn render(arena: Allocator, template: []const u8, o: SystemOptions) Allocator.Er
 
 pub const Context = struct {
     cwd: []const u8,
+    add_dirs: []const []const u8 = &.{},
     is_git: bool,
     /// `SHELL`, or "" when unset.
     shell: []const u8,
@@ -95,7 +99,7 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
         \\# Environment
         \\You have been invoked in the following environment:{s}
         \\ - Primary working directory: {s}
-        \\ - Is a git repository: {}
+        \\ - Is a git repository: {}{s}{s}
         \\ - Platform: {s}
         \\ - Shell: {s}
         \\ - OS Version: {s} {s}
@@ -107,6 +111,8 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
         " ", // QC has a space before the line break
         x.cwd,
         x.is_git,
+        if (x.add_dirs.len > 0) "\n - Additional working directories: " else "",
+        try std.mem.join(arena, ", ", x.add_dirs),
         if (builtin.os.tag.isDarwin()) "darwin" else @tagName(builtin.os.tag),
         if (x.shell.len > 0) std.fs.path.basename(x.shell) else "unknown",
         std.mem.sliceTo(&uts.sysname, 0),
@@ -119,6 +125,10 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
     if (x.bypass) try blocks.append(arena, textBlock(bypass_text));
     return blocks.items;
 }
+
+/// The environment and the model. Skills and servers are told about behind
+/// these, before what belongs to the project.
+pub const general_blocks = 2;
 
 const Tm = extern struct {
     sec: c_int,

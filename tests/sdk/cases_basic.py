@@ -137,7 +137,7 @@ def test_settings_requests(model):
         equal(s.ok("mcp_status"), {"servers": []})
         equal(s.error("mcp_set_servers"), "`servers` must be an object keyed by server name")
         equal(s.ok("mcp_set_servers", servers={"a": {"type": "sdk"}, "b": {"command": "x"}, "c": 1}),
-              {"added": [], "removed": [], "errors": {"b": "MCP servers are not supported yet", "c": "Config must be an object"}})
+              {"added": [], "removed": [], "errors": {"b": "spawn x ENOENT", "c": "Config must be an object"}})
 
 
 def test_bypass_disabled_by_settings(model):
@@ -263,7 +263,7 @@ def test_scripts_keep_the_plain_session(model):
         s.user("b")
         s.end()
         s.exit(0)
-        equal([f["type"] for f in s.frames], ["system", "assistant", "result"] * 2)
+        equal([f["type"] for f in s.frames if f.get("subtype") != "hook_diagnostics"], ["system", "assistant", "result"] * 2)
         equal(s.frames[0]["capabilities"], [])
 
 

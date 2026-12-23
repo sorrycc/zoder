@@ -12,6 +12,7 @@ const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const Aggregator = @import("../model/Aggregator.zig");
 const Engine = @import("../permission/Engine.zig");
+const update_json = @import("../permission/update_json.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const schema = @import("schema.zig");
 const spill = @import("spill.zig");
@@ -169,7 +170,10 @@ const BatchRun = struct {
     fn findTool(run: *BatchRun, name: []const u8) ?*const c.Tool {
         const canonical = c.Registry.canonicalName(name);
         if (!run.batch.view.contains(canonical)) return null;
-        return run.e.registry.find(canonical);
+        // A copy: MCP servers come and go while calls run.
+        const own = run.batch.arena.create(c.Tool) catch return null;
+        own.* = (run.e.registry.find(canonical) orelse return null).*;
+        return own;
     }
 
     fn settled(run: *BatchRun) void {
@@ -219,7 +223,8 @@ const CallRun = struct {
     /// The part of a hook's input that describes the call.
     fn hookInput(x: *CallRun, more: anytype) json.Value {
         const a = x.call.arena;
-        var v = json.object(a, .{ .tool_name = x.call.name, .tool_input = x.call.input, .tool_use_id = x.call.id }) catch return .null;
+        var v = json.object(a, .{ .tool_use_id = x.call.id, .tool_name = x.call.name, .tool_input = x.call.input }) catch return .null;
+        if (x.tool.?.vtable.hook_context) |f| if (f(x.tool.?.ptr, x.call) catch null) |context| json.put(a, &v, "mcp_context", context) catch return v;
         const extra = json.object(a, more) catch return v;
         for (extra.object.keys(), extra.object.values()) |key, value| json.put(a, &v, key, value) catch return v;
         return v;
@@ -233,8 +238,8 @@ const CallRun = struct {
         if (tool.vtable.normalize) |f| f(tool.ptr, call);
         const text = (schema.validate(call.arena, tool.spec.input_schema, &call.input) catch return "Out of memory") orelse
             tool.vtable.validate(tool.ptr, call) orelse return null;
-        // QC shows this tool under another name.
-        const name = if (std.mem.eql(u8, tool.spec.name, "TaskStop")) "Stop Task" else tool.spec.name;
+        // QC shows these tools under other names.
+        const name = if (std.mem.eql(u8, tool.spec.name, "TaskStop")) "Stop Task" else if (std.mem.eql(u8, tool.spec.name, "Skill")) "Activate Skill" else if (std.mem.startsWith(u8, tool.spec.name, "mcp_") or tool.vtable.hook_context != null) tool.title orelse tool.spec.name else tool.spec.name;
         return std.fmt.allocPrint(call.arena, "{s} tool parameter validation failed: {s}", .{ name, text }) catch text;
     }
 
@@ -266,15 +271,15 @@ const CallRun = struct {
     fn afterPreHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
         if (x.call.cancel.requested()) return x.fail(canceled_text);
-        x.remind(o) catch return x.fail("Out of memory");
         x.hook_stop = o.stop;
         if (o.decision == .deny or o.stop) {
             const reason = (if (o.stop)
-                std.fmt.allocPrint(x.call.arena, "Agent execution stopped by hook: {s}", .{if (o.stop_reason.len > 0) o.stop_reason else o.reason})
+                std.fmt.allocPrint(x.call.arena, "Agent execution stopped by hook: {s}", .{if (o.stop_reason.len > 0) o.stop_reason else if (o.reason.len > 0) o.reason else "No reason provided"})
             else
-                x.call.arena.dupe(u8, if (o.reason.len > 0) o.reason else "Blocked by a hook")) catch return x.fail("Out of memory");
-            return x.denied(reason, "hook", reason, "permission-rule", null);
+                o.blockedBy(x.call.arena)) catch return x.fail("Out of memory");
+            return x.denied(reason, null, reason, null, null);
         }
+        x.remind(o) catch return x.fail("Out of memory");
         x.verdict = switch (o.decision) {
             .allow => .allow,
             .ask => .ask,
@@ -330,7 +335,13 @@ const CallRun = struct {
                 x.pending.ask.blocked_path = if (q.blocked_path) |p| x.call.arena.dupe(u8, p) catch return x.fail("Out of memory") else null;
                 x.pending.ask.suggestions = c.PermissionUpdate.cloneAll(x.call.arena, q.suggestions) catch return x.fail("Out of memory");
                 const h = x.run.e.hooks;
-                h.fire(h.ptr, x.call.scope, .PermissionRequest, x.hookInput(.{}), .{ .ctx = x, .func = afterRequestHook });
+                const a = x.call.arena;
+                const input = json.object(a, .{
+                    .tool_name = x.call.name,
+                    .tool_input = x.call.input,
+                    .permission_suggestions = @as(?json.Value, if (x.pending.ask.suggestions.len > 0) update_json.encodeAs(a, x.pending.ask.suggestions, false) catch null else null),
+                }) catch return x.fail("Out of memory");
+                h.fire(h.ptr, x.call.scope, .PermissionRequest, input, .{ .ctx = x, .func = afterRequestHook });
             },
         }
     }
@@ -339,19 +350,53 @@ const CallRun = struct {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
         if (x.call.cancel.requested()) return x.fail(canceled_text);
         switch (o.decision) {
-            .allow => return x.approve(o.updated_input, true),
+            .allow => {
+                x.applyUpdates(o.permission.updates) catch return x.fail("Out of memory");
+                return x.approve(o.updated_input, true);
+            },
             .deny => {
                 const reason = x.call.arena.dupe(u8, o.reason) catch return x.fail("Out of memory");
+                if (o.permission.interrupt) x.interrupt();
                 return x.denied(reason, "hook", reason, "permission-rule", null);
             },
             .none, .ask => {},
         }
         const asker = x.run.e.asker orelse return x.denied(no_surface_text, x.pending.ask.reason.wireName(), no_surface_text, null, null);
         const e = x.run.e;
+        x.notify();
         x.asked = true;
         x.next_asking = e.asking;
         e.asking = x;
         asker.ask(asker.ptr, x.call, &x.pending, .{ .ctx = x, .func = afterAnswer });
+    }
+
+    /// Tells hooks that somebody is asked. Nobody waits for them.
+    fn notify(x: *CallRun) void {
+        const h = x.run.e.hooks;
+        const a = x.call.arena;
+        const input = json.object(a, .{
+            .notification_type = "permission_prompt",
+            .message = std.fmt.allocPrint(a, "Agent needs your permission to use {s}", .{x.call.name}) catch return,
+            .details = .{ .tool_name = x.call.name, .tool_input = x.call.input },
+            .title = "Permission needed",
+        }) catch return;
+        h.fire(h.ptr, x.call.scope, .Notification, input, .{ .ctx = null, .func = struct {
+            fn on(_: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {}
+        }.on });
+    }
+
+    /// Stops the agent that made the call.
+    fn interrupt(x: *CallRun) void {
+        x.call.scope.cancel.set();
+        if (x.run.e.asker) |asker| asker.withdrawScope(asker.ptr, x.call.scope);
+    }
+
+    fn applyUpdates(x: *CallRun, list: []const c.PermissionUpdate) Allocator.Error!void {
+        const updates = try c.PermissionUpdate.cloneAll(x.call.arena, list);
+        const engine = x.run.e.engine orelse return;
+        const before = engine.changes;
+        if (updates.len > 0) x.late_updates = engine.applyNow(x.call.arena, updates);
+        if (engine.changes != before) x.run.e.reconsider();
     }
 
     /// Closes the question; whatever is still said about it does not count.
@@ -402,24 +447,15 @@ const CallRun = struct {
         if (!x.asked) return; // decided by a rule in the meantime
         x.settleQuestion();
         if (x.call.cancel.requested()) return x.fail(canceled_text);
-        const e = x.run.e;
         switch (o.*) {
             .withdrawn => x.failError(withdrawn_text),
             .deny => |d| {
                 const message = x.call.arena.dupe(u8, d.message) catch return x.fail("Out of memory");
-                if (d.interrupt) {
-                    x.call.scope.cancel.set();
-                    if (e.asker) |asker| asker.withdrawScope(asker.ptr, x.call.scope);
-                }
+                if (d.interrupt) x.interrupt();
                 x.denied(message, x.pending.ask.reason.wireName(), message, "user-rejected", null);
             },
             .allow => |a| {
-                const updates = c.PermissionUpdate.cloneAll(x.call.arena, a.updates) catch return x.fail("Out of memory");
-                if (e.engine) |engine| {
-                    const before = engine.changes;
-                    if (updates.len > 0) x.late_updates = engine.applyNow(x.call.arena, updates);
-                    if (engine.changes != before) e.reconsider();
-                }
+                x.applyUpdates(a.updates) catch return x.fail("Out of memory");
                 x.by_asker = true;
                 x.approve(a.updated_input, false);
             },
@@ -456,9 +492,11 @@ const CallRun = struct {
     }
 
     /// Reports a refused call to the model, the frame stream and `result`.
-    fn denied(x: *CallRun, message: []const u8, reason_type: []const u8, reason: []const u8, kind: ?[]const u8, stop: ?[]const u8) void {
+    /// Without a type, the message is all there is to say.
+    fn denied(x: *CallRun, message: []const u8, reason_type: ?[]const u8, why: []const u8, kind: ?[]const u8, stop: ?[]const u8) void {
         const a = x.call.arena;
         const e = x.run.e;
+        const reason: ?[]const u8 = if (reason_type != null) why else null;
         const denial = json.object(a, .{
             .tool_name = x.call.name,
             .tool_use_id = x.call.id,
@@ -502,8 +540,13 @@ const CallRun = struct {
         if (x.call.cancel.requested()) return if (x.result.is_error) x.fail(canceled_text) else x.shorten();
         const h = x.run.e.hooks;
         const event: c.HookEvent = if (x.result.is_error) .PostToolUseFailure else .PostToolUse;
+        const kind = json.str(x.result.structured orelse .null, "errorType");
+        const text = if (x.result.is_error) types.resultText(x.call.arena, x.result.content, "\n") catch "" else "";
         const payload = if (x.result.is_error)
-            x.hookInput(.{ .@"error" = types.resultText(x.call.arena, x.result.content, "\n") catch "" })
+            x.hookInput(.{
+                .@"error" = if (std.mem.startsWith(u8, text, "Error: ")) text["Error: ".len..] else text,
+                .error_type = @as(?[]const u8, if (kind.len > 0) kind else null),
+            })
         else
             x.hookInput(.{ .tool_response = x.result.structured orelse x.result.content });
         h.fire(h.ptr, x.call.scope, event, payload, .{ .ctx = x, .func = afterPostHook });
@@ -528,19 +571,50 @@ const CallRun = struct {
     fn afterPostHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
         x.remind(o) catch {};
-        if (o.decision == .deny) x.feedback("blocking error", if (o.reason.len > 0) o.reason else "Blocked by a hook") catch {};
         if (o.stop) {
             x.hook_stop = true;
             // For the next Turn, which would not know why this one ended.
             x.feedback("stopped continuation", if (o.stop_reason.len > 0) o.stop_reason else o.reason) catch {};
         }
+        if (o.decision == .deny) x.blocked(o) catch {};
+        const replacement = o.updated_output orelse if (x.tool.?.vtable.hook_context != null) o.updated_mcp_output else null;
+        if (replacement) |v| if (!x.result.is_error) x.replaceOutput(v) catch {};
+        if (x.call.input_modified_by_hook) if (x.result.content == .string) {
+            const text = x.result.content.string;
+            x.result.content.string = std.fmt.allocPrint(x.call.arena, "{s}{s}[System] Tool input parameters were modified by a hook before execution.", .{ text, if (text.len > 0) "\n\n" else "" }) catch text;
+        };
         x.shorten();
+    }
+
+    fn blocked(x: *CallRun, o: *const c.HookOutcome) Allocator.Error!void {
+        const text = try o.blockedBy(x.call.arena);
+        if (o.hook_command.len == 0) return x.feedback("blocking error", text);
+        const what = try std.fmt.allocPrint(x.call.arena, "blocking error from command: \"{s}\"", .{o.hook_command});
+        try x.feedback(what, text);
+    }
+
+    /// The model sees `v` instead of what the tool said.
+    fn replaceOutput(x: *CallRun, v: json.Value) Allocator.Error!void {
+        const a = x.call.arena;
+        const own = try json.clone(a, v);
+        const blocks = own == .array and for (own.array.items) |b| {
+            if (json.str(b, "type").len == 0) break false;
+        } else own == .array;
+        x.result.content = if (own == .string or blocks) own else .{ .string = try json.stringifyOpts(a, own, .{ .sort_keys = false }) };
+        x.result.structured = own;
+        // The agent has not seen the file after all.
+        const file = json.str(x.call.input, "file_path");
+        if (std.mem.eql(u8, x.tool.?.spec.name, "Read")) if (x.call.scope.read_state.get(file)) |s| {
+            var state = s;
+            state.not_in_context = true;
+            try x.call.scope.read_state.put(file, state);
+        };
     }
 
     fn feedback(x: *CallRun, what: []const u8, reason: []const u8) Allocator.Error!void {
         const a = x.call.arena;
         const event = if (x.result.is_error) "PostToolUseFailure" else "PostToolUse";
-        try x.reminders.append(a, try std.fmt.allocPrint(a, "<system-reminder>\n{s}:{s} hook {s}: {s}\n</system-reminder>", .{ event, x.call.name, what, reason }));
+        try x.reminders.append(a, try std.fmt.allocPrint(a, "<system-reminder>\n{s}:{s} hook {s}: {s}\n</system-reminder>\n", .{ event, x.call.name, what, reason }));
     }
 
     /// The outcome is gone when the continuation returns.

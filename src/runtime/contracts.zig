@@ -234,6 +234,8 @@ pub const PermissionTarget = struct {
     },
     /// Applies when no rule matches and `kind` has no policy of its own.
     default: enum { allow, ask } = .ask,
+    /// Nobody can allow this call, for this reason.
+    refusal: ?[]const u8 = null,
 };
 
 /// `permission_target` is required so that a new tool cannot forget it.
@@ -260,6 +262,9 @@ pub const Tool = struct {
         preflight: ?*const fn (*anyopaque, *ToolCall, ToolCont) void = null,
         permission_target: *const fn (*anyopaque, *const ToolCall) PermissionTarget,
         run: *const fn (*anyopaque, *ToolCall, ToolCont) void,
+        /// Of tools that reach an MCP server: what hooks learn about it, or
+        /// null when this call concerns none.
+        hook_context: ?*const fn (*anyopaque, *const ToolCall) Allocator.Error!?json.Value = null,
     };
 };
 
@@ -296,6 +301,12 @@ pub const QueryOverlay = struct {
             .effort = if (o.effort) |s| try a.dupe(u8, s) else null,
         };
     }
+
+    /// `next` on top of `o`: rights add up, the rest is replaced. Copies.
+    pub fn with(o: QueryOverlay, next: QueryOverlay, a: Allocator) Allocator.Error!QueryOverlay {
+        const both = try std.mem.concat(a, []const u8, &.{ o.allowed_tools, next.allowed_tools });
+        return (QueryOverlay{ .allowed_tools = both, .model_key = next.model_key orelse o.model_key, .effort = next.effort orelse o.effort }).clone(a);
+    }
 };
 
 pub const ToolResult = struct {
@@ -305,7 +316,10 @@ pub const ToolResult = struct {
     hard_failure: bool = false,
     /// The frame field `tool_use_result`.
     structured: ?json.Value = null,
+    /// Messages behind the result. The first `followup_shown` also appear in
+    /// the output.
     followup: []const Message = &.{},
+    followup_shown: usize = 0,
     query_overlay: ?QueryOverlay = null,
     /// An entry of `result.permission_denials`.
     denial: ?json.Value = null,
@@ -490,6 +504,8 @@ pub const SelectContext = struct {
     turn_index: u32,
     /// Explicit override
     requested_key: ?[]const u8 = null,
+    /// Wins over every setting.
+    effort: ?[]const u8 = null,
     main_key: []const u8,
     parent: ?Selection = null,
 };
@@ -556,6 +572,31 @@ pub const HookEvent = enum {
     Notification,
     SubagentStart,
     SubagentStop,
+    // Valid in the settings, but nothing here raises them.
+    ImagePrepare,
+    Setup,
+    PreModelSwitch,
+    PostModelSwitch,
+    QueryEnd,
+    ConfigChange,
+    TeammateIdle,
+    InstructionsLoaded,
+    CwdChanged,
+    FileChanged,
+    WorktreeCreate,
+    WorktreeRemove,
+    Elicitation,
+    ElicitationResult,
+    TaskCreated,
+    TaskCompleted,
+
+    /// Whether anything in this program raises the event yet.
+    pub fn fired(e: HookEvent) bool {
+        return switch (e) {
+            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification => true,
+            else => false,
+        };
+    }
 };
 
 pub const HookOutcome = struct {
@@ -569,8 +610,25 @@ pub const HookOutcome = struct {
     updated_input: ?json.Value = null,
     updated_output: ?json.Value = null,
     updated_mcp_output: ?json.Value = null,
+    /// PermissionRequest only.
+    permission: PermissionVerdict = .{},
     /// Ready to append as system reminders, in order.
     reminders: []const []const u8 = &.{},
+
+    pub const PermissionVerdict = struct {
+        /// With an approval.
+        updates: []const PermissionUpdate = &.{},
+        /// With a refusal: the agent stops.
+        interrupt: bool = false,
+    };
+
+    /// Names the hook that blocked, for the model.
+    pub fn blockedBy(o: *const HookOutcome, a: Allocator) Allocator.Error![]const u8 {
+        const reason = if (o.stop_reason.len > 0) o.stop_reason else if (o.reason.len > 0) o.reason else "No reason provided";
+        if (o.hook_name.len == 0) return a.dupe(u8, reason);
+        if (o.hook_command.len == 0) return std.fmt.allocPrint(a, "{s} hook blocking error: {s}", .{ o.hook_name, reason });
+        return std.fmt.allocPrint(a, "{s} hook blocking error from command: \"{s}\": {s}", .{ o.hook_name, o.hook_command, reason });
+    }
 };
 
 /// The outcome is valid only during the call.
@@ -631,10 +689,12 @@ pub const ContextProvider = struct {
 
 pub const PendingInput = struct { message: Message, synthetic: bool = false, source_uuid: ?Uuid = null };
 
-/// Main thread, synchronous. Returned messages are copied into the session.
+/// Main thread, synchronous, before each request is put together; no tool call
+/// is running then. Returned messages are copied into the session. Input may
+/// join only `after_tools`.
 pub const DrainInput = struct {
     ptr: *anyopaque,
-    func: *const fn (*anyopaque, *Scope, Allocator) Allocator.Error![]const PendingInput,
+    func: *const fn (*anyopaque, *Scope, Allocator, after_tools: bool) Allocator.Error![]const PendingInput,
 };
 
 pub const BeforeRequestOutcome = union(enum) {
@@ -705,11 +765,15 @@ pub const TurnResult = struct {
     err: ?ModelError = null,
     /// A result for input that never reached a Turn.
     not_started: bool = false,
+    /// A hook refused the input.
+    refused: bool = false,
     /// `error_code` when it is a number.
     numeric_code: ?u32 = null,
     denials: []const json.Value = &.{},
     /// Overrides `terminal_reason`.
     terminal: ?[]const u8 = null,
+    /// For stderr.
+    note: []const u8 = "",
     /// The Turn answered a background task, not the user.
     notification: bool = false,
     /// Shown instead of `usage`, even where token counts are hidden.

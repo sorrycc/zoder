@@ -83,6 +83,28 @@ pub fn cacheControl(arena: Allocator, ttl: providers.CacheTtl) Allocator.Error!V
 }
 
 /// Compact JSON with keys in their original order.
+const no_vision_text = "[Image omitted: the current model does not support image input. Ask the user to switch to a vision-capable model if the image content is needed.]";
+
+/// The content of a tool result with a note in place of every picture that
+/// the model cannot see.
+pub fn visible(arena: Allocator, sel: types.Selection, content: Value) Allocator.Error!Value {
+    if (sel.model.vision or content != .array) return content;
+    var out = json.emptyArray(arena);
+    for (content.array.items) |x| try json.push(&out, if (types.isImage(x)) try json.object(arena, .{ .type = "text", .text = no_vision_text }) else x);
+    return out;
+}
+
+pub fn hasImage(content: Value) bool {
+    for (json.items(content)) |x| if (types.isImage(x)) return true;
+    return false;
+}
+
+/// `data:` URL of an image block.
+pub fn imageUrl(arena: Allocator, block: Value) Allocator.Error![]const u8 {
+    const source = json.get(block, "source") orelse .null;
+    return std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ json.str(source, "media_type"), json.str(source, "data") });
+}
+
 pub fn compact(arena: Allocator, v: Value) Allocator.Error![]const u8 {
     return json.stringifyOpts(arena, v, .{ .sort_keys = false });
 }

@@ -40,6 +40,9 @@ pub const Selector = struct {
             if (s.overrides.reset_thinking) prefs.thinking = null;
             prefs = prefs.merge(s.overrides.preferences);
         }
+        if (ctx.effort) |text| if (std.meta.stringToEnum(providers.Effort, text)) |e| {
+            prefs = prefs.merge(.{ .effort = e });
+        };
         return .{ .provider = ref.provider, .model = ref.model, .params = providers.resolveParams(ref.model, prefs) };
     }
 };

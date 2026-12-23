@@ -4,6 +4,7 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const c = @import("../runtime/contracts.zig");
+const update_json = @import("../permission/update_json.zig");
 const Allocator = std.mem.Allocator;
 
 pub const malformed_text = "Malformed permission response";
@@ -30,38 +31,12 @@ pub fn encode(a: Allocator, q: Question) Allocator.Error!json.Value {
         .title = q.title,
         .display_name = q.tool_name,
         .description = q.description,
-        .permission_suggestions = @as(?json.Value, if (q.ask.suggestions.len > 0) try suggestions(a, q.ask.suggestions) else null),
+        .permission_suggestions = @as(?json.Value, if (q.ask.suggestions.len > 0) try update_json.encode(a, q.ask.suggestions) else null),
         .blocked_path = q.ask.blocked_path,
         .decision_reason = @as(?[]const u8, if (reason.message.len > 0) reason.message else null),
         .decision_reason_type = reason.wireName(),
         .agent_id = q.agent_id,
     });
-}
-
-pub fn suggestions(a: Allocator, list: []const c.PermissionUpdate) Allocator.Error!json.Value {
-    var out = json.emptyArray(a);
-    for (list) |u| try json.push(&out, switch (u) {
-        .add_rules => |x| try rules(a, "addRules", x),
-        .replace_rules => |x| try rules(a, "replaceRules", x),
-        .remove_rules => |x| try rules(a, "removeRules", x),
-        .set_mode => |x| try json.object(a, .{ .type = "setMode", .mode = x.mode.wireName(), .destination = x.destination.wireName() }),
-        .add_directories => |x| try json.object(a, .{ .type = "addDirectories", .directories = x.directories, .destination = x.destination.wireName() }),
-        .remove_directories => |x| try json.object(a, .{ .type = "removeDirectories", .directories = x.directories, .destination = x.destination.wireName() }),
-    });
-    return out;
-}
-
-fn rules(a: Allocator, kind: []const u8, x: c.PermissionUpdate.Rules) Allocator.Error!json.Value {
-    var list = json.emptyArray(a);
-    for (x.rules) |text| {
-        const open = std.mem.findScalar(u8, text, '(');
-        const whole = open == null or !std.mem.endsWith(u8, text, ")");
-        try json.push(&list, try json.object(a, .{
-            .toolName = if (whole) text else text[0..open.?],
-            .ruleContent = if (whole) "" else text[open.? + 1 .. text.len - 1],
-        }));
-    }
-    return json.object(a, .{ .type = kind, .rules = list, .behavior = @as([]const u8, @tagName(x.behavior)), .destination = x.destination.wireName() });
 }
 
 // ---- answers ----------------------------------------------------------------
@@ -99,60 +74,8 @@ pub fn decode(a: Allocator, v: ?json.Value, tool_use_id: []const u8) Allocator.E
     };
     const list = json.get(x, "updatedPermissions") orelse .null;
     if (list == .null) return .{ .outcome = .{ .allow = .{ .updated_input = input } } };
-    const updates = try parseUpdates(a, list);
+    const updates = try update_json.parse(a, list);
     return .{ .outcome = .{ .allow = .{ .updated_input = input, .updates = updates orelse &.{} } }, .bad_updates = updates == null };
-}
-
-/// null when any part of the list is not valid.
-pub fn parseUpdates(a: Allocator, v: json.Value) Allocator.Error!?[]const c.PermissionUpdate {
-    if (v != .array) return null;
-    const out = try a.alloc(c.PermissionUpdate, v.array.items.len);
-    for (out, v.array.items) |*x, u| x.* = try parseUpdate(a, u) orelse return null;
-    return out;
-}
-
-fn parseUpdate(a: Allocator, v: json.Value) Allocator.Error!?c.PermissionUpdate {
-    const Kind = enum { addRules, replaceRules, removeRules, setMode, addDirectories, removeDirectories };
-    const kind = std.meta.stringToEnum(Kind, json.str(v, "type")) orelse return null;
-    const wanted = json.str(v, "destination");
-    const destination = for ([_]c.RuleSource{ .user, .project, .local, .session, .cli }) |s| {
-        if (std.mem.eql(u8, s.wireName(), wanted)) break s;
-    } else return null;
-    switch (kind) {
-        .setMode => {
-            const name = json.str(v, "mode");
-            for (std.enums.values(c.PermissionMode)) |m| if (std.mem.eql(u8, m.wireName(), name))
-                return .{ .set_mode = .{ .mode = m, .destination = destination } };
-            return null;
-        },
-        .addDirectories, .removeDirectories => {
-            const list = json.get(v, "directories") orelse return null;
-            if (list != .array) return null;
-            const out = try a.alloc([]const u8, list.array.items.len);
-            for (out, list.array.items) |*x, d| x.* = json.asStr(d) orelse return null;
-            const x: c.PermissionUpdate.Directories = .{ .directories = out, .destination = destination };
-            return if (kind == .addDirectories) .{ .add_directories = x } else .{ .remove_directories = x };
-        },
-        .addRules, .replaceRules, .removeRules => {
-            const behavior = std.meta.stringToEnum(c.RuleBehavior, json.str(v, "behavior")) orelse return null;
-            const list = json.get(v, "rules") orelse return null;
-            if (list != .array) return null;
-            const out = try a.alloc([]const u8, list.array.items.len);
-            for (out, list.array.items) |*x, r| {
-                const tool = json.str(r, "toolName");
-                if (tool.len == 0) return null;
-                const content = json.get(r, "ruleContent") orelse .null;
-                if (content != .null and content != .string) return null;
-                x.* = if (content == .string and content.string.len > 0) try std.fmt.allocPrint(a, "{s}({s})", .{ tool, content.string }) else tool;
-            }
-            const x: c.PermissionUpdate.Rules = .{ .rules = out, .behavior = behavior, .destination = destination };
-            return switch (kind) {
-                .addRules => .{ .add_rules = x },
-                .replaceRules => .{ .replace_rules = x },
-                else => .{ .remove_rules = x },
-            };
-        },
-    }
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -177,7 +100,7 @@ test "permission_wire: a question" {
         \\{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm a"},"tool_use_id":"t1","display_name":"Bash","description":"Delete a","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"rm (a)"},{"toolName":"Read","ruleContent":""}],"behavior":"allow","destination":"session"},{"type":"setMode","mode":"acceptEdits","destination":"session"}],"decision_reason":"why","decision_reason_type":"rule"}
     , try json.stringifyOpts(a, v, .{ .sort_keys = false }));
     // What is suggested can be sent back.
-    const back = (try parseUpdates(a, json.get(v, "permission_suggestions").?)).?;
+    const back = (try update_json.parse(a, json.get(v, "permission_suggestions").?)).?;
     try testing.expectEqualStrings("Bash(rm (a))", back[0].add_rules.rules[0]);
     try testing.expectEqual(.accept_edits, back[1].set_mode.mode);
 }

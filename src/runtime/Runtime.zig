@@ -131,6 +131,38 @@ pub fn spawn(rt: *Runtime, cont: Cont, comptime func: anytype, payload: Payload(
     rt.jobs.concurrent(rt.io, Job.run, .{job}) catch Job.run(job);
 }
 
+/// Like `spawn`, for work that goes on until somebody ends it. It gets a thread
+/// of its own; a pool could be full of such work.
+pub fn spawnThread(rt: *Runtime, cont: Cont, comptime func: anytype, payload: Payload(func)) error{ OutOfMemory, NoThread }!void {
+    const Job = struct {
+        node: Node,
+        rt: *Runtime,
+        arena: std.heap.ArenaAllocator,
+        payload: Payload(func),
+        thread: std.Thread,
+
+        fn run(job: *@This()) void {
+            job.node.result = func(job.arena.allocator(), job.payload);
+            job.rt.post(&job.node);
+        }
+
+        fn dispose(node: *Node, r: *Runtime) void {
+            const job: *@This() = @fieldParentPtr("node", node);
+            job.thread.join(); // it is only leaving `post`
+            job.arena.deinit();
+            r.gpa.destroy(job);
+            r.inflight -= 1;
+        }
+    };
+    const job = try rt.gpa.create(Job);
+    errdefer rt.gpa.destroy(job);
+    job.* = .{ .node = .{ .cont = cont, .dispose = Job.dispose }, .rt = rt, .arena = .init(rt.gpa), .payload = payload, .thread = undefined };
+    rt.inflight += 1;
+    errdefer rt.inflight -= 1;
+    // The continuation runs on this thread, so not before `thread` is set.
+    job.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch return error.NoThread;
+}
+
 /// Queues `cont(r)`. Any thread; never fails. What `r` points to must stay
 /// valid until the continuation ran.
 pub fn complete(rt: *Runtime, cont: Cont, r: Result) void {

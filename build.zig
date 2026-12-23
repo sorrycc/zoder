@@ -80,6 +80,13 @@ pub fn build(b: *std.Build) void {
     control.has_side_effects = true;
     b.step("control", "Test the control protocol of the Agent SDKs").dependOn(&control.step);
 
+    // Fake MCP and OAuth servers.
+    const protocol = b.addSystemCommand(&.{ "python3", "tests/protocol/run.py" });
+    protocol.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
+    protocol.addPrefixedArtifactArg("--binary=", exe);
+    protocol.has_side_effects = true;
+    b.step("protocol", "Test MCP servers and signing in to them").dependOn(&protocol.step);
+
     // The transcript must survive a kill at any moment.
     const crash = b.addSystemCommand(&.{ "bun", "tests/crash/kill9.ts" });
     crash.addArtifactArg(exe);

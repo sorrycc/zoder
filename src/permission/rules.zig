@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
+const mcp_names = @import("../mcp/names.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Rule = struct {
@@ -17,7 +18,7 @@ pub const Rule = struct {
 /// Never fails: text that is not `Tool(content)` becomes a tool name, which
 /// then matches nothing.
 pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Rule {
-    const whole: Rule = .{ .tool = c.Registry.canonicalName(text), .text = text };
+    const whole: Rule = .{ .tool = try mcp_names.rule(a, c.Registry.canonicalName(text)), .text = text };
     const open = firstUnescaped(text, '(') orelse return whole;
     const close = lastUnescaped(text, ')') orelse return whole;
     if (open == 0 or close <= open or close != text.len - 1) return whole;
@@ -79,7 +80,7 @@ pub fn kind(pattern: []const u8) Kind {
 /// else must be equal.
 pub fn matchContent(pattern: []const u8, value: []const u8, opts: struct { question_mark: bool = false }) bool {
     switch (kind(pattern)) {
-        .exact => return std.mem.eql(u8, pattern, value),
+        .exact => return if (opts.question_mark) wildcard(pattern, value, true) else std.mem.eql(u8, pattern, value),
         .prefix => {
             const prefix = pattern[0 .. pattern.len - 2];
             return std.mem.startsWith(u8, value, prefix) and (value.len == prefix.len or value[prefix.len] == ' ');

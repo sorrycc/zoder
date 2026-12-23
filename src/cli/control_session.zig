@@ -21,6 +21,8 @@ const StdioAsker = @import("../protocol/StdioAsker.zig");
 const envelope = @import("../protocol/envelope.zig");
 const HookEngine = @import("../hooks/Engine.zig");
 const McpClient = @import("../mcp/Client.zig");
+const McpManager = @import("../mcp/Manager.zig");
+const mcp_config = @import("../mcp/config.zig");
 const sdk_mcp = @import("../protocol/sdk_mcp.zig");
 const auth = @import("../mcp/auth.zig");
 const OAuth = @import("../protocol/OAuth.zig");
@@ -52,17 +54,15 @@ pub const Options = struct {
     hooks: *HookEngine,
     /// null when the model is a recording.
     custom: ?*CustomProvider,
-    registry: *c.Registry,
-    /// Servers outside the SDK. null until phase 4; their requests are then
-    /// answered as unsupported.
+    /// Signs in to servers, connects them again and switches them off.
     manager: ?auth.Manager = null,
+    /// It is a stand-in, whose servers nobody else knows.
+    fake_manager: bool = false,
     oauth_limit_ms: u64 = OAuth.default_limit_ms,
     /// The Python SDK, which knows `mcp_oauth_required`.
     python: bool = false,
     /// Servers that `--mcp-config` places inside the SDK.
     declared_servers: []const []const u8 = &.{},
-    /// Answers permission questions, so the model must not see it.
-    prompt_tool: ?[]const u8 = null,
     prompt: prompt.SystemOptions,
 };
 
@@ -76,7 +76,6 @@ pub const ControlSession = struct {
     control: Control = undefined,
     asker: StdioAsker = undefined,
     policy: ?Policy = null,
-    servers: std.ArrayList(*McpClient) = .empty,
     oauth: ?OAuth = null,
     queue: InputQueue,
     phase: enum { awaiting_init, initializing, ready, closing } = .awaiting_init,
@@ -129,6 +128,7 @@ pub const ControlSession = struct {
         o.hooks.warn = .{ .ptr = s, .func = warn };
         o.hooks.session.model = .{ .ptr = s, .get = modelName };
         if (o.stdio_prompts) executor.asker = s.asker.asker();
+        session.o.mcp.o.client.bridge = sdk_mcp.bridge(&s.control);
         session.o.tasks.main_input = s.queue.mainInput();
         session.o.capabilities = &capabilities;
         session.driver = .{ .ptr = s, .run = run, .waiting = hasInput, .next = next, .drain = drain, .announced = announced, .finishing = finishing };
@@ -145,8 +145,6 @@ pub const ControlSession = struct {
         if (s.o.custom) |p| p.policy = null;
         if (s.policy) |*p| p.deinit();
         if (s.oauth) |*x| x.deinit();
-        for (s.servers.items) |x| x.destroy();
-        s.servers.deinit(s.rt.gpa);
         for (s.waiting.items) |r| r.destroy();
         s.waiting.deinit(s.rt.gpa);
         if (s.init_request) |r| r.destroy();
@@ -343,6 +341,7 @@ pub const ControlSession = struct {
         const item = s.queue.pop() orelse return;
         defer item.destroy(s.rt.gpa);
         const m = &item.input;
+        try s.describeServers(s.arena.allocator());
         s.joined.clearRetainingCapacity();
         s.running = true;
         defer {
@@ -578,15 +577,47 @@ pub const ControlSession = struct {
     fn setServers(s: *ControlSession, a: Allocator, id: []const u8, body: json.Value) Allocator.Error!void {
         const servers = json.get(body, "servers") orelse .null;
         if (servers != .object) return s.control.fail(id, "`servers` must be an object keyed by server name", null);
-        var errors = json.emptyObject();
+        var list: std.ArrayList(mcp_config.Server) = .empty;
+        var problems: std.ArrayList([2][]const u8) = .empty;
+        var warnings: std.ArrayList([]const u8) = .empty;
         for (servers.object.keys(), servers.object.values()) |name, config| {
             if (config != .object) {
-                try json.put(a, &errors, name, .{ .string = "Config must be an object" });
-            } else if (!std.mem.eql(u8, json.str(config, "type"), "sdk")) {
-                try json.put(a, &errors, name, .{ .string = "MCP servers are not supported yet" });
+                try problems.append(a, .{ name, "Config must be an object" });
+                continue;
+            }
+            // Those inside the host are fixed by `initialize`.
+            if (std.mem.eql(u8, json.str(config, "type"), "sdk")) continue;
+            switch (try mcp_config.parse(a, name, config, s.rt.env, .dynamic, "the SDK host", &warnings)) {
+                .ok => |x| try list.append(a, x),
+                .bad => |why| try problems.append(a, .{ name, why }),
             }
         }
-        s.control.reply(id, try json.object(a, .{ .added = json.emptyArray(a), .removed = json.emptyArray(a), .errors = errors }));
+        for (warnings.items) |w| s.session.say("Warning: {s}", .{w});
+        const Reply = struct {
+            s: *ControlSession,
+            id: []const u8,
+
+            fn done(ctx: *anyopaque, rt: *c.Runtime, r: *const McpManager.SetServers) void {
+                const x: *@This() = @ptrCast(@alignCast(ctx));
+                defer {
+                    rt.gpa.free(x.id);
+                    rt.gpa.destroy(x);
+                }
+                var arena: std.heap.ArenaAllocator = .init(rt.gpa);
+                defer arena.deinit();
+                x.send(arena.allocator(), r) catch x.s.control.fail(x.id, "Out of memory", null);
+            }
+            fn send(x: *@This(), al: Allocator, r: *const McpManager.SetServers) Allocator.Error!void {
+                var errors = json.emptyObject();
+                for (r.errors) |e| try json.put(al, &errors, e[0], .{ .string = e[1] });
+                x.s.control.reply(x.id, try json.object(al, .{ .added = r.added, .removed = r.removed, .errors = errors }));
+            }
+        };
+        const x = try s.rt.gpa.create(Reply);
+        errdefer s.rt.gpa.destroy(x);
+        x.* = .{ .s = s, .id = try s.rt.gpa.dupe(u8, id) };
+        errdefer s.rt.gpa.free(x.id);
+        try s.session.o.mcp.setDynamic(list.items, problems.items, .{ .ctx = x, .func = Reply.done });
     }
 
     fn listModels(ptr: *anyopaque, a: Allocator) Allocator.Error!json.Value {
@@ -610,55 +641,15 @@ pub const ControlSession = struct {
 
     // ---- MCP servers in the host ----------------------------------------------
 
-    /// Connects the servers of an `initialize` request side by side. One that
-    /// fails is only reported.
-    fn connectServers(s: *ControlSession, a: Allocator, body: json.Value) error{OutOfMemory}!void {
+    /// Adds the servers of an `initialize` request and connects all servers of
+    /// the session. One that fails is only reported.
+    fn connectServers(s: *ControlSession, body: json.Value) error{OutOfMemory}!void {
         const overrides = json.get(body, "sdkMcpToolOverrides") orelse .null;
         for (json.arr(body, "sdkMcpServers")) |v| {
             const name = json.asStr(v) orelse continue;
-            if (name.len == 0 or s.server(name) != null) continue;
-            const x: *McpClient = try .create(s.rt, name, sdk_mcp.bridge(&s.control));
-            errdefer x.destroy();
-            x.overrides = try json.clone(x.arena.allocator(), json.get(overrides, name) orelse .null);
-            try s.servers.append(s.rt.gpa, x);
+            _ = try s.session.o.mcp.addSdk(name, json.get(overrides, name) orelse .null);
         }
-        const Wait = struct {
-            open: usize,
-            done: bool = false,
-            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
-                const w: *@This() = @ptrCast(@alignCast(ctx.?));
-                w.open -= 1;
-                w.done = w.open == 0;
-            }
-        };
-        if (s.servers.items.len == 0) return;
-        var wait: Wait = .{ .open = s.servers.items.len };
-        for (s.servers.items) |x| x.connect(.{ .ctx = &wait, .func = Wait.on });
-        s.rt.pumpUntil(&wait.done);
-
-        for (s.servers.items) |x| {
-            if (x.status != .connected) continue;
-            s.o.registry.setOwned(.{ .mcp = x.name }, try x.registryTools(a)) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Conflict => {
-                    x.status = .disconnected;
-                    x.problem = "Another tool already has the name of one of its tools";
-                },
-            };
-        }
-        var names: std.ArrayList([]const u8) = .empty;
-        for (s.o.registry.entries.items) |e| try names.append(a, e.tool.spec.name);
-        var hidden: std.ArrayList([]const u8) = .empty;
-        try hidden.appendSlice(a, try s.session.o.engine.hiddenTools(a, names.items));
-        // Rules name a tool by its server, also when the host renamed it.
-        for (s.servers.items) |x| for (x.tools) |*t| if ((try s.session.o.engine.hiddenTools(a, &.{t.qualified})).len > 0) try hidden.append(a, t.name);
-        if (s.o.prompt_tool) |t| try hidden.append(a, t);
-        s.session.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items });
-    }
-
-    fn server(s: *ControlSession, name: []const u8) ?*McpClient {
-        for (s.servers.items) |x| if (std.mem.eql(u8, x.name, name)) return x;
-        return null;
+        try s.session.connect();
     }
 
     fn wireStatus(x: McpClient.Status) []const u8 {
@@ -675,25 +666,27 @@ pub const ControlSession = struct {
 
     fn serverStatus(s: *ControlSession, a: Allocator) Allocator.Error!json.Value {
         var out = json.emptyArray(a);
-        for (s.servers.items) |x| {
+        for (try s.session.o.mcp.statuses(a)) |x| {
             var list = json.emptyArray(a);
-            for (x.tools) |*t| try json.push(&list, try json.object(a, .{ .name = t.name, .description = t.description, .annotations = try McpClient.statusAnnotations(a, t) }));
+            if (x.status == .connected) for (x.tools) |*t| try json.push(&list, try json.object(a, .{ .name = t.qualified, .description = t.description, .annotations = try McpClient.statusAnnotations(a, t) }));
+            // No addresses, arguments, variables or headers: they can hold keys.
             try json.push(&out, try json.object(a, .{
                 .name = x.name,
                 .status = wireStatus(x.status),
-                .config = .{ .type = "sdk", .name = x.name },
+                .config = .{ .type = x.kind, .name = x.name, .command = @as(?[]const u8, if (x.command.len > 0) x.command else null) },
+                .scope = @as(?[]const u8, if (std.mem.eql(u8, x.kind, "sdk")) null else x.scope),
                 .tools = list,
                 .@"error" = @as(?[]const u8, if (x.problem.len > 0) x.problem else null),
             }));
         }
-        for (s.o.declared_servers) |name| if (s.server(name) == null) try json.push(&out, try json.object(a, .{
+        for (s.o.declared_servers) |name| if (s.session.o.mcp.find(name) == null) try json.push(&out, try json.object(a, .{
             .name = name,
             .status = "failed",
             .config = .{ .type = "sdk", .name = name },
             .tools = json.emptyArray(a),
             .@"error" = undeclared_text,
         }));
-        if (s.o.manager) |m| for (try m.vtable.statuses(m.ptr, a)) |x| try json.push(&out, try json.object(a, .{
+        if (s.o.fake_manager) if (s.o.manager) |m| for (try m.vtable.statuses(m.ptr, a)) |x| try json.push(&out, try json.object(a, .{
             .name = x.name,
             .status = wireStatus(x.status),
             .config = .{ .type = x.kind, .name = x.name },
@@ -706,8 +699,8 @@ pub const ControlSession = struct {
     /// For `init` frames.
     fn describeServers(s: *ControlSession, a: Allocator) Allocator.Error!void {
         var out: std.ArrayList(c.InitInfo.McpServer) = .empty;
-        for (s.servers.items) |x| try out.append(a, .{ .name = x.name, .status = wireStatus(x.status) });
-        for (s.o.declared_servers) |name| if (s.server(name) == null) try out.append(a, .{ .name = name, .status = "failed" });
+        for (try s.session.o.mcp.statuses(a)) |x| try out.append(a, .{ .name = x.name, .status = wireStatus(x.status) });
+        for (s.o.declared_servers) |name| if (s.session.o.mcp.find(name) == null) try out.append(a, .{ .name = name, .status = "failed" });
         s.session.o.mcp_servers = out.items;
     }
 
@@ -765,32 +758,19 @@ pub const ControlSession = struct {
         }
     };
 
-    /// Tells the hooks that the session begins; the first Turn waits for them.
-    fn startHooks(s: *ControlSession) error{OutOfMemory}!void {
-        const Wait = struct {
-            s: *ControlSession,
-            done: bool = false,
-            fn on(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
-                const w: *@This() = @ptrCast(@alignCast(ctx.?));
-                w.s.greet(o.reminders) catch w.s.outOfMemory();
-                w.done = true;
-            }
-        };
-        var wait: Wait = .{ .s = s };
-        const h = s.o.hooks.hooks();
-        const input_value = try json.object(s.arena.allocator(), .{ .source = @as([]const u8, if (s.session.o.resumed) "resume" else "startup") });
-        h.fire(h.ptr, s.session.scope, .SessionStart, input_value, .{ .ctx = &wait, .func = Wait.on });
-        s.rt.pumpUntil(&wait.done);
-    }
-
-    fn greet(s: *ControlSession, reminders: []const []const u8) Allocator.Error!void {
-        const a = s.arena.allocator();
-        const blocks = try a.alloc(types.Block, reminders.len);
-        for (blocks, reminders) |*b, text| b.* = .{ .text = .{ .text = try a.dupe(u8, text) } };
-        s.session.greeting = blocks;
-    }
-
     // ---- initialize ---------------------------------------------------------
+
+    /// What can follow a slash. `skills`: those that the model may use too.
+    fn commandList(s: *ControlSession, a: Allocator, skills: bool) Allocator.Error!json.Value {
+        const catalog = s.session.o.skills;
+        var out = json.emptyArray(a);
+        if (!skills) try json.push(&out, try json.object(a, .{ .name = "compact", .description = "Summarizes the conversation to free up context", .argumentHint = "[instructions]" }));
+        for (try catalog.commands(a)) |x| {
+            if (skills and !catalog.allowed(x.name)) continue;
+            try json.push(&out, try json.object(a, .{ .name = x.name, .description = x.description, .argumentHint = x.argument_hint }));
+        }
+        return out;
+    }
 
     fn initialize(s: *ControlSession, r: *Request) error{OutOfMemory}!void {
         const a = s.arena.allocator();
@@ -803,9 +783,9 @@ pub const ControlSession = struct {
         if (s.phase == .closing) return s.control.fail(r.id, closing_text, null);
         s.session.announce();
         s.control.reply(r.id, try json.object(a, .{
-            .commands = json.emptyArray(a),
+            .commands = try s.commandList(a, false),
             .agents = json.emptyArray(a),
-            .skills = json.emptyArray(a),
+            .skills = try s.commandList(a, true),
             .output_style = "default",
             .available_output_styles = .{"default"},
             .models = try s.models(a),
@@ -814,7 +794,7 @@ pub const ControlSession = struct {
             .permissionMode = s.session.o.engine.effectiveMode(s.session.scope).wireName(),
             .pid = std.c.getpid(),
         }));
-        try s.startHooks();
+        try s.session.begin(); // the first Turn waits for the hooks
         if (s.phase == .initializing) s.phase = .ready;
         if (s.oauth) |*x| {
             x.ready = s.phase == .ready;
@@ -848,8 +828,14 @@ pub const ControlSession = struct {
             s.policy = .{ .control = &s.control, .selector = &p.selector, .scope = s.session.scope, .models = .{ .ptr = s, .list = listModels } };
             p.policy = s.policy.?.modelPolicy();
         };
+        if (json.get(body, "skills")) |v| if (v == .array) {
+            const list = try a.alloc([]const u8, v.array.items.len);
+            for (list, v.array.items) |*x, y| x.* = y.string; // checked above
+            try s.session.o.skills.setAllowlist(list);
+        };
+        s.o.prompt.skills = (try s.session.o.skills.modelVisible(a, true)).len > 0;
         if (json.get(body, "hooks")) |v| try s.o.hooks.registerCallbacks(v);
-        try s.connectServers(a, body);
+        try s.connectServers(body);
         try s.describeServers(a);
         s.o.prompt.tools = s.session.scope.tools;
         s.session.setSystem(try prompt.system(a, s.o.prompt));

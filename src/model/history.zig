@@ -138,13 +138,21 @@ fn flushUser(arena: Allocator, out: *std.ArrayList(Message), results: *std.Array
     }
     if (reminders.items.len > 0) {
         const r = &blocks.items[results.items.len - 1].tool_result;
+        const pictures = for (json.items(r.content)) |x| {
+            if (types.isImage(x)) break true;
+        } else false;
         var text: std.ArrayList(u8) = .empty;
-        try text.appendSlice(arena, std.mem.trim(u8, try types.resultText(arena, r.content, "\n\n"), " \t\r\n"));
+        if (!pictures) try text.appendSlice(arena, std.mem.trim(u8, try types.resultText(arena, r.content, "\n\n"), " \t\r\n"));
         for (reminders.items) |s| {
             if (text.items.len > 0) try text.appendSlice(arena, "\n\n");
             try text.appendSlice(arena, s);
         }
-        r.content = .{ .string = text.items };
+        if (pictures) {
+            var list = json.emptyArray(arena);
+            for (json.items(r.content)) |x| try json.push(&list, x);
+            try json.push(&list, try json.object(arena, .{ .type = "text", .text = text.items }));
+            r.content = list;
+        } else r.content = .{ .string = text.items };
     }
     try out.append(arena, .{ .role = .user, .blocks = blocks.items });
     results.* = .empty;

@@ -159,7 +159,7 @@ const cases = {
     }
     await c.end();
     assert.deepEqual(calls.slice(start), ['yes', 'changed']);
-    assert.equal(titles[0], 'probe (box)');
+    assert.equal(titles[0], 'probe (box MCP Server)');
   },
 
   async 'a model from the host'() {

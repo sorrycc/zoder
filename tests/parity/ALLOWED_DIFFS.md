@@ -9,16 +9,19 @@ request; anything not listed here is a failure.
 | Difference | Reason |
 |---|---|
 | No `system/artifacts_update` frame | Artifacts do not exist here |
-| No `system/hook_diagnostics` frame | Phase 4 |
+| An empty `system/hook_diagnostics` frame is only checked to come before the first other frame | Counting it would shift the index of every later frame |
 | No `system/agents_md_size_warning` frame | The model is told about the truncation; QC sends the same frame twice |
 | No `tool_use_result.telemetryExecutionId` | No telemetry |
-| `init` lists (`tools`, `slash_commands`, `agents`, `skills`) are compared by type only | More tools, commands, agents and skills arrive in phases 4 and 5 |
+| `init` lists (`tools`, `slash_commands`, `agents`) are compared by type only; `skills` without the built-in ones that only QC has | QC has more tools, commands, agents and built-in skills |
+| Skills are listed by name | QC lists them as the file system returns them |
+| `mcp_context` has no `plugin` | There are no plugins |
+| Files with long or binary output of MCP tools have other paths | They are with the session, not in `/tmp` |
 | Request `tools` are not compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The seven definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
 | Session files are in `~/.qodercli-zig`, output of background commands too | QC's directories are never written; its background output goes to `/tmp/qwen-code-<uid>` |
 | No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
 | Frames about tasks and compaction are compared without their position (`unordered`) | In QC they overtake the messages; here they come when it happens |
 | `status: null` once at the end of a compaction | QC can send it twice |
-| No agent and skill list blocks in the first message | Phases 5 and 4 |
+| No list of agents in the first message | Phase 5 |
 | The system prompt lacks the lines in `omitted-prompt-lines.txt` | They describe tools that are not registered yet |
 
 ## In single scenarios (`differs` in `scenarios.ts`)
@@ -27,7 +30,12 @@ request; anything not listed here is a failure.
 |---|---|---|
 | `gemini-tool`, `gemini-tool-null-args` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
-| `slash-unknown` | The note names no available commands | There are none |
+| `hooks_*`, `mcp_*`, `skills*` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
+| `hooks_command-compact` | As `manual-compact` | |
+| `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
+| `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
+| `mcp_stdio-broken` | The tools of a server that died are removed, and the error says how it ended | QC keeps offering them |
+| `skills-slash-builtin` | Variables in the text of the skill are filled in | QC run from source leaves them; a release does not |
 | `cut-complete-tool` | A finished tool call of a cut stream is not run, but recorded as not executed | Tools start only after the whole message arrived (01 §9.4) |
 | `conn-refused` | Wording after `ECONNREFUSED:` | QC repeats Bun's text |
 | `effort-invalid`, `thinking-no-budget` | No "unexpected critical error" prefix and stack trace | They are usage errors |
@@ -61,6 +69,49 @@ request; anything not listed here is a failure.
 | An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
 | Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
+
+## Hooks
+
+| Difference | Reason |
+|---|---|
+| Plain text from a PreToolUse hook never allows a call; only a JSON decision does | A hook that prints a log line should not grant anything |
+| `continue: false` from a PreToolUse hook ends the turn | As its documentation says; QC goes on |
+| A hook that prints broken JSON fails with another parser message | Different JSON parser |
+| What a PostCompact hook adds is also kept after `/compact` | QC loses it there |
+| Hook failures are on stderr only with text output | The frames have them |
+| At most 50 continuations in a row by Stop hooks | A hook that always refuses would never end |
+| HTTP hooks do not follow redirects | The list of allowed addresses would be worth nothing |
+| At most 4 MiB of output per hook | Memory |
+| The number of hooks and servers that project settings start is on stderr | They run without a question |
+
+## MCP servers
+
+| Difference | Reason |
+|---|---|
+| `mcp_list`, `mcp_get` and `mcp_call` are offered only while a server has tools that are not declared | They would have nothing to list |
+| Inline JSON of `--mcp-config` is not repeated in warnings | It can hold tokens |
+| Pictures are not scaled down; one of more than 5 MB becomes a note | There is no image library |
+| A new list of tools is announced with the next request | QC can be one request late |
+| Servers of an agent are visible to that agent only | QC shows them to the whole session |
+| OAuth addresses must be encrypted, or local when the server is local, and must not lead into a private network that the server is not in | They come from strangers |
+| Requests with codes and secrets do not follow redirects | The same |
+| `scopes_supported` of the authorization server is not used | It lists what exists, not what the server needs |
+| With a single prompt, `authenticate` answers with the command to run | QC gives an address, but ends before the browser comes back |
+| Tokens are stored apart from those of qodercli and never read from there | A refresh token that is replaced would sign the other program out |
+
+## Skills
+
+| Difference | Reason |
+|---|---|
+| A skill whose restrictions cannot be read is not loaded | QC runs it without them |
+| Using a skill again sends its text again | It may have been compacted away |
+| Built-in skills are only `agent-creator`, `skill-creator` and `hook-config` | The others need tools that do not exist here |
+| Skills in subdirectories are not found while working there; usage does not change the order | Not planned |
+| No line about an activated skill on stdout | It is not part of the answer |
+| Commands inside a skill raise no PermissionRequest hook | They are checked like other commands, and refused when a question would be needed |
+| `context: fork` fails | Phase 5 |
+| Built-in slash commands of the terminal UI are refused | QC sends some of them to the model as text |
+| Hooks for `/skill` get the model of the session | QC leaves it out |
 
 ## Control protocol
 

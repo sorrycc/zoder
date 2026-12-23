@@ -6,7 +6,7 @@
 
 | File here | Source |
 |---|---|
-| `src/tools/definitions.json`, `src/permission/shell/readonly_flags.json`, `src/agent/prompt/*.md` | qodercli, Apache License 2.0 |
+| `src/tools/definitions.json`, `src/permission/shell/readonly_flags.json`, `src/agent/prompt/*.md`, `src/skills/builtin/*.md` | qodercli, Apache License 2.0 |
 | `src/tools/search/file_types.json` | `rg --type-list` of ripgrep, MIT or Unlicense, copyright Andrew Gallant |
 | `src/base/unicode_ranges.zig` | The Unicode Character Database, Unicode License |
 
@@ -17,7 +17,7 @@
 
 | File here | oi file | Change |
 |---|---|---|
-| `src/base/json.zig` | `src/json.zig` | The last of several equal object keys wins |
+| `src/base/json.zig` | `src/json.zig` | The last of several equal object keys wins; nesting has a limit |
 | `src/base/util.zig` | `src/util.zig` | None |
 | `src/base/platform.zig` | `src/platform.zig` | `OI_SHELL` renamed to `QODERCLI_ZIG_SHELL` |
 | `src/base/regex.zig` | `src/regex.zig` | `\w`, `\d`, `\s` and `\b` know Unicode; CRLF line ends |
@@ -26,6 +26,8 @@
 | `src/base/frontmatter.zig` | `src/frontmatter.zig` | None |
 | `src/model/sse.zig` | `src/sse.zig` | Size limits; the handler can stop the stream |
 | `src/model/transport.zig` | `src/transport.zig` | Proxy, CA and `NO_PROXY` code kept; requests rewritten |
+| `src/mcp/Client.zig` (`fileUri`), `src/mcp/http.zig` (`encodeValue`) | `src/plane/mcp.zig` | Names |
+| `src/mcp/oauth/discovery.zig`, `src/mcp/oauth/token.zig` (parts) | `src/oauth.zig` | Resource and issuer checks, every request through `net.zig`, scopes and audiences |
 
 MIT License
 

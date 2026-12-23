@@ -15,7 +15,7 @@ const version = @import("build_options").version;
 
 pub const Header = http.Header;
 
-const user_agent = "qodercli-zig/" ++ version;
+pub const user_agent = "qodercli-zig/" ++ version;
 const max_error_body = 1 << 20;
 
 /// The shared client. Thread-safe for one request per thread.
@@ -284,7 +284,7 @@ fn ipMatchesCidr(ip: Io.net.IpAddress, net: Io.net.IpAddress, prefix_len: u8) bo
     };
 }
 
-fn ensureCaBundle(c: *http.Client) http.Client.RequestError!void {
+pub fn ensureCaBundle(c: *http.Client) http.Client.RequestError!void {
     if (http.Client.disable_tls) unreachable;
     const io = c.io;
     {
@@ -308,7 +308,7 @@ fn ensureCaBundle(c: *http.Client) http.Client.RequestError!void {
 }
 
 /// Connects through the HTTPS proxy, or returns null when none applies to `uri`.
-fn openTunnel(c: *http.Client, env: *const std.process.Environ.Map, uri: std.Uri) !?*Tunnel {
+pub fn openTunnel(c: *http.Client, env: *const std.process.Environ.Map, uri: std.Uri) !?*Tunnel {
     const proxy = c.https_proxy orelse return null;
     if (http.Client.Protocol.fromUri(uri) != .tls or shouldBypassProxy(env, uri)) return null;
     try ensureCaBundle(c);
@@ -320,7 +320,7 @@ fn openTunnel(c: *http.Client, env: *const std.process.Environ.Map, uri: std.Uri
 /// Opens an HTTP request on `c`, bypassing configured proxies when `uri`
 /// matches `no_proxy` / `NO_PROXY` in `env`. HTTPS through a proxy needs the
 /// connection of a `Tunnel`.
-fn openRequest(
+pub fn openRequest(
     c: *http.Client,
     env: *const std.process.Environ.Map,
     method: http.Method,

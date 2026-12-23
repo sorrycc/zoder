@@ -28,7 +28,7 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
     var messages = json.emptyArray(arena);
     for (req.messages, 0..) |m, mi| {
         var blocks = json.emptyArray(arena);
-        for (m.blocks) |b| if (try encodeBlock(arena, b, p.preserve != false)) |v| try json.push(&blocks, v);
+        for (m.blocks) |b| if (try encodeBlock(arena, sel, b, p.preserve != false)) |v| try json.push(&blocks, v);
         const list = blocks.array.items;
         if (list.len == 0) continue;
         if (last_user == mi) try json.put(arena, &list[list.len - 1], "cache_control", cache.?);
@@ -85,7 +85,7 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
 }
 
 /// null for blocks the API would reject.
-fn encodeBlock(arena: Allocator, b: types.Block, preserve: bool) Allocator.Error!?Value {
+fn encodeBlock(arena: Allocator, sel: types.Selection, b: types.Block, preserve: bool) Allocator.Error!?Value {
     switch (b) {
         .text => |t| return if (t.text.len == 0) null else try json.object(arena, .{ .type = "text", .text = t.text }),
         .thinking => |t| {
@@ -103,7 +103,7 @@ fn encodeBlock(arena: Allocator, b: types.Block, preserve: bool) Allocator.Error
             return try json.object(arena, .{
                 .type = "tool_result",
                 .tool_use_id = r.tool_use_id,
-                .content = r.content,
+                .content = try common.visible(arena, sel, r.content),
                 .is_error = @as(?bool, if (r.is_error) true else null),
             });
         },

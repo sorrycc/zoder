@@ -1,5 +1,5 @@
-// Adapted from oi dafb92a, MIT (see THIRD_PARTY_NOTICES.md). Change: the last of
-// several equal object keys wins, as in JavaScript.
+// Adapted from oi dafb92a, MIT (see THIRD_PARTY_NOTICES.md). Changes: the last of
+// several equal object keys wins, as in JavaScript; nesting has a limit.
 //! JSON helpers over `std.json.Value`.
 //!
 //! oi keeps provider-neutral history as dynamic JSON trees: canonical
@@ -15,13 +15,38 @@ pub const Value = std.json.Value;
 pub const ObjectMap = std.json.ObjectMap;
 pub const Array = std.json.Array;
 
+/// Much of the code that reads values is recursive. Nothing real comes close.
+const max_depth = 512;
+
+/// Text can come from anywhere, and a few megabytes of `[` would use up the
+/// stack later on.
+fn checkDepth(text: []const u8) error{TooDeep}!void {
+    var depth: usize = 0;
+    var quoted = false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '\\' => i += @intFromBool(quoted),
+        '"' => quoted = !quoted,
+        '[', '{' => if (!quoted) {
+            depth += 1;
+            if (depth > max_depth) return error.TooDeep;
+        },
+        ']', '}' => if (!quoted) {
+            depth -|= 1;
+        },
+        else => {},
+    };
+}
+
 pub fn parse(arena: Allocator, text: []const u8) !Value {
+    try checkDepth(text);
     return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
 }
 
 /// Zero-copy parse: unescaped string values and keys borrow directly from
 /// `text`, which must outlive the returned Value (e.g. both live in the same arena).
 pub fn parseBorrowed(arena: Allocator, text: []const u8) !Value {
+    try checkDepth(text);
     return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_if_needed, .duplicate_field_behavior = .use_last });
 }
 
@@ -453,6 +478,17 @@ pub fn fmtValue(v: Value) std.fmt.Alt(Value, formatValue) {
 
 fn formatValue(v: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
     return write(w, v, .{});
+}
+
+test "json: nesting has a limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep: [2 * max_depth + 2]u8 = @as([max_depth + 1]u8, @splat('[')) ++ @as([max_depth + 1]u8, @splat(']'));
+    try std.testing.expect(parseOrNull(a, &deep) == null and parseBorrowedOrNull(a, &deep) == null);
+    try std.testing.expect(parseOrNull(a, deep[1 .. deep.len - 1]) != null);
+    const text = "\"[\\\"" ++ deep[0..max_depth] ++ "\"";
+    try std.testing.expect(parseOrNull(a, text).? == .string);
 }
 
 test "accessors are total" {

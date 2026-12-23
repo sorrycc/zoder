@@ -23,6 +23,9 @@ broken: bool = false,
 lost: ?anyerror = null,
 /// Set together with `broken` when a line was too long to send.
 oversized: bool = false,
+/// Called once, before the first frame of the conversation.
+before_messages: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque) void } = null,
+announced: bool = false,
 
 pub const max_frame_bytes = 16 << 20;
 
@@ -38,6 +41,17 @@ fn emitErased(ptr: *anyopaque, scope: *const c.Scope, f: c.Frame) void {
 pub fn emit(e: *Emitter, scope: *const c.Scope, f: c.Frame) void {
     if (e.broken) return;
     if (e.format != .@"stream-json" and f != .result) return;
+    switch (f) {
+        .init => e.announced = true,
+        .user_replay => {},
+        else => if (e.announced) if (e.before_messages) |x| {
+            const other = f == .system and !std.mem.eql(u8, json.str(f.system, "subtype"), "compact_boundary");
+            if (!other) {
+                e.before_messages = null;
+                x.func(x.ptr);
+            }
+        },
+    }
     var arena: std.heap.ArenaAllocator = .init(e.rt.gpa);
     defer arena.deinit();
     // Losing output silently would be worse than stopping.

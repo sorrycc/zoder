@@ -37,7 +37,7 @@ pub const Bash = struct {
     env: env_mod.Options = .{},
     /// How long a command may run in the background by default.
     background_timeout_ms: u64 = 600_000,
-    /// Script of phase 4 hooks that runs before each command.
+    /// What hooks want each command to have in its environment, as a script.
     session_env: ?struct { ctx: *anyopaque, script: *const fn (*anyopaque, session_id: []const u8) ?[]const u8 } = null,
 
     pub fn tool(b: *Bash, arena: Allocator) Allocator.Error!c.Tool {
@@ -275,7 +275,7 @@ fn prepare(_: Allocator, r: *Run) c.Runtime.Result {
 }
 
 /// `SHELL` when it is bash or zsh, else the first of them in the usual places.
-fn findShell(a: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]const u8 {
+pub fn findShell(a: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]const u8 {
     const own = util.getenv(env, "SHELL");
     const name = util.basename(own);
     const supported = own.len > 0 and own[0] == '/' and (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "zsh"));
@@ -294,25 +294,38 @@ fn quoted(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
 
 /// The whole script. The command appears once, in single quotes.
 fn script(r: *Run) Allocator.Error![]const u8 {
-    const a = r.arena.allocator();
+    // Nothing follows a background command.
+    return scriptFor(r.b, r.arena.allocator(), r.scope, r.shell, r.command, r.output, if (r.background) null else r.cwd_file);
+}
+
+/// For `shell -c -l`. `cwd_file` gets the directory where the command ended.
+pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     // What the login files printed is not output of the command.
-    try out.print(a, ": >| {s}", .{try quoted(a, r.output)});
-    if (r.b.session_env) |s| if (s.script(s.ctx, r.scope.session_id)) |text| try out.print(a, " && {{ {s}\n}}", .{text});
-    if (r.scope.workspace.clean_git_env) {
+    try out.print(a, ": >| {s}", .{try quoted(a, output)});
+    if (b.session_env) |s| if (s.script(s.ctx, scope.session_id)) |text| try out.print(a, " && {{ {s}\n}}", .{text});
+    if (scope.workspace.clean_git_env) {
         // After the parts above, which could have set them again.
         try out.appendSlice(a, " && { unset");
         for (@import("../base/git.zig").selector_vars) |v| try out.print(a, " {s}", .{v});
         try out.appendSlice(a, "; true; }");
     }
-    const name = util.basename(r.shell);
+    const name = util.basename(shell);
     if (std.mem.startsWith(u8, name, "zsh")) {
         try out.appendSlice(a, " && { setopt NO_EXTENDED_GLOB 2>/dev/null || true; }");
     } else if (std.mem.startsWith(u8, name, "bash")) try out.appendSlice(a, " && { shopt -u extglob 2>/dev/null || true; }");
-    try out.print(a, " && eval {s}", .{try quoted(a, r.command)});
-    // Nothing follows a background command.
-    if (!r.background) try out.print(a, " && pwd -P >| {s}", .{try quoted(a, r.cwd_file)});
+    try out.print(a, " && eval {s}", .{try quoted(a, command)});
+    if (cwd_file) |file| try out.print(a, " && pwd -P >| {s}", .{try quoted(a, file)});
     return out.items;
+}
+
+/// The environment of a command.
+pub fn childEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.Error!std.process.Environ.Map {
+    var o = b.env;
+    o.clean_git = scope.workspace.clean_git_env;
+    var env = try env_mod.filter(a, scope.rt.env, o);
+    for ([_][2][]const u8{ .{ "TERM", "xterm-256color" }, .{ "PAGER", "cat" }, .{ "GIT_PAGER", "cat" }, .{ "GIT_EDITOR", "true" } }) |x| try env.put(x[0], x[1]);
+    return env;
 }
 
 fn prepared(ctx: ?*anyopaque, rt: *c.Runtime, res: c.Runtime.Result) void {
@@ -332,10 +345,7 @@ fn giveUp(r: *Run, result: c.ToolResult) void {
 
 fn launch(r: *Run) Allocator.Error!void {
     const a = r.arena.allocator();
-    var o = r.b.env;
-    o.clean_git = r.scope.workspace.clean_git_env;
-    var env = try env_mod.filter(a, r.rt.env, o);
-    for ([_][2][]const u8{ .{ "TERM", "xterm-256color" }, .{ "PAGER", "cat" }, .{ "GIT_PAGER", "cat" }, .{ "GIT_EDITOR", "true" } }) |x| try env.put(x[0], x[1]);
+    const env = try childEnv(r.b, a, r.scope);
     r.process = try Process.start(r.rt, .{
         .argv = &.{ r.shell, "-c", "-l", try script(r) },
         .env = &env,

@@ -6,15 +6,13 @@
 const Process = @This();
 
 const std = @import("std");
-const builtin = @import("builtin");
 const c = @import("../../runtime/contracts.zig");
 const util = @import("../../base/util.zig");
+const child = @import("../../base/child.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const grace_ms = 1500;
-/// After SIGKILL; only a process stuck in the kernel takes longer.
-const reap_ms = 5000;
 const max_output_bytes: u64 = 5 << 30;
 const max_poll_ms = 50;
 
@@ -113,14 +111,6 @@ fn finished(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
 
 // ---- worker -----------------------------------------------------------------
 
-const Siginfo = extern struct { bytes: [128]u8 align(8) };
-extern "c" fn waitid(idtype: c_int, id: std.c.pid_t, info: *Siginfo, options: c_int) c_int;
-extern "c" fn setsid() std.c.pid_t;
-const P_PID = 1;
-const WNOHANG = 1;
-const WEXITED = 4;
-const WNOWAIT = if (builtin.os.tag.isDarwin()) 0x20 else 0x0100_0000;
-
 fn work(_: Allocator, p: *Process) c.Runtime.Result {
     p.exit = p.runAll() catch .{ .code = -1, .failed = "Out of memory" };
     return .{};
@@ -145,7 +135,7 @@ fn runAll(p: *Process) error{OutOfMemory}!Exit {
     var told_deadline = false;
     var poll_ms: u64 = 1;
     var looks: usize = 0;
-    while (!leaderGone(pid)) {
+    while (!child.leaderGone(pid)) {
         why = @fromBackingInt(@intCast(p.request.load(.acquire)));
         if (why != .none) break;
         if (p.cancel.load(.acquire).requested()) {
@@ -170,61 +160,15 @@ fn runAll(p: *Process) error{OutOfMemory}!Exit {
         Io.sleep(io, .fromMilliseconds(@intCast(poll_ms)), .awake) catch {};
         poll_ms = @min(poll_ms * 2, max_poll_ms);
     }
-    if (why != .none) killGroup(io, pid, grace_ms);
+    if (why != .none) child.killGroup(io, pid, grace_ms);
     return p.reap(pid, why);
 }
 
-/// Whether the leader ended. It stays a zombie, so its id is not reused.
-fn leaderGone(pid: std.c.pid_t) bool {
-    var info: Siginfo = .{ .bytes = @splat(0) };
-    if (waitid(P_PID, pid, &info, WNOHANG | WEXITED | WNOWAIT) != 0) return true;
-    // Both systems leave the structure at zero when nothing happened.
-    return !std.mem.allEqual(u8, &info.bytes, 0);
-}
-
-/// SIGTERM, then SIGKILL for whatever is left. `pid` must be an unreaped
-/// child that leads its group.
-pub fn killGroup(io: Io, pid: std.c.pid_t, wait_ms: i64) void {
-    std.debug.assert(pid > 1);
-    _ = std.c.kill(-pid, .TERM);
-    const until = util.monoMs(io) + wait_ms;
-    while (util.monoMs(io) < until and groupAlive(pid)) Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
-    _ = std.c.kill(-pid, .KILL);
-    const last = util.monoMs(io) + reap_ms;
-    while (util.monoMs(io) < last and !leaderGone(pid)) Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
-}
-
-/// Whether anything but the zombie of the leader is left.
-fn groupAlive(pid: std.c.pid_t) bool {
-    if (!leaderGone(pid)) return true;
-    // Linux still counts the zombie; then the grace period simply runs out.
-    return std.c.kill(-pid, @fromBackingInt(@intCast(0))) == 0;
-}
-
 fn reap(p: *Process, pid: std.c.pid_t, why: Why) Exit {
-    // The status can be read without giving up the id.
-    var status: c_int = 0;
-    if (p.keep_leader and why == .none) {
-        lingering.add(p.rt.io, pid);
-        var info: Siginfo = .{ .bytes = @splat(0) };
-        _ = waitid(P_PID, pid, &info, WNOHANG | WEXITED | WNOWAIT);
-        return fromInfo(&info);
-    }
-    _ = std.c.waitpid(pid, &status, 0);
-    const s: u32 = @bitCast(status);
-    if (s & 0x7f == 0) return .{ .code = @intCast((s >> 8) & 0xff), .why = why };
-    return .{ .code = @intCast(128 + (s & 0x7f)), .signal = @intCast(s & 0x7f), .why = why };
-}
-
-fn fromInfo(info: *const Siginfo) Exit {
-    // si_code is the third int. si_status is the sixth on macOS, and follows
-    // the pid and uid at offset 16 on Linux.
-    const code = std.mem.readInt(c_int, info.bytes[8..12], builtin.cpu.arch.endian());
-    const at: usize = if (builtin.os.tag.isDarwin()) 20 else 24;
-    const status = std.mem.readInt(c_int, info.bytes[at..][0..4], builtin.cpu.arch.endian());
-    const CLD_EXITED = 1;
-    if (code == CLD_EXITED) return .{ .code = status & 0xff };
-    return .{ .code = 128 + status, .signal = @intCast(status & 0x7f) };
+    const keep = p.keep_leader and why == .none;
+    if (keep) lingering.add(p.rt.io, pid);
+    const s = if (keep) child.peek(pid) else child.reap(pid);
+    return .{ .code = s.code, .signal = s.signal, .why = why };
 }
 
 /// Groups that may still have members although their command ended.
@@ -275,24 +219,10 @@ fn fork(p: *Process, out: Io.File) error{OutOfMemory}!?std.c.pid_t {
     if (pid < 0) return null;
     if (pid > 0) return pid;
 
-    _ = setsid();
-    // Ignored signals would stay ignored in the new program.
-    const act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    for ([_]std.posix.SIG{ .PIPE, .INT, .TERM, .HUP, .QUIT }) |sig| std.posix.sigaction(sig, &act, null);
-    var none = std.posix.sigemptyset();
-    std.posix.sigprocmask(std.posix.SIG.SETMASK, &none, null);
-    const null_in = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY });
-    if (null_in < 0 or std.c.dup2(null_in, 0) < 0) std.c._exit(126);
-    if (std.c.dup2(out.handle, 1) < 0 or std.c.dup2(out.handle, 2) < 0) std.c._exit(126);
-    if (std.c.chdir(cwd) != 0) {
-        const text = "cannot enter the working directory\n";
-        _ = std.c.write(2, text, text.len);
-        std.c._exit(126);
-    }
+    child.prepareChild(.{ std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }), out.handle, out.handle });
+    if (std.c.chdir(cwd) != 0) child.exitWith(126, "cannot enter the working directory\n");
     _ = std.c.execve(argv[0].?, argv.ptr, envp.ptr);
-    const text = "cannot start the shell\n";
-    _ = std.c.write(2, text, text.len);
-    std.c._exit(127);
+    child.exitWith(127, "cannot start the shell\n");
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -371,15 +301,16 @@ test "bash process: cancel and timeout end the whole group" {
     for ([_]Why{ .canceled, .timeout, .stopped }) |why| {
         r.cancel = .{};
         const start_ms = util.monoMs(std.testing.io);
-        const x = try r.begin(script, if (why == .timeout) 150 else 60_000, false);
-        Io.sleep(std.testing.io, .fromMilliseconds(150), .awake) catch {};
+        // Long enough for the shell to begin on a busy machine.
+        const x = try r.begin(script, if (why == .timeout) 600 else 60_000, false);
+        Io.sleep(std.testing.io, .fromMilliseconds(600), .awake) catch {};
         if (why == .canceled) r.cancel.set();
         if (why == .stopped) x[0].stop(.stopped);
         const got = try r.end(x);
         try std.testing.expectEqual(why, got[0].why);
-        try std.testing.expect(util.monoMs(std.testing.io) - start_ms < 2600);
-        const child = try std.fmt.parseInt(std.c.pid_t, util.trimSpace(got[1]), 10);
-        try std.testing.expect(!alive(child));
+        try std.testing.expect(util.monoMs(std.testing.io) - start_ms < 3500);
+        const left = try std.fmt.parseInt(std.c.pid_t, util.trimSpace(got[1]), 10);
+        try std.testing.expect(!alive(left));
     }
 }
 

@@ -19,22 +19,22 @@ for argument in sys.argv[1:]:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import BINARY, FakeModel  # noqa: E402
 
-GROUPS = ("basic", "turns", "permission", "hooks", "policy", "sdk_mcp", "oauth")
+GROUPS = ("basic", "turns", "permission", "hooks", "policy", "sdk_mcp", "skills", "oauth")
 WORKERS = 6
 # For the whole run; a case that hangs must not block the report.
 LIMIT = 55
 
 
-def main():
+def main(groups=GROUPS, prefix="cases_"):
     wanted = sys.argv[1:]
     if not os.path.exists(BINARY):
         sys.exit("%s is missing; run `zig build` first" % BINARY)
     cases = []
-    for group in GROUPS:
+    for group in groups:
         try:
-            module = importlib.import_module("cases_" + group)
+            module = importlib.import_module(prefix + group)
         except ModuleNotFoundError as e:
-            if e.name != "cases_" + group:
+            if e.name != prefix + group:
                 raise
             if group in wanted:
                 sys.exit("there is no group " + group)

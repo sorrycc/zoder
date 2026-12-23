@@ -3,11 +3,11 @@
 A headless qodercli in Zig: one small binary for scripts, CI, evaluations and
 the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
-**Status: phase 3 of 5.** The agent loop, configuration, four model protocols,
-all output formats, the tools Read, Write, Edit, Glob, Grep, Bash and TaskStop,
-permissions, saved sessions, compaction and the control protocol of the Agent
-SDKs work. MCP servers and hooks exist only inside an SDK program; there are no
-skills or subagents yet. Flags that need what is missing fail with a message.
+**Status: phase 4 of 5.** The agent loop, configuration, four model protocols,
+all output formats, the tools Read, Write, Edit, Glob, Grep, Bash, Skill and
+TaskStop, permissions, saved sessions, compaction, the control protocol of the
+Agent SDKs, MCP servers with OAuth, hooks and skills work. There are no
+subagents yet. Flags that need what is missing fail with a message.
 
 ## Use
 
@@ -42,8 +42,9 @@ qodercli-zig -p "now commit it" --continue --yolo
 Nobody can answer a permission question in this mode, so whatever would need
 one is denied: by default the agent can read the working directory and run
 read-only commands. Allow more with `--allowed-tools`, `permissions` in the
-settings, or a permission mode. Rules in a project's own settings count too, so
-do not run it in a repository you do not trust.
+settings, or a permission mode. Rules in a project's own settings count too,
+and the hooks and MCP servers that a project configures run by themselves (stderr
+names them), so do not run it in a repository you do not trust.
 
 Sessions, long tool output and saved rules are in `~/.qodercli-zig`
 (`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read.
@@ -55,11 +56,38 @@ Sessions, long tool output and saved rules are in `~/.qodercli-zig`
 | 42 | No input, no usable model, no such session, or no such working directory |
 | 130, 143 | Stopped by SIGINT, SIGTERM |
 
+## MCP servers, hooks and skills
+
+They are configured as for qodercli, and the same files are read: `mcpServers`
+and `hooks` in the settings, `.mcp.json`, `--mcp-config`, and `SKILL.md` files in
+`.qoder/skills`.
+
+Tools of MCP servers are listed by name only; the model asks for the details of
+those that it needs. `"mcp": {"lazyLoad": false}` declares all of them at once.
+
+A server that wants OAuth shows up as `needs-auth`. Sign in once from a terminal:
+
+```sh
+qodercli-zig mcp login tracker     # opens the browser, or takes a pasted address
+qodercli-zig mcp status
+qodercli-zig mcp logout tracker
+```
+
+Tokens are in `~/.qodercli-zig/mcp-oauth`, readable only by you, and are
+refreshed when needed. Those of qodercli are not used. In CI, set an
+`Authorization` header with `headers`, or bring along a directory that is signed
+in.
+
+Hooks of these events run: SessionStart, SessionEnd, UserPromptSubmit,
+PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification,
+PreCompact, PostCompact, Stop and StopFailure. A hook is a command, an HTTP
+request, a prompt or, in an SDK program, a callback.
+
 ## Agent SDKs
 
 An SDK starts one process per session and talks to it over stdin and stdout.
-Turns, interrupts, permission callbacks, hooks, MCP servers inside the SDK
-program and `resolve_model` work. Models come from the settings above or from
+Turns, interrupts, permission callbacks, hooks, skills, MCP servers with their
+sign-in, also those inside the SDK program, and `resolve_model` work. Models come from the settings above or from
 `resolve_model`; the Qoder account that the SDKs ask for is not used, so
 `qodercli_auth()` is enough.
 
@@ -90,6 +118,7 @@ Needs Zig 0.17.1 on macOS or Linux.
 | `zig build shell-diff` | Comparison of the command parser with the one in qodercli |
 | `zig build crash` | Kills sessions at random moments and resumes them |
 | `zig build control` | Tests of the control protocol; needs python3 |
+| `zig build protocol` | Tests against fake MCP and OAuth servers; needs python3 |
 | `tests/sdk/run-pysdk.sh v1.0.17` | Tests of the Python SDK; needs `PYSDK_DIR` (default `~/Projects/qoder-agent-sdk-python`) |
 | `tests/sdk/run-pysdk.sh v1.0.20 --transport zig` | The same through the adapter |
 | `node tests/sdk/ts-smoke.mjs` | The TypeScript SDK; needs `TSSDK_DIR` (default `~/Projects/qoder-agent-sdk-typescript`) |
@@ -108,9 +137,9 @@ Release build on an Apple silicon Mac, next to the figures for qodercli 1.2.2:
 
 | | qodercli-zig | qodercli |
 |---|---|---|
-| Binary | 1.4 MB | 185 MB |
+| Binary | 2.1 MB | 185 MB |
 | `--version` | under 10 ms | 110 ms |
-| Peak memory, `--version` | 1.9 MB | about 150 MB |
+| Peak memory, `--version` | 2.0 MB | about 150 MB |
 
 ## Layout
 
@@ -123,8 +152,9 @@ Release build on an Apple silicon Mac, next to the figures for qodercli 1.2.2:
 | `src/tools` | The executor and the tools; `search/` walks and searches, `shell/` runs processes |
 | `src/permission` | Rules, paths and modes; `shell/` analyzes commands |
 | `src/session` | Transcripts, resuming, choosing a session |
-| `src/hooks` | Runs the callbacks of an SDK program; phase 4 adds the other kinds |
-| `src/mcp` | A client for MCP servers inside an SDK program |
+| `src/hooks` | Commands, HTTP requests, prompts and callbacks that run at certain events |
+| `src/mcp` | The client for MCP servers, their tools; `oauth/` signs in |
+| `src/skills` | Reads, lists and runs skills |
 | `src/agent` | System prompt, AGENTS.md, git context, compaction |
 | `src/protocol` | Output frames and the control protocol |
 | `src/cli` | Arguments, the headless session and the one behind an SDK |

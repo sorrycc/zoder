@@ -27,7 +27,7 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
     var input = json.emptyArray(arena);
     if (req.system.len > 0) try json.push(&input, try message(arena, "developer", .{ .string = try common.systemText(arena, req.system) }));
     for (req.messages) |m| switch (m.role) {
-        .user => try encodeUser(arena, &input, m),
+        .user => try encodeUser(arena, sel, &input, m),
         .assistant => try encodeAssistant(arena, &input, m, p.preserve != false),
     };
     var o: Object = .{ .arena = arena };
@@ -74,14 +74,26 @@ fn message(arena: Allocator, role: []const u8, content: Value) Allocator.Error!V
     return json.object(arena, .{ .type = "message", .role = role, .content = content });
 }
 
-fn encodeUser(arena: Allocator, input: *Value, m: types.Message) Allocator.Error!void {
+/// Text alone stays a string.
+fn toolOutput(arena: Allocator, sel: types.Selection, given: Value) Allocator.Error!Value {
+    const content = try common.visible(arena, sel, given);
+    if (!common.hasImage(content)) return .{ .string = try types.resultText(arena, content, "\n") };
+    var parts = json.emptyArray(arena);
+    for (json.items(content)) |x| try json.push(&parts, if (types.isImage(x))
+        try json.object(arena, .{ .type = "input_image", .image_url = try common.imageUrl(arena, x) })
+    else
+        try json.object(arena, .{ .type = "input_text", .text = json.str(x, "text") }));
+    return parts;
+}
+
+fn encodeUser(arena: Allocator, sel: types.Selection, input: *Value, m: types.Message) Allocator.Error!void {
     var parts = json.emptyArray(arena);
     for (m.blocks) |b| switch (b) {
         .text => |t| try json.push(&parts, try json.object(arena, .{ .type = "input_text", .text = t.text })),
         .tool_result => |r| if (r.tool_use_id.len > 0) try json.push(input, try json.object(arena, .{
             .type = "function_call_output",
             .call_id = r.tool_use_id,
-            .output = try types.resultText(arena, r.content, "\n"),
+            .output = try toolOutput(arena, sel, r.content),
         })),
         else => {},
     };

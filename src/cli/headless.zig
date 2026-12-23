@@ -12,6 +12,7 @@ const errors = @import("../model/errors.zig");
 const args_mod = @import("args.zig");
 const exit_code = @import("exit_code.zig");
 const input = @import("input.zig");
+const signals = @import("signals.zig");
 const Emitter = @import("../protocol/Emitter.zig");
 const Turn = @import("../runtime/Turn.zig");
 const Tasks = @import("../runtime/tasks.zig");
@@ -22,6 +23,17 @@ const Compactor = compact.Compactor;
 const prompt = @import("../agent/prompt.zig");
 const instructions = @import("../agent/instructions.zig");
 const git_context = @import("../agent/git_context.zig");
+const HookEngine = @import("../hooks/Engine.zig");
+const hook_types = @import("../hooks/types.zig");
+const McpManager = @import("../mcp/Manager.zig");
+const mcp_tools = @import("../mcp/tools.zig");
+const ToolHost = @import("../tools/Host.zig");
+const Catalog = @import("../skills/Catalog.zig");
+const listing = @import("../skills/listing.zig");
+const body = @import("../skills/body.zig");
+const slash = @import("../skills/slash.zig");
+const skill_tool = @import("../skills/tool.zig");
+const SkillTool = skill_tool.SkillTool;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Runtime = c.Runtime;
@@ -58,6 +70,19 @@ pub const Options = struct {
     /// For `init` frames.
     capabilities: []const []const u8 = &.{},
     mcp_servers: []const c.InitInfo.McpServer = &.{},
+    mcp: *McpManager,
+    /// How long the first request waits for MCP servers.
+    mcp_budget_ms: u64 = McpManager.default_budget_ms,
+    registry: *c.Registry,
+    skills: *Catalog,
+    skill_tool: *SkillTool,
+    skill_budget: listing.Budget = .{},
+    /// Tools that exist but must not be shown to the model.
+    hidden_tools: []const []const u8 = &.{},
+    hooks: *HookEngine,
+    hook_diagnostics: []const hook_types.Diagnostic = &.{},
+    /// A settings file could not be read, so hooks may be missing.
+    hooks_incomplete: bool = false,
 };
 
 /// Takes over where the input comes from: the SDK control session.
@@ -98,6 +123,12 @@ pub const Session = struct {
     first: bool = true,
     /// What the SessionStart hooks say; goes in front of the next message.
     greeting: []const Block = &.{},
+    /// The SessionStart hooks ran.
+    begun: bool = false,
+    /// The MCP servers were started.
+    connected: bool = false,
+    /// The model was told about skills and servers since the start.
+    caught_up: bool = false,
     /// The records that start a session were written.
     noted: bool = false,
     /// The start of the latest prompt, the title of the session.
@@ -148,8 +179,10 @@ pub const Session = struct {
             .before_request = undefined,
         };
         s.before_request = .{s.compactor.beforeRequest()};
+        s.compactor.retell = .{ .ptr = s, .func = retell };
         o.tasks.main_input = .{ .ptr = s, .push = push };
         o.store.onBroken(s, onBroken);
+        emitter.before_messages = .{ .ptr = s, .func = diagnose };
     }
 
     pub fn deinit(s: *Session) void {
@@ -174,6 +207,8 @@ pub const Session = struct {
             try d.run(d.ptr);
         } else if (s.o.args.input_format == .@"stream-json") try s.runLines() else try s.runText();
         try s.windDown();
+        s.o.hooks.endBackground();
+        try s.end();
         if (s.emitter.format == .json) if (s.result) |*r| s.emitter.emit(s.scope, .{ .result = r });
         if (s.emitter.oversized) {
             s.say("Error: an output line is larger than {d} MiB.", .{Emitter.max_frame_bytes >> 20});
@@ -293,17 +328,90 @@ pub const Session = struct {
         }
     }
 
+    // ---- MCP servers --------------------------------------------------------
+
+    /// Starts the servers, once, and waits for them as long as the budget says.
+    pub fn connect(s: *Session) error{OutOfMemory}!void {
+        if (s.connected) return;
+        s.connected = true;
+        var done = false;
+        try s.o.mcp.start(s.o.mcp_budget_ms, .{ .ctx = &done, .func = struct {
+            fn on(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
+                @as(*bool, @ptrCast(ctx.?)).* = true;
+            }
+        }.on });
+        s.rt.pumpUntil(&done);
+        const a = s.arena.allocator();
+        const late = try s.o.mcp.unsettled(a);
+        if (late.len > 0 and !s.rt.root_cancel.requested()) s.say("[mcp] going on without waiting any longer for: {s}", .{try std.mem.join(a, ", ", late)});
+        try s.refresh();
+    }
+
+    /// Makes the tools that servers offer now visible. No tool may be running.
+    pub fn refresh(s: *Session) error{OutOfMemory}!void {
+        if (!try s.o.mcp.sync()) return;
+        const a = s.arena.allocator();
+        var hidden: std.ArrayList([]const u8) = .empty;
+        for (s.o.registry.entries.items) |*e| {
+            // Rules name a tool by its server, also when the host renamed it.
+            const t = mcp_tools.bound(&e.tool);
+            const name = if (t) |x| x.qualified else e.tool.spec.name;
+            if ((try s.o.engine.hiddenTools(a, &.{name})).len > 0) try hidden.append(a, e.tool.spec.name);
+        }
+        try hidden.appendSlice(a, s.o.hidden_tools);
+        s.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items });
+    }
+
+    /// For `init` frames.
+    fn describeServers(s: *Session, a: Allocator) Allocator.Error![]const c.InitInfo.McpServer {
+        const list = try s.o.mcp.statuses(a);
+        const out = try a.alloc(c.InitInfo.McpServer, list.len);
+        for (out, list) |*x, y| x.* = .{ .name = y.name, .status = switch (y.status) {
+            .auth_required => "needs-auth",
+            .disabled, .blocked => "disconnected",
+            else => |t| @tagName(t),
+        } };
+        return out;
+    }
+
+    /// After compaction.
+    fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        s.o.mcp.forget();
+        s.o.skills.forget();
+        const list = try s.news(a);
+        const texts = try s.o.skills.invoked(a) orelse return list;
+        return std.mem.concat(a, []const u8, &.{ &.{texts}, list });
+    }
+
     // ---- one submission -----------------------------------------------------
 
     pub fn announce(s: *Session) void {
+        s.connect() catch {};
+        s.refresh() catch {};
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const servers = if (s.driver != null) s.o.mcp_servers else s.describeServers(arena.allocator()) catch &.{};
+        var declared: std.ArrayList([]const u8) = .empty;
+        for (s.scope.tools.names) |n| if (s.o.registry.find(n)) |t| if (!t.deferred) declared.append(arena.allocator(), n) catch {};
+        const a = arena.allocator();
         s.emitter.emit(s.scope, .{ .init = .{
+            .skills = s.o.skills.names(a) catch &.{},
+            .slash_commands = s.commandNames(a) catch &.{},
             .cwd = s.scope.cwd,
             .model_display = s.o.model_display,
             .permission_mode = s.o.engine.effectiveMode(s.scope),
-            .tools = s.scope.tools.names,
-            .mcp_servers = s.o.mcp_servers,
+            .tools = declared.items,
+            .mcp_servers = servers,
             .capabilities = s.o.capabilities,
         } });
+    }
+
+    fn commandNames(s: *Session, a: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.appendSlice(a, &slash.own);
+        for (try s.o.skills.commands(a)) |x| try out.append(a, x.name);
+        return out.items;
     }
 
     /// Starts collecting the context of the first message.
@@ -352,15 +460,19 @@ pub const Session = struct {
     pub fn submit(s: *Session, user: []const Block) error{OutOfMemory}!void {
         s.announce();
         if (s.driver) |d| d.announced(d.ptr);
+        try s.begin();
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const command = try slashCommand(a, user);
-        switch (command) {
-            .none, .unknown => {},
-            .rejected => |r| return s.reject(r.message, 500),
+        const command = try commandOf(a, s.rt.io, s.o.skills, user);
+        const started = switch (command) {
+            .none, .unknown => null,
+            .rejected => |message| return s.reject(message, 500),
             .compact => |extra| return s.compactNow(a, extra),
-        }
+            .skill => |x| try s.expand(a, x.skill, x.args) orelse return,
+        };
+        const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
+        if (said.stop or said.decision == .deny) return s.refuse(a, &said);
         try s.record(user[0].text.text);
         if (s.o.args.replay_user_messages) {
             var content = json.emptyArray(a);
@@ -369,21 +481,221 @@ pub const Session = struct {
         }
 
         var blocks: std.ArrayList(Block) = .empty;
-        if (s.first) try blocks.appendSlice(a, try s.context.wait(s, a));
-        s.first = false;
         try blocks.appendSlice(a, s.greeting);
         s.greeting = &.{};
-        try blocks.appendSlice(a, user);
+        for ([_][]const []const u8{ said.reminders, try s.o.hooks.drainAsync(a) }) |list| {
+            for (list) |text| try blocks.append(a, .{ .text = .{ .text = text } });
+        }
+        const about = if (s.first) try s.context.wait(s, a) else &.{};
+        s.first = false;
+        const cut = @min(prompt.general_blocks, about.len);
+        try blocks.appendSlice(a, about[0..cut]);
+        for (try s.news(a)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
+        try blocks.appendSlice(a, about[cut..]);
+        if (started) |x| try blocks.append(a, .{ .text = .{ .text = x.metadata } }) else try blocks.appendSlice(a, user);
         var messages: std.ArrayList(c.PendingInput) = .empty;
         try messages.append(a, .{ .message = .{ .role = .user, .blocks = blocks.items } });
-        if (command == .unknown) {
-            const note = try a.dupe(Block, &.{.{ .text = .{ .text = command.unknown } }});
+        const more: ?[]const u8 = if (started) |x| x.text else if (command == .unknown) command.unknown else null;
+        if (more) |text| {
+            const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
             try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
         }
-        try s.runTurn(messages.items);
+        if (started) |x| s.o.skill_tool.consumed(x.skill, x.text);
+        try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
     }
 
-    fn runTurn(s: *Session, messages: []const c.PendingInput) error{OutOfMemory}!void {
+    /// What the model has to hear about skills and MCP servers now.
+    fn news(s: *Session, a: Allocator) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        if (s.scope.tools.contains("Skill")) if (try s.o.skills.reminder(a, s.o.skill_budget, true)) |text| try out.append(a, text);
+        try out.appendSlice(a, try s.o.mcp.reminders(a, s.scope.tools));
+        if (s.o.resumed and !s.caught_up) {
+            // Most of it was said before the session was resumed.
+            const log = s.o.store.log();
+            const before = try log.vtable.messages(log.ptr, a, null);
+            var kept: usize = 0;
+            for (out.items) |text| if (!compact.mentions(before, text)) {
+                out.items[kept] = text;
+                kept += 1;
+            };
+            out.shrinkRetainingCapacity(kept);
+        }
+        s.caught_up = true;
+        return out.items;
+    }
+
+    // ---- skills that the user starts ----------------------------------------
+
+    const Started = struct { skill: *const Catalog.Skill, metadata: []const u8, text: []const u8 };
+
+    /// Fills in a skill, with the hooks that a call of the Skill tool has.
+    /// null: it did not work, and that was reported.
+    fn expand(s: *Session, a: Allocator, wanted: *const Catalog.Skill, wanted_args: []const u8) error{OutOfMemory}!?Started {
+        const id = try std.fmt.allocPrint(a, "skill-{s}", .{ids.newUuid(s.rt.io)});
+        var in = try json.object(a, .{ .skill = wanted.name, .args = @as(?[]const u8, if (wanted_args.len > 0) wanted_args else null) });
+        const pre = try s.fire(a, .PreToolUse, try json.object(a, .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in }));
+        if (pre.stop or pre.decision == .deny or pre.decision == .ask) {
+            const why = if (pre.stop_reason.len > 0) pre.stop_reason else pre.reason;
+            s.notStarted(if (why.len > 0) why else "Skill call blocked by PreToolUse hook.");
+            return null;
+        }
+        if (pre.updated_input) |v| if (v == .object) for (v.object.keys(), v.object.values()) |k, x| try json.put(a, &in, k, x);
+        const args = json.str(in, "args");
+        const result: body.Rendered = blk: {
+            const skill = s.o.skills.get(json.str(in, "skill")) orelse break :blk .{ .failed = "Requested skill is unavailable." };
+            if (try s.o.skills.refusal(a, skill, true, true)) |r| break :blk .{ .failed = r.text };
+            if (skill.fork) break :blk .{ .failed = try skill_tool.noFork(a, skill.name) };
+            const r = try s.render(a, skill, args);
+            if (r == .failed) break :blk r;
+            const more = .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in, .tool_response = .{ .success = true, .commandName = skill.name, .status = "inline" } };
+            _ = try s.fire(a, .PostToolUse, try json.object(a, more));
+            return .{ .skill = skill, .metadata = try slash.metadata(a, wanted.name, wanted_args), .text = r.ok };
+        };
+        _ = try s.fire(a, .PostToolUseFailure, try json.object(a, .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in, .@"error" = result.failed }));
+        if (s.scope.cancel.requested()) {
+            s.finish(.{ .outcome = .aborted, .aborted_while = .streaming, .not_started = true });
+            s.failed = true;
+        } else s.notStarted(result.failed);
+        return null;
+    }
+
+    fn notStarted(s: *Session, why: []const u8) void {
+        s.finish(.{ .outcome = .err, .not_started = true, .refused = true, .numeric_code = 500, .err = .{ .kind = .invalid_request, .message = why } });
+        s.failed = true;
+    }
+
+    fn render(s: *Session, a: Allocator, skill: *const Catalog.Skill, args: []const u8) error{OutOfMemory}!body.Rendered {
+        const Wait = struct {
+            a: Allocator,
+            done: bool = false,
+            out: body.Rendered = .{ .failed = "Out of memory" },
+
+            fn on(ctx: *anyopaque, _: *Runtime, r: body.Rendered) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx));
+                w.done = true;
+                w.out = switch (r) {
+                    .ok => |text| .{ .ok = w.a.dupe(u8, text) catch return },
+                    .failed => |text| .{ .failed = w.a.dupe(u8, text) catch return },
+                };
+            }
+        };
+        var wait: Wait = .{ .a = a };
+        try body.render(s.o.skill_tool.body, s.scope, skill, args, &s.scope.cancel, .{ .ctx = &wait, .func = Wait.on });
+        s.rt.pumpUntil(&wait.done);
+        return wait.out;
+    }
+
+    /// A tool used a file; skills can depend on that.
+    pub fn touched(ptr: *anyopaque, path: []const u8) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const rel = ToolHost.relative(arena.allocator(), s.scope, path) catch return;
+        s.o.skills.noteTouched(rel);
+    }
+
+    // ---- hooks --------------------------------------------------------------
+
+    /// Raises an event and waits. The outcome is copied to `a`.
+    fn fire(s: *Session, a: Allocator, event: c.HookEvent, v: json.Value) error{OutOfMemory}!c.HookOutcome {
+        const Wait = struct {
+            a: Allocator,
+            done: bool = false,
+            out: Allocator.Error!c.HookOutcome = .{},
+
+            fn on(ctx: ?*anyopaque, _: *Runtime, o: *const c.HookOutcome) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx.?));
+                w.out = w.copy(o);
+                w.done = true;
+            }
+            /// Only what the events of a session use.
+            fn copy(w: *@This(), o: *const c.HookOutcome) Allocator.Error!c.HookOutcome {
+                const list = try w.a.alloc([]const u8, o.reminders.len);
+                for (list, o.reminders) |*x, text| x.* = try w.a.dupe(u8, text);
+                return .{ .ran = o.ran, .decision = o.decision, .stop = o.stop, .reason = try w.a.dupe(u8, o.reason), .stop_reason = try w.a.dupe(u8, o.stop_reason), .reminders = list, .updated_input = if (o.updated_input) |x| try json.clone(w.a, x) else null };
+            }
+        };
+        var wait: Wait = .{ .a = a };
+        const h = s.o.hooks.hooks();
+        h.fire(h.ptr, s.scope, event, v, .{ .ctx = &wait, .func = Wait.on });
+        s.rt.pumpUntil(&wait.done);
+        return wait.out;
+    }
+
+    /// Tells hooks that the session starts, once.
+    pub fn begin(s: *Session) error{OutOfMemory}!void {
+        if (s.begun) return;
+        s.begun = true;
+        const a = s.arena.allocator();
+        const o = try s.fire(a, .SessionStart, try json.object(a, .{ .source = @as([]const u8, if (s.o.resumed) "resume" else "startup") }));
+        var blocks: std.ArrayList(Block) = .empty;
+        const log = s.o.store.log();
+        const before = if (s.o.resumed) try log.vtable.messages(log.ptr, a, null) else &.{};
+        for (o.reminders) |text| if (!compact.mentions(before, text)) try blocks.append(a, .{ .text = .{ .text = text } });
+        s.greeting = blocks.items;
+    }
+
+    fn end(s: *Session) error{OutOfMemory}!void {
+        if (!s.begun) return;
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        _ = try s.fire(arena.allocator(), .SessionEnd, try json.object(arena.allocator(), .{ .reason = "other" }));
+    }
+
+    /// Reports what is wrong with the configured hooks.
+    fn diagnose(ptr: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        if (s.emitter.format != .@"stream-json") return;
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        s.emitter.emit(s.scope, .{ .system = s.diagnostics(arena.allocator()) catch return });
+    }
+
+    fn diagnostics(s: *Session, a: Allocator) Allocator.Error!json.Value {
+        var list = json.emptyArray(a);
+        for (s.o.hook_diagnostics) |d| try json.push(&list, try json.object(a, .{ .code = d.code, .event = d.event, .hook_ref = d.hook_ref, .field = d.field, .message = d.message }));
+        return json.object(a, .{
+            .type = "system",
+            .subtype = "hook_diagnostics",
+            .read_status = @as([]const u8, if (s.o.hooks_incomplete) "partial" else "complete"),
+            .checked_at = try time.iso(a, Io.Clock.real.now(s.rt.io).toMilliseconds()),
+            .diagnostics = list,
+        });
+    }
+
+    /// A hook does not let the prompt through.
+    fn refuse(s: *Session, a: Allocator, o: *const c.HookOutcome) error{OutOfMemory}!void {
+        const why = if (o.stop_reason.len > 0) o.stop_reason else if (o.reason.len > 0) o.reason else "No reason provided";
+        if (s.emitter.format == .text and o.reason.len > 0) s.say("UserPromptSubmit hook: {s}", .{o.reason});
+        s.finish(.{
+            .outcome = .err,
+            .not_started = true,
+            .refused = true,
+            .numeric_code = hook_blocked_code,
+            .terminal = if (o.stop) "hook_stopped" else null,
+            .err = .{ .kind = .invalid_request, .message = if (o.stop) try std.fmt.allocPrint(a, "Operation stopped by hook: {s}", .{why}) else "Agent execution blocked by hook" },
+        });
+        s.failed = true;
+    }
+
+    fn joinText(a: Allocator, user: []const Block) Allocator.Error![]const u8 {
+        if (user.len == 1) return user[0].text.text;
+        var out: std.ArrayList(u8) = .empty;
+        for (user, 0..) |b, i| {
+            if (i > 0) try out.append(a, '\n');
+            try out.appendSlice(a, b.text.text);
+        }
+        return out.items;
+    }
+
+    /// A background hook wants the model to go on.
+    pub fn rewake(ptr: *anyopaque, text: []const u8) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        const main = s.o.tasks.main_input orelse return;
+        main.push(main.ptr, .{ .target_agent_id = null, .text = text, .origin = .task_notification }) catch {};
+    }
+
+    fn runTurn(s: *Session, messages: []const c.PendingInput, overlay: ?c.QueryOverlay) error{OutOfMemory}!void {
         s.turn_done = false;
         Turn.start(s.rt, s.svc, s.scope, s.o.store.log(), .{
             .user = messages,
@@ -394,6 +706,7 @@ pub const Session = struct {
             .drain_input = .{ .ptr = s, .func = drain },
             .before_request = &s.before_request,
             .on_overflow = s.compactor.onOverflow(),
+            .overlay = overlay,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => unreachable, // submissions run one after another
@@ -408,6 +721,7 @@ pub const Session = struct {
             s.result = .{ .outcome = .err, .err = .{ .kind = .unknown, .message = "Out of memory." } };
         };
         if (r.outcome != .end_turn) s.failed = true;
+        if (r.note.len > 0) s.say("{s}", .{r.note});
         if (r.err) |e| switch (e.kind) {
             .auth, .quota_exhausted, .model_not_found => s.hopeless = true,
             else => {},
@@ -432,6 +746,7 @@ pub const Session = struct {
         const a = s.result_arena.allocator();
         var out = r.*;
         out.notification = s.notifying;
+        out.note = "";
         out.text = try a.dupe(u8, r.text);
         out.last_request_id = try a.dupe(u8, r.last_request_id);
         out.usage = .{};
@@ -538,10 +853,16 @@ pub const Session = struct {
     }
 
     /// Joins the running Turn after its tool results.
-    fn drain(ptr: *anyopaque, _: *c.Scope, a: Allocator) Allocator.Error![]const c.PendingInput {
+    fn drain(ptr: *anyopaque, _: *c.Scope, a: Allocator, after_tools: bool) Allocator.Error![]const c.PendingInput {
         const s: *Session = @ptrCast(@alignCast(ptr));
-        if (s.driver) |d| return d.drain(d.ptr, a);
-        return s.takeQueue(a, "{s}");
+        try s.refresh();
+        if (!after_tools) return &.{};
+        const queued = if (s.driver) |d| try d.drain(d.ptr, a) else try s.takeQueue(a, "{s}");
+        const said = try std.mem.concat(a, []const u8, &.{ try s.o.hooks.drainAsync(a), try s.news(a) });
+        if (said.len == 0) return queued;
+        const blocks = try a.alloc(Block, said.len);
+        for (blocks, said) |*b, text| b.* = .{ .text = .{ .text = text } };
+        return std.mem.concat(a, c.PendingInput, &.{ &.{.{ .message = .{ .role = .user, .blocks = blocks }, .synthetic = true }}, queued });
     }
 
     /// One notification that joins the running Turn, with its frame.
@@ -563,7 +884,7 @@ pub const Session = struct {
         s.announce();
         s.notifying = true;
         defer s.notifying = false;
-        try s.runTurn(try s.takeQueue(arena.allocator(), notification_text));
+        try s.runTurn(try s.takeQueue(arena.allocator(), notification_text), null);
     }
 
     /// After the last input: answers what background tasks report until none
@@ -579,7 +900,12 @@ pub const Session = struct {
                 idle_since = util.monoMs(s.rt.io);
                 continue;
             }
-            if (tasks.running() == 0) break;
+            if (tasks.running() == 0) {
+                // A background hook may still ask the model to go on.
+                if (s.o.hooks.rewaking == 0 or util.monoMs(s.rt.io) - idle_since >= HookEngine.rewake_flush_ms) break;
+                try s.pumpFor(100);
+                continue;
+            }
             if (ceiling > 0 and util.monoMs(s.rt.io) - idle_since >= ceiling) {
                 // A command that will end by itself soon enough may do so.
                 const until = tasks.lastDeadline() orelse 0;
@@ -602,6 +928,8 @@ pub const Session = struct {
     }
 };
 
+/// `error_code` of a prompt that a hook refused.
+const hook_blocked_code = 48716;
 const max_queue = 1000;
 const deadline_slack_ms = 5_000;
 const stop_limit_ms = 10_000;
@@ -635,30 +963,13 @@ const LineSource = struct {
 
 // ---- slash commands ---------------------------------------------------------
 
-const Command = union(enum) {
-    none,
-    /// Not run; the text tells the model so.
-    unknown: []const u8,
-    rejected: struct { message: []const u8 },
-    /// With further instructions for the summary, or "".
-    compact: []const u8,
-};
-
-/// Only `/compact` exists yet. Paths such as `/usr/bin` are not commands.
-fn slashCommand(arena: Allocator, user: []const Block) Allocator.Error!Command {
+/// Of a message with several blocks, only `/plan` is recognized.
+fn commandOf(arena: Allocator, io: Io, skills: *const Catalog, user: []const Block) Allocator.Error!slash.Command {
     var all: std.ArrayList(u8) = .empty;
     for (user) |b| try all.appendSlice(arena, b.text.text);
+    const command = try slash.parse(arena, io, skills, all.items);
     const text = util.trimSpace(all.items);
-    if (text.len < 2 or text[0] != '/') return .none;
-    const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
-    const name = text[1..end];
-    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return .none;
-    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "_-:.", ch) == null) return .none;
-    if (std.mem.eql(u8, name, "plan")) return .{ .rejected = .{ .message = "Plan mode is not available in headless mode." } };
-    if (user.len != 1) return .none;
-    for ([_][]const u8{ "compact", "compress", "summarize" }) |s| if (std.mem.eql(u8, s, name))
-        return .{ .compact = util.trimSpace(text[end..]) };
-    return .{ .unknown = try std.fmt.allocPrint(arena, "The user's message starts with the slash command /{s}, but no command with that name is available in this session, so it did not run. No slash commands are available in this session. Treat the message as a plain request and do the task with the tools you have. If the task needs that command, tell the user it is not installed in this session. The user can add it as an organization plugin or a project skill. Do not give installation steps you are not sure of. Do not say the command ran.", .{name}) };
+    return if (user.len == 1 or (command == .rejected and std.mem.startsWith(u8, text, "/plan"))) command else .none;
 }
 
 // ---- context ----------------------------------------------------------------
@@ -724,6 +1035,7 @@ const Context = struct {
         for (x.warnings.items) |w| s.say("{s}", .{w});
         return prompt.context(arena, .{
             .cwd = s.o.cwd,
+            .add_dirs = s.scope.workspace.write_roots[1..], // the first is `cwd`
             .is_git = x.is_git,
             .shell = util.getenv(s.o.env, "SHELL"),
             .model = s.o.model_wire,
@@ -732,43 +1044,6 @@ const Context = struct {
             .date = try prompt.localDate(arena, s.rt.io),
             .bypass = s.o.engine.effectiveMode(s.scope) == .bypass_permissions and s.scope.tools.contains("Bash"),
         });
-    }
-};
-
-// ---- signals ----------------------------------------------------------------
-
-/// The first SIGINT or SIGTERM cancels everything and lets the session end
-/// normally; the second one exits at once.
-const signals = struct {
-    var runtime: std.atomic.Value(?*Runtime) = .init(null);
-    var code: std.atomic.Value(u8) = .init(0);
-
-    fn install(rt: *Runtime) void {
-        code.store(0, .release);
-        runtime.store(rt, .release);
-        const act: std.posix.Sigaction = .{ .handler = .{ .handler = handle }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        std.posix.sigaction(.INT, &act, null);
-        std.posix.sigaction(.TERM, &act, null);
-    }
-
-    fn remove() void {
-        const act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        std.posix.sigaction(.INT, &act, null);
-        std.posix.sigaction(.TERM, &act, null);
-        runtime.store(null, .release);
-    }
-
-    fn handle(sig: std.posix.SIG) callconv(.c) void {
-        const value: u8 = if (sig == .TERM) exit_code.terminated else exit_code.canceled;
-        if (code.swap(value, .acq_rel) != 0) std.c._exit(value);
-        const rt = runtime.load(.acquire) orelse return;
-        rt.root_cancel.set();
-        rt.wake();
-    }
-
-    fn received() ?u8 {
-        const v = code.load(.acquire);
-        return if (v == 0) null else v;
     }
 };
 
@@ -785,20 +1060,12 @@ test "headless: slash commands" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const of = struct {
-        fn of(al: Allocator, s: []const u8) !Command {
-            return slashCommand(al, &.{.{ .text = .{ .text = s } }});
-        }
-    }.of;
-    for ([_][]const u8{ "hi", "/", "/usr/bin is a dir", "/ x", "a /b", "//x" }) |s| try std.testing.expect(try of(a, s) == .none);
-    try std.testing.expectEqualStrings("Plan mode is not available in headless mode.", (try of(a, " /plan x")).rejected.message);
-    try std.testing.expectEqualStrings("", (try of(a, "/compact")).compact);
-    try std.testing.expectEqualStrings("keep\nnames", (try of(a, "/compress keep\nnames ")).compact);
-    try std.testing.expect(std.mem.startsWith(u8, (try of(a, "/foo bar")).unknown, "The user's message starts with the slash command /foo, but"));
-    try std.testing.expect(try of(a, "/planner") == .unknown);
-    // Only /plan is recognized in a message of several blocks.
+    const io = std.testing.io;
+    const skills = try Catalog.load(std.testing.allocator, io, .{ .cwd = "/no", .config_dir_name = ".q", .user_root = "/no", .home = "/no", .project = false, .user = false });
+    defer skills.destroy();
+    try std.testing.expectEqualStrings("Plan mode is not available in headless mode.", (try commandOf(a, io, skills, &.{.{ .text = .{ .text = " /plan x" } }})).rejected);
     const blocks = [_]Block{ .{ .text = .{ .text = "/plan" } }, .{ .text = .{ .text = " x" } } };
-    try std.testing.expect(try slashCommand(a, &blocks) == .rejected);
+    try std.testing.expect(try commandOf(a, io, skills, &blocks) == .rejected);
     const other = [_]Block{ .{ .text = .{ .text = "/compact" } }, .{ .text = .{ .text = " x" } } };
-    try std.testing.expect(try slashCommand(a, &other) == .none);
+    try std.testing.expect(try commandOf(a, io, skills, &other) == .none);
 }

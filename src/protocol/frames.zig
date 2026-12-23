@@ -306,7 +306,7 @@ pub const Encoder = struct {
             if (err.code) |code| try json.put(a, &v, "error_code", .{ .string = code });
             if (err.provider_message) |m| try json.put(a, &v, "error_message", .{ .string = m });
         }
-        if (!r.not_started) try json.put(a, &v, "fast_mode_state", .{ .string = "off" });
+        if (!r.not_started or r.refused) try json.put(a, &v, "fast_mode_state", .{ .string = "off" });
         if (r.notification) try json.put(a, &v, "origin", try json.object(a, .{ .kind = "task-notification" }));
         return e.identify(v);
     }

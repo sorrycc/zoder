@@ -1,162 +1,473 @@
-//! One MCP server inside the SDK host: the handshake, its tools, and calls to
-//! them. Phase 4 adds other transports and everything else of the protocol.
-//! Main thread only.
+//! One MCP server: the handshake, its list of tools, and calls. It matches
+//! answers to requests, watches time and cancellation, and connects again when
+//! a network connection was lost. Main thread only.
+//!
+//!   pending -> connecting -> connected -> disconnected
+//!                  |                           | next call, network only
+//!                  +-> disconnected / auth_required
 
 const Client = @This();
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const ids = @import("../base/ids.zig");
 const util = @import("../base/util.zig");
+const child_env = @import("../base/env.zig");
+const HttpClient = @import("../model/fetch.zig").HttpClient;
 const c = @import("../runtime/contracts.zig");
+const config = @import("config.zig");
+const http = @import("http.zig");
 const names = @import("names.zig");
+const schema = @import("schema.zig");
 const sdk = @import("sdk.zig");
+const stdio = @import("stdio.zig");
+const transport = @import("transport.zig");
 const Allocator = std.mem.Allocator;
+const Failure = transport.Failure;
 
 pub const Status = enum { pending, connecting, connected, disconnected, auth_required, blocked, disabled };
 
-const protocol_version = "2025-06-18";
-const connect_timeout_ms = 30_000;
+const modern_version = "2026-07-28";
+/// Latest first.
+const legacy_versions = [_][]const u8{ "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07" };
+const default_request_ms = 30_000;
+/// For everything until the tools are known, with all second tries.
+const connect_budget_ms = 60_000;
+const stdio_probe_ms = 5_000;
 const max_tools = 1000;
+const max_pages = 100;
+const max_tool_ms = 2_147_483_647;
+const default_tool_ms = 100_000_000;
+const stdio_idle_ms = 1_800_000;
+const remote_idle_ms = 300_000;
+const list_retry_ms = [_]u64{ 5_000, 20_000, 60_000, 180_000, 300_000 };
+/// How often waiting calls are looked at.
+const tick_ms = 50;
 /// In UTF-16 units.
-const max_description = 4096;
+pub const max_description = 4096;
+const err_unsupported_version = -32022;
 
-pub const ToolInfo = struct {
+pub const Env = struct {
+    rt: *c.Runtime,
+    http: ?*HttpClient = null,
+    child_env: child_env.Options = .{},
+    /// Where servers start, and the first of `roots`.
+    cwd: []const u8,
+    roots: []const []const u8,
+    version: []const u8 = "0.0.0",
+    bridge: ?sdk.SdkBridge = null,
+    /// Where the tokens of a server come from.
+    auth: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *const config.Server) ?http.Auth } = null,
+};
+
+pub const Tool = struct {
     client: *Client,
     /// What the server calls it.
     original: []const u8,
-    /// What the model calls it.
+    /// `mcp__server__tool`, or the name that the host prefers.
     name: []const u8,
-    /// What permission rules call it, whatever name the host prefers.
+    /// What permission rules call it.
     qualified: []const u8,
+    /// All that the server says.
     description: []const u8,
+    /// As the server sent it, with names that model APIs accept.
     schema: json.Value,
+    renamed: []const schema.Renamed,
     annotations: json.Value,
     read_only: bool,
 };
 
-rt: *c.Runtime,
-/// Owns everything below.
-arena: std.heap.ArenaAllocator,
-name: []const u8,
-bridge: sdk.SdkBridge,
-status: Status = .pending,
-/// Why it is not connected.
-problem: []const u8 = "",
-tools: []ToolInfo = &.{},
-/// Names the host prefers, by original name.
-overrides: json.Value = .null,
-next_id: i64 = 1,
-deadline_ms: i64 = 0,
-on_connected: c.Runtime.Cont = .{},
+pub const Events = struct {
+    ptr: *anyopaque,
+    /// The tools or the status changed.
+    changed: *const fn (*anyopaque, *Client) void,
+    /// The server refused a request for want of rights. `challenge` is its
+    /// `WWW-Authenticate` header.
+    needs_auth: *const fn (*anyopaque, *Client, scope: bool, challenge: []const u8) void,
+};
 
-pub fn create(rt: *c.Runtime, name: []const u8, bridge: sdk.SdkBridge) Allocator.Error!*Client {
-    const x = try rt.gpa.create(Client);
-    errdefer rt.gpa.destroy(x);
-    x.* = .{ .rt = rt, .arena = .init(rt.gpa), .name = "", .bridge = bridge };
+env: *const Env,
+events: Events,
+/// Of the configuration.
+arena: std.heap.ArenaAllocator,
+server: config.Server,
+status: Status = .pending,
+/// Why it is not connected. In `rt.gpa`.
+problem: []const u8 = "",
+/// Names the host prefers, by original name.
+exposed: json.Value = .null,
+
+link: ?transport.Transport = null,
+/// The older HTTP protocol is in use.
+old_http: bool = false,
+modern: bool = false,
+/// In `rt.gpa`.
+version: []const u8 = "",
+instructions: []const u8 = "",
+/// What `WWW-Authenticate` said last.
+challenge: []const u8 = "",
+has_tools: bool = true,
+
+/// Owns the tools and what they point to.
+catalog: std.heap.ArenaAllocator,
+tools: []Tool = &.{},
+/// Earlier lists that a running call may still use.
+retired: std.ArrayList(std.heap.ArenaAllocator) = .empty,
+/// The list that is being read.
+fresh: ?*Listing = null,
+list_again: bool = false,
+list_attempt: usize = 0,
+list_timer: ?c.Runtime.TimerId = null,
+
+next_id: i64 = 1,
+pending: std.ArrayList(*Request) = .empty,
+tick_timer: ?c.Runtime.TimerId = null,
+/// `onTick` is on the stack and frees the client when it is closed.
+in_tick: bool = false,
+deadline_ms: i64 = 0,
+/// Waiting for the end of the handshake.
+waiters: std.ArrayList(c.Runtime.Cont) = .empty,
+/// The owner wants it gone.
+closed: bool = false,
+/// Open requests fail because the connection is closed on purpose.
+dropping: bool = false,
+
+pub fn create(env: *const Env, server: *const config.Server, events: Events) Allocator.Error!*Client {
+    const gpa = env.rt.gpa;
+    const x = try gpa.create(Client);
+    errdefer gpa.destroy(x);
+    x.* = .{ .env = env, .events = events, .arena = .init(gpa), .server = undefined, .catalog = .init(gpa) };
     errdefer x.arena.deinit();
-    x.name = try x.arena.allocator().dupe(u8, name);
+    x.server = try server.clone(x.arena.allocator());
     return x;
 }
 
-/// No request may be open.
+/// Ends the connection in the background and frees the client. Open calls
+/// fail; their continuations run now.
 pub fn destroy(x: *Client) void {
+    const gpa = x.env.rt.gpa;
+    x.closed = true;
+    x.status = .disconnected;
+    x.drop("The MCP server was removed");
+    x.settle();
+    if (x.list_timer) |id| x.env.rt.cancelTimer(id);
+    x.waiters.deinit(gpa);
+    x.pending.deinit(gpa);
+    x.dropRetired();
+    x.retired.deinit(gpa);
+    x.catalog.deinit();
+    for ([_][]const u8{ x.problem, x.version, x.instructions, x.challenge }) |s| gpa.free(s);
     x.arena.deinit();
-    x.rt.gpa.destroy(x);
+    x.pending = .empty;
+    if (x.tick_timer) |id| x.env.rt.cancelTimer(id);
+    if (!x.in_tick) gpa.destroy(x);
 }
 
-/// Runs the handshake and reads the tools. `cont` runs once, whether it worked
-/// or not; `status` tells.
+fn set(x: *Client, slot: *[]const u8, text: []const u8) void {
+    const gpa = x.env.rt.gpa;
+    const own = gpa.dupe(u8, text) catch return;
+    gpa.free(slot.*);
+    slot.* = own;
+}
+
+fn requestMs(x: *const Client) u64 {
+    return envMs(x, "MCP_TIMEOUT") orelse default_request_ms;
+}
+
+fn envMs(x: *const Client, name: []const u8) ?u64 {
+    const n = std.fmt.parseInt(u64, util.trimSpace(util.getenv(x.env.rt.env, name)), 10) catch return null;
+    return if (n > 0) n else null;
+}
+
+// ---- connecting -------------------------------------------------------------
+
+/// `cont` runs once the server is connected or is not going to be; `status`
+/// tells.
 pub fn connect(x: *Client, cont: c.Runtime.Cont) void {
+    x.waiters.append(x.env.rt.gpa, cont) catch @panic("out of memory"); // the caller would wait for ever
+    if (x.status == .connecting) return;
+    if (x.status == .connected) return x.settle();
     x.status = .connecting;
-    x.on_connected = cont;
-    x.deadline_ms = util.monoMs(x.rt.io) + connect_timeout_ms;
-    x.step("initialize", .{
-        .protocolVersion = protocol_version,
-        .capabilities = json.emptyObject(),
-        .clientInfo = .{ .name = "qodercli-zig", .version = "1.0.0" },
-    }, onInitialized);
+    x.set(&x.problem, "");
+    x.deadline_ms = util.monoMs(x.env.rt.io) + connect_budget_ms;
+    x.old_http = x.server.kind == .sse;
+    if (x.server.problem) |p| return x.fail(p);
+    x.begin(x.probes());
 }
 
-fn finish(x: *Client, problem: ?[]const u8) void {
-    x.status = if (problem == null) .connected else .disconnected;
-    if (problem) |p| x.problem = x.arena.allocator().dupe(u8, util.cutUtf8(p, 2048)) catch "Out of memory";
-    x.rt.complete(x.on_connected, .{ .ok = problem == null });
+/// Drops the connection. Status `disconnected`, without a reason.
+pub fn disconnect(x: *Client, status: Status) void {
+    x.drop("The MCP server was disconnected");
+    x.status = status;
+    x.set(&x.problem, "");
+    x.settle();
 }
 
-const Handler = fn (*Client, json.Value) Allocator.Error!void;
+/// Whether to ask for the modern protocol first.
+fn probes(x: *const Client) bool {
+    if (x.server.kind == .sse or x.server.kind == .sdk) return false;
+    return !isLegacy(x.server.protocol_version);
+}
 
-/// One request of the handshake.
-fn step(x: *Client, method: []const u8, params: anytype, comptime next: Handler) void {
-    var arena: std.heap.ArenaAllocator = .init(x.rt.gpa);
-    defer arena.deinit();
-    const id = x.next_id;
-    x.next_id += 1;
-    const message = json.object(arena.allocator(), .{ .jsonrpc = "2.0", .id = id, .method = method, .params = params }) catch return x.finish("Out of memory");
-    x.bridge.request(x.bridge.ptr, x.name, message, null, x.timeLeft(), .{ .ctx = x, .func = struct {
-        fn on(ctx: *anyopaque, _: *c.Runtime, r: sdk.Reply) void {
-            const client: *Client = @ptrCast(@alignCast(ctx));
-            var result: json.Value = .null;
-            if (failure(r, &result)) |text| return client.finish(text);
-            next(client, result) catch client.finish("Out of memory");
-        }
-    }.on });
+fn isLegacy(version: []const u8) bool {
+    for (legacy_versions) |v| if (std.mem.eql(u8, v, version)) return true;
+    return false;
+}
+
+fn pinsModern(x: *const Client) bool {
+    return std.mem.eql(u8, x.server.protocol_version, modern_version);
+}
+
+/// Opens a new connection and starts the handshake.
+fn begin(x: *Client, probe: bool) void {
+    x.shutLink();
+    x.modern = false;
+    x.set(&x.version, "");
+    x.openLink() catch return x.fail("Out of memory");
+    if (probe) return x.discover();
+    x.initialize();
+}
+
+fn openLink(x: *Client) Allocator.Error!void {
+    const sink: transport.Sink = .{ .ptr = x, .message = onMessage, .failed = onFailed, .closed = onClosed };
+    const rt = x.env.rt;
+    x.link = switch (x.server.kind) {
+        .stdio => try stdio.open(rt, .{ .server = &x.server, .env = x.env.child_env, .cwd = x.env.cwd }, sink),
+        .http, .sse => try http.open(rt, .{ .client = x.env.http orelse return x.fail("HTTP is not available"), .server = &x.server, .legacy = x.old_http, .auth = if (x.env.auth) |f| f.func(f.ptr, &x.server) else null }, sink),
+        .sdk => try sdk.open(rt, x.server.name, x.env.bridge orelse return x.fail("There is no SDK host"), x.requestMs(), sink),
+    };
+}
+
+fn shutLink(x: *Client) void {
+    const l = x.link orelse return;
+    x.link = null;
+    l.vtable.close(l.ptr);
+}
+
+/// Closes the connection; everything open fails.
+fn drop(x: *Client, why: []const u8) void {
+    x.shutLink();
+    if (x.fresh) |f| f.destroy();
+    x.fresh = null;
+    x.dropping = true;
+    defer x.dropping = false;
+    while (x.pending.items.len > 0) x.pending.items[0].fail(.{ .kind = .not_connected, .text = why });
+}
+
+fn fail(x: *Client, why: []const u8) void {
+    if (x.closed) return;
+    x.set(&x.problem, util.cutUtf8(why, 2048));
+    x.drop(x.problem);
+    x.status = .disconnected;
+    x.settle();
+    x.events.changed(x.events.ptr, x);
+}
+
+fn needsAuth(x: *Client, f: Failure) void {
+    // Signing in would not replace what the user configured.
+    if (x.server.header("authorization") != null) return x.fail(f.text);
+    x.set(&x.challenge, f.challenge);
+    x.set(&x.problem, "");
+    x.drop("The MCP server requires authentication");
+    x.status = .auth_required;
+    x.settle();
+    x.events.needs_auth(x.events.ptr, x, false, f.challenge);
+    x.events.changed(x.events.ptr, x);
+}
+
+fn settle(x: *Client) void {
+    for (x.waiters.items) |cont| x.env.rt.complete(cont, .{ .ok = x.status == .connected });
+    x.waiters.clearRetainingCapacity();
 }
 
 fn timeLeft(x: *Client) u64 {
-    return @intCast(@max(1, x.deadline_ms - util.monoMs(x.rt.io)));
+    return @intCast(@max(1, x.deadline_ms - util.monoMs(x.env.rt.io)));
 }
 
-/// Finds the result in a reply, or returns why there is none.
-fn failure(r: sdk.Reply, result: *json.Value) ?[]const u8 {
-    const m = switch (r) {
-        .failed => |f| return f.text,
-        .message => |m| m,
-    };
-    if (json.get(m, "error")) |e| if (e != .null) return json.strOr(e, "message", "The MCP server reported an error");
-    result.* = json.get(m, "result") orelse return "The MCP server sent no result";
-    return null;
+fn handshakeMs(x: *Client) u64 {
+    return @min(x.requestMs(), x.timeLeft());
 }
 
-fn onInitialized(x: *Client, _: json.Value) Allocator.Error!void {
-    var arena: std.heap.ArenaAllocator = .init(x.rt.gpa);
-    defer arena.deinit();
-    const note = try json.object(arena.allocator(), .{ .jsonrpc = "2.0", .method = "notifications/initialized" });
-    // The host answers even this; the answer says nothing.
-    x.bridge.request(x.bridge.ptr, x.name, note, null, x.timeLeft(), .{ .ctx = x, .func = struct {
-        fn on(ctx: *anyopaque, _: *c.Runtime, r: sdk.Reply) void {
-            const client: *Client = @ptrCast(@alignCast(ctx));
-            if (r == .failed) return client.finish(r.failed.text);
-            client.step("tools/list", json.emptyObject(), onTools);
-        }
-    }.on });
+fn discover(x: *Client) void {
+    const limit = if (x.server.kind == .stdio and !x.pinsModern()) @min(stdio_probe_ms, @max(1, x.requestMs() / 2)) else x.requestMs();
+    x.modern = true;
+    x.set(&x.version, modern_version);
+    x.ask("server/discover", json.emptyObject(), @min(limit, x.timeLeft()), onDiscovered);
 }
 
-fn onTools(x: *Client, result: json.Value) Allocator.Error!void {
-    const a = x.arena.allocator();
-    const list = json.arr(result, "tools");
-    var out: std.ArrayList(ToolInfo) = .empty;
-    for (list[0..@min(list.len, max_tools)]) |t| {
-        const original = json.str(t, "name");
-        if (original.len == 0) continue;
-        const schema = json.get(t, "inputSchema") orelse .null;
-        const annotations = json.get(t, "annotations") orelse .null;
-        const text = json.str(t, "description");
-        const own = try a.dupe(u8, original);
-        const qualified = try names.qualified(a, x.name, own);
-        const preferred = json.str(json.get(x.overrides, original) orelse .null, "exposedName");
-        try out.append(a, .{
-            .client = x,
-            .original = own,
-            .name = if (validName(preferred)) try a.dupe(u8, preferred) else qualified,
-            .qualified = qualified,
-            .description = try shorten(a, text),
-            .schema = if (schema == .object and schema.object.count() > 0) try json.clone(a, schema) else try json.object(a, .{ .type = "object", .properties = json.emptyObject() }),
-            .annotations = try json.clone(a, annotations),
-            .read_only = json.boolean(annotations, "readOnlyHint"),
-        });
+fn onDiscovered(x: *Client, r: Answer) Allocator.Error!void {
+    switch (r) {
+        .result => |v| {
+            var known = false;
+            for (json.arr(v, "supportedVersions")) |s| known = known or (s == .string and std.mem.eql(u8, s.string, modern_version));
+            if (known) return x.established(v);
+        },
+        .err => {},
+        .failed => |f| switch (f.kind) {
+            .unauthorized => return x.needsAuth(f),
+            .insufficient_scope => return x.fail(f.text),
+            .timeout, .not_connected => if (!x.pinsModern()) {
+                // It may be busy with a message it does not know.
+                return x.begin(false);
+            },
+            .transport => return x.tryOlder(f),
+            .status => {
+                if (f.status == 429 or f.status > 500) return x.fail(f.text);
+                if (f.status == 500 and !x.pinsModern()) return x.begin(false);
+            },
+            else => {},
+        },
     }
-    x.tools = out.items;
-    x.finish(null);
+    if (x.pinsModern()) return x.fail("The MCP server does not support protocol version " ++ modern_version);
+    x.modern = false;
+    x.set(&x.version, "");
+    x.initialize();
+}
+
+fn initialize(x: *Client) void {
+    var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+    defer arena.deinit();
+    const params = json.object(arena.allocator(), .{
+        .protocolVersion = if (isLegacy(x.server.protocol_version)) x.server.protocol_version else legacy_versions[0],
+        .capabilities = .{ .roots = .{ .listChanged = true } },
+        .clientInfo = x.clientInfo(),
+    }) catch return x.fail("Out of memory");
+    x.ask("initialize", params, x.handshakeMs(), onInitialized);
+}
+
+const ClientInfo = struct { name: []const u8 = "qodercli", title: []const u8 = "Qoder CLI", version: []const u8 };
+fn clientInfo(x: *const Client) ClientInfo {
+    return .{ .version = x.env.version };
+}
+
+fn onInitialized(x: *Client, r: Answer) Allocator.Error!void {
+    switch (r) {
+        .err => |e| x.fail(e.message),
+        .failed => |f| switch (f.kind) {
+            .unauthorized => x.needsAuth(f),
+            .status => if (x.mayBeOld() and (f.status == 404 or f.status == 405 or f.status == 406 or f.status == 415)) x.useOldHttp() else x.fail(f.text),
+            .transport => x.tryOlder(f),
+            .timeout => x.fail("Connection timed out: the MCP server did not answer in time"),
+            else => x.fail(f.text),
+        },
+        .result => |v| {
+            const version = json.str(v, "protocolVersion");
+            if (!isLegacy(version)) {
+                var buf: [256]u8 = undefined;
+                return x.fail(std.fmt.bufPrint(&buf, "Server's protocol version is not supported: {s}", .{util.cutUtf8(version, 64)}) catch "Server's protocol version is not supported");
+            }
+            x.set(&x.version, version);
+            x.notify("notifications/initialized", null);
+            try x.established(v);
+        },
+    }
+}
+
+fn mayBeOld(x: *const Client) bool {
+    return x.server.guessed and !x.old_http and !x.pinsModern();
+}
+
+/// The connection itself failed.
+fn tryOlder(x: *Client, f: Failure) void {
+    x.fail(f.text);
+}
+
+fn useOldHttp(x: *Client) void {
+    x.old_http = true;
+    x.begin(false);
+}
+
+fn established(x: *Client, v: json.Value) Allocator.Error!void {
+    x.set(&x.instructions, json.str(v, "instructions"));
+    const abilities = json.get(v, "capabilities") orelse .null;
+    // One that says nothing is still asked.
+    x.has_tools = abilities != .object or json.get(abilities, "tools") != null;
+    if (x.link) |l| if (l.vtable.listen) |f| f(l.ptr, x.version);
+    x.list_attempt = 0;
+    if (!x.has_tools) return x.listed(null);
+    try x.list();
+}
+
+// ---- the list of tools ------------------------------------------------------
+
+const Listing = struct {
+    arena: std.heap.ArenaAllocator,
+    gpa: Allocator,
+    tools: std.ArrayList(Tool) = .empty,
+    cursors: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn destroy(l: *Listing) void {
+        const gpa = l.gpa;
+        l.arena.deinit();
+        gpa.destroy(l);
+    }
+};
+
+/// Reads the list again. The old one stays until the new one is complete.
+pub fn list(x: *Client) Allocator.Error!void {
+    if (x.fresh != null) {
+        x.list_again = true;
+        return;
+    }
+    const gpa = x.env.rt.gpa;
+    const l = try gpa.create(Listing);
+    l.* = .{ .arena = .init(gpa), .gpa = gpa };
+    x.fresh = l;
+    x.page("");
+}
+
+fn page(x: *Client, cursor: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+    defer arena.deinit();
+    const params = json.object(arena.allocator(), .{ .cursor = @as(?[]const u8, if (cursor.len > 0) cursor else null) }) catch return x.listed("Out of memory");
+    x.ask("tools/list", params, if (x.status == .connecting) x.handshakeMs() else x.requestMs(), onPage);
+}
+
+fn onPage(x: *Client, r: Answer) Allocator.Error!void {
+    const l = x.fresh orelse return;
+    const v = switch (r) {
+        .result => |v| v,
+        .err => |e| return x.listed(e.message),
+        .failed => |f| {
+            if (f.kind == .unauthorized) return x.needsAuth(f);
+            return x.listed(f.text);
+        },
+    };
+    for (json.arr(v, "tools")) |t| if (l.tools.items.len < max_tools) try x.addTool(l, t);
+    const cursor = json.str(v, "nextCursor");
+    if (cursor.len == 0) return x.listed(null);
+    const slot = try l.cursors.getOrPut(l.arena.allocator(), cursor);
+    if (slot.found_existing) return x.listed("MCP tools/list pagination returned the same cursor twice; stopping");
+    slot.key_ptr.* = try l.arena.allocator().dupe(u8, cursor);
+    if (l.cursors.count() > max_pages) return x.listed("MCP tools/list pagination exceeded 100 pages; stopping");
+    x.page(cursor);
+}
+
+fn addTool(x: *Client, l: *Listing, t: json.Value) Allocator.Error!void {
+    const a = l.arena.allocator();
+    const original = json.str(t, "name");
+    if (original.len == 0 or !x.server.offers(original)) return;
+    const own = try a.dupe(u8, original);
+    const qualified = try names.qualified(a, x.server.name, own);
+    // Two that look the same to the model: it could not tell them apart.
+    for (l.tools.items, 0..) |y, i| if (std.mem.eql(u8, y.qualified, qualified)) {
+        _ = l.tools.orderedRemove(i);
+        return;
+    };
+    const preferred = json.str(json.get(x.exposed, original) orelse .null, "exposedName");
+    const s = try schema.sanitize(a, try json.clone(a, json.get(t, "inputSchema") orelse .null));
+    const annotations = json.get(t, "annotations") orelse .null;
+    try l.tools.append(a, .{
+        .client = x,
+        .original = own,
+        .name = if (validName(preferred)) try a.dupe(u8, preferred) else qualified,
+        .qualified = qualified,
+        .description = try a.dupe(u8, json.str(t, "description")),
+        .schema = s.schema,
+        .renamed = s.renamed,
+        .annotations = try json.clone(a, annotations),
+        .read_only = json.boolean(annotations, "readOnlyHint"),
+    });
 }
 
 fn validName(s: []const u8) bool {
@@ -165,118 +476,434 @@ fn validName(s: []const u8) bool {
     return true;
 }
 
-fn shorten(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    const suffix = "\n... [truncated]";
-    if (util.utf16Len(text) <= max_description) return a.dupe(u8, text);
-    return std.fmt.allocPrint(a, "{s}" ++ suffix, .{util.truncateUtf16(text, max_description - suffix.len)});
-}
-
-// ---- tools ------------------------------------------------------------------
-
-const vtable: c.Tool.VTable = .{
-    .traits = traits,
-    .validate = validate,
-    .permission_target = permissionTarget,
-    .run = run,
-};
-
-/// The entries for the registry, in `a`. They live as long as the client.
-pub fn registryTools(x: *Client, a: Allocator) Allocator.Error![]const c.Tool {
-    const out = try a.alloc(c.Tool, x.tools.len);
-    for (out, x.tools) |*o, *t| o.* = .{
-        .ptr = t,
-        .spec = .{ .name = t.name, .description = t.description, .input_schema = t.schema },
-        .vtable = &vtable,
-        .title = try std.fmt.allocPrint(a, "{s} ({s})", .{ t.original, x.name }),
-    };
-    return out;
-}
-
-fn info(ptr: *anyopaque) *ToolInfo {
-    return @ptrCast(@alignCast(ptr));
-}
-
-fn traits(ptr: *anyopaque, _: *const c.ToolCall) c.Traits {
-    const t = info(ptr);
-    return .{ .read_only = t.read_only, .concurrency_safe = t.read_only };
-}
-
-fn validate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
-    return null; // the schema says it all
-}
-
-/// What a server says about its own tools does not grant anything.
-fn permissionTarget(ptr: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
-    return .{ .tool = info(ptr).qualified, .kind = .none, .default = .ask };
-}
-
-const Call = struct { t: *ToolInfo, call: *c.ToolCall, cont: c.ToolCont };
-
-fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
-    const t = info(ptr);
-    const x = t.client;
-    start(t, call, cont) catch {
-        const result: c.ToolResult = .{ .content = .{ .string = "Out of memory" }, .is_error = true };
-        cont.func(cont.ctx, x.rt, &result);
-    };
-}
-
-fn start(t: *ToolInfo, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
-    const x = t.client;
-    const a = call.arena;
-    const id = x.next_id;
-    x.next_id += 1;
-    const message = try json.object(a, .{ .jsonrpc = "2.0", .id = id, .method = "tools/call", .params = .{ .name = t.original, .arguments = call.input } });
-    const own = try a.create(Call);
-    own.* = .{ .t = t, .call = call, .cont = cont };
-    x.bridge.request(x.bridge.ptr, x.name, message, call.scope, null, .{ .ctx = own, .func = onResult });
-}
-
-fn onResult(ctx: *anyopaque, rt: *c.Runtime, r: sdk.Reply) void {
-    const own: *Call = @ptrCast(@alignCast(ctx));
-    var value: json.Value = .null;
-    var result: c.ToolResult = undefined;
-    if (failure(r, &value)) |text| {
-        result = .{ .content = .{ .string = std.fmt.allocPrint(own.call.arena, "Error: {s}", .{text}) catch text }, .is_error = true };
+/// The list is complete, or could not be read.
+fn listed(x: *Client, problem: ?[]const u8) void {
+    const gpa = x.env.rt.gpa;
+    if (x.fresh) |l| {
+        x.fresh = null;
+        if (problem == null) {
+            x.retired.append(gpa, x.catalog) catch x.catalog.deinit();
+            x.catalog = l.arena;
+            x.tools = l.tools.items;
+            l.gpa.destroy(l);
+        } else l.destroy();
+    }
+    const first = x.status == .connecting;
+    x.status = .connected;
+    if (problem) |why| {
+        // The connection is fine; the list may come later.
+        x.set(&x.problem, why);
+        if (x.list_attempt < list_retry_ms.len) {
+            x.list_timer = x.env.rt.after(list_retry_ms[x.list_attempt], .{ .ctx = x, .func = retryList }) catch null;
+            x.list_attempt += 1;
+        }
     } else {
-        result = convert(own.call.arena, own.t, value) catch .{ .content = .{ .string = "Out of memory" }, .is_error = true };
+        x.set(&x.problem, "");
+        x.list_attempt = 0;
     }
-    own.cont.func(own.cont.ctx, rt, &result);
+    if (first) x.settle();
+    if (problem == null or first) x.events.changed(x.events.ptr, x);
+    if (x.list_again) {
+        x.list_again = false;
+        x.list() catch {};
+    }
 }
 
-/// Pictures and other files are described, not passed on.
-fn convert(a: Allocator, t: *const ToolInfo, v: json.Value) Allocator.Error!c.ToolResult {
-    var out: std.ArrayList(u8) = .empty;
-    const failed = json.boolean(v, "isError") or std.mem.eql(u8, json.str(v, "isError"), "true");
-    const structured = json.get(v, "structuredContent") orelse .null;
-    if (structured != .null and !failed) {
-        try out.appendSlice(a, try json.stringifyOpts(a, structured, .{ .sort_keys = false }));
-    } else for (json.arr(v, "content")) |b| {
-        const kind = json.str(b, "type");
-        const resource = json.get(b, "resource") orelse .null;
-        const text = if (std.mem.eql(u8, kind, "text"))
-            json.str(b, "text")
-        else if (std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "audio"))
-            try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) is not supported by qodercli-zig]", .{ kind, t.name, json.strOr(b, "mimeType", "unknown") })
-        else if (std.mem.eql(u8, kind, "resource"))
-            try std.fmt.allocPrint(a, "[Resource from {s} at {s}] {s}", .{ t.client.name, json.str(resource, "uri"), json.str(resource, "text") })
-        else if (std.mem.eql(u8, kind, "resource_link"))
-            try std.fmt.allocPrint(a, "[Resource link: {s}] {s} ({s})", .{ json.strOr(b, "title", json.str(b, "name")), json.str(b, "uri"), json.str(b, "description") })
-        else
-            continue;
-        if (out.items.len > 0) try out.append(a, '\n');
-        try out.appendSlice(a, text);
-    }
-    if (!failed) return .{ .content = .{ .string = out.items } };
-    const text = try std.fmt.allocPrint(a, "Error: {s}", .{out.items});
-    return .{ .content = .{ .string = text }, .is_error = true, .structured = .{ .string = text } };
+fn retryList(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+    const x: *Client = @ptrCast(@alignCast(ctx.?));
+    x.list_timer = null;
+    if (x.status == .connected) x.list() catch {};
+}
+
+/// Nothing uses the earlier lists any more: no call runs and the registry has
+/// the new tools.
+pub fn dropRetired(x: *Client) void {
+    for (x.retired.items) |*a| a.deinit();
+    x.retired.clearRetainingCapacity();
 }
 
 /// The annotations as `mcp_status` names them, or null.
-pub fn statusAnnotations(a: Allocator, t: *const ToolInfo) Allocator.Error!?json.Value {
+pub fn statusAnnotations(a: Allocator, t: *const Tool) Allocator.Error!?json.Value {
     var out = json.emptyObject();
     for ([_][2][]const u8{ .{ "readOnlyHint", "readOnly" }, .{ "destructiveHint", "destructive" }, .{ "openWorldHint", "openWorld" } }) |pair| {
         if (json.get(t.annotations, pair[0])) |v| if (v == .bool) try json.put(a, &out, pair[1], v);
     }
     return if (out.object.count() > 0) out else null;
+}
+
+// ---- requests ---------------------------------------------------------------
+
+const Answer = union(enum) {
+    result: json.Value,
+    err: struct { code: i64, message: []const u8 },
+    failed: Failure,
+};
+const Handler = *const fn (*Client, Answer) Allocator.Error!void;
+
+pub const CallOutcome = union(enum) { result: json.Value, failed: Failure };
+pub const CallCont = struct { ctx: *anyopaque, func: *const fn (*anyopaque, *c.Runtime, CallOutcome) void };
+
+/// Something the server has not answered yet.
+const Request = struct {
+    x: *Client,
+    id: i64,
+    started_ms: i64,
+    /// From the start. Nothing moves it.
+    limit_ms: u64,
+    /// Without a sign of life; 0 does not matter.
+    idle_ms: u64 = 0,
+    alive_ms: i64,
+    token: ?ids.Uuid = null,
+    to: union(enum) { client: Handler, call: *Call },
+
+    fn take(r: *Request) void {
+        const list_ = &r.x.pending;
+        for (list_.items, 0..) |y, i| if (y == r) {
+            _ = list_.orderedRemove(i);
+            return;
+        };
+    }
+
+    fn answer(r: *Request, a: Answer) void {
+        const x = r.x;
+        const to = r.to;
+        r.take();
+        x.env.rt.gpa.destroy(r);
+        switch (to) {
+            // Whoever drops the connection decides what comes next.
+            .client => |f| if (!x.dropping) f(x, a) catch x.fail("Out of memory"),
+            .call => |call| call.answered(a),
+        }
+    }
+
+    fn fail(r: *Request, f: Failure) void {
+        r.answer(.{ .failed = f });
+    }
+};
+
+fn ask(x: *Client, method: []const u8, params: json.Value, limit_ms: u64, handler: Handler) void {
+    x.request(method, params, "", null, limit_ms, 0, null, .{ .client = handler }) catch x.fail("Out of memory");
+}
+
+fn request(x: *Client, method: []const u8, params: json.Value, target: []const u8, owner: ?*c.Scope, limit_ms: u64, idle_ms: u64, token: ?ids.Uuid, to: @FieldType(Request, "to")) Allocator.Error!void {
+    const rt = x.env.rt;
+    const l = x.link orelse {
+        if (to == .call) to.call.answered(.{ .failed = .{ .kind = .not_connected, .text = "The MCP server is not connected" } });
+        return;
+    };
+    var arena: std.heap.ArenaAllocator = .init(rt.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try json.shallowCopy(a, params);
+    var meta = json.emptyObject();
+    if (token) |*t| try json.put(a, &meta, "progressToken", .{ .string = t });
+    if (x.modern) {
+        try json.put(a, &meta, "io.modelcontextprotocol/protocolVersion", .{ .string = modern_version });
+        try json.put(a, &meta, "io.modelcontextprotocol/clientInfo", try json.object(a, x.clientInfo()));
+        try json.put(a, &meta, "io.modelcontextprotocol/clientCapabilities", try json.object(a, .{ .roots = .{ .listChanged = true } }));
+    }
+    if (meta.object.count() > 0) try json.put(a, &p, "_meta", meta);
+    const id = x.next_id;
+    x.next_id += 1;
+    const now = util.monoMs(rt.io);
+    const r = try rt.gpa.create(Request);
+    errdefer rt.gpa.destroy(r);
+    r.* = .{ .x = x, .id = id, .started_ms = now, .alive_ms = now, .limit_ms = limit_ms, .idle_ms = idle_ms, .token = token, .to = to };
+    try x.pending.append(rt.gpa, r);
+    errdefer _ = x.pending.pop();
+    try x.tick();
+    const message = try json.object(a, .{ .jsonrpc = "2.0", .id = id, .method = method, .params = p });
+    l.vtable.send(l.ptr, .{ .message = message, .id = id, .method = method, .target = target, .version = x.version, .modern = x.modern, .owner = owner });
+}
+
+fn notify(x: *Client, method: []const u8, params: ?json.Value) void {
+    const l = x.link orelse return;
+    var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+    defer arena.deinit();
+    const message = json.object(arena.allocator(), .{ .jsonrpc = "2.0", .method = method, .params = params }) catch return;
+    l.vtable.send(l.ptr, .{ .message = message, .method = method, .version = x.version, .modern = x.modern });
+}
+
+/// Looks at every open request as long as there is one.
+fn tick(x: *Client) Allocator.Error!void {
+    if (x.tick_timer != null) return;
+    x.tick_timer = try x.env.rt.after(tick_ms, .{ .ctx = x, .func = onTick });
+}
+
+fn onTick(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+    const x: *Client = @ptrCast(@alignCast(ctx.?));
+    x.tick_timer = null;
+    x.in_tick = true;
+    x.look(rt);
+    x.in_tick = false;
+    if (x.closed) return rt.gpa.destroy(x);
+    if (x.pending.items.len > 0) x.tick() catch {};
+}
+
+fn look(x: *Client, rt: *c.Runtime) void {
+    const now = util.monoMs(rt.io);
+    // Answers change the list, so look again from the start after each.
+    var i: usize = 0;
+    while (i < x.pending.items.len) {
+        const r = x.pending.items[i];
+        const canceled = r.to == .call and r.to.call.call.cancel.requested();
+        const late = now - r.started_ms >= r.limit_ms;
+        const silent = r.idle_ms > 0 and now - r.alive_ms >= r.idle_ms;
+        if (!canceled and !late and !silent) {
+            i += 1;
+            continue;
+        }
+        const id = r.id;
+        if (x.link) |l| l.vtable.abort(l.ptr, id);
+        if (r.to == .call) x.giveUp(id, if (canceled) "The user cancelled the call" else "Request timed out");
+        var buf: [160]u8 = undefined;
+        r.fail(if (canceled) .{ .kind = .canceled, .text = "The call was cancelled" } else .{
+            .kind = .timeout,
+            .text = if (silent and !late) std.fmt.bufPrint(&buf, "MCP tool call timed out: no response or progress for {d} ms", .{r.idle_ms}) catch "timed out" else std.fmt.bufPrint(&buf, "MCP request timed out after {d} ms", .{r.limit_ms}) catch "timed out",
+        });
+        if (x.closed) return;
+        i = 0;
+    }
+}
+
+fn giveUp(x: *Client, id: i64, why: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+    defer arena.deinit();
+    x.notify("notifications/cancelled", json.object(arena.allocator(), .{ .requestId = id, .reason = why }) catch return);
+}
+
+fn find(x: *Client, id: i64) ?*Request {
+    for (x.pending.items) |r| if (r.id == id) return r;
+    return null;
+}
+
+fn onFailed(ptr: *anyopaque, id: i64, f: Failure) void {
+    const x: *Client = @ptrCast(@alignCast(ptr));
+    if (x.find(id)) |r| r.fail(f);
+}
+
+fn onClosed(ptr: *anyopaque, why: []const u8) void {
+    const x: *Client = @ptrCast(@alignCast(ptr));
+    if (x.status == .connecting) {
+        if (std.mem.eql(u8, why, http.unauthorized_text)) return x.needsAuth(.{ .kind = .unauthorized, .text = why });
+        // It ended because of the first question: ask the older one.
+        if (x.modern and x.server.kind == .stdio and !x.pinsModern()) {
+            while (x.pending.items.len > 0) {
+                const r = x.pending.items[0];
+                r.take();
+                x.env.rt.gpa.destroy(r);
+            }
+            const started = std.mem.find(u8, why, "ENOENT") == null;
+            if (started) return x.begin(false);
+        }
+        return x.fail(why);
+    }
+    x.fail(why);
+}
+
+/// Something without being asked from the SDK host.
+pub fn deliver(x: *Client, v: json.Value) void {
+    if (x.link != null) onMessage(x, v);
+}
+
+fn onMessage(ptr: *anyopaque, v: json.Value) void {
+    const x: *Client = @ptrCast(@alignCast(ptr));
+    if (v == .array) {
+        for (v.array.items) |y| if (y != .array) onMessage(ptr, y);
+        return;
+    }
+    const method = json.str(v, "method");
+    const id = json.get(v, "id") orelse .null;
+    if (method.len > 0) return if (id == .null) x.told(method, json.get(v, "params") orelse .null) else x.asked(id, method);
+    if (id != .integer) return;
+    const r = x.find(id.integer) orelse return;
+    if (json.get(v, "error")) |e| if (e != .null) return r.answer(.{ .err = .{ .code = json.int(e, "code"), .message = transport.errorText(v).? } });
+    r.answer(.{ .result = json.get(v, "result") orelse .null });
+}
+
+fn told(x: *Client, method: []const u8, params: json.Value) void {
+    if (std.mem.eql(u8, method, "notifications/tools/list_changed")) {
+        if (x.status == .connected) x.list() catch {};
+    } else if (std.mem.eql(u8, method, "notifications/progress")) {
+        const token = json.str(params, "progressToken");
+        for (x.pending.items) |r| if (r.token) |*t| if (std.mem.eql(u8, t, token)) {
+            r.alive_ms = util.monoMs(x.env.rt.io);
+        };
+    }
+}
+
+fn asked(x: *Client, id: json.Value, method: []const u8) void {
+    const l = x.link orelse return;
+    var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+    defer arena.deinit();
+    const v = x.reply(arena.allocator(), id, method) catch return;
+    l.vtable.send(l.ptr, .{ .message = v, .version = x.version, .modern = x.modern });
+}
+
+fn reply(x: *Client, a: Allocator, id: json.Value, method: []const u8) Allocator.Error!json.Value {
+    if (std.mem.eql(u8, method, "ping")) return json.object(a, .{ .jsonrpc = "2.0", .id = id, .result = json.emptyObject() });
+    if (!std.mem.eql(u8, method, "roots/list")) return json.object(a, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = -32601, .message = "Method not found" } });
+    var roots = json.emptyArray(a);
+    for (x.env.roots) |dir| try json.push(&roots, try json.object(a, .{ .uri = try fileUri(a, dir), .name = util.basename(dir) }));
+    return json.object(a, .{ .jsonrpc = "2.0", .id = id, .result = .{ .roots = roots } });
+}
+
+// Copied from oi dafb92a `plane/mcp.zig`, MIT (see THIRD_PARTY_NOTICES.md).
+fn fileUri(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "file://");
+    for (path) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or std.mem.findScalar(u8, "-._~/", ch) != null) try out.append(a, ch) else try out.print(a, "%{X:0>2}", .{ch});
+    }
+    return out.items;
+}
+
+// ---- calls ------------------------------------------------------------------
+
+const Call = struct {
+    x: *Client,
+    call: *c.ToolCall,
+    original: []const u8,
+    args: json.Value,
+    cont: CallCont,
+    /// The server forgot the session once; the call did not run then.
+    retried: bool = false,
+
+    fn start(k: *Call) void {
+        const x = k.x;
+        if (x.status == .connected) return k.send() catch k.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+        if (x.status == .connecting or (x.status == .disconnected and x.server.isRemote())) return x.connect(.{ .ctx = k, .func = connected });
+        k.finish(.{ .failed = x.unavailable() });
+    }
+
+    fn connected(ctx: ?*anyopaque, _: *c.Runtime, r: c.Runtime.Result) void {
+        const k: *Call = @ptrCast(@alignCast(ctx.?));
+        if (k.call.cancel.requested()) return k.finish(.{ .failed = .{ .kind = .canceled, .text = "The call was cancelled" } });
+        // The client may be gone by now, but only when it failed.
+        if (!r.ok) return k.finish(.{ .failed = .{ .kind = .not_connected, .text = "The MCP server is not connected" } });
+        k.start();
+    }
+
+    fn send(k: *Call) Allocator.Error!void {
+        const x = k.x;
+        var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+        defer arena.deinit();
+        const params = try json.object(arena.allocator(), .{ .name = k.original, .arguments = k.args });
+        const hard = std.math.clamp(x.server.timeout_ms orelse envMs(x, "MCP_TOOL_TIMEOUT") orelse default_tool_ms, 1000, max_tool_ms);
+        try x.request("tools/call", params, k.original, k.call.scope, hard, x.idleMs(hard), ids.newUuid(x.env.rt.io), .{ .call = k });
+    }
+
+    fn answered(k: *Call, a: Answer) void {
+        const x = k.x;
+        switch (a) {
+            .result => |v| {
+                const kind = json.str(v, "resultType");
+                if (std.mem.eql(u8, kind, "input_required") or std.mem.eql(u8, kind, "task"))
+                    return k.finish(.{ .failed = .{ .kind = .status, .text = "MCP server requested an unsupported interactive result" } });
+                k.finish(.{ .result = v });
+            },
+            .err => |e| k.finish(.{ .failed = .{ .kind = .status, .text = e.message } }),
+            .failed => |f| switch (f.kind) {
+                .session_lost => {
+                    if (x.closed) return k.finish(.{ .failed = f });
+                    if (x.status == .connected) {
+                        x.drop("The session of the MCP server ended");
+                        x.status = .disconnected;
+                    }
+                    if (k.retried) return k.finish(.{ .failed = f });
+                    k.retried = true;
+                    k.start();
+                },
+                .unauthorized => {
+                    if (!x.closed and x.status == .connected) x.needsAuth(f);
+                    k.finish(.{ .failed = f });
+                },
+                .insufficient_scope => {
+                    if (!x.closed) x.events.needs_auth(x.events.ptr, x, true, f.challenge);
+                    k.finish(.{ .failed = f });
+                },
+                else => k.finish(.{ .failed = f }),
+            },
+        }
+    }
+
+    fn finish(k: *Call, o: CallOutcome) void {
+        const cont = k.cont;
+        cont.func(cont.ctx, k.call.scope.rt, o);
+    }
+};
+
+fn idleMs(x: *const Client, hard: u64) u64 {
+    if (x.server.kind == .sdk) return 0;
+    const raw = util.trimSpace(util.getenv(x.env.rt.env, "QODER_MCP_TOOL_IDLE_TIMEOUT"));
+    const own: ?u64 = std.fmt.parseInt(u64, raw, 10) catch null;
+    if (own != null and own.? == 0) return 0;
+    const base = own orelse @as(u64, if (x.server.isRemote()) remote_idle_ms else stdio_idle_ms);
+    return @min(@max(base, x.server.timeout_ms orelse 0, 1000), hard);
+}
+
+fn unavailable(x: *const Client) Failure {
+    return .{ .kind = if (x.status == .auth_required) .unauthorized else .not_connected, .text = if (x.problem.len > 0) x.problem else "The MCP server is not connected" };
+}
+
+/// Calls a tool by the server's own name. `args` must stay valid until the
+/// continuation ran. That happens exactly once, on the main thread, and can be
+/// at once when nothing can be sent.
+pub fn callTool(x: *Client, call: *c.ToolCall, original: []const u8, args: json.Value, cont: CallCont) void {
+    const k = call.arena.create(Call) catch return cont.func(cont.ctx, x.env.rt, .{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+    k.* = .{ .x = x, .call = call, .original = original, .args = args, .cont = cont };
+    k.start();
+}
+
+// ---- tests ------------------------------------------------------------------
+
+/// A server that never says anything by itself.
+const Silent = struct {
+    fn send(_: *anyopaque, _: transport.Outgoing) void {}
+    fn abort(_: *anyopaque, _: i64) void {}
+    fn close(_: *anyopaque) void {}
+    fn changed(_: *anyopaque, _: *Client) void {}
+    fn needsAuthNow(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
+};
+
+test "fuzz mcp messages" {
+    const testing = std.testing;
+    try testing.fuzz({}, struct {
+        /// The lines arrive while a client shakes hands and asks for tools.
+        fn run(_: void, smith: *testing.Smith) !void {
+            const t: c.Runtime.Testing = try .init();
+            defer t.deinit();
+            const rt = t.rt;
+            var buf: [2048]u8 = undefined;
+            const text = buf[0..smith.slice(&buf)];
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const env: Env = .{ .rt = rt, .cwd = "/", .roots = &.{"/a b"} };
+            var nothing: u8 = 0;
+            const x = try create(&env, &.{ .name = "s", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &nothing, .changed = Silent.changed, .needs_auth = Silent.needsAuthNow });
+            defer x.destroy();
+            x.link = .{ .ptr = &nothing, .vtable = &.{ .send = Silent.send, .abort = Silent.abort, .close = Silent.close } };
+            x.status = .connecting;
+            x.deadline_ms = util.monoMs(rt.io) + 60_000;
+            x.initialize();
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |line| if (json.parseOrNull(a, line)) |v| {
+                x.deliver(v);
+                _ = try @import("result.zig").convert(a, rt.io, .{ .server = "s", .tool = "t", .file = null, .secrets = &.{"secret"} }, json.get(v, "result") orelse v);
+            };
+            for (x.tools) |tool| try testing.expect(std.mem.startsWith(u8, tool.name, "mcp__s__"));
+        }
+    }.run, .{ .corpus = &.{
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"instructions":"x"}}
+        \\{"id":2,"result":{"tools":[{"name":"a b","inputSchema":{"type":"object","properties":{"x y":{"$ref":"#/a"}}}}],"nextCursor":"1"}}
+        \\{"id":3,"result":{"tools":[{"name":"a b"},{"name":7}]}}
+        \\{"method":"notifications/tools/list_changed"}
+        \\[{"id":"r","method":"roots/list"},[[]],{"id":4,"error":"no"}]
+        ,
+        \\{"content":[{"type":"text","text":"a secret"},{"type":"image","data":"AA==","mimeType":"image/png"},{"type":"resource","resource":{"blob":"?"}}],"structuredContent":{"a":1}}
+        \\{"isError":true,"content":"x"}
+        ,
+        "{\"id\":1,\"error\":{\"code\":-32022,\"message\":\"m\",\"data\":{\"supported\":[\"2024-10-07\"]}}}",
+    } });
 }

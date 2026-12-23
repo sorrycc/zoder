@@ -20,6 +20,8 @@ pub const Settings = struct {
     merged: Value,
     /// As written in each file, before environment expansion.
     layers: std.EnumArray(Layer, Value),
+    /// The same, with environment variables expanded like in `merged`.
+    expanded: std.EnumArray(Layer, Value) = .initFill(json.emptyObject()),
     warnings: []const []const u8,
 
     pub fn get(s: Settings, keys: []const []const u8) ?Value {
@@ -110,7 +112,8 @@ pub fn load(arena: Allocator, io: Io, opts: LoadOptions) LoadError!Settings {
     for (try out.secretNames(arena)) |name| _ = project_env.swapRemove(name);
     for (std.enums.values(Layer)) |l| {
         const env = if (l == .project or l == .local) &project_env else opts.env;
-        try mergeInto(arena, &out.merged, try expandLayer(arena, env, layers.get(l)), "");
+        out.expanded.set(l, try expandLayer(arena, env, layers.get(l)));
+        try mergeInto(arena, &out.merged, out.expanded.get(l), "");
     }
     return out;
 }

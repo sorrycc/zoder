@@ -1,10 +1,10 @@
 // Regenerates the data files taken from qodercli and ripgrep:
 //
-//   bun tests/parity/generate.ts
+//   bun tests/parity/generate.ts [part...]
 //
 // QC_DIR points at the QC checkout. Tool texts come from a request QC really
 // sends, so brand names and conditional paragraphs are already resolved.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startMock } from './mock.ts';
@@ -48,7 +48,7 @@ async function tools() {
   const sent = mock.requests('gen')[0].body.tools.map((t: any) => t.function);
   mock.stop();
   rmSync(root, { recursive: true, force: true });
-  const names = ['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'TaskStop', 'Write'];
+  const names = ['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Skill', 'TaskStop', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');
@@ -128,10 +128,16 @@ async function compactPrompt() {
   console.log(`compact prompts differ: ${text !== short}`);
 }
 
-for (const dir of ['tools/search', 'permission/shell']) mkdirSync(join(src, dir), { recursive: true });
-fileTypes();
-unicodeRanges();
-await tools();
-await readOnlyFlags();
-await compactPrompt();
+// ---- built-in skills ----------------------------------------------------------
+
+function builtinSkills() {
+  for (const name of ['agent-creator', 'skill-creator', 'hook-config']) {
+    const text = readFileSync(join(qcDir, `packages/core/src/skills/builtin/${name}/SKILL.md`), 'utf8');
+    save(`skills/builtin/${name}.md`, text.replaceAll('QWEN_', 'QODER_').replaceAll('Qwen Code', 'Qoder CLI'));
+  }
+}
+
+for (const dir of ['tools/search', 'permission/shell', 'skills/builtin']) mkdirSync(join(src, dir), { recursive: true });
+const parts = { fileTypes, unicodeRanges, tools, readOnlyFlags, compactPrompt, builtinSkills };
+for (const [name, make] of Object.entries(parts)) if (process.argv.length < 3 || process.argv.includes(name)) await make();
 process.exit(0);

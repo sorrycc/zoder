@@ -1,11 +1,12 @@
-//! What the control protocol needs from the MCP manager of phase 4: signing in
-//! to servers, connecting them again, switching them off. Names and shapes
-//! follow 04 §3.11.10. Everything runs on the main thread; continuations run
+//! What the control protocol needs from the MCP manager: signing in to servers,
+//! connecting them again, switching them off. Names and shapes follow
+//! 04 §3.11.10. `oauth/Flow.zig` implements it. Everything runs on the main thread; continuations run
 //! exactly once and never from inside the call that takes them.
 
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
-const Status = @import("Client.zig").Status;
+const Client = @import("Client.zig");
+const Status = Client.Status;
 const Allocator = std.mem.Allocator;
 
 pub const AuthStart = struct {
@@ -36,7 +37,16 @@ pub const AuthStartCont = struct { ctx: *anyopaque, func: *const fn (*anyopaque,
 pub const AuthDoneCont = struct { ctx: *anyopaque, func: *const fn (*anyopaque, *c.Runtime, AuthDone) void };
 pub const NeedsAuthCallback = struct { ctx: *anyopaque, func: *const fn (*anyopaque, *c.Runtime, server: []const u8, NeedsAuthReason) void };
 
-pub const ServerStatus = struct { name: []const u8, status: Status, kind: []const u8 = "http", problem: []const u8 = "" };
+pub const ServerStatus = struct {
+    name: []const u8,
+    status: Status,
+    kind: []const u8 = "http",
+    problem: []const u8 = "",
+    scope: []const u8 = "dynamic",
+    /// Of a program, before variables were filled in.
+    command: []const u8 = "",
+    tools: []const Client.Tool = &.{},
+};
 
 /// Arguments are copied by the manager; `cancel` lives until the continuation.
 pub const Manager = struct {

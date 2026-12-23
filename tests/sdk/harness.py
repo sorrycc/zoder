@@ -127,7 +127,7 @@ class Session:
     counter = 0
     counter_lock = threading.Lock()
 
-    def __init__(self, model, script=(), args=(), env=None, sdk=True, settings=None, model_flag=True, text_prompt=None, reader=True):
+    def __init__(self, model, script=(), args=(), env=None, sdk=True, settings=None, model_flag=True, text_prompt=None, reader=True, files=None):
         with Session.counter_lock:
             Session.counter += 1
             self.key = "s%d" % Session.counter
@@ -140,6 +140,11 @@ class Session:
         provider = {"baseUrl": "http://127.0.0.1:%d/%s/v1" % (model.port, self.key), "apiKey": "test-key-1", "models": [{"model": "m1"}, {"model": "m2"}]}
         with open(os.path.join(self.base, "config/settings.json"), "w") as f:
             json.dump({"providers": {"p": provider}, **(settings or {})}, f)
+        for name, body in (files or {}).items():
+            path = os.path.join(self.cwd, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(body)
         full = {"PATH": os.environ["PATH"], "HOME": os.path.join(self.base, "home"), "SHELL": "/bin/sh", "TMPDIR": self.base,
                 "QODER_CONFIG_DIR": os.path.join(self.base, "config"), "QODERCLI_ZIG_HOME": os.path.join(self.base, "state"),
                 "QODERCLI_ZIG_TEST_TOOLS": "1", "GIT_CONFIG_NOSYSTEM": "1"}

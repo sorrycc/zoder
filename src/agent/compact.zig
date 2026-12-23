@@ -282,6 +282,15 @@ fn contextBlocks(messages: []const Message) []const Block {
     return blocks[0..n];
 }
 
+/// Whether the user messages already say `text`.
+pub fn mentions(messages: []const Message, text: []const u8) bool {
+    const want = util.trimSpace(text);
+    for (messages) |m| if (m.role == .user) for (m.blocks) |b| {
+        if (b == .text and std.mem.eql(u8, util.trimSpace(b.text.text), want)) return true;
+    };
+    return false;
+}
+
 fn textMessage(a: Allocator, text: []const u8) Allocator.Error!Message {
     return .{ .role = .user, .blocks = try a.dupe(Block, &.{.{ .text = .{ .text = text } }}) };
 }
@@ -318,6 +327,8 @@ pub const Compactor = struct {
     engine: ?*Engine = null,
     /// Where the summary sends the model for details.
     store: ?*const Store = null,
+    /// What the model has to hear again, because the summary does not say it.
+    retell: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8 } = null,
 
     pub fn beforeRequest(m: *Compactor) c.BeforeRequest {
         return .{ .ptr = m, .func = check };
@@ -814,20 +825,32 @@ const Job = struct {
         j.fire(.PostCompact, try json.object(a, .{ .trigger = j.triggerName(), .compact_summary = j.summary }), afterPostHook);
     }
 
-    fn afterPostHook(j: *Job, _: *const c.HookOutcome) Allocator.Error!void {
+    fn afterPostHook(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
+        try j.remind(o);
         j.fire(.SessionStart, try json.object(j.arena.allocator(), .{ .source = "compact" }), afterStartHook);
     }
 
     fn afterStartHook(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
+        try j.remind(o);
+        if (j.scope.agent_id == null) if (j.m.retell) |x| try j.add(try x.func(x.ptr, j.arena.allocator()));
+        j.finish(.{ .done = .{ .before = j.count, .after = j.after } });
+    }
+
+    fn remind(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
+        return j.add(o.reminders);
+    }
+
+    /// Puts texts behind the summary.
+    fn add(j: *Job, list: []const []const u8) Allocator.Error!void {
         const log = j.m.log;
-        for (o.reminders) |r| try log.vtable.append(log.ptr, .{
+        const before = try log.vtable.messages(log.ptr, j.arena.allocator(), null);
+        for (list) |r| if (!mentions(before, r)) try log.vtable.append(log.ptr, .{
             .uuid = ids.newUuid(j.m.rt.io),
             .parent = log.vtable.tip(log.ptr),
             .timestamp_ms = std.Io.Clock.real.now(j.m.rt.io).toMilliseconds(),
             .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = r } }} },
             .meta = .{ .synthetic = true },
         });
-        j.finish(.{ .done = .{ .before = j.count, .after = j.after } });
     }
 
     // ---- end ----------------------------------------------------------------
