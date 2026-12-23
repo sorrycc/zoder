@@ -174,7 +174,33 @@ const Parts = struct {
         if (std.mem.eql(u8, port, if (std.mem.eql(u8, scheme, "https")) "443" else "80")) port = "";
         const host = std.mem.trimEnd(u8, authority[0..port_at], ".");
         const hash = std.mem.findScalar(u8, after, '#') orelse after.len;
-        return .{ .scheme = scheme, .host = try std.ascii.allocLowerString(a, host), .port = port, .rest = after[end..@max(end, hash)] };
+        const rest = after[end..@max(end, hash)];
+        return .{ .scheme = scheme, .host = try std.ascii.allocLowerString(a, host), .port = port, .rest = try resolved(a, rest) };
+    }
+
+    /// Without `.` and `..`, as the server will read the path. Otherwise
+    /// `/hooks/../admin` would count as below `/hooks/`.
+    fn resolved(a: Allocator, rest: []const u8) Allocator.Error![]const u8 {
+        const query = std.mem.findScalar(u8, rest, '?') orelse rest.len;
+        if (query == 0) return rest;
+        var parts: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitAny(u8, rest[1..query], "/\\");
+        while (it.next()) |x| {
+            const dots = dotCount(x);
+            if (dots == 2) _ = parts.pop();
+            if (dots == 0) try parts.append(a, x) else if (it.peek() == null) try parts.append(a, "");
+        }
+        return std.fmt.allocPrint(a, "/{s}{s}", .{ try std.mem.join(a, "/", parts.items), rest[query..] });
+    }
+
+    /// 1 for `.`, 2 for `..`, 0 for any other name. A dot can be written `%2e`.
+    fn dotCount(name: []const u8) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < name.len) : (n += 1) {
+            if (name[i] == '.') i += 1 else if (std.ascii.startsWithIgnoreCase(name[i..], "%2e")) i += 3 else return 0;
+        }
+        return if (n <= 2) n else 0;
     }
 };
 
@@ -234,6 +260,12 @@ test "hooks http: allowed URLs" {
         .{ "http://hooks.example.com/post", "https://hooks.example.com", false },
         .{ "https://x.com/a?b=c#d", "https://x.com/a?b=*", true },
         .{ "https://x.com/", "*", true },
+        .{ "https://x.com/hooks/../admin", "https://x.com/hooks/*", false },
+        .{ "https://x.com/hooks/%2E%2e/admin", "https://x.com/hooks/*", false },
+        .{ "https://x.com/hooks\\..\\admin", "https://x.com/hooks/*", false },
+        .{ "https://x.com/hooks/a/..", "https://x.com/hooks/*", true },
+        .{ "https://x.com/../hooks/./a?b=/../c", "https://x.com/hooks/a?b=/../c", true },
+        .{ "https://x.com/hooks/...", "https://x.com/hooks/*", true },
     }) |x| testing.expectEqual(x[2], try urlMatches(a, x[0], x[1])) catch |err| {
         std.debug.print("{s} {s}\n", .{ x[0], x[1] });
         return err;

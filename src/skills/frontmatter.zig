@@ -451,6 +451,8 @@ const Cursor = struct {
 // ---- broken files -----------------------------------------------------------
 
 /// Quotes values that YAML would misread, such as those with `: ` in them.
+/// Unlike QC it leaves the others alone: as text, `true # why` would not be
+/// true any more, and a list of hooks no list.
 pub fn repair(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     // A block scalar becomes one quoted line.
@@ -484,7 +486,7 @@ pub fn repair(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
                 key_indent = indent;
                 continue;
             }
-            if (needsQuotes(v)) {
+            if (needsQuotes(v) and (isProse(trimmed[0..i]) or !try readable(a, v))) {
                 try out.print(a, "{s}: ", .{line[0 .. indent + i]});
                 try quote(a, &out, v);
                 try out.append(a, '\n');
@@ -495,6 +497,20 @@ pub fn repair(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
     }
     if (key) |k| try flush(a, &out, k, content.items);
     return out.items;
+}
+
+/// Fields that people read. A `#` or a bracket is part of the text there.
+fn isProse(key: []const u8) bool {
+    for ([_][]const u8{ "name", "description", "when-to-use", "when_to_use", "whenToUse", "argument-hint", "argument_hint", "argumentHint" }) |s| if (std.mem.eql(u8, s, key)) return true;
+    return false;
+}
+
+fn readable(a: Allocator, value: []const u8) Allocator.Error!bool {
+    _ = parse(a, try std.fmt.allocPrint(a, "x: {s}", .{value})) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return false,
+    };
+    return true;
 }
 
 fn flush(a: Allocator, out: *std.ArrayList(u8), key: []const u8, content: []const u8) Allocator.Error!void {

@@ -125,7 +125,7 @@ fn readHook(a: Allocator, event: c.HookEvent, source: types.Source, v: json.Valu
             return fail(problem, "Agent hooks are not supported by qodercli-zig yet.");
         },
     };
-    const seconds = json.float(v, "timeout");
+    const timeout = milliseconds(json.float(v, "timeout"));
     const fallback: u64 = if (kind == .prompt) types.default_prompt_timeout_ms else types.default_timeout_ms;
     const status = json.str(v, "statusMessage");
     const condition = json.str(v, "if");
@@ -135,14 +135,16 @@ fn readHook(a: Allocator, event: c.HookEvent, source: types.Source, v: json.Valu
         .condition = if (condition.len > 0) condition else null,
         .rewake = if (kind == .command and json.boolean(v, "asyncRewake")) .{ .message = text(v, "rewakeMessage"), .summary = text(v, "rewakeSummary") } else null,
         .once = json.boolean(v, "once"),
-        .timeout_ms = milliseconds(seconds, fallback),
+        .timeout_ms = timeout orelse fallback,
+        .timed = timeout != null,
         .name = if (status.len > 0) status else name,
         .action = action,
     };
 }
 
-pub fn milliseconds(seconds: f64, fallback: u64) u64 {
-    return if (seconds > 0 and seconds < 1e9) @max(1, @as(u64, @intFromFloat(seconds * 1000))) else fallback;
+/// null when it is not a usable time.
+pub fn milliseconds(seconds: f64) ?u64 {
+    return if (seconds > 0 and seconds < 1e9) @max(1, @as(u64, @intFromFloat(seconds * 1000))) else null;
 }
 
 fn text(v: json.Value, key: []const u8) ?[]const u8 {

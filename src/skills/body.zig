@@ -57,6 +57,9 @@ pub fn render(h: *const Host, scope: *c.Scope, skill: *const Skill, args: ?[]con
         const texts = try a.alloc([]const u8, found.len);
         @memset(texts, disabled_text);
         r.text = try replaced(a, r.text, found, texts);
+    } else if (found.len > 0 and std.mem.eql(u8, skill.shell, "powershell")) {
+        // Bash would make something else of them.
+        r.failed = "The shell commands of this skill are written for PowerShell, which is not supported.";
     } else if (found.len > max_commands) {
         r.failed = "The skill has too many shell commands.";
     } else {
@@ -387,7 +390,8 @@ fn number(s: []const u8) usize {
     return std.fmt.parseInt(usize, s, 10) catch std.math.maxInt(usize);
 }
 
-/// Words by the rules of a shell; operators only separate them.
+/// Words by the rules of a shell; operators only separate them, and so does a
+/// quote without a partner, like the one in "don't".
 fn split(a: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var word: std.ArrayList(u8) = .empty;
@@ -401,6 +405,11 @@ fn split(a: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
         },
         '#' => if (open) try word.append(a, '#') else break,
         '\'', '"' => |q| {
+            if (!closed(text[i + 1 ..], q)) {
+                if (open) try out.append(a, try word.toOwnedSlice(a));
+                open = false;
+                continue;
+            }
             open = true;
             i += 1;
             while (i < text.len and text[i] != q) : (i += 1) {
@@ -420,6 +429,16 @@ fn split(a: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
     };
     if (open) try out.append(a, word.items);
     return out.items;
+}
+
+/// Whether a string that starts here has an end.
+fn closed(text: []const u8, quote: u8) bool {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == quote) return true;
+        if (quote == '"' and text[i] == '\\') i += 1;
+    }
+    return false;
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -451,6 +470,7 @@ test "skills body: arguments and variables" {
     const words = try split(a, "a\"b c\"d \"\" 'e\\' f\\ g && h > i # j");
     try testing.expectEqual(6, words.len);
     try testing.expectEqualStrings("ab cd||e\\|f g|h|i", try std.mem.join(a, "|", words));
+    try testing.expectEqualStrings("don|t|touch|a b|x", try std.mem.join(a, "|", try split(a, "don't touch \"a b\" \"x")));
 }
 
 test "skills body: commands in the text" {

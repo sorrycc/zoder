@@ -18,6 +18,8 @@ const progress_ms = 1000;
 /// Between SIGTERM and SIGKILL after a cancellation.
 const cancel_grace_ms = 2000;
 const poll_ms = 25;
+/// Reads after the end of the hook: at least what a pipe can hold.
+const max_last_reads = 64;
 
 pub const Options = struct {
     command: types.Command,
@@ -119,8 +121,10 @@ const Run = struct {
             _ = child.reap(ch.pid);
             return;
         }
-        // What is still in the pipes; a process left behind may keep them open.
-        while (r.drain(&ch)) {}
+        // What is still in the pipes. A process left behind may keep them open,
+        // and may never stop writing.
+        var left: usize = max_last_reads;
+        while (left > 0 and r.drain(&ch)) left -= 1;
         const status = child.reap(ch.pid);
         r.flush();
         if (o.env_file) |file| r.exports = session_env.take(a, io, file, status.code == 0);
@@ -369,6 +373,8 @@ test "hooks command: time, cancellation and what stays behind" {
     try testing.expectEqualStrings("Hook timed out after 0.2s", late.failure);
     // A process in the background does not keep the hook open.
     _ = try p.run(.{ .command = .{ .command = "sleep 30 & echo done" } });
+    // Not even one that never stops writing. It ends when the pipe closes.
+    _ = try p.run(.{ .command = .{ .command = "yes & echo done" } });
     try testing.expect(util.monoMs(io) - before < 5000);
     before = util.monoMs(io);
     p.cancel.set();

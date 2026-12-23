@@ -50,6 +50,8 @@ pub const Hook = struct {
     /// Gone after its first success. Only for hooks with an owner.
     once: bool = false,
     timeout_ms: u64 = default_timeout_ms,
+    /// `timeout_ms` was configured.
+    timed: bool = false,
     /// What people see: `statusMessage`, or else the command, URL or prompt.
     name: []const u8,
     action: Action,

@@ -95,6 +95,20 @@ def test_timeout(model):
         s.reply(q, {"decision": "block"})  # too late
 
 
+def test_end_of_a_closed_session(model):
+    """Closing the session cancels everything else, but not the hooks that wait for it."""
+    command = {"type": "command", "command": "sleep 0.3; touch $QODER_PROJECT_DIR/ended"}
+    with Session(model, [text("done")], args=["--include-hook-events"], settings={"hooks": {"SessionEnd": [{"hooks": [command]}]}}) as s:
+        s.init()
+        s.user("go")
+        s.result()
+        s.ask("end_session")
+        s.process.wait(10)
+        s.reader.join(5)
+        equal([f["outcome"] for f in s.frames if f.get("subtype") == "hook_response"], ["success"])
+        check(os.path.exists(s.path("ended")), "the hook did not finish")
+
+
 def test_permission_request(model):
     with begin(model, on("PermissionRequest", "h"), bash("touch a"), text("done"), args=()) as s:
         q = s.incoming_request("hook_callback")

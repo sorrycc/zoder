@@ -400,6 +400,20 @@ test "skills loader: fields" {
     try testing.expectEqualStrings("d", (try parse(&s, "---\ndescription: d\nx\n---\nb", "f")).?.description);
     try testing.expect(try parse(&s, "---\ndescription: d\nx\nallowed-tools: Read\n---\nb", "f") == null);
     try testing.expectEqual(2, s.warnings.items.len);
+    // One value that has to be repaired does not cost the others their meaning.
+    const mended = (try parse(&s,
+        \\---
+        \\description: Deploy: carefully, see #5
+        \\disable-model-invocation: true # only me
+        \\context: fork # alone
+        \\allowed-tools: [Read, "Bash(git *)"]
+        \\hooks: {Stop: [{hooks: []}]}
+        \\---
+        \\Body
+    , "f")).?;
+    try testing.expectEqualStrings("Deploy: carefully, see #5", mended.description);
+    try testing.expect(mended.disable_model_invocation and mended.fork and mended.hooks == .object);
+    try testing.expectEqualStrings("Bash(git *)", mended.allowed_tools[1]);
     try testing.expectEqual(0, (try patterns(a, .{ .string = "**, **/**" })).len);
 }
 

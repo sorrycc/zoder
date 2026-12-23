@@ -98,6 +98,7 @@ def test_commands_in_the_text(model):
         "no": md("description: d", "A !`touch x` B"),
         "arg": md("description: d", "!`echo $0`"),
         "slow": md("description: d", "!`sleep 30`"),
+        "ps": md("description: d\nshell: powershell\nallowed-tools: Bash(touch *)", "A !`touch x` B"),
     }
     s = begin(model, skills, text("one"), text("two"))
     with s:
@@ -108,6 +109,9 @@ def test_commands_in_the_text(model):
         r = s.result()
         equal(r["errors"], ['Shell command failed for pattern "!`touch x`" in skill "no": Shell command permission denied for skill "no": touch x'])
         check(not os.path.exists(s.path("x")), "it ran")
+        # Bash does not run what was written for another shell.
+        s.user("/ps")
+        check("PowerShell" in s.result()["errors"][0] and not os.path.exists(s.path("x")), "it ran")
         # What an argument brings along is checked too.
         s.user('/arg "a; touch x"')
         check(s.result()["is_error"] and not os.path.exists(s.path("x")), "it ran")

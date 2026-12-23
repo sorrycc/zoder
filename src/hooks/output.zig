@@ -109,7 +109,11 @@ pub fn check(a: Allocator, event: c.HookEvent, v: json.Value, o: Options) Alloca
     out.outcome.stop_reason = try x.string(v, "", "stopReason");
     out.suppressed = try x.boolean(v, "", "suppressOutput") orelse false;
     out.system_message = try x.string(v, "", "systemMessage");
-    if (try x.option(v, "", "decision", &.{ "approve", "block", "allow", "deny" })) |d| out.outcome.decision = decision(d);
+    if (try x.option(v, "", "decision", &.{ "approve", "block", "allow", "deny" })) |d| {
+        out.outcome.decision = decision(d);
+        // Only `hookSpecificOutput.decision` answers the question for the user.
+        if (event == .PermissionRequest and out.outcome.decision == .allow) out.outcome.decision = .none;
+    }
     out.outcome.reason = try x.string(v, "", "reason");
     _ = try x.string(v, "", "rewakeSummary");
     if (specific == .object) try readSpecific(&x, &out, event, specific) else if (json.get(v, "hookSpecificOutput") != null and !(specific == .null and o.nulls))
@@ -258,6 +262,9 @@ test "hooks output: effects" {
     // What another event may say has no effect here.
     const other = (try of(a, .PreToolUse, "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"interrupt\":true}}}")).outcome;
     try testing.expect(other.decision == .none and !other.permission.interrupt);
+    // Only the decision that belongs to the event grants a permission.
+    try testing.expectEqual(.none, (try of(a, .PermissionRequest, "{\"decision\":\"approve\"}")).outcome.decision);
+    try testing.expectEqual(.deny, (try of(a, .PermissionRequest, "{\"decision\":\"block\"}")).outcome.decision);
     try testing.expect((try check(a, .Stop, json.parseOrNull(a, "{\"decision\":null}").?, .{ .nulls = true })) == .ok);
 }
 

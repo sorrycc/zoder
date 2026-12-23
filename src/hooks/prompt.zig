@@ -123,7 +123,8 @@ const Job = struct {
         for (r.blocks) |b| if (b == .text) try text.appendSlice(a, b.text.text);
         if (try decision(a, text.items)) |d| {
             const effect: @import("output.zig").Effect = if (d.ok)
-                .{ .outcome = .{ .ran = true, .decision = .allow } }
+                // It may object to a permission, but not grant it.
+                .{ .outcome = .{ .ran = true, .decision = if (j.o.event == .PermissionRequest) .none else .allow } }
             else
                 types.blocking(if (d.reason.len > 0) d.reason else "Prompt hook rejected");
             return j.finish(&.{ .effect = effect });

@@ -58,7 +58,7 @@ request; anything not listed here is a failure.
 | `--yolo` fails when the settings disable it | QC warns and uses `default`; an explicit flag should not be ignored |
 | Writing `.qoder/settings.json` and other configuration always needs approval, also in yolo mode | QC lists these files as protected but lets the writes through |
 | Read-only git commands ask when the repository configures programs that git would run | QC runs them without a check |
-| Commands do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
+| Commands and the headers of HTTP hooks do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
 | The `.env` of a project does not count in the `baseUrl` of providers from the user settings and `--settings` | A repository could send the user's keys to its own server |
 | Variables that hold provider keys stay unexpanded in the settings of a project | The same: `env` there could hand them to commands |
 | Two processes cannot continue the same session | QC lets both write |
@@ -104,6 +104,8 @@ request; anything not listed here is a failure.
 | Difference | Reason |
 |---|---|
 | A skill whose restrictions cannot be read is not loaded | QC runs it without them |
+| When one field of a skill has to be repaired, the others keep their meaning | QC turns `true # why` and inline lists into text, and drops the restriction |
+| Shell commands in a skill with `shell: powershell` fail | There is no PowerShell tool that could check them |
 | Using a skill again sends its text again | It may have been compacted away |
 | Built-in skills are only `agent-creator`, `skill-creator` and `hook-config` | The others need tools that do not exist here |
 | Skills in subdirectories are not found while working there; usage does not change the order | Not planned |
