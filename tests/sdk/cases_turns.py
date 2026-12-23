@@ -286,3 +286,25 @@ def test_resume(model):
             r = s.result()
             equal((r["session_id"], r["result"]), (session_id, "two"))
             check("tulip" in json.dumps(s.requests()[0]["body"]["messages"]), "the history is gone")
+
+
+def test_title_after_long_answer(model):
+    """The list reads only the start and the end of the file, and shows the latest prompt."""
+    import os
+    import subprocess
+
+    from harness import BINARY
+
+    # The second prompt is in neither of them.
+    with Session(model, [text("long " * 40_000)] * 2) as s:
+        s.init()
+        s.user("the first prompt")
+        s.result()
+        s.user("the second prompt")
+        s.result()
+        s.end()
+        s.exit(0)
+        env = {"PATH": os.environ["PATH"], "HOME": os.path.join(s.base, "home"), "QODER_CONFIG_DIR": os.path.join(s.base, "config"),
+               "QODERCLI_ZIG_HOME": os.path.join(s.base, "state")}
+        listed = subprocess.run([BINARY, "--list-sessions"], cwd=s.cwd, env=env, capture_output=True, text=True, timeout=20).stdout
+        check("the second prompt" in listed and "the first prompt" not in listed, listed)

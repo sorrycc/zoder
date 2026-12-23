@@ -231,7 +231,8 @@ async function manyTasks() {
 /** A task that is far longer than the context window still ends. */
 async function smallWindow() {
   const steps = 40;
-  const replies = Array.from({ length: steps }, (_, i) => call(i, 'Bash', { command: `echo ${i} >> ran.txt` }, 10 + (i % 6) * 9_000));
+  // Every sixth prompt is over the threshold of 21000, and all fit the window.
+  const replies = Array.from({ length: steps }, (_, i) => call(i, 'Bash', { command: `echo ${i} >> ran.txt` }, 10 + (i % 6) * 4_400));
   const d = setup('small', [...replies, say('finished')]);
   const child = start(d, 'go', '--context-window', '32000');
   const out = await new Response(child.stdout).text();

@@ -43,6 +43,7 @@ const Script = struct {
     gate: ?*bool = null,
     /// Used after the first request.
     second_model: ?*const providers.ModelInfo = null,
+    params: providers.GenParams = .{},
     sent: std.ArrayList(Sent) = .empty,
 
     const Sent = struct { messages: []const types.Message, limit: ?u32 };
@@ -99,7 +100,7 @@ const World = struct {
                 _ = rt.after(2, .{ .ctx = p, .func = poll }) catch unreachable;
                 return;
             };
-            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = if (p.s.sent.items.len > 0) p.s.second_model orelse &model else &model, .params = .{} } });
+            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = if (p.s.sent.items.len > 0) p.s.second_model orelse &model else &model, .params = p.s.params } });
         }
     };
 
@@ -704,6 +705,20 @@ test "compact: failures stop it until the next prompt" {
     try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
     try std.testing.expectEqual(9, x.k.script.sent.items.len);
     try std.testing.expectEqual(3, x.k.scope.compaction.failures);
+}
+
+test "compact: a chosen context window counts, not that of the model" {
+    var x: Compacting = undefined;
+    try x.init(struct {
+        fn f(a: Allocator) ![]const Reply {
+            return a.dupe(Reply, &.{ try useTool(a, "1", 10), try useTool(a, "2", 50_000), try answers(a, "<summary>S</summary>"), try answers(a, "fin") });
+        }
+    }.f);
+    defer x.deinit();
+    x.k.script.params.context_window = 60_000;
+    try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+    try std.testing.expectEqual(4, x.k.script.sent.items.len);
+    try std.testing.expect(std.mem.find(u8, try x.k.sentText(3), "Summary:\nS") != null);
 }
 
 test "compact: a refusal or a draft does not replace the conversation" {

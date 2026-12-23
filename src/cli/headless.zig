@@ -76,6 +76,8 @@ pub const Driver = struct {
     finishing: *const fn (*anyopaque, *const c.TurnResult) void,
 };
 
+const max_title_bytes = 1000;
+
 pub const Session = struct {
     rt: *Runtime,
     arena: std.heap.ArenaAllocator,
@@ -98,6 +100,9 @@ pub const Session = struct {
     greeting: []const Block = &.{},
     /// The records that start a session were written.
     noted: bool = false,
+    /// The start of the latest prompt, the title of the session.
+    title_buf: [max_title_bytes]u8 = undefined,
+    title_len: usize = 0,
     turn_done: bool = false,
     failed: bool = false,
     /// Nothing that happens later can succeed, such as a wrong key.
@@ -329,7 +334,18 @@ pub const Session = struct {
                 .timestamp = Io.Clock.real.now(s.rt.io).toMilliseconds(),
             });
         }
-        if (prompt_text.len > 0) try store.note(.{ .type = "last-prompt", .sessionId = id, .lastPrompt = prompt_text });
+        if (prompt_text.len == 0) return;
+        try store.note(.{ .type = "last-prompt", .sessionId = id, .lastPrompt = prompt_text });
+        const title = util.cutUtf8(prompt_text, max_title_bytes);
+        @memcpy(s.title_buf[0..title.len], title);
+        s.title_len = title.len;
+    }
+
+    /// Writes the latest prompt again. `--list-sessions` reads only the end of
+    /// the file, and what followed the prompt can be longer than that.
+    fn repeatTitle(s: *Session) void {
+        if (s.title_len == 0) return;
+        s.o.store.note(.{ .type = "last-prompt", .sessionId = s.scope.session_id, .lastPrompt = s.title_buf[0..s.title_len] }) catch {};
     }
 
     /// Runs one prompt to its result.
@@ -397,6 +413,7 @@ pub const Session = struct {
             else => {},
         };
         const log = s.o.store.log();
+        s.repeatTitle();
         log.vtable.mark.?(log.ptr, null) catch {}; // without it the latest message counts
         log.vtable.barrier(log.ptr, .{ .ctx = s, .func = saved });
     }
@@ -460,6 +477,7 @@ pub const Session = struct {
         s.compacted = null;
         s.compactor.compactNow(s.scope, extra, .{ .ctx = s, .func = onCompacted });
         s.rt.pumpUntil(&s.turn_done);
+        s.repeatTitle();
         switch (s.compacted.?) {
             .done => |size| {
                 s.emitter.emit(s.scope, .{ .user_replay = .{

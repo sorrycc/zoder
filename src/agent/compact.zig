@@ -62,8 +62,10 @@ pub const Limits = struct {
     /// The prompt size at which a conversation is compacted.
     pub fn threshold(l: Limits, window: u32, max_output: u32) u64 {
         const size = @min(window, l.window orelse window);
-        const effective = size -| @min(max_output, summary_tokens);
-        const normal = effective -| @max(min_buffer, effective / 20);
+        // In a small window both reserves are only a part of it. In full they
+        // could leave nothing, and every request would be compacted.
+        const effective = size - @min(max_output, summary_tokens, size / 2);
+        const normal = effective - @max(@min(min_buffer, effective / 4), effective / 20);
         const p = l.percent orelse return normal;
         const lowered: u32 = @trunc(@as(f64, @floatFromInt(effective)) * p / 100);
         return @min(lowered, normal);
@@ -348,7 +350,7 @@ pub const Compactor = struct {
         if (!fresh) if (s.turns_since) |*n| {
             n.* +|= 1;
         };
-        const limit = m.limits.threshold(sel.model.context_window, sel.params.max_output_tokens);
+        const limit = m.limits.threshold(sel.params.context_window, sel.params.max_output_tokens);
         if (fresh or count < limit or s.failures >= max_failures or s.rapid_refills >= max_rapid or lastAnswer(req.messages) == null)
             return cont.func(cont.ctx, rt, .proceed);
         m.start(scope, .auto, "", count, .{ .request = cont });
@@ -871,7 +873,10 @@ test "compact: thresholds" {
     try expectEqual(167_000, l.threshold(200_000, 64_000));
     try expectEqual(95_000, l.threshold(128_000, 32_000));
     try expectEqual(43_000, l.threshold(60_000, 4_000));
-    try expectEqual(0, l.threshold(20_000, 32_000));
+    try expectEqual(21_000, l.threshold(32_000, 4_000));
+    try expectEqual(12_000, l.threshold(32_000, 32_000));
+    try expectEqual(7_500, l.threshold(20_000, 32_000));
+    try expectEqual(0, l.threshold(0, 32_000));
     try expectEqual(931_000, l.threshold(1_000_000, 32_000));
     try expectEqual(43_000, (Limits{ .window = 60_000 }).threshold(200_000, 4_000));
     try expectEqual(90_000, (Limits{ .percent = 50 }).threshold(200_000, 64_000));

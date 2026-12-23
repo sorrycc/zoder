@@ -55,6 +55,7 @@ request; anything not listed here is a failure.
 | Variables that hold provider keys stay unexpanded in the settings of a project | The same: `env` there could hand them to commands |
 | Two processes cannot continue the same session | QC lets both write |
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
+| In a small context window, automatic compaction reserves at most half of it for the summary, and a quarter of the rest as a buffer | QC's fixed reserves can leave nothing, so that it compacts before every request |
 | Images, PDF files and notebooks cannot be read | Out of scope |
 | An error inside a Gemini stream is reported with its text, and repeated only when it is transient | QC ignores the event and repeats every request until the attempts run out |
 | An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
