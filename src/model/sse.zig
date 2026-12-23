@@ -60,12 +60,10 @@ pub const Parser = struct {
         if (rest.len > 0) try p.buffer(rest);
     }
 
-    /// Flushes a trailing event that was not terminated by a blank line.
+    /// Flushes a trailing event that was not terminated by a blank line. A line
+    /// without its end was cut off with the stream and does not count.
     pub fn finish(p: *Parser) Error!void {
-        if (p.line.items.len > 0) {
-            defer p.line.clearRetainingCapacity();
-            try p.processLine(p.line.items);
-        }
+        p.line.clearRetainingCapacity();
         try p.processLine("");
     }
 
@@ -124,7 +122,7 @@ const Collect = struct {
 };
 
 test "sse: every split point gives the same events" {
-    const input = "event: a\r\ndata: 1\ndata: 2\n\n: comment\ndata: x\n\nid: 7\ndata\n\ndata: tail";
+    const input = "event: a\r\ndata: 1\ndata: 2\n\n: comment\ndata: x\n\nid: 7\ndata\n\ndata: tail\ndata: cu";
     const want = "[a|1\n2][message|x][message|][message|tail]";
     for (0..input.len + 1) |split| {
         var c: Collect = .{};

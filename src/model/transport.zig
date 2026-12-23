@@ -10,6 +10,7 @@ const http = std.http;
 const util = @import("../base/util.zig");
 const Cancel = @import("../runtime/Cancel.zig");
 const sse = @import("sse.zig");
+const Tunnel = @import("Tunnel.zig");
 const version = @import("build_options").version;
 
 pub const Header = http.Header;
@@ -306,9 +307,20 @@ fn ensureCaBundle(c: *http.Client) http.Client.RequestError!void {
     }
 }
 
+/// Connects through the HTTPS proxy, or returns null when none applies to `uri`.
+fn openTunnel(c: *http.Client, env: *const std.process.Environ.Map, uri: std.Uri) !?*Tunnel {
+    const proxy = c.https_proxy orelse return null;
+    if (http.Client.Protocol.fromUri(uri) != .tls or shouldBypassProxy(env, uri)) return null;
+    try ensureCaBundle(c);
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const host = try Io.net.HostName.fromUri(uri, &host_buf);
+    return try Tunnel.open(c, proxy, host.bytes, uriPort(uri, .tls));
+}
+
 /// Opens an HTTP request on `c`, bypassing configured proxies when `uri`
-/// matches `no_proxy` / `NO_PROXY` in `env`.
-pub fn openRequest(
+/// matches `no_proxy` / `NO_PROXY` in `env`. HTTPS through a proxy needs the
+/// connection of a `Tunnel`.
+fn openRequest(
     c: *http.Client,
     env: *const std.process.Environ.Map,
     method: http.Method,
@@ -347,7 +359,7 @@ pub fn openRequest(
 pub const Timeouts = struct {
     /// From sending the request to the first useful event.
     first_payload_ms: u32 = 0,
-    /// Between two reads after that.
+    /// Between two reads after the first event, useful or not.
     idle_ms: u32 = 0,
 };
 
@@ -378,11 +390,20 @@ pub const Outcome = union(enum) {
 pub const Activity = struct {
     started_ms: i64,
     last_ms: std.atomic.Value(i64),
+    /// False while the events of the last read are handed over, which waits when
+    /// the main thread is behind; the server is not to blame then.
+    reading: std.atomic.Value(bool) = .init(true),
+    event: std.atomic.Value(bool) = .init(false),
     payload: std.atomic.Value(bool) = .init(false),
 
     pub fn init(io: Io) Activity {
         const now = util.monoMs(io);
         return .{ .started_ms = now, .last_ms = .init(now) };
+    }
+
+    /// The stream began; the idle limit applies from here.
+    pub fn markEvent(act: *Activity) void {
+        act.event.store(true, .release);
     }
 
     /// The first useful event arrived; only the idle limit applies from here.
@@ -397,13 +418,16 @@ fn watch(io: Io, act: *const Activity, limits: Timeouts, cancel: *const Cancel) 
     while (true) {
         if (cancel.requested()) return .canceled;
         const now = util.monoMs(io);
-        const waiting = !act.payload.load(.acquire);
-        const limit: i64 = if (waiting) limits.first_payload_ms else limits.idle_ms;
-        const since = if (waiting) act.started_ms else act.last_ms.load(.acquire);
         var step: i64 = 50;
-        if (limit > 0) {
-            if (now - since >= limit) return if (waiting) .first_payload_timeout else .idle_timeout;
-            step = @min(step, limit - (now - since));
+        if (limits.first_payload_ms > 0 and !act.payload.load(.acquire)) {
+            const left = limits.first_payload_ms - (now - act.started_ms);
+            if (left <= 0) return .first_payload_timeout;
+            step = @min(step, left);
+        }
+        if (limits.idle_ms > 0 and act.event.load(.acquire) and act.reading.load(.acquire)) {
+            const left = limits.idle_ms - (now - act.last_ms.load(.acquire));
+            if (left <= 0) return .idle_timeout;
+            step = @min(step, left);
         }
         try Io.sleep(io, .fromMilliseconds(step), .awake);
     }
@@ -467,7 +491,10 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
             authorization = .{ .override = h.value };
         } else try extra.append(arena, h);
     }
+    const tunnel = try openTunnel(&hc.client, hc.env, uri);
+    defer if (tunnel) |t| t.close();
     var req = try openRequest(&hc.client, hc.env, .POST, uri, .{
+        .connection = if (tunnel) |t| &t.connection else null,
         .redirect_behavior = .unhandled,
         .keep_alive = true,
         .headers = .{ .content_type = content_type, .authorization = authorization, .user_agent = .{ .override = user_agent } },
@@ -479,6 +506,7 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
         if (!reusable) if (req.connection) |conn| {
             conn.closing = true;
         };
+        if (tunnel != null) req.connection = null; // not from the pool
         req.deinit();
     }
     req.transfer_encoding = .{ .content_length = p.body.len };
@@ -510,12 +538,22 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
         if (r.bufferedLen() == 0) {
             r.fillMore() catch |e| switch (e) {
                 error.EndOfStream => break,
-                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+                error.ReadFailed => {
+                    if (cancel.requested()) return error.Canceled;
+                    if (success) return response.bodyErr() orelse error.ReadFailed;
+                    // The status says enough without the text that was cut off.
+                    return .{ .status = .{ .code = status, .body = "" } };
+                },
             };
             act.last_ms.store(util.monoMs(hc.io), .release);
         }
         const chunk = r.buffered();
         if (success) {
+            act.reading.store(false, .release);
+            defer {
+                act.last_ms.store(util.monoMs(hc.io), .release);
+                act.reading.store(true, .release);
+            }
             parser.feed(chunk) catch |e| switch (e) {
                 error.HandlerStopped => return .done,
                 else => return e,
@@ -633,4 +671,118 @@ test "transport: matchesNoProxy and shouldBypassProxy" {
     try env.put("no_proxy", "lower.internal");
     try testing.expect(shouldBypassProxy(&env, try std.Uri.parse("https://api.lower.internal/v1")));
     try testing.expect(!shouldBypassProxy(&env, try std.Uri.parse("https://api.upper.internal/v1")));
+}
+
+/// Accepts connections as a proxy would and records what comes after CONNECT.
+const TestProxy = struct {
+    io: Io,
+    server: Io.net.Server,
+    accept: bool,
+    connects: u32 = 0,
+    head: [1024]u8 = undefined,
+    head_len: usize = 0,
+    after: [4096]u8 = undefined,
+    after_len: usize = 0,
+
+    fn serve(p: *TestProxy) Io.Cancelable!void {
+        while (true) {
+            const stream = p.server.accept(p.io) catch |e| return if (e == error.Canceled) error.Canceled;
+            defer stream.close(p.io);
+            p.one(stream) catch |e| if (e == error.Canceled) return error.Canceled;
+        }
+    }
+
+    fn one(p: *TestProxy, stream: Io.net.Stream) !void {
+        p.connects += 1;
+        var in_buf: [4096]u8 = undefined;
+        var reader = stream.reader(p.io, &in_buf);
+        p.head_len = 0;
+        while (true) {
+            const line = try reader.interface.takeDelimiterInclusive('\n');
+            @memcpy(p.head[p.head_len..][0..line.len], line);
+            p.head_len += line.len;
+            if (line.len <= 2) break;
+        }
+        var writer = stream.writer(p.io, &.{});
+        if (!p.accept) return writer.interface.writeAll("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n");
+        try writer.interface.writeAll("HTTP/1.1 200 Connection established\r\n\r\n");
+        try reader.interface.fillMore();
+        const got = reader.interface.buffered();
+        @memcpy(p.after[0..got.len], got);
+        p.after_len = got.len;
+    }
+};
+
+test "transport: HTTPS through a proxy never leaves TLS" {
+    const testing = std.testing;
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ true, false }) |accept| {
+        const address: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+        var proxy: TestProxy = .{ .io = io, .server = try address.listen(io, .{}), .accept = accept };
+        defer proxy.server.deinit(io);
+        var group: Io.Group = .init;
+        try group.concurrent(io, TestProxy.serve, .{&proxy});
+        defer group.cancel(io);
+
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("HTTPS_PROXY", try std.fmt.allocPrint(arena.allocator(), "http://u:pw@127.0.0.1:{d}", .{proxy.server.socket.address.getPort()}));
+        var hc: HttpClient = undefined;
+        hc.init(testing.allocator, io, &env);
+        defer hc.deinit();
+
+        const ignore = struct {
+            fn on(_: *anyopaque, _: []const u8, _: []const u8) bool {
+                return true;
+            }
+        }.on;
+        var act: Activity = .init(io);
+        const cancel: Cancel = .{};
+        const outcome = post(&hc, arena.allocator(), .{
+            .url = "https://api.test/v1",
+            .headers = &.{.{ .name = "authorization", .value = "Bearer SECRET" }},
+            .body = "SECRET",
+            .handler = .{ .ctx = &act, .func = ignore },
+            .limits = .{ .first_payload_ms = 10_000 },
+        }, &act, &cancel);
+        try testing.expect(outcome == .failed);
+        // Nothing is sent to the proxy instead when it refuses.
+        try testing.expectEqual(1, proxy.connects);
+        const head = proxy.head[0..proxy.head_len];
+        try testing.expect(std.mem.startsWith(u8, head, "CONNECT api.test:443 HTTP/1.1\r\n"));
+        try testing.expect(std.mem.find(u8, head, "proxy-authorization: Basic dTpwdw==\r\n") != null);
+        try testing.expect(std.mem.find(u8, head, "SECRET") == null);
+        if (!accept) {
+            try testing.expectEqualStrings("ProxyRefusedConnect", outcome.failed.detail);
+            continue;
+        }
+        // A TLS handshake record.
+        try testing.expect(proxy.after_len > 5);
+        try testing.expectEqualSlices(u8, &.{ 0x16, 0x03 }, proxy.after[0..2]);
+        try testing.expect(std.mem.find(u8, proxy.after[0..proxy.after_len], "SECRET") == null);
+    }
+}
+
+test "transport: a slow receiver is not an idle stream" {
+    const io = std.testing.io;
+    var act: Activity = .init(io);
+    act.markEvent();
+    act.markPayload();
+    act.last_ms.store(act.started_ms - 1000, .release);
+    const never: Cancel = .{};
+    try std.testing.expectEqual(.idle_timeout, try watch(io, &act, .{ .idle_ms = 100 }, &never));
+    act.reading.store(false, .release);
+    var stopped: Cancel = .{};
+    var stop = try io.concurrent(struct {
+        fn stop(i: Io, x: *Cancel) void {
+            i.sleep(.fromMilliseconds(150), .awake) catch {};
+            x.set();
+        }
+    }.stop, .{ io, &stopped });
+    defer stop.cancel(io);
+    try std.testing.expectEqual(.canceled, try watch(io, &act, .{ .idle_ms = 100 }, &stopped));
 }

@@ -165,6 +165,10 @@ const Attempt = struct {
 
     fn onEvent(ctx: *anyopaque, event: []const u8, data: []const u8) bool {
         const s: *Attempt = @ptrCast(@alignCast(ctx));
+        if (data.len == 0) return true; // a heartbeat
+        s.act.markEvent();
+        // Gateways end the streams of every protocol like this.
+        if (std.mem.eql(u8, data, "[DONE]")) return false;
         s.consume(event, data) catch |e| {
             s.decode_error = e;
             return false;
@@ -175,7 +179,9 @@ const Attempt = struct {
     fn consume(s: *Attempt, event: []const u8, data: []const u8) Aggregator.Error!void {
         const restarts = s.g.restarts;
         // Events decoded before an error still count.
-        const result = s.decoder.feed(event, data);
+        const result = s.decoder.feed(event, if (std.unicode.utf8ValidateSlice(data)) data else
+            // One broken character must not cost the whole answer.
+            try std.fmt.allocPrint(s.run.arena, "{f}", .{std.unicode.fmtUtf8(data)}));
         if (s.g.restarts != restarts) s.pending.clearRetainingCapacity();
         try s.forward();
         return result;
@@ -226,7 +232,7 @@ const Attempt = struct {
                 break :blk switch (f.kind) {
                     .protocol_limit => .{ .malformed = try std.fmt.allocPrint(a, "{s}: response event is too large", .{op}) },
                     .first_payload_timeout => .{ .network = .{ .message = "inference.custom.stream: first payload timeout", .interruption = .read_timeout } },
-                    .idle_timeout => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: stream idle timeout", .{op}), .interruption = .read_timeout } },
+                    .idle_timeout => .{ .network = .{ .message = try std.fmt.allocPrint(a, "Model stream idle timeout after {d}s without data", .{(@as(u64, sel.provider.stream_idle_timeout_ms) + 500) / 1000}), .interruption = .read_timeout } },
                     .connection_refused => .{ .network = .{ .message = try std.fmt.allocPrint(a, "ECONNREFUSED: Unable to connect to {s}", .{sel.provider.base_url}) } },
                     .tls => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: TLS connection failed ({s})", .{ op, f.detail }) } },
                     .connect, .closed => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: network error ({s})", .{ op, f.detail }) } },
@@ -307,7 +313,7 @@ const MockServer = struct {
     hits: std.atomic.Value(u32) = .init(0),
     group: Io.Group = .init,
 
-    const Reply = struct { status: []const u8 = "200 OK", body: []const u8 = "", hang: bool = false };
+    const Reply = struct { status: []const u8 = "200 OK", headers: []const u8 = "", body: []const u8 = "", hang: bool = false };
 
     fn start(m: *MockServer, io: Io, replies: []const Reply) !void {
         const address: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
@@ -351,7 +357,7 @@ const MockServer = struct {
         const reply = m.replies[@min(i, m.replies.len - 1)];
         var out_buf: [1024]u8 = undefined;
         var writer = stream.writer(m.io, &out_buf);
-        try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{s}", .{ reply.status, reply.body });
+        try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n{s}\r\n{s}", .{ reply.status, reply.headers, reply.body });
         try writer.interface.flush();
         if (reply.hang) try Io.sleep(m.io, .fromSeconds(60), .awake);
     }
@@ -453,6 +459,47 @@ test "provider: server errors are repeated until one succeeds" {
     // Nothing of the failed attempts is visible.
     try std.testing.expect(h.events.items[0] == .message_start);
     try std.testing.expectEqual(5, h.events.items.len);
+}
+
+test "provider: a stream cut inside a line counts as cut" {
+    var h: Harness = undefined;
+    try h.init(&.{ .{ .body = "data: {\"id\":\"i\",\"cho" }, .{ .body = ok_body } });
+    try std.testing.expect((try h.run(0, 0)) == .message_complete);
+    try std.testing.expectEqual(2, h.mock.hits.load(.monotonic));
+    h.deinit();
+
+    try h.init(&.{.{ .body = cut_body ++ "data: {\"id\":\"i\",\"cho" }});
+    defer h.deinit();
+    const e = (try h.run(0, 0)).failed;
+    try std.testing.expectEqual(types.ErrorKind.network, e.kind);
+    try std.testing.expectEqualStrings("incomplete_stream", e.code.?);
+    try std.testing.expectEqualStrings("par", e.partial.?.blocks[0].text.text);
+}
+
+test "provider: heartbeats and broken characters do not end a stream" {
+    var h: Harness = undefined;
+    try h.init(&.{.{ .body = "data:\n\ndata: {\"id\":\"i\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"a\xffb\"}}]}\n\n" ++ ok_body }});
+    defer h.deinit();
+    const r = (try h.run(0, 0)).message_complete;
+    try std.testing.expectEqualStrings("a\u{FFFD}bhi", r.blocks[0].text.text);
+}
+
+test "provider: a status counts although its body was cut" {
+    var h: Harness = undefined;
+    try h.init(&.{.{ .status = "401 Unauthorized", .headers = "transfer-encoding: chunked\r\n", .body = "20\r\n{\"error" }});
+    defer h.deinit();
+    const e = (try h.run(0, 0)).failed;
+    try std.testing.expectEqual(types.ErrorKind.auth, e.kind);
+    try std.testing.expectEqual(401, e.status);
+    try std.testing.expectEqual(1, h.mock.hits.load(.monotonic));
+}
+
+test "provider: the idle limit applies before the first output too" {
+    var h: Harness = undefined;
+    try h.init(&.{ .{ .body = "data: {\"id\":\"i\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n", .hang = true }, .{ .body = ok_body } });
+    defer h.deinit();
+    try std.testing.expect((try h.run(5_000, 80)) == .message_complete);
+    try std.testing.expectEqual(2, h.mock.hits.load(.monotonic));
 }
 
 test "provider: output is never repeated" {

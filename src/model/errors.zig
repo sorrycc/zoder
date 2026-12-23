@@ -41,7 +41,7 @@ pub const EmptyCompletion = struct {
 /// Everything in the result is allocated in `arena`; `api_key` never appears.
 pub fn describe(arena: Allocator, failure: Failure, api_key: []const u8) Allocator.Error!ModelError {
     var e: ModelError = switch (failure) {
-        .http => |h| try describeHttp(arena, h.operation, h.status, h.body),
+        .http => |h| try describeHttp(arena, h.operation, h.status, h.body, api_key),
         .stream => |s| blk: {
             const body = parseBody(arena, s.body);
             const code = body.code orelse s.code;
@@ -69,8 +69,9 @@ pub fn describe(arena: Allocator, failure: Failure, api_key: []const u8) Allocat
     return e;
 }
 
-fn describeHttp(arena: Allocator, operation: []const u8, status: u16, raw: []const u8) Allocator.Error!ModelError {
-    const shown = cutChars(raw, max_body_chars);
+fn describeHttp(arena: Allocator, operation: []const u8, status: u16, raw: []const u8, api_key: []const u8) Allocator.Error!ModelError {
+    // Redacted before the cut, which could leave a part of the key.
+    const shown = cutChars(if (raw.len > max_body_chars) try redact(arena, raw, api_key) else raw, max_body_chars);
     var message = if (shown.len > 0)
         try std.fmt.allocPrint(arena, "{s}: HTTP {d}: {s}", .{ operation, status, shown })
     else
@@ -202,6 +203,9 @@ test "retry errors: HTTP wording, codes and redaction" {
     const coded = try describe(a, .{ .http = .{ .operation = op, .status = 400, .body = "{\"error\":{\"code\":\"rate_limit_error\"}}" } }, "");
     try std.testing.expectEqual(ErrorKind.rate_limited, coded.kind);
     try std.testing.expect(coded.provider_message == null);
+    const filler: [max_body_chars - 3]u8 = @splat('x');
+    const cut = try describe(a, .{ .http = .{ .operation = op, .status = 500, .body = filler ++ "SECRETKEY" } }, "SECRETKEY");
+    try std.testing.expect(std.mem.find(u8, cut.message, "SEC") == null);
     const empty = try describe(a, .{ .http = .{ .operation = op, .status = 500, .body = "" } }, "");
     try std.testing.expectEqualStrings("inference.chatCompletions.stream: HTTP 500", empty.message);
 }

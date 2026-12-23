@@ -12,29 +12,30 @@ const Allocator = std.mem.Allocator;
 pub const Selector = struct {
     catalog: providers.Catalog,
     settings: ?settings.Settings = null,
-    /// Command-line parameters; they apply to the main model only.
+    /// Command-line parameters. They apply to the main conversation, and to
+    /// what works for it with the same model.
     overrides: providers.Overrides = .{},
 
     pub fn choose(s: *const Selector, arena: Allocator, ctx: c.SelectContext) c.SelectError!c.Selection {
         if (ctx.requested_key) |key| {
             const ref = s.catalog.find(key) orelse return error.ModelNotFound;
-            return s.selection(arena, ref, ctx.purpose);
+            return s.selection(arena, ref, ctx);
         }
         if (inherits(ctx.purpose)) if (ctx.parent) |parent| {
             const target = routed(parent.provider.routing, ctx.purpose) orelse return parent;
             const model = parent.provider.findModel(target) orelse return parent;
-            return s.selection(arena, .{ .provider = parent.provider, .model = model }, ctx.purpose);
+            return s.selection(arena, .{ .provider = parent.provider, .model = model }, ctx);
         };
         if (ctx.main_key.len == 0) return error.NoModelConfigured;
         const main = s.catalog.find(ctx.main_key) orelse return error.ModelNotFound;
-        const target = routed(main.provider.routing, ctx.purpose) orelse return s.selection(arena, main, ctx.purpose);
+        const target = routed(main.provider.routing, ctx.purpose) orelse return s.selection(arena, main, ctx);
         const model = main.provider.findModel(target) orelse main.model;
-        return s.selection(arena, .{ .provider = main.provider, .model = model }, ctx.purpose);
+        return s.selection(arena, .{ .provider = main.provider, .model = model }, ctx);
     }
 
-    fn selection(s: *const Selector, arena: Allocator, ref: providers.Ref, purpose: types.Purpose) Allocator.Error!c.Selection {
+    fn selection(s: *const Selector, arena: Allocator, ref: providers.Ref, ctx: c.SelectContext) Allocator.Error!c.Selection {
         var prefs: providers.Preferences = if (s.settings) |st| try providers.preferencesFor(arena, st, ref.model.key) else .{};
-        if (purpose == .main) {
+        if (ctx.purpose == .main or (inherits(ctx.purpose) and std.mem.eql(u8, ref.model.key, ctx.main_key))) {
             if (s.overrides.reset_effort) prefs.effort = null;
             if (s.overrides.reset_thinking) prefs.thinking = null;
             prefs = prefs.merge(s.overrides.preferences);
@@ -91,6 +92,13 @@ test "providers select: main, routing, parents and overrides" {
         ctx.purpose = case.purpose;
         if (case.with_parent) ctx.parent = main;
         try std.testing.expectEqualStrings(case.want, (try s.choose(a, ctx)).model.id);
+    }
+    // Without a parent, compaction and subagents keep the parameters of the
+    // main model, but not for another one.
+    for ([_]types.Purpose{ .compact, .subagent, .title }, [_]u32{ 5, 32_000, 32_000 }) |purpose, want| {
+        var ctx = base;
+        ctx.purpose = purpose;
+        try std.testing.expectEqual(want, (try s.choose(a, ctx)).params.max_output_tokens);
     }
     var ctx = base;
     ctx.requested_key = "p/none";

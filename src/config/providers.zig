@@ -14,6 +14,7 @@ pub const default_context_window = 128_000;
 pub const default_max_output_tokens = 32_000;
 const implicit_alibaba_context_window = 200_000;
 const default_first_payload_timeout_ms = 180_000;
+const default_stream_idle_timeout_ms = 300_000;
 /// JavaScript's largest exact integer; larger settings are rejected.
 const max_safe_integer = (1 << 53) - 1;
 
@@ -58,8 +59,8 @@ pub const ProviderConfig = struct {
     models: []const ModelInfo,
     routing: Routing = .{},
     first_payload_timeout_ms: u32 = default_first_payload_timeout_ms,
-    /// 0 disables the limit.
-    stream_idle_timeout_ms: u32 = 0,
+    /// 0 disables the limit; settings cannot do that.
+    stream_idle_timeout_ms: u32 = default_stream_idle_timeout_ms,
     /// null when `anthropic.cache.mode` is off.
     cache_ttl: ?CacheTtl = .@"5m",
 
@@ -365,7 +366,7 @@ const Parser = struct {
             .models = models.items,
             .routing = routing,
             .first_payload_timeout_ms = positiveInt(json.get(v, "firstPayloadTimeoutMs")) orelse default_first_payload_timeout_ms,
-            .stream_idle_timeout_ms = positiveInt(json.get(v, "streamIdleTimeoutMs")) orelse 0,
+            .stream_idle_timeout_ms = positiveInt(json.get(v, "streamIdleTimeoutMs")) orelse default_stream_idle_timeout_ms,
             .cache_ttl = cache_ttl,
         };
     }
@@ -696,6 +697,8 @@ test "providers: full configuration" {
     try std.testing.expectEqualSlices(Effort, &.{ .high, .low }, p.models[0].efforts);
     try std.testing.expectEqual(CacheTtl.@"1h", p.promptCache(&p.models[1]).?);
     try std.testing.expectEqual(5, p.stream_idle_timeout_ms);
+    const plain = try t.run("{\"q\":{\"baseUrl\":\"http://h\",\"apiKey\":\"\",\"model\":\"m\",\"streamIdleTimeoutMs\":0}}");
+    try std.testing.expectEqual(300_000, plain[0].stream_idle_timeout_ms);
     try std.testing.expectEqualStrings("m9", p.routing.subagent.?);
 }
 

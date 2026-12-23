@@ -149,6 +149,12 @@ export const scenarios: Scenario[] = [
   { name: 'conn-refused', slow: true, differs: ['stdout[1].message.content[0].text', 'stdout[2].errors[0]'], args: ['-p', 'hi'], provider: { baseUrl: 'http://127.0.0.1:1' }, replies: [hello], exit: 1, requests: 0 },
   { name: 'first-payload-timeout', slow: true, args: ['-p', 'hi'], provider: { firstPayloadTimeoutMs: 300 }, replies: [{ body: '', hang: true }], exit: 1, requests: 5 },
   { name: 'stream-idle', args: ['-p', 'hi'], provider: { streamIdleTimeoutMs: 300 }, replies: [{ body: chat.text('one '), hang: true }, hello], exit: 0, requests: 2 },
+  { name: 'stream-idle-repeated', args: ['-p', 'hi'], provider: { streamIdleTimeoutMs: 300 }, replies: [{ body: chat.text('one '), hang: true }], exit: 1, requests: 3 },
+  { name: 'stream-idle-before-output', args: ['-p', 'hi'], provider: { streamIdleTimeoutMs: 300 }, replies: [{ body: chat.delta({ role: 'assistant' }), hang: true }, hello], exit: 0, requests: 2 },
+  { name: 'cut-mid-line', args: ['-p', 'hi'], replies: [{ body: chat.text('one ') + 'data: {"id":"chatcmpl-1","cho' }, hello], exit: 0, requests: 2 },
+  { name: 'cut-mid-line-before-output', args: ['-p', 'hi'], replies: [{ body: 'data: {"id":"chatcmpl-1","cho' }, hello], exit: 0, requests: 2 },
+  { name: 'sse-empty-data', args: ['-p', 'hi'], replies: [{ body: 'data:\n\n' + hello.body }], exit: 0, requests: 1 },
+  { name: 'gemini-done', args: ['-p', 'hi'], provider: google, replies: [{ body: gemini.parts([{ text: 'lo' }], 'STOP') + 'data: [DONE]\n\n' }], exit: 0, requests: 1 },
   { name: 'bad-sse-json', args: ['-p', 'hi'], replies: [{ body: 'data: {bad\n\n' }], exit: 1 },
   { name: 'http-404', args: ['-p', 'hi'], replies: [httpError(404, { message: 'no such model' })], exit: 1, requests: 1 },
   { name: 'http-502-html', args: ['-p', 'hi'], replies: [{ status: 502, body: '<html>bad gateway</html>' }, hello], exit: 0, requests: 2 },
@@ -220,6 +226,10 @@ export const scenarios: Scenario[] = [
   { name: 'overflow-compact', unordered: true, differs: counts(5), args: ['-p', 'hi', '--yolo'], files: { b1: 'one is long\n'.repeat(900), b2: 'two\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), sized(use(['Read', { file_path: '<ws>/b2' }]), 5_000), tooLong, say('<summary>SUM</summary>'), say('fin')], exit: 0, requests: 5 },
   { name: 'overflow-truncate', unordered: true, differs: ['request[4].body.messages'], args: ['-p', 'hi', '--yolo'], files: { b1: 'one\n', b2: 'two\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), use(['Read', { file_path: '<ws>/b2' }]), tooLong, say('<summary>SUM</summary>'), say('fin')], exit: 0, requests: 5 },
   { name: 'manual-compact', differs: [...counts(6), 'stdout[9].usage.input_tokens', 'stdout[9].usage.output_tokens'], args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId], replies: [say('one'), say('<summary>S</summary>'), say('two')], then: [['-p', '/compact keep names', '--resume', sessionId], ['-p', 'second', '--resume', sessionId]], exit: 0, requests: 3 },
+  { name: 'compact-parameters', differs: [...counts(6), 'stdout[9].usage.input_tokens', 'stdout[9].usage.output_tokens'], args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId], provider: gpt, replies: [
+    { body: responses.start() + responses.text(0, 'one') + responses.end() },
+    { body: responses.start() + responses.text(0, '<summary>S</summary>') + responses.end() },
+  ], then: [['-p', '/compact', '--resume', sessionId, '--reasoning-effort', 'low', '--max-output-tokens', '1000']], exit: 0, requests: 2 },
   { name: 'compact-nothing', args: ['-p', '/compact'], replies: [hello], exit: 0, requests: 0 },
   { name: 'thinking-no-budget', differs: ['stderr'], args: ['-p', 'hi', '--thinking', 'enabled'], replies: [hello], exit: 1, requests: 0 },
 ];
