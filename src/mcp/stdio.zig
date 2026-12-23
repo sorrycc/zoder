@@ -17,6 +17,8 @@ const max_stderr = 8 << 10;
 const max_unread_bytes = 64 << 20;
 /// How long the server has to leave by itself, and after SIGTERM.
 const leave_ms = 2000;
+/// How long it has to read what was sent before that.
+const drain_ms = 300;
 /// The thread looks at least this often whether the program ends.
 const max_sleep_ms = 500;
 
@@ -230,15 +232,19 @@ fn serve(s: *Stdio, a: Allocator, ch: *child.Child, r: *Reader) ?[]const u8 {
     const io = s.rt.io;
     const gpa = s.rt.gpa;
     var last_look = false;
+    var finish_by: ?i64 = null;
     while (true) {
         s.mutex.lockUncancelable(io);
         if (r.line == null and s.queue.items.len > 0) {
             r.line = s.queue.orderedRemove(0);
             r.written = 0;
         }
-        const finish = s.finish and r.line == null;
+        const finish = s.finish;
         s.mutex.unlock(io);
-        if (finish or s.rt.root_cancel.requested()) return "The connection was closed";
+        if (finish and finish_by == null) finish_by = util.monoMs(io) + drain_ms;
+        // A server that does not read would hold the thread, and live, for ever.
+        const over = finish and (r.line == null or util.monoMs(io) >= finish_by.?);
+        if (over or s.rt.root_cancel.requested()) return "The connection was closed";
         if (r.line) |line| switch (child.write(ch.stdin, line[r.written..])) {
             .bytes => |n| {
                 r.written += n;
@@ -256,7 +262,7 @@ fn serve(s: *Stdio, a: Allocator, ch: *child.Child, r: *Reader) ?[]const u8 {
             },
         };
         const full = s.unread.load(.acquire) > max_unread_bytes;
-        s.sleep(ch, r.line != null, full);
+        s.sleep(ch, r.line != null, if (full) 20 else if (finish) 50 else max_sleep_ms, full);
         var buf: [64]u8 = undefined;
         while (child.read(s.wake[0], &buf) == .bytes) {}
         if (!full) {
@@ -311,7 +317,7 @@ fn accept(s: *Stdio, text: []const u8) Allocator.Error!void {
     if (t.len > 0 and (t[0] == '{' or t[0] == '[')) try Event.line(s, t);
 }
 
-fn sleep(s: *Stdio, ch: *const child.Child, writing: bool, full: bool) void {
+fn sleep(s: *Stdio, ch: *const child.Child, writing: bool, ms: c_int, full: bool) void {
     const in: i16 = std.c.POLL.IN;
     const out: i16 = std.c.POLL.OUT;
     var fds = [_]std.c.pollfd{
@@ -320,7 +326,7 @@ fn sleep(s: *Stdio, ch: *const child.Child, writing: bool, full: bool) void {
         .{ .fd = if (full) -1 else ch.stdout, .events = in, .revents = 0 },
         .{ .fd = ch.stderr, .events = in, .revents = 0 },
     };
-    _ = std.c.poll(&fds, fds.len, if (full) 20 else max_sleep_ms);
+    _ = std.c.poll(&fds, fds.len, ms);
 }
 
 /// Asks the server to leave, then makes it.
@@ -420,4 +426,23 @@ test "mcp stdio: a server that ends, is missing or does not leave" {
     while (t.rt.busy()) t.rt.pumpOnce();
     const took = util.monoMs(testing.io) - before;
     try testing.expect(took >= 3900 and took < 5500);
+}
+
+test "mcp stdio: a server that does not read is ended as well" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    try t.env.put("PATH", "/usr/bin:/bin");
+    var p: Probe = .{};
+    defer p.text.deinit(testing.allocator);
+    const x = try testOpen(t.rt, &p, "echo '{}'; exec sleep 30");
+    t.rt.pumpUntil(&p.ready);
+    // More than a pipe holds.
+    x.vtable.send(x.ptr, .{ .message = .{ .string = &@as([1 << 20]u8, @splat('x')) } });
+    const before = util.monoMs(testing.io);
+    x.vtable.close(x.ptr);
+    while (t.rt.busy() and util.monoMs(testing.io) - before < 6000) t.rt.pumpOnce();
+    const ended = !t.rt.busy();
+    t.rt.root_cancel.set();
+    while (t.rt.busy()) t.rt.pumpOnce();
+    try testing.expect(ended);
 }

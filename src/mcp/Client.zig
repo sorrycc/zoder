@@ -43,6 +43,8 @@ const remote_idle_ms = 300_000;
 const list_retry_ms = [_]u64{ 5_000, 20_000, 60_000, 180_000, 300_000 };
 /// How often waiting calls are looked at.
 const tick_ms = 50;
+/// How long other calls have to end after the server forgot the session.
+const renew_ms = 1000;
 /// In UTF-16 units.
 pub const max_description = 4096;
 const err_unsupported_version = -32022;
@@ -121,6 +123,10 @@ list_timer: ?c.Runtime.TimerId = null,
 
 next_id: i64 = 1,
 pending: std.ArrayList(*Request) = .empty,
+/// Calls that wait for a connection.
+queue: std.ArrayList(*Call) = .empty,
+/// The server forgot the session: since when a new one waits for open calls.
+stale_ms: ?i64 = null,
 tick_timer: ?c.Runtime.TimerId = null,
 /// `onTick` is on the stack and frees the client when it is closed.
 in_tick: bool = false,
@@ -150,15 +156,16 @@ pub fn destroy(x: *Client) void {
     x.status = .disconnected;
     x.drop("The MCP server was removed");
     x.settle();
-    if (x.list_timer) |id| x.env.rt.cancelTimer(id);
     x.waiters.deinit(gpa);
     x.pending.deinit(gpa);
+    x.queue.deinit(gpa);
     x.dropRetired();
     x.retired.deinit(gpa);
     x.catalog.deinit();
     for ([_][]const u8{ x.problem, x.version, x.instructions, x.challenge }) |s| gpa.free(s);
     x.arena.deinit();
     x.pending = .empty;
+    x.queue = .empty;
     if (x.tick_timer) |id| x.env.rt.cancelTimer(id);
     if (!x.in_tick) gpa.destroy(x);
 }
@@ -247,6 +254,9 @@ fn shutLink(x: *Client) void {
 /// Closes the connection; everything open fails.
 fn drop(x: *Client, why: []const u8) void {
     x.shutLink();
+    x.stale_ms = null;
+    x.list_again = false;
+    x.stopRetry();
     if (x.fresh) |f| f.destroy();
     x.fresh = null;
     x.dropping = true;
@@ -278,6 +288,18 @@ fn needsAuth(x: *Client, f: Failure) void {
 fn settle(x: *Client) void {
     for (x.waiters.items) |cont| x.env.rt.complete(cont, .{ .ok = x.status == .connected });
     x.waiters.clearRetainingCapacity();
+    for (x.queue.items) |k| x.env.rt.complete(.{ .ctx = k, .func = Call.connected }, .{ .ok = x.status == .connected });
+    x.queue.clearRetainingCapacity();
+}
+
+/// Whether its tools can be called: also when the connection was lost, if the
+/// next call makes a new one.
+pub fn usable(x: *const Client) bool {
+    return switch (x.status) {
+        .connected => true,
+        .connecting, .disconnected => x.server.isRemote() and x.tools.len > 0,
+        else => false,
+    };
 }
 
 fn timeLeft(x: *Client) u64 {
@@ -352,7 +374,7 @@ fn onInitialized(x: *Client, r: Answer) Allocator.Error!void {
         },
         .result => |v| {
             const version = json.str(v, "protocolVersion");
-            if (!isLegacy(version)) {
+            if (!isLegacy(version) or (isLegacy(x.server.protocol_version) and !std.mem.eql(u8, version, x.server.protocol_version))) {
                 var buf: [256]u8 = undefined;
                 return x.fail(std.fmt.bufPrint(&buf, "Server's protocol version is not supported: {s}", .{util.cutUtf8(version, 64)}) catch "Server's protocol version is not supported");
             }
@@ -394,6 +416,8 @@ const Listing = struct {
     arena: std.heap.ArenaAllocator,
     gpa: Allocator,
     tools: std.ArrayList(Tool) = .empty,
+    /// Names that several tools would have.
+    clashes: std.StringHashMapUnmanaged(void) = .empty,
     cursors: std.StringHashMapUnmanaged(void) = .empty,
 
     fn destroy(l: *Listing) void {
@@ -449,10 +473,11 @@ fn addTool(x: *Client, l: *Listing, t: json.Value) Allocator.Error!void {
     if (original.len == 0 or !x.server.offers(original)) return;
     const own = try a.dupe(u8, original);
     const qualified = try names.qualified(a, x.server.name, own);
-    // Two that look the same to the model: it could not tell them apart.
+    // Several that look the same to the model: it could not tell them apart.
+    if (l.clashes.contains(qualified)) return;
     for (l.tools.items, 0..) |y, i| if (std.mem.eql(u8, y.qualified, qualified)) {
         _ = l.tools.orderedRemove(i);
-        return;
+        return l.clashes.put(a, qualified, {});
     };
     const preferred = json.str(json.get(x.exposed, original) orelse .null, "exposedName");
     const s = try schema.sanitize(a, try json.clone(a, json.get(t, "inputSchema") orelse .null));
@@ -490,6 +515,7 @@ fn listed(x: *Client, problem: ?[]const u8) void {
     }
     const first = x.status == .connecting;
     x.status = .connected;
+    x.stopRetry();
     if (problem) |why| {
         // The connection is fine; the list may come later.
         x.set(&x.problem, why);
@@ -507,6 +533,11 @@ fn listed(x: *Client, problem: ?[]const u8) void {
         x.list_again = false;
         x.list() catch {};
     }
+}
+
+fn stopRetry(x: *Client) void {
+    if (x.list_timer) |id| x.env.rt.cancelTimer(id);
+    x.list_timer = null;
 }
 
 fn retryList(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
@@ -637,7 +668,7 @@ fn onTick(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
     x.look(rt);
     x.in_tick = false;
     if (x.closed) return rt.gpa.destroy(x);
-    if (x.pending.items.len > 0) x.tick() catch {};
+    if (x.pending.items.len > 0 or x.queue.items.len > 0) x.tick() catch {};
 }
 
 fn look(x: *Client, rt: *c.Runtime) void {
@@ -664,6 +695,34 @@ fn look(x: *Client, rt: *c.Runtime) void {
         if (x.closed) return;
         i = 0;
     }
+    i = 0;
+    while (i < x.queue.items.len) {
+        const k = x.queue.items[i];
+        if (!k.call.cancel.requested()) {
+            i += 1;
+            continue;
+        }
+        // Only the call gives up; others may need the connection.
+        _ = x.queue.orderedRemove(i);
+        k.finish(.{ .failed = .{ .kind = .canceled, .text = "The call was cancelled" } });
+        if (x.closed) return;
+        i = 0;
+    }
+    if (x.stale_ms) |since| if (now - since >= renew_ms or !x.calling()) x.renew();
+}
+
+/// Whether a call has no answer yet.
+fn calling(x: *const Client) bool {
+    for (x.pending.items) |r| if (r.to == .call) return true;
+    return false;
+}
+
+/// Leaves the session that the server forgot. Whoever waits gets a new one.
+fn renew(x: *Client) void {
+    x.drop("The session of the MCP server ended");
+    if (x.closed) return;
+    x.status = .disconnected;
+    if (x.queue.items.len > 0) x.connect(.{});
 }
 
 fn giveUp(x: *Client, id: i64, why: []const u8) void {
@@ -771,9 +830,20 @@ const Call = struct {
 
     fn start(k: *Call) void {
         const x = k.x;
-        if (x.status == .connected) return k.send() catch k.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
-        if (x.status == .connecting or (x.status == .disconnected and x.server.isRemote())) return x.connect(.{ .ctx = k, .func = connected });
+        if (x.status == .connected and x.stale_ms == null) return k.send() catch k.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+        if (x.stale_ms != null or x.status == .connecting) return k.wait();
+        if (x.status == .disconnected and x.server.isRemote()) {
+            k.wait();
+            return x.connect(.{});
+        }
         k.finish(.{ .failed = x.unavailable() });
+    }
+
+    /// Until there is a connection, or the call is cancelled.
+    fn wait(k: *Call) void {
+        const x = k.x;
+        x.queue.append(x.env.rt.gpa, k) catch @panic("out of memory"); // the call would wait for ever
+        x.tick() catch {};
     }
 
     fn connected(ctx: ?*anyopaque, _: *c.Runtime, r: c.Runtime.Result) void {
@@ -806,13 +876,13 @@ const Call = struct {
             .failed => |f| switch (f.kind) {
                 .session_lost => {
                     if (x.closed) return k.finish(.{ .failed = f });
-                    if (x.status == .connected) {
-                        x.drop("The session of the MCP server ended");
-                        x.status = .disconnected;
-                    }
                     if (k.retried) return k.finish(.{ .failed = f });
                     k.retried = true;
+                    // Calls that were sent with this one probably hear the
+                    // same; dropping the connection now would fail them.
+                    if (x.status == .connected and x.stale_ms == null) x.stale_ms = util.monoMs(x.env.rt.io);
                     k.start();
+                    if (x.stale_ms != null and !x.calling()) x.renew();
                 },
                 .unauthorized => {
                     if (!x.closed and x.status == .connected) x.needsAuth(f);
@@ -865,6 +935,33 @@ const Silent = struct {
     fn changed(_: *anyopaque, _: *Client) void {}
     fn needsAuthNow(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
 };
+
+test "mcp client: the list of tools" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    var nothing: u8 = 0;
+    const x = try create(&env, &.{ .name = "s", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &nothing, .changed = Silent.changed, .needs_auth = Silent.needsAuthNow });
+    x.link = .{ .ptr = &nothing, .vtable = &.{ .send = Silent.send, .abort = Silent.abort, .close = Silent.close } };
+    x.status = .connected;
+    // Three tools with the same name are as bad as two.
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":1,\"result\":{\"tools\":[{\"name\":\"a b\"},{\"name\":\"a_b\"},{\"name\":\"a.b\"},{\"name\":\"c\"}]}}").?);
+    try testing.expectEqual(1, x.tools.len);
+    // Two failures in a row wait for one retry, which ends with the client.
+    for ([_][]const u8{ "{\"id\":2,\"error\":{}}", "{\"id\":3,\"error\":{}}" }) |answer| {
+        try x.list();
+        x.deliver(json.parseOrNull(a, answer).?);
+    }
+    const ticking: usize = @intFromBool(x.tick_timer != null);
+    try testing.expectEqual(1 + ticking, t.rt.timers.items.len);
+    x.destroy();
+    try testing.expectEqual(0, t.rt.timers.items.len);
+}
 
 test "fuzz mcp messages" {
     const testing = std.testing;

@@ -51,8 +51,12 @@ active: std.ArrayList(*Job) = .empty,
 /// In `rt.gpa`.
 session_id: []const u8 = "",
 version: []const u8 = "",
-/// Where to post, once the older protocol said so, and what waits for it.
+/// Where to post, once the older protocol said so.
 endpoint: []const u8 = "",
+/// `notifications/initialized`, until the server has it. Jobs run side by
+/// side, and servers refuse requests that overtake it.
+gate: ?*Job = null,
+/// What waits for either.
 waiting: std.ArrayList(*Job) = .empty,
 
 pub const Options = struct {
@@ -164,6 +168,8 @@ const Job = struct {
     cancel: c.Cancel,
     /// Nobody wants to hear about it any more.
     dropped: bool = false,
+    /// It is the `gate`.
+    first: bool = false,
 
     // Set by the job.
     answered: bool = false,
@@ -226,6 +232,8 @@ const Job = struct {
     fn onHead(ctx: *anyopaque, head: *const fetch.Head) bool {
         const j: *Job = @ptrCast(@alignCast(ctx));
         if (!head.ok()) return false;
+        // The body may never end.
+        if (j.first) Event.opened(j.h) catch {};
         if (head.get("mcp-session-id")) |s| j.session = s;
         const kind = head.get("content-type") orelse "";
         if (std.ascii.findIgnoreCase(kind, "text/event-stream") == null) return false;
@@ -305,6 +313,7 @@ const Job = struct {
             if (j.session) |s| if (h.session_id.len == 0) h.keep(&h.session_id, s);
             if (j.failure) |f| if (!j.answered) if (j.id) |id| h.sink.failed(h.sink.ptr, id, f);
         }
+        if (h.gate == j) h.passed();
         j.destroy();
         h.release();
     }
@@ -348,8 +357,28 @@ fn post(h: *Http, m: transport.Outgoing) Allocator.Error!void {
     if (h.session_id.len > 0) try list.append(a, .{ .name = "Mcp-Session-Id", .value = try a.dupe(u8, h.session_id) });
     try overlay(a, &list, h.headers);
     j.headers = list.items;
-    if (h.legacy and h.endpoint.len == 0) return h.waiting.append(gpa, j);
+    if (h.gate != null or (h.legacy and h.endpoint.len == 0)) return h.waiting.append(gpa, j);
+    j.first = std.mem.eql(u8, m.method, "notifications/initialized");
     try h.startJob(j);
+    if (j.first) h.gate = j;
+}
+
+/// The server has the message that the others wait for.
+fn passed(h: *Http) void {
+    h.gate = null;
+    if (!h.shut) h.startWaiting();
+}
+
+fn startWaiting(h: *Http) void {
+    var list = h.waiting;
+    h.waiting = .empty;
+    defer list.deinit(h.rt.gpa);
+    for (list.items) |j| h.startJob(j) catch {
+        const id = j.id;
+        j.destroy();
+        // The sink may close the transport, but only marks it.
+        if (id) |x| if (!h.shut) h.sink.failed(h.sink.ptr, x, .{ .kind = .transport, .text = "Out of memory" });
+    };
 }
 
 fn startJob(h: *Http, j: *Job) Allocator.Error!void {
@@ -412,7 +441,7 @@ fn request(h: *Http, a: Allocator, first: fetch.Request, token: ?[]const u8, can
 const Event = struct {
     h: *Http,
     arena: std.heap.ArenaAllocator,
-    what: union(enum) { message: json.Value, endpoint: []const u8, closed: []const u8 },
+    what: union(enum) { message: json.Value, endpoint: []const u8, closed: []const u8, opened },
     /// The request whose response this came with.
     job: ?*Job = null,
 
@@ -466,6 +495,12 @@ const Event = struct {
         if (j.id != null and id == .integer and id.integer == j.id.? and json.get(v, "method") == null) j.answered = true;
     }
 
+    fn opened(h: *Http) Allocator.Error!void {
+        const e = try create(h);
+        e.what = .opened;
+        e.post();
+    }
+
     fn text(h: *Http, comptime tag: enum { endpoint, closed }, s: []const u8) Allocator.Error!void {
         const e = try create(h);
         errdefer e.drop();
@@ -488,9 +523,9 @@ const Event = struct {
             .closed => |why| h.sink.closed(h.sink.ptr, why),
             .endpoint => |u| {
                 h.keep(&h.endpoint, u);
-                for (h.waiting.items) |j| h.startJob(j) catch j.destroy();
-                h.waiting.clearRetainingCapacity();
+                if (h.gate == null) h.startWaiting();
             },
+            .opened => if (h.gate != null) h.passed(),
         };
         e.drop();
     }
@@ -507,7 +542,7 @@ const Listener = struct {
     /// The older protocol told where to post.
     ready: bool = false,
     problem: []const u8 = "",
-    got_any: bool = false,
+    opened: bool = false,
 
     fn work(_: Allocator, l: *Listener) c.Runtime.Result {
         l.run() catch {};
@@ -519,12 +554,12 @@ const Listener = struct {
         var attempt: usize = 0;
         while (attempt < max_listen_attempts) : (attempt += 1) {
             if (attempt > 0) h.cancel.sleep(h.rt.io, @as(u64, 1000) << @intCast(attempt)) catch return;
-            l.got_any = false;
+            l.opened = false;
             const again = try l.once();
             if (h.cancel.requested()) return;
             if (h.legacy) return Event.text(h, .closed, if (l.problem.len > 0) l.problem else "The event stream ended");
             if (!again) return;
-            if (l.got_any) attempt = 0;
+            if (l.opened) attempt = 0;
         }
     }
 
@@ -576,6 +611,8 @@ const Listener = struct {
         const l: *Listener = @ptrCast(@alignCast(ctx));
         if (head.status != 200 or std.ascii.findIgnoreCase(head.get("content-type") orelse "", "text/event-stream") == null) return false;
         l.parser = .init(l.h.rt.gpa, .{ .ctx = l, .func = onEvent });
+        // Only failures count: a proxy may end a quiet stream every minute.
+        l.opened = true;
         return true;
     }
 
@@ -587,7 +624,6 @@ const Listener = struct {
 
     fn onEvent(ctx: *anyopaque, name: []const u8, data: []const u8) bool {
         const l: *Listener = @ptrCast(@alignCast(ctx));
-        l.got_any = true;
         return l.handle(name, data) catch false;
     }
 

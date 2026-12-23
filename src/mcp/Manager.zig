@@ -314,7 +314,7 @@ fn publish(m: *Manager, e: *Entry) Allocator.Error!void {
     var list: std.ArrayList(c.Tool) = .empty;
     if (x.status == .auth_required and e.session) {
         if (m.o.sign_in_tool) |f| try list.append(a, try f(m.o.sign_in_ptr.?, a, e.name()));
-    } else if (x.status == .connected) for (x.tools) |*t| {
+    } else if (x.usable()) for (x.tools) |*t| {
         // Those of the SDK host were always declared.
         const deferred = x.server.isDeferred(t.original, m.o.lazy and x.server.kind != .sdk);
         const taken = m.o.registry.takenFrom(.{ .mcp = e.key }, t.name) or for (list.items) |other| {
@@ -598,7 +598,7 @@ pub fn reminders(m: *Manager, a: Allocator, view: *const c.ToolView) Allocator.E
     var declared: std.ArrayList([]const u8) = .empty;
     var live: std.ArrayList(lazy.Server) = .empty;
     for (m.entries.items) |e| {
-        if (!e.session or e.client.status != .connected) continue;
+        if (!e.session or !e.client.usable()) continue;
         const x = e.client;
         const about = json.str(x.server.raw, "description");
         try live.append(a, .{ .name = e.name(), .instructions = x.instructions, .tools = &.{} });
@@ -690,7 +690,7 @@ const Waiting = struct {
         const answer: auth.AuthDone = if (w.m.find(w.name)) |e| switch (e.client.status) {
             .connected, .disabled => .ok,
             .auth_required => .{ .failed = std.fmt.bufPrint(&buf, "MCP server \"{s}\" requires authentication", .{w.name}) catch "The MCP server requires authentication" },
-            else => .{ .failed = if (e.client.problem.len > 0) e.client.problem else "Connection failed" },
+            else => .{ .failed = if (e.refusal.len > 0) e.refusal else if (e.client.problem.len > 0) e.client.problem else "Connection failed" },
         } else .{ .failed = "The MCP server is gone" };
         w.cont.func(w.cont.ctx, rt, answer);
         rt.gpa.free(w.name);
@@ -709,6 +709,11 @@ fn answerLater(m: *Manager, name: []const u8, cont: auth.AuthDoneCont) Allocator
 pub fn reconnect(m: *Manager, name: []const u8, cont: auth.AuthDoneCont) Allocator.Error!void {
     const e = m.find(name).?;
     const later = try m.answerLater(name, cont);
+    // Whoever asks cannot lift what the settings forbid.
+    if (e.refusal.len > 0) {
+        e.client.status = .blocked;
+        return m.rt.complete(later, .{});
+    }
     e.client.disconnect(.pending);
     e.dirty = true;
     e.client.connect(later);

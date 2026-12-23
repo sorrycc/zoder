@@ -119,6 +119,9 @@ pub const Server = struct {
             .include = s.include,
             .exclude = s.exclude,
             .overrides = s.overrides,
+            .disabled = s.disabled,
+            .always_load = s.always_load,
+            .deferred = s.deferred,
             .protocol = s.protocol_version,
             .oauth = s.oauth,
         });
@@ -422,6 +425,11 @@ test "mcp config: one server" {
     for ([_][]const u8{ "1", "{}", "{\"command\":1}", "{\"type\":\"http\"}" }) |t| try testing.expect(try parse(a, "x", json.parseOrNull(a, t).?, &env, .user, "", &warnings) == .bad);
     try testing.expect(!std.mem.eql(u8, try s.identity(a), try h.identity(a)));
     try testing.expectEqualStrings(try s.identity(a), try (try s.clone(a)).identity(a));
+    // A host that changes one of these wants it to count.
+    for ([_][]const u8{ "\"disabled\":true", "\"alwaysLoad\":true", "\"deferred\":true" }) |more| {
+        const y = try testParse(a, &env, try std.fmt.allocPrint(a, "{{\"command\":\"c\",{s}}}", .{more}));
+        try testing.expect(!std.mem.eql(u8, try y.identity(a), try (try testParse(a, &env, "{\"command\":\"c\"}")).identity(a)));
+    }
 }
 
 test "mcp config: sources" {

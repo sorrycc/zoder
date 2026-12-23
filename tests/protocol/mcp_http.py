@@ -57,6 +57,112 @@ def test_session_is_lost(model):
         s.result()
 
 
+def test_session_is_lost_for_many(model):
+    """Calls that run side by side all get the new session."""
+    web = server.Web(["names=echo"])
+    names = ("a", "b", "c", "d")
+    s = begin(model, {"w": remote(web)}, tools(*[echo("w", n) for n in names]), text("done"))
+    with s:
+        web.sessions = {"another"}
+        s.user("go")
+        equal([s.tool_result()["content"] for _ in names], list(names))
+        equal(sum(p.get("method") == "initialize" for p in web.posts), 2)
+        s.result()
+
+
+def test_nothing_overtakes_the_handshake(model):
+    """Servers refuse requests that come before `notifications/initialized`."""
+    for endless in (False, True):
+        ready, early = [], []
+
+        def hook(h, body):
+            method = (body or {}).get("method")
+            if method == "tools/list" and not ready:
+                early.append(body)
+            if method != "notifications/initialized":
+                return False
+            time.sleep(0.4)
+            ready.append(True)
+            if endless:
+                web.stream(h)
+                h.wfile.flush()
+                time.sleep(20)
+            return endless
+
+        web = server.Web(["names=echo"], hook)
+        with begin(model, {"w": remote(web)}) as s:
+            equal([t["name"] for t in server_of(s, "w")["tools"]], ["mcp__w__echo"])
+            equal(early, [])
+
+
+def test_the_old_stream_ends(model):
+    """The tools stay, and the next call connects again."""
+    web = server.Web(["old", "names=echo"])
+    with begin(model, {"w": remote(web, type="sse")}, text("one"), tools(echo("w")), text("done")) as s:
+        for q in web.streams.values():
+            q.put(None)
+        settled(s, "w", "failed")
+        s.user("go")
+        s.result()
+        check("mcp__w__echo" in offered(s, 0), "the tool is gone")
+        s.user("more")
+        equal(s.tool_result()["content"], "hi")
+        s.result()
+        equal(statuses(s), {"w": "connected"})
+
+
+def test_interrupt_while_connecting(model):
+    """A call that waits for a connection ends at once as well."""
+    stuck = []
+
+    def hook(h, body):
+        if body is None and stuck:
+            stuck.append(h)
+            time.sleep(20)
+            return True
+        return False
+
+    web = server.Web(["old", "names=echo"], hook)
+    with begin(model, {"w": remote(web, type="sse")}, tools(echo("w")), text("done")) as s:
+        stuck.append(None)
+        for q in web.streams.values():
+            q.put(None)
+        settled(s, "w", "failed")
+        s.user("go")
+        end = time.monotonic() + 5
+        while len(stuck) < 2:
+            check(time.monotonic() < end, "it does not connect")
+            time.sleep(0.02)
+        began = time.monotonic()
+        s.ask("interrupt")
+        equal(s.result()["terminal_reason"], "aborted_tools")
+        check(time.monotonic() - began < 2, "took too long")
+
+
+def test_quiet_streams_end(model):
+    """A proxy may cut them; the client still hears about new tools."""
+    cut = []
+
+    def hook(h, body):
+        if body is not None or len(cut) == 3:
+            return False
+        cut.append(h)
+        web.stream(h)
+        return True
+
+    web = server.Web(["sse", "names=echo"], hook)
+    with begin(model, {"w": remote(web)}) as s:
+        end = time.monotonic() + 12
+        while not web.streams:
+            check(time.monotonic() < end, "the client gave up")
+            time.sleep(0.05)
+        web.fake.extra = [server.tool("later")]
+        web.push({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        while len(server_of(s, "w")["tools"]) != 2:
+            check(time.monotonic() < end, "the list is old")
+            time.sleep(0.05)
+
+
 def test_needs_auth(model):
     web = server.Web(["token=t0ken", "names=echo"])
     old = server.Web(["old", "token=t0ken"])

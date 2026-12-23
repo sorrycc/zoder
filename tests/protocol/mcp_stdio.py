@@ -236,6 +236,26 @@ def test_policy(model):
         equal(statuses(s), {"a": "connected", "b": "connected", "c": "failed"})
 
 
+def test_policy_cannot_be_lifted(model):
+    """Asking for a connection does not start what the settings forbid."""
+    settings = {"mcp": {"lazyLoad": False, "excluded": ["b"]}}
+    with begin(model, {"b": config("names=echo")}, settings=settings) as s:
+        why = s.error("mcp_reconnect", serverName="b")
+        check("mcp.excluded" in why, why)
+        s.ok("mcp_toggle", serverName="b", enabled=False)
+        why = s.error("mcp_toggle", serverName="b", enabled=True)
+        check("mcp.excluded" in why, why)
+        equal(statuses(s), {"b": "failed"})
+
+
+def test_pinned_version(model):
+    """A version that the user asks for is the only one."""
+    servers = {"same": config("names=echo", protocolVersion="2025-06-18"), "other": config("version=2025-03-26", protocolVersion="2025-06-18")}
+    with begin(model, servers) as s:
+        equal(statuses(s), {"same": "connected", "other": "failed"})
+        check("2025-03-26" in server_of(s, "other")["error"], "the reason is missing")
+
+
 def test_no_consent_by_the_server(model):
     """`readOnlyHint` and `trust` in a project file grant nothing."""
     s = begin(model, {"fake": config("names=echo")}, tools(("mcp__fake__echo", {"text": "x"})), text("done"), args=())
@@ -254,6 +274,9 @@ def test_control_requests(model):
         s.user("go")
         s.result()
         check("mcp__d__add" in offered(s, 0), "the tool is missing")
+        # Also a change that does not touch the connection counts.
+        r = s.ok("mcp_set_servers", servers={"d": config("names=add", disabled=True)})
+        equal((sorted(r["removed"]), statuses(s)["d"]), (["d", "e"], "disabled"))
         r = s.ok("mcp_set_servers", servers={})
-        equal(sorted(r["removed"]), ["d", "e"])
+        equal(r["removed"], ["d"])
         equal(statuses(s), {"a": "connected"})

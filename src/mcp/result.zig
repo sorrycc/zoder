@@ -120,23 +120,51 @@ fn image(a: Allocator, o: Options, data: []const u8, mime: []const u8, label: []
     const known = for ([_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/webp" }) |m| {
         if (std.mem.eql(u8, m, mime)) break true;
     } else false;
-    const size = std.base64.standard.Decoder.calcSizeForSlice(data) catch 0;
-    const problem: ?[]const u8 = if (!known) "unsupported image type" else if (size == 0) "invalid base64 data" else if (size > max_image_bytes) "the image is larger than 5 MiB" else null;
+    const bytes = try decode(a, data) orelse "";
+    // A model API refuses the whole conversation, now and later, when the
+    // data is not what the type says.
+    const kind = imageKind(bytes);
+    const problem: ?[]const u8 = if (bytes.len == 0) (if (known) "invalid base64 data" else "unsupported image type") else if (kind == null) (if (known) "the data is not an image" else "unsupported image type") else if (bytes.len > max_image_bytes) "the image is larger than 5 MiB" else null;
     if (problem) |why| return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, why }));
-    return json.object(a, .{ .type = "image", .source = .{ .type = "base64", .media_type = mime, .data = data } });
+    const encoder = std.base64.standard.Encoder;
+    const plain = encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+    return json.object(a, .{ .type = "image", .source = .{ .type = "base64", .media_type = kind.?, .data = plain } });
+}
+
+/// What the first bytes say.
+fn imageKind(bytes: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+/// Base64 as servers write it: also with line breaks, without padding or in
+/// the alphabet for URLs. null when it is something else.
+fn decode(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
+    var text: std.ArrayList(u8) = try .initCapacity(a, data.len);
+    for (data) |ch| switch (ch) {
+        ' ', '\t', '\r', '\n' => {},
+        '-' => text.appendAssumeCapacity('+'),
+        '_' => text.appendAssumeCapacity('/'),
+        else => text.appendAssumeCapacity(ch),
+    };
+    const bare = std.mem.trimEnd(u8, text.items, "=");
+    const decoder = std.base64.standard_no_pad.Decoder;
+    const out = try a.alloc(u8, decoder.calcSizeForSlice(bare) catch return null);
+    decoder.decode(out, bare) catch return null;
+    return out;
 }
 
 const Saved = union(enum) { path: struct { path: []const u8, size: usize }, problem: []const u8 };
 
 fn save(a: Allocator, io: Io, o: Options, data: []const u8, mime: []const u8, index: usize) Allocator.Error!Saved {
     const file = o.file orelse return .{ .problem = "there is no place for files" };
-    const decoder = std.base64.standard.Decoder;
-    const size = decoder.calcSizeForSlice(data) catch return .{ .problem = "invalid base64 data" };
-    const bytes = try a.alloc(u8, size);
-    decoder.decode(bytes, data) catch return .{ .problem = "invalid base64 data" };
+    const bytes = try decode(a, data) orelse return .{ .problem = "invalid base64 data" };
     const path = try std.fmt.allocPrint(a, "{s}-{d}{s}", .{ file, index, ending(mime) });
     write(io, path, bytes) catch |e| return .{ .problem = @errorName(e) };
-    return .{ .path = .{ .path = path, .size = size } };
+    return .{ .path = .{ .path = path, .size = bytes.len } };
 }
 
 fn write(io: Io, path: []const u8, bytes: []const u8) !void {
@@ -318,11 +346,37 @@ test "mcp result: blocks" {
     const audio = (try of(a, o, "{\"content\":[{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"aGVsbG8=\"}]}")).content.string;
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "[Audio from s] Binary content (audio/wav, 5 bytes) saved to {s}-0.wav", .{file}), audio);
     try testing.expectEqualStrings("hello", util.readFile(a, io, try std.fmt.allocPrint(a, "{s}-0.wav", .{file}), 100).?);
-    const mixed = try of(a, o, "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"aGVsbG8=\"},{\"type\":\"resource_link\",\"name\":\"n\",\"uri\":\"u\"},{\"type\":\"image\",\"mimeType\":\"image/tiff\",\"data\":\"\"},{\"type\":\"nope\"}]}");
+    const mixed = try of(a, o, "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"},{\"type\":\"resource_link\",\"name\":\"n\",\"uri\":\"u\"},{\"type\":\"image\",\"mimeType\":\"image/tiff\",\"data\":\"\"},{\"type\":\"nope\"}]}");
     try testing.expectEqual(2, mixed.content.array.items.len);
     try testing.expectEqual(3, mixed.structured.?.array.items.len);
     try testing.expectEqualStrings("[Resource link: n] u\n[image from tool 't' (mime-type: image/tiff) could not be processed: unsupported image type]", json.str(mixed.content.array.items[0], "text"));
     try testing.expectEqualStrings("[Resource from s at u] hi", (try of(a, o, "{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"u\",\"text\":\"hi\"}}]}")).content.string);
+}
+
+test "mcp result: pictures that a model would refuse" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o: Options = .{ .server = "s", .tool = "t", .file = null };
+    const Case = struct { []const u8, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "iVBORw0KGgo=", "image/png", "image/png iVBORw0KGgo=" },
+        // Line breaks, no padding, the wrong type.
+        .{ "iVBORw\\r\\n0KGgo", "image/png", "image/png iVBORw0KGgo=" },
+        .{ "_9j_4A", "image/png", "image/jpeg /9j/4A==" },
+        .{ "_9j_4A", "image/jpg", "image/jpeg /9j/4A==" },
+        .{ "data:image/png;base64,iVBORw0KGgo=", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: invalid base64 data]" },
+        .{ "aGVsbG8=", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: the data is not an image]" },
+        .{ "", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: invalid base64 data]" },
+    }) |x| {
+        const text = try std.fmt.allocPrint(a, "{{\"content\":[{{\"type\":\"image\",\"data\":\"{s}\",\"mimeType\":\"{s}\"}}]}}", .{ x[0], x[1] });
+        const r = try convert(a, testing.io, o, json.parseOrNull(a, text).?);
+        const got = if (r.content == .string) r.content.string else blk: {
+            const source = json.get(r.content.array.items[0], "source").?;
+            break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ json.str(source, "media_type"), json.str(source, "data") });
+        };
+        try testing.expectEqualStrings(x[2], got);
+    }
 }
 
 test "mcp result: long text" {
