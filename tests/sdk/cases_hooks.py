@@ -1,5 +1,6 @@
 """Hooks that call back into the host."""
 
+import json
 import os
 
 from harness import Session, check, equal, text, tools
@@ -123,6 +124,34 @@ def test_after_the_tool(model):
         s.result()
 
 
+def said(s, number):
+    """Everything the model saw with one request."""
+    return str(s.requests()[number]["body"]["messages"])
+
+
+def test_context_for_the_model(model):
+    hooks = {**on("SessionStart", "start"), **on("PreToolUse", "pre"), **on("PostToolUse", "post")}
+    with Session(model, [bash("echo out"), text("done")], args=["--yolo"]) as s:
+        s.init(hooks=hooks)
+        s.user("go")
+        s.reply(s.incoming_request("hook_callback"), specific("SessionStart", additionalContext="note one"))
+        s.reply(s.incoming_request("hook_callback"), specific("PreToolUse", additionalContext="note two"))
+        s.reply(s.incoming_request("hook_callback"), {"decision": "block", "reason": "note four", **specific("PostToolUse", additionalContext="note three")})
+        equal(s.result()["result"], "done")
+        check("note one" in said(s, 0), "no context from SessionStart")
+        for note in ("note two", "note three", "note four"):
+            check(note in said(s, 1), "%s is missing: %s" % (note, said(s, 1)))
+
+
+def test_events_that_never_happen(model):
+    with Session(model, [text("done")]) as s:
+        s.init(hooks={**on("UserPromptSubmit", "h"), **on("PreToolUse", "p")})
+        s.user("go")
+        s.result()
+        check("UserPromptSubmit hooks are not supported yet" in s.stderr(), "no warning")
+        check("PreToolUse" not in s.stderr(), "a warning too many")
+
+
 def test_large_result(model):
     with begin(model, on("PostToolUse", "h"), tools(("StubEcho", {"text": "é" * 700_000})), text("done")) as s:
         # Both the input and the response are that large, so nothing helps.
@@ -172,3 +201,40 @@ def test_input_ends_during_a_hook(model):
         s.end()
         s.exit(0)
         check(not os.path.exists(s.path("a")), "ran")
+
+
+def stopped_by(model, event):
+    """`continue: false` lets the batch finish, then nobody asks the model."""
+    script = [tools(("Bash", {"command": "touch a"}), ("StubEcho", {"text": "x"})), text("next turn")]
+    with Session(model, script, args=["--yolo"]) as s:
+        s.init(hooks={event: [{"matcher": "Bash", "hookCallbackIds": ["h"]}]})
+        s.user("go")
+        s.reply(s.incoming_request("hook_callback"), {"continue": False, "stopReason": "budget used"})
+        first, second = s.tool_result(), s.tool_result()
+        r = s.result()
+        equal((r["subtype"], r["is_error"], r["terminal_reason"], r["num_turns"]), ("success", False, "hook_stopped", 1))
+        equal(len(s.requests()), 1)
+        equal(second["content"], "x")
+        s.user("go on")
+        equal(s.result()["result"], "next turn")
+        check("budget used" in json.dumps(s.requests()[1]["body"]["messages"]), "the model does not learn why")
+        s.end()
+        s.exit(0)
+        return first, os.path.exists(s.path("a")) if os.path.isdir(s.cwd) else None
+
+
+def test_stop_after_a_tool(model):
+    first, ran = stopped_by(model, "PostToolUse")
+    check(not first.get("is_error") and ran, "the result of the tool is lost")
+
+
+def test_stop_before_a_tool(model):
+    first, ran = stopped_by(model, "PreToolUse")
+    equal((first["content"], ran), ("Error: Agent execution stopped by hook: budget used", False))
+
+
+def test_stop_after_a_failed_tool(model):
+    with begin(model, on("PostToolUseFailure", "h"), bash("exit 3"), text("never")) as s:
+        s.reply(s.incoming_request("hook_callback"), {"continue": False})
+        equal(s.result()["terminal_reason"], "hook_stopped")
+        equal(len(s.requests()), 1)

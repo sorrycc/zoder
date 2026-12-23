@@ -301,6 +301,9 @@ pub const ToolResult = struct {
     denial: ?json.Value = null,
     /// Ends the Turn after this batch, with this error.
     stop: ?[]const u8 = null,
+    /// A hook wants no more model requests: ends the Turn after this batch, but
+    /// as a success.
+    hook_stop: bool = false,
 };
 
 /// Main thread, exactly once. null means "continue" from `preflight`.

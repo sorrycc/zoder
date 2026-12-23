@@ -300,6 +300,13 @@ def test_text_prompt_with_questions(model):
         equal(len(s.requests()), 2)
 
 
+def test_text_prompt_must_be_an_argument(model):
+    with Session(model, args=STDIO, sdk=False, text_prompt="") as s:
+        s.exit(42)
+        check("needs the prompt as an argument" in s.stderr(), s.stderr())
+        equal(len(s.requests()), 0)
+
+
 def test_scripts_can_ask_for_questions(model):
     with Session(model, [tools(bash("touch a")), text("done")], args=STDIO, sdk=False) as s:
         s.user("go")

@@ -589,11 +589,13 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
     }
     try t.addResults(blocks, t.batch.results);
     var stop: ?[]const u8 = null;
+    var hook_stop = false;
     for (t.batch.results) |r| if (r) |x| {
         for (x.followup) |m| try t.append(m, .{ .synthetic = true });
         if (x.denial) |d| try t.denials.append(t.arena.allocator(), try json.clone(t.arena.allocator(), d));
         if (x.query_overlay) |o| t.overlay = o;
         stop = stop orelse x.stop;
+        hook_stop = hook_stop or x.hook_stop;
     };
     if (stop) |message| return t.finish(.{
         .outcome = .err,
@@ -602,6 +604,7 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
         .err = .{ .kind = .unknown, .message = message, .code = "REPEATED_TOOL_CALL_STOPPED" },
     });
     if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .tools });
+    if (hook_stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = t.last_stop, .terminal = "hook_stopped" });
     t.after_tools = true;
     if (t.response.stop_reason == .max_tokens) return t.raiseOutputLimit();
     t.goto(prepare);

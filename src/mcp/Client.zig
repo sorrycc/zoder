@@ -26,6 +26,8 @@ pub const ToolInfo = struct {
     original: []const u8,
     /// What the model calls it.
     name: []const u8,
+    /// What permission rules call it, whatever name the host prefers.
+    qualified: []const u8,
     description: []const u8,
     schema: json.Value,
     annotations: json.Value,
@@ -140,11 +142,13 @@ fn onTools(x: *Client, result: json.Value) Allocator.Error!void {
         const annotations = json.get(t, "annotations") orelse .null;
         const text = json.str(t, "description");
         const own = try a.dupe(u8, original);
+        const qualified = try names.qualified(a, x.name, own);
         const preferred = json.str(json.get(x.overrides, original) orelse .null, "exposedName");
         try out.append(a, .{
             .client = x,
             .original = own,
-            .name = if (validName(preferred)) try a.dupe(u8, preferred) else try names.qualified(a, x.name, own),
+            .name = if (validName(preferred)) try a.dupe(u8, preferred) else qualified,
+            .qualified = qualified,
             .description = try shorten(a, text),
             .schema = if (schema == .object and schema.object.count() > 0) try json.clone(a, schema) else try json.object(a, .{ .type = "object", .properties = json.emptyObject() }),
             .annotations = try json.clone(a, annotations),
@@ -203,7 +207,7 @@ fn validate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
 
 /// What a server says about its own tools does not grant anything.
 fn permissionTarget(ptr: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
-    return .{ .tool = info(ptr).name, .kind = .none, .default = .ask };
+    return .{ .tool = info(ptr).qualified, .kind = .none, .default = .ask };
 }
 
 const Call = struct { t: *ToolInfo, call: *c.ToolCall, cont: c.ToolCont };

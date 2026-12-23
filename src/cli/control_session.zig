@@ -207,6 +207,11 @@ pub const ControlSession = struct {
 
     fn shutDown(s: *ControlSession) void {
         const ends_now = s.phase == .closing or s.rt.root_cancel.requested();
+        if (s.init_request) |r| {
+            s.init_request = null;
+            s.control.fail(r.id, closing_text, null);
+            r.destroy();
+        }
         for (s.waiting.items) |r| {
             s.control.fail(r.id, closing_text, null);
             r.destroy();
@@ -348,6 +353,8 @@ pub const ControlSession = struct {
         }
         // The exit code follows the last result.
         s.session.failed = false;
+        // The host may have chosen another model since the last failure.
+        s.session.hopeless = false;
         if (m.source != .host) return s.session.answerTask(m.blocks[0].text.text);
         if (m.uuid) |id| s.session.message_uuid = id[0..36].*;
         if (m.problem) |text| {
@@ -643,6 +650,8 @@ pub const ControlSession = struct {
         for (s.o.registry.entries.items) |e| try names.append(a, e.tool.spec.name);
         var hidden: std.ArrayList([]const u8) = .empty;
         try hidden.appendSlice(a, try s.session.o.engine.hiddenTools(a, names.items));
+        // Rules name a tool by its server, also when the host renamed it.
+        for (s.servers.items) |x| for (x.tools) |*t| if ((try s.session.o.engine.hiddenTools(a, &.{t.qualified})).len > 0) try hidden.append(a, t.name);
         if (s.o.prompt_tool) |t| try hidden.append(a, t);
         s.session.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items });
     }
@@ -759,15 +768,26 @@ pub const ControlSession = struct {
     /// Tells the hooks that the session begins; the first Turn waits for them.
     fn startHooks(s: *ControlSession) error{OutOfMemory}!void {
         const Wait = struct {
-            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {
-                @as(*bool, @ptrCast(ctx.?)).* = true;
+            s: *ControlSession,
+            done: bool = false,
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx.?));
+                w.s.greet(o.reminders) catch w.s.outOfMemory();
+                w.done = true;
             }
         };
-        var done = false;
+        var wait: Wait = .{ .s = s };
         const h = s.o.hooks.hooks();
         const input_value = try json.object(s.arena.allocator(), .{ .source = @as([]const u8, if (s.session.o.resumed) "resume" else "startup") });
-        h.fire(h.ptr, s.session.scope, .SessionStart, input_value, .{ .ctx = &done, .func = Wait.on });
-        s.rt.pumpUntil(&done);
+        h.fire(h.ptr, s.session.scope, .SessionStart, input_value, .{ .ctx = &wait, .func = Wait.on });
+        s.rt.pumpUntil(&wait.done);
+    }
+
+    fn greet(s: *ControlSession, reminders: []const []const u8) Allocator.Error!void {
+        const a = s.arena.allocator();
+        const blocks = try a.alloc(types.Block, reminders.len);
+        for (blocks, reminders) |*b, text| b.* = .{ .text = .{ .text = try a.dupe(u8, text) } };
+        s.session.greeting = blocks;
     }
 
     // ---- initialize ---------------------------------------------------------

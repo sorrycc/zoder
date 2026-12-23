@@ -188,6 +188,9 @@ const cases = {
     assert.throws(() => buildArgs({ securityScan: {} }), /not supported/);
     const args = buildArgs({ mcpServers: { a: { type: 'sdk', name: 'a', instance: {}, tools: [{ name: 'x y', permission_policy: 'always_deny' }] } } });
     assert.equal(args[args.indexOf('--settings') + 1], '{"permissions":{"allow":[],"ask":[],"deny":["mcp__a__x_y"]}}');
+    const other = buildArgs({ mcpToolPolicies: { 搜索: [{ name: 'x', permission_policy: 'always_deny' }] } });
+    assert.match(other[other.indexOf('--settings') + 1], /"mcp__u_[0-9a-f]{12}__x"/);
+    assert.throws(() => buildArgs({ mcpToolPolicies: { '.': [{ name: 'x', permission_policy: 'always_deny' }] } }), /Invalid MCP tool policy name/);
     assert.equal(args[args.indexOf('--mcp-config') + 1], '{"mcpServers":{"a":{"type":"sdk","name":"a"}}}');
   },
 };

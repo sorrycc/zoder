@@ -25,6 +25,7 @@ pub fn parse(event: c.HookEvent, v: json.Value) ?c.HookOutcome {
     if (specific != .object) return null;
     const name = json.str(specific, "hookEventName");
     if (std.meta.stringToEnum(c.HookEvent, name) != event) return null;
+    if (!typed(specific, "additionalContext", .string)) return null;
     switch (event) {
         .PreToolUse => {
             if (!typed(specific, "permissionDecision", .string) or !typed(specific, "permissionDecisionReason", .string) or !typed(specific, "updatedInput", .object)) return null;
@@ -56,6 +57,13 @@ pub fn parse(event: c.HookEvent, v: json.Value) ?c.HookOutcome {
     return out;
 }
 
+/// What valid output `v` adds for the model, or null.
+pub fn context(v: json.Value) ?[]const u8 {
+    if (json.boolean(v, "async")) return null;
+    const text = json.str(json.get(v, "hookSpecificOutput") orelse return null, "additionalContext");
+    return if (text.len > 0) text else null;
+}
+
 fn decision(s: []const u8) ?@FieldType(c.HookOutcome, "decision") {
     if (std.mem.eql(u8, s, "approve") or std.mem.eql(u8, s, "allow")) return .allow;
     if (std.mem.eql(u8, s, "block") or std.mem.eql(u8, s, "deny")) return .deny;
@@ -78,6 +86,7 @@ fn typed(v: json.Value, key: []const u8, comptime tag: std.meta.Tag(json.Value))
 pub fn merge(a: Allocator, list: []const c.HookOutcome) Allocator.Error!c.HookOutcome {
     var out: c.HookOutcome = .{};
     var reasons: std.ArrayList([]const u8) = .empty;
+    var reminders: std.ArrayList([]const u8) = .empty;
     for (list) |x| {
         if (!x.ran) continue;
         out.ran = true;
@@ -87,6 +96,7 @@ pub fn merge(a: Allocator, list: []const c.HookOutcome) Allocator.Error!c.HookOu
             out.hook_name = x.hook_name;
         }
         if (x.reason.len > 0) try reasons.append(a, x.reason);
+        try reminders.appendSlice(a, x.reminders);
         if (x.stop and !out.stop) {
             out.stop = true;
             out.stop_reason = x.stop_reason;
@@ -96,6 +106,7 @@ pub fn merge(a: Allocator, list: []const c.HookOutcome) Allocator.Error!c.HookOu
         if (x.updated_mcp_output) |v| out.updated_mcp_output = v;
     }
     out.reason = try std.mem.join(a, "\n", reasons.items);
+    out.reminders = reminders.items;
     return out;
 }
 

@@ -14,6 +14,7 @@
  * SDK commit 5daa410e (v1.1.114).
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import type { ProcessTransportOptions, QueryTransportProvider, Transport } from '@qoder-ai/qoder-agent-sdk';
 
@@ -246,8 +247,16 @@ function settings(o: Options): string | undefined {
 
 function ruleName(server: string, tool: string): string {
   if (tool.startsWith('mcp__')) return tool;
-  const segment = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-  return `mcp__${segment(server)}__${tool === '*' ? '*' : segment(tool)}`;
+  const names = [segment(server), tool === '*' ? '*' : segment(tool)];
+  if (names.includes('')) throw new Error(`Invalid MCP tool policy name for server "${server}" and tool "${tool}"`);
+  return `mcp__${names.join('__')}`;
+}
+
+/** Must agree with `segment` in src/mcp/names.zig, or a policy would match no tool. */
+function segment(name: string): string {
+  const slug = name.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+  if (!/[^\x00-\x7f]/.test(name)) return slug;
+  return `${slug || 'u'}_${createHash('sha256').update(name).digest('hex').slice(0, 12)}`;
 }
 
 /** No credentials of a Qoder account: qodercli-zig has no use for them. */

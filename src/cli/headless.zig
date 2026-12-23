@@ -94,6 +94,8 @@ pub const Session = struct {
     context: Context = .{},
     /// The next user message is the first one of the session.
     first: bool = true,
+    /// What the SessionStart hooks say; goes in front of the next message.
+    greeting: []const Block = &.{},
     /// The records that start a session were written.
     noted: bool = false,
     turn_done: bool = false,
@@ -343,6 +345,8 @@ pub const Session = struct {
         var blocks: std.ArrayList(Block) = .empty;
         if (s.first) try blocks.appendSlice(a, try s.context.wait(s, a));
         s.first = false;
+        try blocks.appendSlice(a, s.greeting);
+        s.greeting = &.{};
         try blocks.appendSlice(a, user);
         var messages: std.ArrayList(c.PendingInput) = .empty;
         try messages.append(a, .{ .message = .{ .role = .user, .blocks = blocks.items } });

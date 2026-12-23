@@ -83,6 +83,7 @@ pub fn registerCallbacks(e: *Engine, config: json.Value) Allocator.Error!void {
     const a = e.arena.?.allocator();
     for (config.object.keys(), config.object.values()) |name, groups| {
         const event = std.meta.stringToEnum(c.HookEvent, name) orelse continue;
+        const before = e.registered.items.len;
         for (json.items(groups)) |group| {
             const matcher = json.str(group, "matcher");
             const seconds = json.float(group, "timeout");
@@ -98,7 +99,17 @@ pub fn registerCallbacks(e: *Engine, config: json.Value) Allocator.Error!void {
                 });
             }
         }
+        if (e.registered.items.len > before and !fired(event)) if (e.warn) |w|
+            w.func(w.ptr, try std.fmt.allocPrint(a, "Warning: {s} hooks are not supported yet by qodercli-zig and will not run.", .{name}));
     }
+}
+
+/// Whether anything in this program raises the event yet.
+fn fired(event: c.HookEvent) bool {
+    return switch (event) {
+        .SessionStart, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .PreCompact, .PostCompact => true,
+        .SessionEnd, .UserPromptSubmit, .PermissionDenied, .Stop, .StopFailure, .Notification, .SubagentStart, .SubagentStop => false,
+    };
 }
 
 const Run = struct {
@@ -150,6 +161,7 @@ const Run = struct {
             return .{};
         };
         out.hook_name = hook.name;
+        if (output.context(v)) |text| out.reminders = try a.dupe([]const u8, &.{try std.fmt.allocPrint(a, "<system-reminder>\n{s}\n</system-reminder>", .{text})});
         return out;
     }
 };

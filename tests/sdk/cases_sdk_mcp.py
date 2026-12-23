@@ -178,6 +178,16 @@ def test_exposed_name(model):
         equal(s.tool_result()["content"], "pong 5")
 
 
+def test_rules_cover_an_exposed_name(model):
+    renamed = {"sdkMcpToolOverrides": {"probe": {"ping": {"exposedName": "Ping"}}}}
+    s, _ = begin(model, {"probe": [PING]}, text("done"), init=renamed, args=("--yolo", "--disallowed-tools", "mcp__probe__ping"))
+    with s:
+        s.user("go")
+        s.result()
+        offered = [t["function"]["name"] for t in s.requests()[0]["body"]["tools"]]
+        check("Ping" not in offered, "a denied tool is offered")
+
+
 def test_name_conflict(model):
     s, _ = begin(model, {"probe": [PING]}, text("done"), init={"sdkMcpToolOverrides": {"probe": {"ping": {"exposedName": "Bash"}}}})
     with s:

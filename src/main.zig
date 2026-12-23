@@ -272,6 +272,8 @@ const App = struct {
         const controlled = stdio_prompts or (sdk and lines);
         if (controlled and plan.format != .@"stream-json")
             return app.fail(exit_code.failure, "Error: --permission-prompt-tool=stdio requires --output-format=stream-json.\n", .{});
+        if (controlled and !lines and (args.prompt == null or args.prompt.?.len == 0))
+            return app.fail(exit_code.input, "Error: --permission-prompt-tool=stdio needs the prompt as an argument, because stdin carries the answers.\n", .{});
         const declared_servers = switch (try q.mcp_config.load(a, app.io, plan.cwd, args.deferred.mcp_config)) {
             .ok => |names| names,
             .fail => |message| return app.fail(exit_code.failure, "{s}\n", .{message}),

@@ -192,6 +192,10 @@ const CallRun = struct {
     /// `Engine.changes` when the last check began.
     changes: u64 = 0,
     rechecks: u8 = 0,
+    /// What hooks tell the model; follows the result.
+    reminders: std.ArrayList([]const u8) = .empty,
+    /// A hook answered `continue: false`.
+    hook_stop: bool = false,
     /// Changes the mode after this call, not during it.
     late_updates: []const c.PermissionUpdate = &.{},
 
@@ -255,6 +259,8 @@ const CallRun = struct {
     fn afterPreHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
         if (x.call.cancel.requested()) return x.fail(canceled_text);
+        x.remind(o) catch return x.fail("Out of memory");
+        x.hook_stop = o.stop;
         if (o.decision == .deny or o.stop) {
             const reason = (if (o.stop)
                 std.fmt.allocPrint(x.call.arena, "Agent execution stopped by hook: {s}", .{if (o.stop_reason.len > 0) o.stop_reason else o.reason})
@@ -510,9 +516,42 @@ const CallRun = struct {
         if (x.result.is_error and x.result.structured == null) x.result.structured = softFailure(a);
     }
 
-    fn afterPostHook(ctx: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {
+    /// The tool has run, so even a hook that blocks can only tell the model.
+    fn afterPostHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
+        x.remind(o) catch {};
+        if (o.decision == .deny) x.feedback("blocking error", if (o.reason.len > 0) o.reason else "Blocked by a hook") catch {};
+        if (o.stop) {
+            x.hook_stop = true;
+            // For the next Turn, which would not know why this one ended.
+            x.feedback("stopped continuation", if (o.stop_reason.len > 0) o.stop_reason else o.reason) catch {};
+        }
         x.shorten();
+    }
+
+    fn feedback(x: *CallRun, what: []const u8, reason: []const u8) Allocator.Error!void {
+        const a = x.call.arena;
+        const event = if (x.result.is_error) "PostToolUseFailure" else "PostToolUse";
+        try x.reminders.append(a, try std.fmt.allocPrint(a, "<system-reminder>\n{s}:{s} hook {s}: {s}\n</system-reminder>", .{ event, x.call.name, what, reason }));
+    }
+
+    /// The outcome is gone when the continuation returns.
+    fn remind(x: *CallRun, o: *const c.HookOutcome) Allocator.Error!void {
+        const a = x.call.arena;
+        for (o.reminders) |r| try x.reminders.append(a, try a.dupe(u8, r));
+    }
+
+    /// `old` and what the hooks said.
+    fn withReminders(x: *CallRun, old: []const types.Message) Allocator.Error![]const types.Message {
+        const a = x.call.arena;
+        const out = try a.alloc(types.Message, old.len + x.reminders.items.len);
+        @memcpy(out[0..old.len], old);
+        for (out[old.len..], x.reminders.items) |*m, text| {
+            const blocks = try a.alloc(types.Block, 1);
+            blocks[0] = .{ .text = .{ .text = text } };
+            m.* = .{ .role = .user, .blocks = blocks };
+        }
+        return out;
     }
 
     fn shorten(x: *CallRun) void {
@@ -579,7 +618,10 @@ const CallRun = struct {
             engine.applyUpdates(x.late_updates) catch {};
             x.run.e.reconsider();
         };
-        x.run.batch.results[x.index] = result;
+        var final = result;
+        final.hook_stop = x.hook_stop;
+        if (x.reminders.items.len > 0 and !x.call.cancel.requested()) final.followup = x.withReminders(result.followup) catch result.followup;
+        x.run.batch.results[x.index] = final;
         x.run.settled();
     }
 };
