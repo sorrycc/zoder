@@ -806,6 +806,7 @@ pub const InitInfo = struct {
     tools: []const []const u8 = &.{},
     mcp_servers: []const McpServer = &.{},
     slash_commands: []const []const u8 = &.{},
+    output_style: []const u8 = "default",
     agents: []const []const u8 = &.{},
     skills: []const []const u8 = &.{},
     /// Empty in plain headless mode.

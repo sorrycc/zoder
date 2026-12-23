@@ -637,7 +637,25 @@ const App = struct {
         background.init(&agents, scope);
         defer if (!app.leave_now) background.deinit();
 
-        const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
+        const style_catalog = try q.output_styles.Catalog.load(
+            a,
+            app.io,
+            try std.fs.path.join(a, &.{ plan.paths.user_root, "output-styles" }),
+            try std.fs.path.join(a, &.{ plan.cwd, plan.paths.dir_name, "output-styles" }),
+        );
+        for (style_catalog.warnings) |w| if (args.debug) app.warn("{s}", .{w});
+        const active_style: ?q.prompt.OutputStyle = switch (style_catalog.resolve(q.output_styles.requestedName(args.output_style, plan.settings))) {
+            .default => null,
+            .style => |s| .{ .name = s.name, .prompt = s.prompt, .keep_coding_instructions = s.keep_coding_instructions },
+            .unknown => |name| blk: {
+                app.warn("[output-style] Unknown output style \"{s}\"; falling back to default.", .{name});
+                break :blk null;
+            },
+        };
+        const style_name = if (active_style) |s| s.name else q.output_styles.default_name;
+        const available_styles = try style_catalog.availableNames(a);
+
+        const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .output_style = active_style, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
         var session: q.headless.Session = undefined;
         session.init(rt, &services, &emitter, scope, .{
             .args = args,
@@ -646,6 +664,7 @@ const App = struct {
             .cwd = plan.cwd,
             .model_display = display,
             .model_wire = wire_model,
+            .output_style = style_name,
             .system = try q.prompt.system(a, system),
             .stderr = app.stderr,
             .engine = engine,
@@ -684,6 +703,8 @@ const App = struct {
             .oauth_limit_ms = (if (test_tools) std.fmt.parseInt(u64, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_OAUTH_LIMIT_MS"), 10) catch null else null) orelse q.OAuth.default_limit_ms,
             .python = std.mem.eql(u8, q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT"), "sdk-py"),
             .declared_servers = declared.items,
+            .output_style = style_name,
+            .available_output_styles = available_styles,
             .prompt = system,
         });
         const code = try session.run();

@@ -75,6 +75,7 @@ pub const Options = struct {
     tasks: *Tasks,
     resumed: bool = false,
     /// For `init` frames.
+    output_style: []const u8 = "default",
     capabilities: []const []const u8 = &.{},
     mcp_servers: []const c.InitInfo.McpServer = &.{},
     mcp: *McpManager,
@@ -432,6 +433,7 @@ pub const Session = struct {
         s.emitter.emit(s.scope, .{ .init = .{
             .skills = s.o.skills.names(a) catch &.{},
             .slash_commands = s.commandNames(a) catch &.{},
+            .output_style = s.o.output_style,
             .cwd = s.scope.cwd,
             .model_display = s.o.model_display,
             .permission_mode = s.o.engine.effectiveMode(s.scope),

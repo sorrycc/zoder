@@ -42,6 +42,7 @@ pub const Args = struct {
     system_prompt_file: ?[]const u8 = null,
     append_system_prompt: ?[]const u8 = null,
     append_system_prompt_file: ?[]const u8 = null,
+    output_style: ?[]const u8 = null,
     settings: ?[]const u8 = null,
     setting_sources: ?[]const settings.Source = null,
     max_turns: ?u32 = null,
@@ -87,7 +88,7 @@ const Arity = enum { flag, value, optional, variadic };
 const Id = enum {
     // zig fmt: off
     print, prompt, model, cwd, workspace, config_dir, output_format, output_format_alias, input_format,
-    system_prompt, system_prompt_file, append_system_prompt, append_system_prompt_file, settings,
+    system_prompt, system_prompt_file, append_system_prompt, append_system_prompt_file, output_style, settings,
     setting_sources, max_turns, max_output_tokens, reasoning_effort, thinking, thinking_budget,
     context_window, session_id, include_partial_messages, replay_user_messages, forward_subagent_text, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
@@ -113,6 +114,7 @@ const options = [_]Option{
     .{ .long = "system-prompt-file", .arity = .value, .id = .system_prompt_file },
     .{ .long = "append-system-prompt", .arity = .value, .id = .append_system_prompt },
     .{ .long = "append-system-prompt-file", .arity = .value, .id = .append_system_prompt_file },
+    .{ .long = "output-style", .arity = .value, .id = .output_style },
     .{ .long = "settings", .arity = .value, .id = .settings },
     .{ .long = "setting-sources", .arity = .value, .id = .setting_sources },
     .{ .long = "max-turns", .arity = .value, .id = .max_turns },
@@ -179,7 +181,6 @@ const options = [_]Option{
     .{ .long = "session-mirror", .id = .unsupported },
     .{ .long = "extensions", .short = 'e', .arity = .value, .id = .unsupported },
     .{ .long = "list-extensions", .short = 'l', .id = .unsupported },
-    .{ .long = "output-style", .arity = .value, .id = .unsupported },
     .{ .long = "record-responses", .arity = .value, .id = .unsupported },
     .{ .long = "messaging-socket-path", .arity = .value, .id = .unsupported },
     .{ .long = "list-models", .id = .unsupported },
@@ -348,6 +349,7 @@ const Parser = struct {
             .system_prompt_file => o.system_prompt_file = v,
             .append_system_prompt => o.append_system_prompt = v,
             .append_system_prompt_file => o.append_system_prompt_file = v,
+            .output_style => o.output_style = v,
             .settings => o.settings = v,
             .setting_sources => try p.sources.append(p.arena, v),
             .max_turns => {
@@ -584,6 +586,7 @@ pub const usage =
     \\      --system-prompt[-file] <s>    Replace the default system prompt
     \\      --append-system-prompt[-file] <s>
     \\                                    Append to the system prompt
+    \\      --output-style <style>        Output style for this session
     \\      --settings <json|file>        Additional settings
     \\      --setting-sources <list>      user, project, local
     \\      --max-turns <count>           Model requests per prompt (0 = no limit)
@@ -641,11 +644,12 @@ const TestArgs = struct {
 test "args: value forms, clusters and positionals" {
     var t: TestArgs = .{};
     defer t.arena.deinit();
-    const a = try t.ok(&.{ "-p", "--model=a/b=c", "say", "-o", "json", "hi", "--max-turns", "0" });
+    const a = try t.ok(&.{ "-p", "--model=a/b=c", "say", "-o", "json", "hi", "--max-turns", "0", "--output-style", "pirate" });
     try std.testing.expectEqualStrings("a/b=c", a.model.?);
     try std.testing.expectEqualStrings("say hi", a.prompt.?);
     try std.testing.expectEqual(OutputFormat.json, a.output_format.?);
     try std.testing.expectEqual(0, a.max_turns.?);
+    try std.testing.expectEqualStrings("pirate", a.output_style.?);
     const b = try t.ok(&.{ "-pdmx/y", "--", "-m" });
     try std.testing.expect(b.debug and b.print);
     try std.testing.expectEqualStrings("x/y", b.model.?);

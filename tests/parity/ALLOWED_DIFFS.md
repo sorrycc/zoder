@@ -46,6 +46,7 @@ request; anything not listed here is a failure.
 | `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
 | `auto-compact`, `overflow-compact`, `manual-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
+| `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 
 ## Not covered by a scenario
 
@@ -70,6 +71,7 @@ request; anything not listed here is a failure.
 | An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
 | Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
+| Output style files in one directory are read in byte order, so the last of two files with the same name always wins | QC takes them as the file system returns them |
 
 ## Hooks
 

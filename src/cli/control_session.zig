@@ -64,6 +64,8 @@ pub const Options = struct {
     python: bool = false,
     /// Servers that `--mcp-config` places inside the SDK.
     declared_servers: []const []const u8 = &.{},
+    output_style: []const u8 = "default",
+    available_output_styles: []const []const u8 = &.{"default"},
     prompt: prompt.SystemOptions,
 };
 
@@ -807,8 +809,8 @@ pub const ControlSession = struct {
             .commands = try s.commandList(a, false),
             .agents = json.emptyArray(a),
             .skills = try s.commandList(a, true),
-            .output_style = "default",
-            .available_output_styles = .{"default"},
+            .output_style = s.o.output_style,
+            .available_output_styles = s.o.available_output_styles,
             .models = try s.models(a),
             .account = json.emptyObject(),
             .capabilities = @as([]const []const u8, &capabilities),

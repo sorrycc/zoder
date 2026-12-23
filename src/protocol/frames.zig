@@ -91,7 +91,7 @@ pub const Encoder = struct {
             .model = i.model_display,
             .permissionMode = i.permission_mode.wireName(),
             .slash_commands = i.slash_commands,
-            .output_style = "default",
+            .output_style = i.output_style,
             .agents = i.agents,
             .skills = i.skills,
             .plugins = json.emptyArray(e.arena),
@@ -433,4 +433,20 @@ test "frames: exposed usage, tool results and stream events" {
         "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"context_management\":null,\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"container\":null},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0," ++ usage_tail ++ ",\"request_id\":\"RID\",\"context_usage_ratio\":0.25}}" ++ tail,
         "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}" ++ tail,
     });
+}
+
+test "frames: init carries output_style" {
+    var t: TestFrames = .{};
+    defer t.arena.deinit();
+    t.init();
+    const a = t.arena.allocator();
+    var out: std.ArrayList(Value) = .empty;
+    try (Encoder{ .arena = a, .io = std.testing.io, .scope = &t.scope }).encode(.{ .init = .{
+        .cwd = "/w",
+        .model_display = "m",
+        .permission_mode = .default,
+        .output_style = "pirate",
+    } }, &out);
+    try std.testing.expectEqual(1, out.items.len);
+    try std.testing.expectEqualStrings("pirate", json.str(out.items[0], "output_style"));
 }
