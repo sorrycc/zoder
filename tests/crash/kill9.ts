@@ -71,14 +71,27 @@ let early = 0;
 let interrupted = 0;
 let compacted = 0;
 
+/** A command outlives the kill, and on a busy machine its shell may not even
+ * have started yet: waits until no process mentions one of `words`. */
+async function commandsEnded(words: string[], where: string) {
+  for (let i = 0; i < 200; i++) {
+    const ps = Bun.spawn(['ps', '-axww', '-o', 'command'], { stdout: 'pipe' });
+    const list = await new Response(ps.stdout).text();
+    if (!words.some((w) => list.includes(w))) return;
+    await Bun.sleep(25);
+  }
+  problems.push(`${where}: a command is still running long after the kill`);
+}
+
 /** Runs a script of appending commands, kills it, and resumes. */
 async function killOnce(n: number) {
   const steps = 6;
   // Every second round compacts in the middle.
   const compact = n % 2 === 1;
   const replies: Reply[] = [];
+  const marker = `crash-${crypto.randomUUID()}`;
   for (let i = 0; i < steps; i++) {
-    replies.push(call(i, 'Bash', { command: `echo ${i} >> ran.txt; sleep 0.02` }, compact && i === 3 ? 50_000 : 10));
+    replies.push(call(i, 'Bash', { command: `echo ${i} >> ran.txt; sleep 0.02 # ${marker}` }, compact && i === 3 ? 50_000 : 10));
     if (compact && i === 3) replies.push(say('<summary>so far</summary>'));
   }
   replies.push(say('finished'));
@@ -88,7 +101,7 @@ async function killOnce(n: number) {
   await Bun.sleep(Math.random() * 450);
   child.kill('SIGKILL');
   await child.exited;
-  await Bun.sleep(60); // a running command may still finish
+  await commandsEnded([marker, d.id], d.key);
   const before = existsSync(join(d.ws, 'ran.txt')) ? readFileSync(join(d.ws, 'ran.txt'), 'utf8') : '';
   const lines = before.split('\n').filter(Boolean);
   if (new Set(lines).size !== lines.length) problems.push(`${d.key}: a command ran twice before the kill`);

@@ -21,6 +21,8 @@ const Block = types.Block;
 const Reply = union(enum) {
     say: struct { blocks: []const Block, stop: types.StopReason = .end_turn, cut: []const types.CutTool = &.{}, input: u64 = 10 },
     fail: types.ModelError,
+    /// Streams the blocks, then fails.
+    broken: struct { blocks: []const Block, err: types.ModelError },
     /// Waits until the scope is canceled.
     hang,
 };
@@ -39,6 +41,8 @@ const Script = struct {
     select_error: ?c.SelectFailure = null,
     /// Holds back the selection until set.
     gate: ?*bool = null,
+    /// Used after the first request.
+    second_model: ?*const providers.ModelInfo = null,
     sent: std.ArrayList(Sent) = .empty,
 
     const Sent = struct { messages: []const types.Message, limit: ?u32 };
@@ -57,6 +61,8 @@ const World = struct {
     view: *c.ToolView = undefined,
     svc: c.Services = undefined,
     out: std.ArrayList(u8) = .empty,
+    /// Of the assistant frames.
+    uuids: std.ArrayList(c.Uuid) = .empty,
 
     fn init(w: *World) !void {
         const t: Runtime.Testing = try .init();
@@ -93,7 +99,7 @@ const World = struct {
                 _ = rt.after(2, .{ .ctx = p, .func = poll }) catch unreachable;
                 return;
             };
-            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = &model, .params = .{} } });
+            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = if (p.s.sent.items.len > 0) p.s.second_model orelse &model else &model, .params = .{} } });
         }
     };
 
@@ -116,6 +122,11 @@ const World = struct {
             if (s.req.cancel.requested()) return s.last(.{ .failed = .{ .kind = .unknown, .message = "Operation aborted" } });
             const say = switch (s.reply) {
                 .fail => |f| return s.last(.{ .failed = f }),
+                .broken => |x| {
+                    s.sink.func(s.sink.ctx, rt, .{ .message_start = .{ .id = "id", .model = "m", .usage = .{} } });
+                    for (x.blocks, 0..) |b, i| s.sink.func(s.sink.ctx, rt, .{ .block_complete = .{ .index = @intCast(i), .block = b } });
+                    return s.last(.{ .failed = x.err });
+                },
                 .hang => {
                     _ = rt.after(2, .{ .ctx = s, .func = next }) catch unreachable;
                     return;
@@ -165,6 +176,7 @@ const World = struct {
         switch (f) {
             .assistant => |x| {
                 const b = x.message.blocks[x.block_index];
+                w.uuids.append(a, x.uuid) catch {};
                 w.out.print(a, "A{s}{s}:{s} ", .{ if (x.final) "!" else "", if (x.aborted) "x" else "", if (b == .text) b.text.text else @tagName(b) }) catch {};
             },
             .synthetic => |s| w.out.print(a, "S:{s} ", .{s[0..@min(s.len, 40)]}) catch {},
@@ -343,6 +355,20 @@ test "turn: output limit is raised once" {
     try std.testing.expectEqualStrings("A!:one  Us:prompt A!:one  S:The model reached its output token limit ", w.out.items);
 }
 
+test "turn: a raised output limit stays with its model" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const other: providers.ModelInfo = .{ .id = "n", .key = "p/n", .display_name = "n" };
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &.{text("one ")}, .stop = .max_tokens } }, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    k.script.second_model = &other;
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqual(null, k.script.sent.items[1].limit);
+}
+
 test "turn: a fixed output limit is respected" {
     var w: World = undefined;
     try w.init();
@@ -394,6 +420,59 @@ test "turn: tools of a cut stream are recorded but never run" {
     try std.testing.expect(std.mem.find(u8, sent, "temporarily unavailable") != null);
     try std.testing.expect(std.mem.find(u8, sent, "ran") == null);
     try std.testing.expect(std.mem.find(u8, w.out.items, "retry1 ") != null);
+}
+
+test "turn: text behind a streamed tool call of a cut stream is shown" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const blocks = [_]Block{ text("a"), try call(w.arena.allocator(), "1", "{\"text\":\"x\"}"), text(""), text("b"), text("rest") };
+    const gone = cut("gone", .network, &blocks, &.{}).fail;
+    var k: Talk = undefined;
+    // The last block was still open.
+    try k.init(&w, "s", &.{ .{ .broken = .{ .blocks = blocks[0..4], .err = gone } }, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    k.options.include_partial = true;
+    _ = try k.run();
+    try std.testing.expect(std.mem.startsWith(u8, w.out.items, "A:a A:tool_use A: A:b A!:rest S:Model response interrupted. Continuing"));
+    // No two frames share a uuid.
+    for (w.uuids.items, 0..) |x, i| for (w.uuids.items[0..i]) |y| try std.testing.expect(!std.mem.eql(u8, &x, &y));
+}
+
+test "turn: an overlay outlives the step that set it" {
+    const Runner = struct {
+        batches: u32 = 0,
+        seen: bool = false,
+
+        fn run(ptr: *anyopaque, rt: *Runtime, b: *c.Batch, done: c.BatchDone) void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.batches += 1;
+            if (b.overlay) |o| r.seen = o.allowed_tools.len == 1 and std.mem.eql(u8, o.allowed_tools[0], "Bash(npm:*)") and std.mem.eql(u8, o.model_key.?, "p/x");
+            const name = b.arena.dupe(u8, "Bash(npm:*)") catch unreachable;
+            const key = b.arena.dupe(u8, "p/x") catch unreachable;
+            const list = b.arena.dupe([]const u8, &.{name}) catch unreachable;
+            b.results[0] = .{ .content = .{ .string = "x" }, .query_overlay = if (r.batches == 1) .{ .allowed_tools = list, .model_key = key } else null };
+            done.func(done.ctx, rt, b);
+        }
+        /// The first to allocate after the step was reset.
+        fn drain(_: *anyopaque, _: *c.Scope, a: Allocator) Allocator.Error![]const c.PendingInput {
+            for (0..64) |_| @memset(try a.alloc(u8, 256), '#');
+            return &.{};
+        }
+    };
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var runner: Runner = .{};
+    w.svc.tools = .{ .ptr = &runner, .runBatch = Runner.run };
+    const calls = [_]Block{try call(w.arena.allocator(), "1", "{\"text\":\"x\"}")};
+    const use: Reply = .{ .say = .{ .blocks = &calls, .stop = .tool_use } };
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ use, use, .{ .say = .{ .blocks = &.{text("ok")} } } }, 0);
+    defer k.deinit();
+    k.options.drain_input = .{ .ptr = &runner, .func = Runner.drain };
+    _ = try k.run();
+    try std.testing.expect(runner.batches == 2 and runner.seen);
 }
 
 test "turn: failures that cannot continue" {

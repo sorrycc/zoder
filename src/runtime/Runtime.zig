@@ -22,6 +22,8 @@ root_cancel: Cancel = .{},
 /// Runs once, on the main thread, after `root_cancel` was set. For waits that
 /// no job watches, such as questions to the host.
 on_cancel: ?Cont = null,
+/// The loop has returned once since `root_cancel` was set.
+cancel_noticed: bool = false,
 
 mutex: Io.Mutex = .init,
 head: ?*Node = null,
@@ -183,7 +185,11 @@ pub fn pumpOnce(rt: *Runtime) void {
         rt.on_cancel = null;
         cont.func.?(cont.ctx, rt, .{});
     };
-    var ran = rt.runDueTimers();
+    // A signal can come after the caller looked at `root_cancel` and before
+    // `wake_seq` was read, where its wake-up has no effect: do not wait then.
+    const noticed = rt.cancel_noticed;
+    rt.cancel_noticed = rt.root_cancel.requested();
+    var ran = rt.runDueTimers() or (rt.cancel_noticed and !noticed);
     rt.mutex.lockUncancelable(rt.io);
     var node = rt.head;
     rt.head = null;
@@ -383,6 +389,20 @@ test "runtime: deinit cancels and joins running jobs" {
     _ = try t.rt.after(60_000, r.cont());
     t.deinit();
     try std.testing.expectEqualStrings("canceled", r.log.items);
+}
+
+test "runtime: a cancellation just before the wait is not slept through" {
+    const t: Testing = try .init();
+    defer t.deinit();
+    var late: Recorder = .{ .want = 1 };
+    defer late.log.deinit(std.testing.allocator);
+    _ = try t.rt.after(2_000, late.cont()); // ends the test if it fails
+    // As the signal handler does it, after the caller checked the token.
+    t.rt.root_cancel.set();
+    t.rt.wake();
+    const start = util.monoMs(t.rt.io);
+    t.rt.pumpOnce();
+    try std.testing.expect(util.monoMs(t.rt.io) - start < 1_000);
 }
 
 test "runtime: idle waiting uses almost no CPU" {

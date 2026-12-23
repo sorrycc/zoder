@@ -67,7 +67,8 @@ restarts: u32 = 0,
 recoveries: u32 = 0,
 /// Tool results were just added, so waiting input may join.
 after_tools: bool = false,
-raised_output_limit: ?u32 = null,
+/// Belongs to the model that was cut off; another one may not accept it.
+raised_output_limit: ?struct { limit: u32, model_key: []const u8 } = null,
 text: std.ArrayList(u8) = .empty,
 last_stop: ?types.StopReason = null,
 usage: types.UsageByModel = .{},
@@ -89,7 +90,7 @@ start_usage: types.Usage = .{},
 start_id: []const u8 = "",
 start_model: []const u8 = "",
 /// Blocks already sent while streaming.
-streamed: std.ArrayList(u32) = .empty,
+streamed: std.ArrayList(Block) = .empty,
 response: types.Response = undefined,
 batch: c.Batch = undefined,
 failure: types.ModelError = undefined,
@@ -235,7 +236,7 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
         .system = t.opts.system,
         .messages = try history.normalize(a, try t.log.vtable.messages(t.log.ptr, a, null)),
         .tools = try t.scope.tools.specs(t.svc.registry, a),
-        .max_output_tokens = t.raised_output_limit,
+        .max_output_tokens = if (t.raised_output_limit) |x| (if (std.mem.eql(u8, x.model_key, t.selection.model.key)) x.limit else null) else null,
         .cancel = &t.scope.cancel,
         .selection = &t.selection,
         .arena = a,
@@ -325,7 +326,7 @@ fn stream(t: *Turn, e: types.Event) error{OutOfMemory}!void {
                 .request_id = t.request.request_id,
             };
             t.emit(.{ .assistant = .{ .message = &r, .block_index = 0, .uuid = ids.derive(t.message_uuid, b.index), .final = false, .partial = true } });
-            try t.streamed.append(t.step.allocator(), b.index);
+            try t.streamed.append(t.step.allocator(), b.block);
         },
         .failed => return,
         else => {},
@@ -388,7 +389,10 @@ fn raiseOutputLimit(t: *Turn) error{OutOfMemory}!void {
         try t.emitSynthetic(output_limit_text);
         return t.finish(.{ .outcome = .err, .stop_reason = .max_tokens, .err = .{ .kind = .unknown, .message = output_limit_text, .code = "max_output_tokens" } });
     }
-    t.raised_output_limit = @min(limit * 2, max_raised_output_tokens);
+    t.raised_output_limit = .{
+        .limit = @min(limit * 2, max_raised_output_tokens),
+        .model_key = try t.arena.allocator().dupe(u8, t.selection.model.key),
+    };
     try t.addSyntheticUser(try outputLimitPrompt(t.step.allocator(), &t.response), true);
     t.goto(prepare);
 }
@@ -432,6 +436,11 @@ fn addSyntheticUser(t: *Turn, text: []const u8, visible: bool) error{OutOfMemory
 
 // ---- failed and cut requests ------------------------------------------------
 
+/// Not part of what is kept of a cut response.
+fn leftOut(b: Block) bool {
+    return b == .tool_use or (b == .text and b.text.text.len == 0);
+}
+
 /// The request ended without a complete response.
 fn interrupted(t: *Turn) error{OutOfMemory}!void {
     const e = t.failure;
@@ -446,12 +455,15 @@ fn interrupted(t: *Turn) error{OutOfMemory}!void {
     // Tool calls of a cut response never run; `recover` accounts for them.
     var shown = partial;
     var blocks: std.ArrayList(Block) = .empty;
-    for (partial.blocks) |b| {
-        const drop = b == .tool_use or (b == .text and b.text.text.len == 0);
-        if (!drop) try blocks.append(t.step.allocator(), b);
-    }
+    for (partial.blocks) |b| if (!leftOut(b)) try blocks.append(t.step.allocator(), b);
     shown.blocks = blocks.items;
-    t.streamed.shrinkRetainingCapacity(@min(t.streamed.items.len, shown.blocks.len));
+    // `deliver` skips as many blocks as were streamed, so count only those that
+    // are still there.
+    var kept: usize = 0;
+    for (t.streamed.items) |b| kept += @intFromBool(!leftOut(b));
+    // The others moved the rest to indexes whose uuids are taken.
+    if (kept < t.streamed.items.len) t.message_uuid = ids.newUuid(t.rt.io);
+    t.streamed.shrinkRetainingCapacity(@min(kept, shown.blocks.len));
     try t.deliver(&shown, stopping);
     if (stopping) {
         try t.emitSynthetic(stopped_text);
@@ -593,7 +605,7 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
     for (t.batch.results) |r| if (r) |x| {
         for (x.followup) |m| try t.append(m, .{ .synthetic = true });
         if (x.denial) |d| try t.denials.append(t.arena.allocator(), try json.clone(t.arena.allocator(), d));
-        if (x.query_overlay) |o| t.overlay = o;
+        if (x.query_overlay) |o| t.overlay = try o.clone(t.arena.allocator()); // outlives the step
         stop = stop orelse x.stop;
         hook_stop = hook_stop or x.hook_stop;
     };

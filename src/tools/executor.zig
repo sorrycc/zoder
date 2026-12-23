@@ -520,6 +520,7 @@ const CallRun = struct {
             for (messages, r.followup) |*m, f| m.* = try f.clone(a);
             x.result.followup = messages;
         }
+        if (r.query_overlay) |o| x.result.query_overlay = try o.clone(a);
         if (x.result.is_error and x.result.structured == null) x.result.structured = softFailure(a);
     }
 

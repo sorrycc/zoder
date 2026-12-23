@@ -286,6 +286,16 @@ pub const QueryOverlay = struct {
     allowed_tools: []const []const u8 = &.{},
     model_key: ?[]const u8 = null,
     effort: ?[]const u8 = null,
+
+    pub fn clone(o: QueryOverlay, a: Allocator) Allocator.Error!QueryOverlay {
+        const tools = try a.alloc([]const u8, o.allowed_tools.len);
+        for (tools, o.allowed_tools) |*x, s| x.* = try a.dupe(u8, s);
+        return .{
+            .allowed_tools = tools,
+            .model_key = if (o.model_key) |s| try a.dupe(u8, s) else null,
+            .effort = if (o.effort) |s| try a.dupe(u8, s) else null,
+        };
+    }
 };
 
 pub const ToolResult = struct {
