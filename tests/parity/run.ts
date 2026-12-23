@@ -38,7 +38,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   mock.register(key, s.replies.map((r) => ({ ...r, body: r.body.replaceAll('<ws>', paths.cwd) })));
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
-  const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider } }), ...s.settings };
+  const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider, ...(s.other && { [`${s.name}-other`]: { ...provider, ...s.other } }) } }), ...s.settings };
   writeFileSync(join(paths.home, '.qoder/settings.json'), JSON.stringify(settings));
   for (const [name, body] of Object.entries(s.files ?? {})) {
     const file = name.startsWith('~/') ? join(paths.home, name.slice(2)) : join(paths.cwd, name);
@@ -71,7 +71,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   const outcomes: { exit: number | null; stdout: string; stderr: string }[] = [];
   for (const run of [s.args, ...(s.then ?? [])]) {
     const args = run.map((a) => a.replaceAll('<ws>', paths.cwd));
-    if (s.model !== null) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
+    if (s.model !== null && !args.includes('-m')) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
     if (!args.includes('-o') && s.format !== 'settings') args.push('--output-format', s.format ?? 'stream-json');
     const cmd = side === 'zig' ? [binary, ...args] : ['bun', join(qcDir, 'packages/cli/bin.ts'), ...args];
     outcomes.push(await runOnce(s, key, cmd, paths, env));

@@ -7,6 +7,8 @@ export interface Scenario {
   exit: number;
   /** Provider fields; `baseUrl` and `apiKey` are filled in by the runner. */
   provider?: Record<string, unknown>;
+  /** What a second provider, `<name>-other`, has different. */
+  other?: Record<string, unknown>;
   /** Extra keys merged into the user settings. */
   settings?: Record<string, unknown>;
   noProvider?: boolean;
@@ -61,6 +63,15 @@ const google = { protocol: 'gemini', authType: 'google-api-key', models: [{ mode
 const user = (content: unknown, extra: object = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, ...extra }) + '\n';
 const streamIn = ['-p', '--input-format', 'stream-json'];
 const git = (rest: string) => `git init -q -b main . && git config user.name 'Repo User' && git config user.email r@example.com && ${rest}`;
+const helloClaude: Reply = { body: messages.start() + messages.text(0, 'hello') + messages.end() };
+const helloGoogle: Reply = { body: gemini.parts([{ text: 'hello' }], 'STOP') };
+const event = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
+const piece = (index: number, id: string | undefined, name: string | undefined, args: string) => chat.delta({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
+/** Goes on with another provider after an answer with reasoning. */
+const switched = (name: string, provider: object, first: string, other: object, second: Reply): Scenario => ({
+  name, provider: { ...provider }, other: { ...other }, args: ['-p', 'first', '--session-id', sessionId], replies: [{ body: first }, second],
+  then: [['-p', 'second', '--resume', sessionId, '-m', `${name}-other/m1`]], exit: 0, requests: 2,
+});
 const commits = 'for i in 1 2 3 4 5 6 7; do echo $i > a; git add a; git commit -qm "commit $i"; done';
 
 export const scenarios: Scenario[] = [
@@ -100,6 +111,19 @@ export const scenarios: Scenario[] = [
   { name: 'gemini-tool', differs: ['stdout[2].message.content[0].id', 'stdout[3].message.content[0].tool_use_id'], args: ['-p', 'hi'], provider: google, replies: [
     { body: gemini.parts([{ text: 'hmm', thought: true }]) + gemini.parts([{ functionCall: { name: 'Nope', args: { a: 1 } }, thoughtSignature: 'sig' }], 'STOP') },
     { body: gemini.parts([{ text: 'hello' }], 'STOP') }], exit: 0 },
+  { name: 'chat-tool-shared-index', args: ['-p', 'hi'], replies: [
+    { body: piece(0, 'c1', 'Nope', '') + piece(0, 'c2', 'Nada', '{}') + piece(0, 'c1', undefined, '{"a":') + piece(0, undefined, undefined, '1}') + chat.end('tool_calls') }, hello], exit: 0, requests: 2 },
+  { name: 'chat-tool-no-name', args: ['-p', 'hi'], replies: [{ body: piece(0, 'c1', undefined, '{}') + chat.end('tool_calls') }, hello], exit: 0, requests: 2 },
+  { name: 'chat-tool-reused-id', args: ['-p', 'hi'], replies: [
+    { body: chat.tool(0, 'call_0', 'Nope', '{}') + chat.end('tool_calls') }, { body: chat.tool(0, 'call_0', 'Nada', '{}') + chat.end('tool_calls') }, hello], exit: 0, requests: 3 },
+  { name: 'messages-cut-blank', args: ['-p', 'hi'], provider: claude, replies: [{ body: messages.start() + messages.text(0, '\n\n') }, helloClaude], exit: 0, requests: 2 },
+  { name: 'responses-nested-error', args: ['-p', 'hi'], provider: gpt, replies: [{ body: event({ type: 'error', error: { code: 'bad_thing', message: 'broken' } }) }], exit: 1, requests: 1 },
+  { name: 'gemini-tool-null-args', differs: ['stdout[1].message.content[0].id', 'stdout[2].message.content[0].tool_use_id'], args: ['-p', 'hi'], provider: google, replies: [
+    { body: gemini.parts([{ functionCall: { name: 'Nope', args: null } }], 'STOP') }, helloGoogle], exit: 0, requests: 2 },
+  { name: 'gemini-stream-error', args: ['-p', 'hi'], provider: google, replies: [{ body: event({ error: { code: 503, message: 'overloaded', status: 'UNAVAILABLE' } }) }, helloGoogle], exit: 0, requests: 2 },
+  switched('switch-gemini-messages', google, gemini.parts([{ text: 'hmm', thought: true, thoughtSignature: 'sig' }]) + gemini.parts([{ text: 'yo' }], 'STOP'), thinkingClaude, helloClaude),
+  switched('switch-responses-messages', gpt, responses.start() + responses.reasoning(0, 'hmm', 'enc') + responses.text(1, 'yo') + responses.end(), thinkingClaude, helloClaude),
+  switched('switch-messages-gemini', thinkingClaude, messages.start() + messages.thinking(0, 'hmm', 'sig') + messages.text(1, 'yo') + messages.end(), google, helloGoogle),
   { name: 'http-401', args: ['-p', 'hi'], replies: [httpError(401, { message: 'bad key testkey', type: 'x' })], exit: 1, requests: 1 },
   { name: 'http-401-text', args: ['-p', 'hi'], format: 'text', replies: [httpError(401, { message: 'bad key testkey' })], exit: 1, requests: 1 },
   { name: 'http-400', args: ['-p', 'hi'], replies: [httpError(400, { message: 'bad request' })], exit: 1, requests: 1 },

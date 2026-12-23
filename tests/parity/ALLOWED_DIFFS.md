@@ -25,7 +25,7 @@ request; anything not listed here is a failure.
 
 | Scenario | Difference | Reason |
 |---|---|---|
-| `gemini-tool` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
+| `gemini-tool`, `gemini-tool-null-args` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
 | `slash-unknown` | The note names no available commands | There are none |
 | `cut-complete-tool` | A finished tool call of a cut stream is not run, but recorded as not executed | Tools start only after the whole message arrived (01 §9.4) |
@@ -51,6 +51,9 @@ request; anything not listed here is a failure.
 | Two processes cannot continue the same session | QC lets both write |
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
 | Images, PDF files and notebooks cannot be read | Out of scope |
+| An error inside a Gemini stream is reported with its text, and repeated only when it is transient | QC ignores the event and repeats every request until the attempts run out |
+| An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
+| Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
 
 ## Control protocol

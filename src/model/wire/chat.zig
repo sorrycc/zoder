@@ -32,9 +32,7 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
         try o.put("tools", tools);
     }
     try o.putOptional("temperature", common.number(p.temperature));
-    const openai = std.mem.startsWith(u8, sel.provider.base_url, "https://api.openai.com") and
-        (sel.provider.base_url.len == 22 or sel.provider.base_url[22] == '/');
-    try o.put(if (openai) "max_completion_tokens" else "max_tokens", common.maxTokens(sel, req));
+    try o.put(if (isOpenAi(sel.provider.base_url)) "max_completion_tokens" else "max_tokens", common.maxTokens(sel, req));
     if (p.stop.len > 0) try o.put("stop", p.stop);
     try o.putOptional("top_p", common.number(p.top_p));
     try o.putOptional("top_k", common.number(p.top_k));
@@ -48,6 +46,15 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
         try o.putOptional("preserve_thinking", p.preserve);
     }
     return o.text();
+}
+
+/// Whether the origin is OpenAI's own; hosts ignore case and 443 is the default.
+fn isOpenAi(base_url: []const u8) bool {
+    const uri = std.Uri.parse(base_url) catch return false;
+    const host = switch (uri.host orelse return false) {
+        inline else => |s| s,
+    };
+    return std.ascii.eqlIgnoreCase(uri.scheme, "https") and std.ascii.eqlIgnoreCase(host, "api.openai.com") and (uri.port orelse 443) == 443;
 }
 
 fn nonEmpty(s: []const u8) ?[]const u8 {
@@ -138,8 +145,10 @@ pub const Decoder = struct {
     usage: ?types.Usage = null,
     stop_reason: ?types.StopReason = null,
     tools: std.ArrayList(ToolBlock) = .empty,
+    /// The wire index to the position in `tools` of the call it last named.
+    by_index: std.AutoArrayHashMapUnmanaged(u64, usize) = .empty,
 
-    const ToolBlock = struct { id: []const u8, wire_index: u64, block: u32, closed: bool = false };
+    const ToolBlock = struct { id: []const u8, block: u32, closed: bool = false };
 
     pub fn init(g: *Aggregator, op: []const u8, _: []const u8) Decoder {
         return .{ .g = g, .op = op };
@@ -242,29 +251,28 @@ pub const Decoder = struct {
         const wire_index = common.counter(call, "index") orelse 0;
         const id = json.str(call, "id");
         const function = json.get(call, "function") orelse .null;
-        var current: ?*ToolBlock = null; // the latest call with this index
-        var by_id: ?*ToolBlock = null;
-        for (d.tools.items) |*t| {
-            if (t.wire_index == wire_index) current = t;
-            if (id.len > 0 and std.mem.eql(u8, t.id, id)) by_id = t;
-        }
-        var found = by_id orelse current;
-        if ((current != null and current.?.closed) or (found != null and found.?.closed)) return;
-        if (found) |t| if (id.len > 0 and t.id.len > 0 and !std.mem.eql(u8, t.id, id)) {
-            found = null;
+        const current = d.by_index.get(wire_index);
+        var found = current;
+        if (id.len > 0) for (d.tools.items, 0..) |t, i| {
+            if (std.mem.eql(u8, t.id, id)) found = i;
         };
+        if (current) |i| if (d.tools.items[i].closed) return;
+        if (found) |i| {
+            const t = &d.tools.items[i];
+            if (t.closed) return;
+            if (id.len > 0 and t.id.len > 0 and !std.mem.eql(u8, t.id, id)) found = null;
+        }
+        const at = found orelse d.tools.items.len;
         if (found == null) {
             try d.closeOne(&d.thinking);
             try d.closeOne(&d.text);
-            try d.tools.append(g.arena, .{ .id = try g.arena.dupe(u8, id), .wire_index = wire_index, .block = d.take() });
-            found = &d.tools.items[d.tools.items.len - 1];
-            try g.openTool(found.?.block, id, json.str(function, "name"), null);
-        } else {
-            if (id.len > 0) found.?.id = try g.arena.dupe(u8, id);
-            found.?.wire_index = wire_index;
-        }
+            const block = d.take();
+            try d.tools.append(g.arena, .{ .id = try g.arena.dupe(u8, id), .block = block });
+            try g.openTool(block, id, json.str(function, "name"), null);
+        } else if (id.len > 0) d.tools.items[at].id = try g.arena.dupe(u8, id);
+        try d.by_index.put(g.arena, wire_index, at);
         const args = json.str(function, "arguments");
-        if (args.len > 0) try g.delta(found.?.block, .{ .input_json = args });
+        if (args.len > 0) try g.delta(d.tools.items[at].block, .{ .input_json = args });
     }
 };
 
@@ -327,6 +335,30 @@ test "wire chat: tool calls may share an index" {
     });
 }
 
+test "wire chat: a piece without an id belongs to the call last named at its index" {
+    try expectDecode(
+        \\start(i,m,in=0)
+        \\open0 tool_use
+        \\open1 tool_use
+        \\delta1 input_json {}
+        \\delta0 input_json {"a":
+        \\delta0 input_json 1
+        \\delta0 input_json }
+        \\block0 tool(c1,A,{"a":1})
+        \\block1 tool(c2,B,{})
+        \\done tool_use in=0 out=0 read=0 write=0 blocks=2
+        \\
+    , &.{
+        chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"A\"}}]}"),
+        chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"B\",\"arguments\":\"{}\"}}]}"),
+        chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"arguments\":\"{\\\"a\\\":\"}}]}"),
+        // The call answers to both of its indexes.
+        chunk("{\"tool_calls\":[{\"index\":7,\"id\":\"c1\",\"function\":{\"arguments\":\"1\"}}]}"),
+        chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}"),
+        end("tool_calls"),
+    });
+}
+
 test "wire chat: cut off by the output limit or by the connection" {
     const tool = chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"A\",\"arguments\":\"{\"}}]}");
     try expectDecode(
@@ -365,6 +397,8 @@ test "wire chat: request body" {
     try std.testing.expectEqualStrings("none", json.str(body, "reasoning_effort"));
     try std.testing.expectEqual(32000, json.int(body, "max_completion_tokens"));
     try std.testing.expect(json.get(json.arr(body, "messages")[2], "reasoning_content") == null);
+    for ([_][]const u8{ "https://api.openai.com", "HTTPS://API.OpenAI.com:443/v1" }) |u| try std.testing.expect(isOpenAi(u));
+    for ([_][]const u8{ "http://api.openai.com/v1", "https://api.openai.com:8443", "https://api.openai.com.example/v1" }) |u| try std.testing.expect(!isOpenAi(u));
 }
 
 test "fuzz wire chat" {

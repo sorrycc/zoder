@@ -342,7 +342,7 @@ pub const Compactor = struct {
         const s = &scope.compaction;
         var arena: std.heap.ArenaAllocator = .init(m.rt.gpa);
         defer arena.deinit();
-        const n = if (s.truncations < max_truncations) m.moreRounds(arena.allocator(), s.dropped_rounds, e) catch 0 else 0;
+        const n = if (s.truncations < max_truncations) m.moreRounds(arena.allocator(), scope, e) catch 0 else 0;
         if (n == 0) return cont.func(cont.ctx, m.rt, .{ .fail = e });
         s.truncations += 1;
         s.dropped_rounds += @intCast(n);
@@ -350,8 +350,10 @@ pub const Compactor = struct {
         cont.func(cont.ctx, m.rt, .restart);
     }
 
-    fn moreRounds(m: *Compactor, a: Allocator, dropped: u32, e: types.ModelError) Allocator.Error!usize {
-        const all = try history.normalize(a, try m.log.vtable.messages(m.log.ptr, a, null));
+    fn moreRounds(m: *Compactor, a: Allocator, scope: *const c.Scope, e: types.ModelError) Allocator.Error!usize {
+        const dropped = scope.compaction.dropped_rounds;
+        const provider = std.mem.sliceTo(scope.model_key, '/');
+        const all = try history.normalize(a, try m.log.vtable.messages(m.log.ptr, a, null), provider);
         const starts = try rounds(a, all);
         if (dropped >= starts.len) return 0;
         const rest = all[starts[dropped]..];
@@ -521,7 +523,8 @@ const Job = struct {
         if (j.canceled()) return j.finish(.canceled);
         const a = j.arena.allocator();
         const base = j.all[0 .. j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0];
-        const kept = try dropRounds(a, try history.normalize(a, base), j.dropped);
+        const provider = j.selection.provider.id;
+        const kept = try dropRounds(a, try history.normalize(a, base, provider), j.dropped);
         const request_id = ids.newUuid(j.m.rt.io);
         const last = try textMessage(a, try directiveText(a, j.selection.model.id, j.extra, j.retried));
         j.request = .{
@@ -529,7 +532,7 @@ const Job = struct {
             .session_id = j.scope.session_id,
             .request_id = try a.dupe(u8, &request_id),
             .system = j.m.system,
-            .messages = try history.normalize(a, try std.mem.concat(a, Message, &.{ kept, &.{last} })),
+            .messages = try history.normalize(a, try std.mem.concat(a, Message, &.{ kept, &.{last} }), provider),
             .tools = try j.scope.tools.specs(j.m.svc.registry, a),
             .cancel = &j.scope.cancel,
             .selection = &j.selection,
@@ -576,7 +579,7 @@ const Job = struct {
             }
             if (j.truncations == max_truncations) return j.fail(e.message);
             j.truncations += 1;
-            const all = try history.normalize(a, j.parts.old);
+            const all = try history.normalize(a, j.parts.old, j.selection.provider.id);
             const starts = try rounds(a, all);
             const rest = if (j.dropped < starts.len) all[starts[j.dropped]..] else return j.fail(e.message);
             const n = roundsToDrop(rest, try rounds(a, rest), tokenGap(e.provider_message orelse e.message));

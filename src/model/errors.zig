@@ -21,7 +21,8 @@ pub const Failure = union(enum) {
     /// A response with a status other than 2xx.
     http: struct { operation: []const u8, status: u16, body: []const u8 },
     /// An error reported inside a 2xx stream.
-    stream: struct { message: []const u8, code: ?[]const u8 = null, body: []const u8 = "" },
+    /// `status` is the HTTP status it stands for, if the protocol names one.
+    stream: struct { message: []const u8, code: ?[]const u8 = null, body: []const u8 = "", status: ?u16 = null },
     /// The stream broke the protocol.
     malformed: []const u8,
     /// Connection problems, including timeouts.
@@ -45,8 +46,14 @@ pub fn describe(arena: Allocator, failure: Failure, api_key: []const u8) Allocat
         .stream => |s| blk: {
             const body = parseBody(arena, s.body);
             const code = body.code orelse s.code;
-            const kind = fromCode(code) orelse .unknown;
-            break :blk .{ .kind = promptKind(kind, body.message orelse s.message), .message = s.message, .code = code };
+            const kind = fromCode(code) orelse if (s.status) |x| fromStatus(x) else .unknown;
+            // Some servers nest the message where the protocol does not have it.
+            const missing = if (body.message) |m| m.len > 0 and std.mem.find(u8, s.message, m) == null else false;
+            break :blk .{
+                .kind = promptKind(kind, body.message orelse s.message),
+                .message = if (missing) try std.fmt.allocPrint(arena, "{s}: {s}", .{ s.message, body.message.? }) else s.message,
+                .code = code,
+            };
         },
         .malformed => |m| .{ .kind = .protocol, .message = m, .code = provider_code, .provider_message = m },
         .network => |n| .{ .kind = .network, .message = n.message, .code = network_code, .interruption = n.interruption },
@@ -224,6 +231,12 @@ test "retry errors: classification" {
     const busy = try describe(a, .{ .stream = .{ .message = "m", .code = "overloaded_error" } }, "");
     try std.testing.expectEqual(ErrorKind.server, busy.kind);
     try std.testing.expectEqual(types.Interruption.server, busy.interruption);
+    const nested = try describe(a, .{ .stream = .{ .message = "Responses stream error: ", .body = "{\"error\":{\"code\":\"server_error\",\"message\":\"broken\"}}" } }, "");
+    try std.testing.expectEqualStrings("Responses stream error: : broken", nested.message);
+    try std.testing.expectEqual(ErrorKind.server, nested.kind);
+    for ([_]struct { u16, ErrorKind }{ .{ 503, .server }, .{ 429, .rate_limited }, .{ 400, .invalid_request } }) |x| {
+        try std.testing.expectEqual(x[1], (try describe(a, .{ .stream = .{ .message = "m", .status = x[0] } }, "")).kind);
+    }
     try std.testing.expectEqualStrings("incomplete_stream", (try describe(a, .incomplete, "")).code.?);
 }
 

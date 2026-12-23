@@ -234,7 +234,7 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
         .session_id = t.scope.session_id,
         .request_id = try a.dupe(u8, &request_id),
         .system = t.opts.system,
-        .messages = try history.normalize(a, try t.log.vtable.messages(t.log.ptr, a, null)),
+        .messages = try history.normalize(a, try t.log.vtable.messages(t.log.ptr, a, null), t.selection.provider.id),
         .tools = try t.scope.tools.specs(t.svc.registry, a),
         .max_output_tokens = if (t.raised_output_limit) |x| (if (std.mem.eql(u8, x.model_key, t.selection.model.key)) x.limit else null) else null,
         .cancel = &t.scope.cancel,
@@ -354,7 +354,7 @@ fn deliver(t: *Turn, r: *const types.Response, aborted: bool) error{OutOfMemory}
     if (r.request_id.len > 0) t.last_request_id = try a.dupe(u8, r.request_id);
     if (r.context_usage_ratio) |x| t.context_usage_ratio = x;
     t.last_stop = r.stop_reason;
-    if (r.blocks.len > 0) try t.append(.{ .role = .assistant, .blocks = r.blocks }, .{
+    if (r.blocks.len > 0) try t.append(.{ .role = .assistant, .blocks = r.blocks, .provider = t.selection.provider.id }, .{
         .request_id = r.request_id,
         .usage = r.usage,
         .model = r.model,

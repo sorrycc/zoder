@@ -51,11 +51,13 @@ pub const Block = union(enum) {
 pub const Message = struct {
     role: Role,
     blocks: []const Block,
+    /// The id of the provider an answer came from, if known.
+    provider: ?[]const u8 = null,
 
     pub fn clone(m: Message, a: Allocator) Allocator.Error!Message {
         const blocks = try a.alloc(Block, m.blocks.len);
         for (blocks, m.blocks) |*out, b| out.* = try b.clone(a);
-        return .{ .role = m.role, .blocks = blocks };
+        return .{ .role = m.role, .blocks = blocks, .provider = if (m.provider) |p| try a.dupe(u8, p) else null };
     }
 };
 

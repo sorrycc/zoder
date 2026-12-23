@@ -65,6 +65,10 @@ pub fn encode(a: Allocator, h: Header, e: c.Entry, forked_from: ?struct { sessio
         }
         var v = try json.object(a, .{ .type = @as([]const u8, @tagName(m.role)), .message = message });
         if (e.meta.request_id) |id| if (m.role == .assistant) try json.put(a, &v, "requestId", .{ .string = id });
+        if (m.provider) |id| {
+            try json.put(a, &v, "modelSource", .{ .string = "custom" });
+            try json.put(a, &v, "customProviderId", .{ .string = id });
+        }
         if (e.meta.synthetic) try json.put(a, &v, "isMeta", .{ .bool = true });
         if (e.meta.kind == .compact_summary) {
             try json.put(a, &v, "isCompactSummary", .{ .bool = true });
@@ -214,7 +218,11 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
             .uuid = uuid,
             .parent = parent,
             .timestamp_ms = time.parseIso(json.str(v, "timestamp")),
-            .message = .{ .role = if (assistant) .assistant else .user, .blocks = blocks.items },
+            .message = .{
+                .role = if (assistant) .assistant else .user,
+                .blocks = blocks.items,
+                .provider = if (assistant) optional(v, "customProviderId") else null,
+            },
             .meta = meta,
         },
         .message_id = meta.message_id orelse "",
@@ -235,7 +243,7 @@ test "transcript: a round trip keeps everything a provider needs" {
     try encode(a, h, .{ .uuid = uuid, .parent = parent, .timestamp_ms = 1767323045678, .message = .{ .role = .assistant, .blocks = &.{
         .{ .thinking = .{ .text = "hm", .signature = "sig", .replay = replay } },
         .{ .tool_use = .{ .id = "t", .name = "Read", .input = try json.parse(a, "{\"a\":1}"), .raw_input = "{a", .replay = .{ .string = "g" } } },
-    } }, .meta = .{ .request_id = "r", .message_id = "m", .model = "x", .usage = .{ .input = 5, .output = 2 }, .stop_reason = .tool_use } }, null, &out);
+    }, .provider = "p" }, .meta = .{ .request_id = "r", .message_id = "m", .model = "x", .usage = .{ .input = 5, .output = 2 }, .stop_reason = .tool_use } }, null, &out);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.items, "\n"), '\n');
     const first = (try decode(a, try json.parse(a, lines.next().?))).?;
     const second = (try decode(a, try json.parse(a, lines.next().?))).?;
@@ -249,6 +257,7 @@ test "transcript: a round trip keeps everything a provider needs" {
     try std.testing.expect(std.mem.eql(u8, u.raw_input.?, "{a") and std.mem.eql(u8, u.replay.?.string, "g") and json.int(u.input, "a") == 1);
     try std.testing.expect(first.entry.meta.usage == null and second.entry.meta.usage.?.input == 5 and second.entry.meta.stop_reason == .tool_use);
     try std.testing.expectEqual(1767323045678, second.entry.timestamp_ms);
+    for ([_]Record{ first, second }) |r| try std.testing.expectEqualStrings("p", r.entry.message.provider.?);
 
     out = .empty;
     try encode(a, h, .{ .uuid = uuid, .parent = parent, .timestamp_ms = 0, .message = .{ .role = .user, .blocks = &.{

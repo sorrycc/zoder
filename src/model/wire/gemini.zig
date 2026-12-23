@@ -176,7 +176,13 @@ pub const Decoder = struct {
         const v = try common.parseEvent(g, d.op, data);
         if (json.get(v, "error")) |e| if (e == .object) {
             const text = json.strOr(e, "message", "unknown error");
-            return g.streamError(try std.fmt.allocPrint(g.arena, "Gemini stream error: {s}", .{text}), null, try common.compact(g.arena, v));
+            // The code is the HTTP status the request would have had.
+            g.failure = .{ .stream = .{
+                .message = try std.fmt.allocPrint(g.arena, "Gemini stream error: {s}", .{text}),
+                .body = try common.compact(g.arena, v),
+                .status = std.math.cast(u16, common.counter(e, "code") orelse 0),
+            } };
+            return error.Failed;
         };
         if (json.get(v, "usageMetadata")) |u| if (u == .object) {
             d.usage = .{
@@ -221,8 +227,8 @@ pub const Decoder = struct {
             // alone repeats and would mix up results.
             const id = try std.fmt.allocPrint(g.arena, "gemini-tool-{d}-{s}", .{ i, g.request_id[0..@min(8, g.request_id.len)] });
             try g.openTool(i, id, json.str(call, "name"), signature);
-            const args = json.get(call, "args") orelse json.emptyObject();
-            try g.delta(i, .{ .input_json = try common.compact(g.arena, args) });
+            const args = json.get(call, "args") orelse .null;
+            try g.delta(i, .{ .input_json = if (args == .null) "{}" else try common.compact(g.arena, args) });
             try g.close(i, null);
             return;
         };
@@ -291,6 +297,15 @@ test "wire gemini: thinking, text and tools" {
         \\done tool_use in=8 out=3 read=0 write=0 blocks=3
         \\
     , &.{ frame("{\"text\":\"hmm\",\"thought\":true}", ""), frame("{\"text\":\"hi\"}", ""), frame("{\"functionCall\":{\"name\":\"N\",\"args\":{\"a\":1}},\"thoughtSignature\":\"sig\"}", "STOP") });
+}
+
+test "wire gemini: a call without arguments" {
+    for ([_][]const u8{ "{\"functionCall\":{\"name\":\"N\"}}", "{\"functionCall\":{\"name\":\"N\",\"args\":null}}" }) |part| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const event = try std.fmt.allocPrint(arena.allocator(), "{{\"candidates\":[{{\"content\":{{\"parts\":[{s}]}},\"finishReason\":\"STOP\"}}]}}", .{part});
+        try expectDecode("start(,fallback,in=0)\nopen0 tool_use\ndelta0 input_json {}\nblock0 tool(gemini-tool-0-r,N,{})\ndone tool_use in=0 out=0 read=0 write=0 blocks=1\n", &.{event});
+    }
 }
 
 test "wire gemini: limits, refusals, cuts and errors" {
