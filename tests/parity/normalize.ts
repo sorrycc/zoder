@@ -26,7 +26,7 @@ export interface Paths {
 const OWN_FILES: [RegExp, string][] = [
   [/\/tmp\/(?:qwen-code-mcp-blobs|qwen-mcp-outputs)\/[^.\s]+/g, '<blob>'],
   [/<home>\/\.qodercli-zig\/projects\/[^/\s]+\/<uuid>\/tool-results\/mcp__[^.\s]+/g, '<blob>'],
-  [/(?:\.\.\/)*\.\.(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
+  [/(?:\.\.\/)+(?:(?:private\/)?tmp\/)?qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
   [/(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
   [/(?:<home>|(?:\.\.\/)+home)\/\.qodercli-zig\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],

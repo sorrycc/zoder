@@ -547,11 +547,14 @@ fn appendExitMarker(io: Io, path: []const u8, exit: Process.Exit) void {
     spill.createPrivateDir(io, util.dirname(path)) catch {};
     const fd = std.c.open(
         path_buf[0..path.len :0].ptr,
-        .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true },
+        .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
         @as(c_uint, 0o600),
     );
     if (fd < 0) return;
-    defer _ = std.c.close(fd);
+    const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer f.close(io);
+    const st = f.stat(io) catch return;
+    if (st.kind != .file) return;
     var written: usize = 0;
     while (written < text.len) {
         const n = std.c.write(fd, text.ptr + written, text.len - written);
@@ -559,7 +562,7 @@ fn appendExitMarker(io: Io, path: []const u8, exit: Process.Exit) void {
             written += @intCast(n);
             continue;
         }
-        if (n < 0 and std.c.errno(@as(c_int, -1)) == .INTR) continue;
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
         return;
     }
 }
@@ -819,6 +822,14 @@ test "bash: appendExitMarker formats outcomes and refuses symlinks" {
     try Io.Dir.cwd().symLink(io, target, link, .{});
     appendExitMarker(io, link, .{ .code = 0 });
     try std.testing.expectEqualStrings("untouched", util.readFile(a, io, target, 4096).?);
+
+    // O_NONBLOCK + regular-file check: a FIFO at the output path must not block.
+    const fifo = try std.fmt.allocPrintSentinel(a, "{s}/pipe.output", .{root}, 0);
+    const mkfifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    }.mkfifo;
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo.ptr, 0o600));
+    appendExitMarker(io, fifo, .{ .code = 0 });
 }
 
 test "bash: background output file endings and notification ordering" {
@@ -983,21 +994,25 @@ test "bash: background output file endings and notification ordering" {
     const bg = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo before; sleep 10", .run_in_background = true }));
     const task_id = json.str(bg.structured.?, "taskId");
     const out_file = json.str(bg.structured.?, "outputFile");
-    Io.sleep(std.testing.io, .fromMilliseconds(200), .awake) catch {};
+    const ready_until = util.monoMs(std.testing.io) + 5_000;
+    while (util.monoMs(std.testing.io) < ready_until) {
+        if (std.mem.eql(u8, util.readFile(a, std.testing.io, out_file, 4096) orelse "", "before\n")) break;
+        Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+    }
     const stopped = h.callTool(h.stop_tool, try json.object(a, .{ .task_id = task_id }));
     try std.testing.expect(!stopped.is_error);
     try std.testing.expectEqualStrings("before\n\n[killed]\n", util.readFile(a, std.testing.io, out_file, 4096).?);
 
     // 7. Background time limit.
     h.clearNotification();
-    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo timed; sleep 10", .run_in_background = true, .timeout = 200 }));
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo timed; sleep 10", .run_in_background = true, .timeout = 500 }));
     h.waitNotification();
     try std.testing.expectEqualStrings("timed\n\n[killed]\n", h.notified_content.?);
 
     // 8. Command moved to background on foreground timeout: initialOutput has no marker,
     //    final output file ends with [exited with code 0].
     h.clearNotification();
-    const moved = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo start; sleep 0.5; echo end", .timeout = 200 }));
+    const moved = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo start; sleep 1.2; echo end", .timeout = 500 }));
     try std.testing.expectEqualStrings("backgrounded", json.str(moved.structured.?, "kind"));
     try std.testing.expectEqualStrings("start", json.str(moved.structured.?, "initialOutput"));
     h.waitNotification();

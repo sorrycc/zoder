@@ -34,11 +34,11 @@ function expandReply(body: string, reqText: string): string {
   let out = body;
   if (out.includes('<last_task_id>')) {
     const id = lastMatch(reqText, /(?:<task-id>|ID: )(b[0-9a-z]{8})\b/g);
-    if (id) out = out.replaceAll('<last_task_id>', id);
+    if (id) out = out.replaceAll('<last_task_id>', () => id);
   }
   if (out.includes('<last_output_file>')) {
-    const file = lastMatch(reqText, /(?:<output-file>|Output is being written to: )([^\s<"\\]+\.output)/g);
-    if (file) out = out.replaceAll('<last_output_file>', file);
+    const file = lastMatch(reqText, /(?:<output-file>|Output is being written to: )([^<"\\\n]+?\.output)/g);
+    if (file) out = out.replaceAll('<last_output_file>', () => file);
   }
   return out;
 }
