@@ -137,6 +137,7 @@ pub const mcp_sdk = @import("mcp/sdk.zig");
 pub const mcp_result = @import("mcp/result.zig");
 pub const mcp_search = @import("mcp/search.zig");
 pub const mcp_lazy = @import("mcp/lazy.zig");
+pub const mcp_prompts = @import("mcp/prompts.zig");
 pub const mcp_tools = @import("mcp/tools.zig");
 pub const McpManager = @import("mcp/Manager.zig");
 pub const skill_frontmatter = @import("skills/frontmatter.zig");

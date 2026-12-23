@@ -36,6 +36,7 @@ request; anything not listed here is a failure.
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
 | `mcp_stdio-broken` | The tools of a server that died are removed, and the error says how it ended | QC keeps offering them |
+| `mcp_prompt`, `mcp_prompt-args` | Prompt text is sent unquoted | QC wraps `prompts/get` text with `JSON.stringify` |
 | `skills-slash-builtin` | Variables in the text of the skill are filled in | QC run from source leaves them; a release does not |
 | `cut-complete-tool` | A finished tool call of a cut stream is not run, but recorded as not executed | Tools start only after the whole message arrived (01 §9.4) |
 | `conn-refused` | Wording after `ECONNREFUSED:` | QC repeats Bun's text |
@@ -102,6 +103,9 @@ request; anything not listed here is a failure.
 | `scopes_supported` of the authorization server is not used | It lists what exists, not what the server needs |
 | With a single prompt, `authenticate` answers with the command to run | QC gives an address, but ends before the browser comes back |
 | Tokens are stored apart from those of qodercli and never read from there | A refresh token that is replaced would sign the other program out |
+| MCP prompt text is sent unquoted, multi-message responses preserve `user`/`assistant` roles, and embedded `resource` content is included | QC wraps `prompts/get` text in `JSON.stringify` and only accepts `messages[0]` text |
+| Missing a single required MCP prompt argument fails with `Missing required argument(s)` | QC assigns an empty string when only one argument is unfilled |
+| Unknown `/mcp__...` prompts and prompts of disconnected, disabled or blocked servers fail with an error without querying the model | QC falls through to the unknown-command fallback and sends the raw text to the model |
 
 ## Skills
 

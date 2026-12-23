@@ -12,8 +12,9 @@ PING = {"name": "ping", "description": "Answers pong", "inputSchema": {"type": "
 class Host:
     """Answers `mcp_message` from a table of servers, on its own thread."""
 
-    def __init__(self, session, servers, call=None):
+    def __init__(self, session, servers, call=None, prompts=None):
         self.session, self.servers, self.seen = session, servers, []
+        self.prompts = prompts or {}
         self.call = call or (lambda server, params: {"content": [{"type": "text", "text": "pong %s" % params["arguments"]["n"]}]})
         until = session.until
 
@@ -45,9 +46,18 @@ class Host:
         if "id" not in m:
             return self.session.reply(f, {"mcp_response": {"jsonrpc": "2.0"}})
         if m["method"] == "initialize":
-            result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": server, "version": "1"}}
+            caps = {"tools": {}}
+            if server in self.prompts:
+                caps["prompts"] = {"listChanged": True}
+            result = {"protocolVersion": "2024-11-05", "capabilities": caps, "serverInfo": {"name": server, "version": "1"}}
         elif m["method"] == "tools/list":
             result = {"tools": given}
+        elif m["method"] == "prompts/list":
+            result = {"prompts": self.prompts.get(server, [])}
+        elif m["method"] == "prompts/get":
+            result = self.call(server, m["params"])
+            if result is None:
+                return
         else:
             result = self.call(server, m["params"])
             if result is None:
@@ -55,10 +65,10 @@ class Host:
         self.session.reply(f, {"mcp_response": {"jsonrpc": "2.0", "id": m["id"], "result": result}})
 
 
-def begin(model, servers, *script, call=None, args=("--yolo",), init=None):
+def begin(model, servers, *script, call=None, prompts=None, args=("--yolo",), init=None):
     config = json.dumps({"mcpServers": {name: {"type": "sdk", "name": name} for name in servers}})
     s = Session(model, list(script), args=["--mcp-config", config, *args])
-    host = Host(s, servers, call)
+    host = Host(s, servers, call, prompts=prompts)
     s.init(sdkMcpServers=list(servers), **(init or {}))
     return s, host
 
@@ -238,3 +248,24 @@ def test_server_that_the_host_does_not_offer(model):
     with Session(model, args=["--mcp-config", config, "--strict-mcp-config", "--allowed-mcp-server-names", "y"]) as s:
         s.init()
         equal(s.ok("mcp_status")["servers"][0]["status"], "failed")
+
+
+def test_sdk_prompts(model):
+    """SDK-hosted MCP servers expose prompts as slash commands."""
+    prompt_def = {"name": "hi", "description": "Say hi", "arguments": [{"name": "who", "required": True}]}
+    seen_args = []
+
+    def call(server, params):
+        seen_args.append(params)
+        return {"messages": [{"role": "user", "content": {"type": "text", "text": "Hello " + params["arguments"]["who"]}}]}
+
+    s, host = begin(model, {"probe": [PING]}, text("done"), call=call, prompts={"probe": [prompt_def]})
+    with s:
+        init_frame = next(f for f in s.frames if f.get("subtype") == "init")
+        check("mcp__probe__hi" in init_frame["slash_commands"], init_frame["slash_commands"])
+        s.user("/mcp__probe__hi world")
+        equal(s.result()["result"], "done")
+        equal(seen_args, [{"name": "hi", "arguments": {"who": "world"}}])
+        check("Hello world" in json.dumps(s.requests()[0]["body"]["messages"]), s.requests()[0]["body"]["messages"])
+        s.end()
+        s.exit(0)

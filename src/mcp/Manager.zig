@@ -192,7 +192,7 @@ fn add(m: *Manager, server: *const config.Server) Allocator.Error!*Entry {
     e.key = try names.segment(a, try a.dupe(u8, server.name));
     e.identity = try server.identity(a);
     try m.entries.ensureUnusedCapacity(gpa, 1);
-    e.client = try .create(&m.o.client, server, .{ .ptr = m, .changed = onChanged, .needs_auth = onNeedsAuth });
+    e.client = try .create(&m.o.client, server, .{ .ptr = m, .changed = onChanged, .needs_auth = onNeedsAuth, .warn = onWarn });
     m.entries.appendAssumeCapacity(e);
     if (try m.o.selection.refusal(a, server.name)) |why| {
         e.refusal = why;
@@ -298,6 +298,15 @@ fn onChanged(ptr: *anyopaque, x: *Client) void {
         e.dirty = true;
         // Agents wait for their own servers, not for the next request.
         if (e.owners.items.len > 0) m.publish(e) catch {};
+    };
+}
+
+fn onWarn(ptr: *anyopaque, x: *Client, message: []const u8) void {
+    const m: *Manager = @ptrCast(@alignCast(ptr));
+    if (m.closed) return;
+    for (m.entries.items) |e| if (e.client == x) {
+        m.tell("[mcp] \"{s}\": {s}", .{ e.name(), message });
+        return;
     };
 }
 
@@ -728,6 +737,42 @@ pub fn dropAgent(m: *Manager, agent: []const u8) void {
     var old = m.agents.fetchSwapRemove(agent) orelse return;
     m.rt.gpa.free(old.key);
     old.value.deinit(m.rt.gpa);
+}
+
+// ---- prompts ----------------------------------------------------------------
+
+/// All prompts from connected session servers (excluding agent-private servers).
+pub fn sessionPrompts(m: *const Manager, a: Allocator) Allocator.Error![]const *const Client.Prompt {
+    var out: std.ArrayList(*const Client.Prompt) = .empty;
+    for (m.entries.items) |e| {
+        if (!e.session or e.client.status != .connected) continue;
+        for (e.client.prompts) |*p| try out.append(a, p);
+    }
+    return out.items;
+}
+
+pub const PromptLookup = union(enum) {
+    found: *const Client.Prompt,
+    server_unavailable: struct { server: []const u8, status: Client.Status, reason: []const u8 },
+    unknown_prompt: struct { server: []const u8, prompt: []const u8 },
+    unknown_server: []const u8,
+};
+
+/// Resolves a qualified MCP prompt name `mcp__<server>__<prompt>` against
+/// session servers.
+pub fn lookupPrompt(m: *const Manager, full_name: []const u8) PromptLookup {
+    const seg = names.serverOf(full_name) orelse return .{ .unknown_server = full_name };
+    const prefix_len = 5 + seg.len + 2;
+    const short = if (prefix_len <= full_name.len) full_name[prefix_len..] else "";
+    const e = for (m.entries.items) |entry| {
+        if (entry.session and std.mem.eql(u8, entry.key, seg)) break entry;
+    } else return .{ .unknown_server = seg };
+    if (e.client.status != .connected) {
+        const reason = if (e.refusal.len > 0) e.refusal else e.client.problem;
+        return .{ .server_unavailable = .{ .server = e.name(), .status = e.client.status, .reason = reason } };
+    }
+    for (e.client.prompts) |*p| if (std.mem.eql(u8, p.name, full_name)) return .{ .found = p };
+    return .{ .unknown_prompt = .{ .server = e.name(), .prompt = short } };
 }
 
 // ---- status and control -----------------------------------------------------

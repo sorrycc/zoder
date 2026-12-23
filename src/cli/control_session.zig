@@ -792,6 +792,12 @@ pub const ControlSession = struct {
             if (skills and !catalog.allowed(x.name)) continue;
             try json.push(&out, try json.object(a, .{ .name = x.name, .description = x.description, .argumentHint = x.argument_hint }));
         }
+        if (!skills) {
+            for (try s.session.o.mcp.sessionPrompts(a)) |p| {
+                const desc = if (p.description.len > 0) p.description else try std.fmt.allocPrint(a, "Invoke prompt {s}", .{p.short});
+                try json.push(&out, try json.object(a, .{ .name = p.name, .description = desc, .argumentHint = "" }));
+            }
+        }
         return out;
     }
 

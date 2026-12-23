@@ -68,6 +68,8 @@ styles).
 
 Tools of MCP servers are listed by name only; the model asks for the details of
 those that it needs. `"mcp": {"lazyLoad": false}` declares all of them at once.
+Prompts of servers that declare the `prompts` capability run as
+`/mcp__<server>__<prompt>` slash commands.
 
 A server that wants OAuth shows up as `needs-auth`. Sign in once from a terminal:
 

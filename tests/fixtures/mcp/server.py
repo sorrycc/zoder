@@ -68,10 +68,30 @@ TOOLS = [
 ]
 
 
+PROMPTS = [
+    {"name": "hi", "description": "Say the marker"},
+    {"name": "greet", "description": "Greet someone", "arguments": [
+        {"name": "name", "description": "Who", "required": True},
+        {"name": "greeting", "description": "Greeting word", "required": False},
+    ]},
+    {"name": "pair", "description": "Two required args", "arguments": [
+        {"name": "first", "required": True},
+        {"name": "second", "required": True},
+    ]},
+    {"name": "  Space Name  ", "description": ""},
+    {"name": "resource", "description": "Embedded resource"},
+    {"name": "dialogue", "description": "Multi-message"},
+    {"name": "image", "description": "Image prompt"},
+    {"name": "fail", "description": "Server error"},
+    {"name": "trailing-assistant", "description": "Ends with assistant"},
+]
+
+
 class Fake:
     def __init__(self, words):
         self.on = dict((w.split("=", 1) + [True])[:2] for w in words)
         self.extra = []
+        self.extra_prompts = []
         self.waiting = {}
         self.next_id = 1000
         self.calls = 0
@@ -84,12 +104,19 @@ class Fake:
 
     def tools(self):
         names = self.on["names"].split(",") if "names" in self.on else None
-        out = [t for t in TOOLS if names is None or t["name"] in names]
+        base = TOOLS + ([tool("change_prompts")] if "prompts" in self.on else [])
+        out = [t for t in base if names is None or t["name"] in names]
         out += [tool("extra_%03d" % i, description="Number %d of many" % i) for i in range(int(self.on.get("many", 0)))]
         return out + self.extra
 
+    def prompts(self):
+        return list(PROMPTS) + self.extra_prompts
+
     def hello(self):
-        out = {"capabilities": {"tools": {"listChanged": True}}, "serverInfo": {"name": "fake", "version": "1"}}
+        caps = {} if "prompts-only" in self.on else {"tools": {"listChanged": True}}
+        if "prompts" in self.on or "prompts-only" in self.on:
+            caps["prompts"] = {"listChanged": True}
+        out = {"capabilities": caps, "serverInfo": {"name": "fake", "version": "1"}}
         if "instructions" in self.on:
             out["instructions"] = self.on["instructions"]
         return out
@@ -118,6 +145,13 @@ class Fake:
             return ok({})
         if method == "tools/list":
             return ok(self.page(params.get("cursor")))
+        if method == "prompts/list":
+            if "prompt-method-not-found" in self.on:
+                return bad(-32601, "Method not found")
+            return ok(self.prompt_page(params.get("cursor")))
+        if method == "prompts/get":
+            result = self.get_prompt(params.get("name", ""), params.get("arguments") or {})
+            return bad(-32000, result) if isinstance(result, str) else ok(result)
         if method == "tools/call":
             self.calls += 1
             result = self.call(params["name"], params.get("arguments") or {}, params.get("_meta") or {}, tell)
@@ -137,6 +171,46 @@ class Fake:
         if at + size < len(tools):
             out["nextCursor"] = str(at + size)
         return out
+
+    def prompt_page(self, cursor):
+        prompts, pages = self.prompts(), int(self.on.get("prompt-pages", 1))
+        if "prompt-repeat-cursor" in self.on:
+            return {"prompts": prompts, "nextCursor": "again"}
+        at, size = int(cursor or 0), -(-len(prompts) // pages)
+        out = {"prompts": prompts[at:at + size]}
+        if at + size < len(prompts):
+            out["nextCursor"] = str(at + size)
+        return out
+
+    def get_prompt(self, name, args):
+        if name == "hi":
+            return {"messages": [{"role": "user", "content": {"type": "text", "text": "Reply with exactly: MCP-PROMPT-OK"}}]}
+        if name == "greet":
+            return {"messages": [{"role": "user", "content": {"type": "text", "text": "%s, %s!" % (args.get("greeting", "Hello"), args.get("name", ""))}}]}
+        if name == "pair":
+            return {"messages": [{"role": "user", "content": {"type": "text", "text": "%s+%s" % (args.get("first", ""), args.get("second", ""))}}]}
+        if name == "  Space Name  ":
+            return {"messages": [{"role": "user", "content": {"type": "text", "text": "spaced ok"}}]}
+        if name == "resource":
+            return {"messages": [
+                {"role": "user", "content": {"type": "text", "text": "Read this:"}},
+                {"role": "user", "content": {"type": "resource", "resource": {"uri": "file:///doc.txt", "mimeType": "text/plain", "text": "DOC-42"}}},
+            ]}
+        if name == "dialogue":
+            return {"messages": [
+                {"role": "user", "content": {"type": "text", "text": "Step 1"}},
+                {"role": "assistant", "content": {"type": "text", "text": "Ready"}},
+                {"role": "user", "content": {"type": "text", "text": "Step 2"}},
+            ]}
+        if name == "image":
+            return {"messages": [{"role": "user", "content": {"type": "image", "mimeType": "image/png", "data": PNG}}]}
+        if name == "fail":
+            return "prompt boom"
+        if name == "trailing-assistant":
+            return {"messages": [{"role": "assistant", "content": {"type": "text", "text": "oops"}}]}
+        if name == "later_prompt":
+            return {"messages": [{"role": "user", "content": {"type": "text", "text": "Later prompt text"}}]}
+        return "Unknown prompt: " + name
 
     def ask(self, method, tell):
         answers = queue.Queue()
@@ -192,6 +266,10 @@ class Fake:
             self.extra = [] if self.extra else [tool("later", description="Came later")]
             tell({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             return {"content": [text("changed")]}
+        if name == "change_prompts":
+            self.extra_prompts = [] if self.extra_prompts else [{"name": "later_prompt", "description": "Came later"}]
+            tell({"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"})
+            return {"content": [text("prompts changed")]}
         if name == "later":
             return {"content": [text("later it is")]}
         if name == "roots":

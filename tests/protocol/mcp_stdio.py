@@ -307,3 +307,112 @@ def test_control_requests(model):
         r = s.ok("mcp_set_servers", servers={})
         equal(r["removed"], ["d"])
         equal(statuses(s), {"a": "connected"})
+
+
+def test_prompts_list_and_run(model):
+    """Paged prompts/list, init slash_commands, arguments, resources and roles."""
+    s = begin(model, {"t": config("prompts", "prompt-pages=3", "names=echo")}, text("MCP-PROMPT-OK"), text("greeted"), text("spaced"), text("res"), text("dlg"), init=False)
+    with s:
+        init_res = s.init()
+        init_frame = next(f for f in s.frames if f.get("subtype") == "init")
+        for cmd in ("mcp__t__hi", "mcp__t__greet", "mcp__t__Space-Name", "mcp__t__resource", "mcp__t__dialogue"):
+            check(cmd in init_frame["slash_commands"], (cmd, init_frame["slash_commands"]))
+            check(any(c["name"] == cmd for c in init_res["commands"]), (cmd, init_res["commands"]))
+        spaced = next(c for c in init_res["commands"] if c["name"] == "mcp__t__Space-Name")
+        equal(spaced["description"], "Invoke prompt Space-Name")
+
+        s.user("/mcp__t__hi")
+        equal(s.result()["result"], "MCP-PROMPT-OK")
+        m0 = json.dumps(s.requests()[0]["body"]["messages"])
+        check("Reply with exactly: MCP-PROMPT-OK" in m0 and '\\"Reply with exactly: MCP-PROMPT-OK\\"' not in m0, m0)
+
+        s.user('/mcp__t__greet --greeting="Hey there" "Ada Lovelace"')
+        s.result()
+        check("Hey there, Ada Lovelace!" in json.dumps(s.requests()[1]["body"]["messages"]), s.requests()[1]["body"]["messages"])
+
+        s.user("/mcp__t__Space-Name")
+        s.result()
+        check("spaced ok" in json.dumps(s.requests()[2]["body"]["messages"]), s.requests()[2]["body"]["messages"])
+
+        s.user("/mcp__t__resource")
+        s.result()
+        m3 = json.dumps(s.requests()[3]["body"]["messages"])
+        check("[Resource from t at file:///doc.txt] DOC-42" in m3, m3)
+
+        s.user("/mcp__t__dialogue")
+        s.result()
+        msgs = s.requests()[4]["body"]["messages"]
+        tail = [(m["role"], m["content"]) for m in msgs[-3:]]
+        equal(tail[0][0], "user")
+        check("Step 1" in json.dumps(tail[0][1]), tail)
+        equal(tail[1][0], "assistant")
+        check("Ready" in json.dumps(tail[1][1]), tail)
+        equal(tail[2][0], "user")
+        check("Step 2" in json.dumps(tail[2][1]), tail)
+
+
+def test_prompts_errors_never_reach_model(model):
+    """Missing args, unsupported content, unknown prompt/server and policy errors."""
+    servers = {
+        "t": config("prompts", "names=echo"),
+        "down": config("crash"),
+        "off": config("prompts", "names=echo", disabled=True),
+        "blocked": config("prompts", "names=echo"),
+    }
+    s = begin(model, servers, text("should never run"), args=("--yolo", "--allowed-mcp-server-names", "t,down,off"))
+    with s:
+        init_frame = next(f for f in s.frames if f.get("subtype") == "init")
+        check("mcp__t__hi" in init_frame["slash_commands"], init_frame["slash_commands"])
+        check("mcp__blocked__hi" not in init_frame["slash_commands"], init_frame["slash_commands"])
+        check("mcp__off__hi" not in init_frame["slash_commands"], init_frame["slash_commands"])
+
+        cases = [
+            ("/mcp__t__greet", "Missing required argument(s): --name"),
+            ("/mcp__t__pair one", "Missing required argument(s): --second"),
+            ("/mcp__t__fail", "prompt boom"),
+            ("/mcp__t__image", "image"),
+            ("/mcp__t__trailing-assistant", "assistant"),
+            ("/mcp__t__nope", "Unknown MCP prompt"),
+            ("/mcp__down__hi", "not connected"),
+            ("/mcp__off__hi", "disabled"),
+            ("/mcp__blocked__hi", "mcp.allowed"),
+            ("/mcp__missing__hi", "not found"),
+            ("/mcp__malformed", "Invalid MCP prompt"),
+        ]
+        for prompt_text, expected in cases:
+            s.user(prompt_text)
+            r = s.result()
+            check(r["is_error"] and r["subtype"] == "error_during_execution", (prompt_text, r))
+            check(expected in " ".join(r.get("errors") or []), (prompt_text, expected, r))
+        equal(len(s.requests()), 0)
+
+    # --strict-mcp-config ignores servers from settings.json.
+    with Session(
+        model,
+        [text("never")],
+        text_prompt="/mcp__t__hi",
+        args=["--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}})],
+        settings={**EAGER, "mcpServers": {"t": config("prompts", "names=echo")}},
+    ) as strict_s:
+        strict_s.exit(1)
+        equal(len(strict_s.requests()), 0)
+
+
+def test_prompts_list_changed(model):
+    """notifications/prompts/list_changed updates available slash prompts."""
+    s = begin(model, {"t": config("prompts", "names=change_prompts")}, tools(("mcp__t__change_prompts", {})), text("updated"), text("ran"))
+    with s:
+        s.user("/mcp__t__later_prompt")
+        check(s.result()["is_error"], "should not exist yet")
+        s.user("trigger")
+        s.result()
+        # Wait briefly for the notification-driven prompts/list refresh.
+        end = time.monotonic() + 5
+        while True:
+            s.user("/mcp__t__later_prompt")
+            r = s.result()
+            if not r["is_error"]:
+                break
+            check(time.monotonic() < end, "prompts/list_changed did not refresh")
+            time.sleep(0.05)
+        check("Later prompt text" in json.dumps(s.requests()[-1]["body"]["messages"]), s.requests()[-1]["body"]["messages"])

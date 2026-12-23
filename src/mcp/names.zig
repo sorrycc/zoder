@@ -8,6 +8,33 @@ pub fn qualified(a: Allocator, server: []const u8, tool: []const u8) Allocator.E
     return std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ try segment(a, server), try segment(a, tool) });
 }
 
+/// Qualified slash name of an MCP prompt: `mcp__<segment(server)>__<short>`.
+/// Follows QC `cli/services/McpPromptLoader.ts`: only the server segment is
+/// normalized; the prompt name trims outer whitespace and turns whitespace
+/// runs into `-`.
+pub fn promptQualified(a: Allocator, server: []const u8, prompt: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ try segment(a, server), try promptShort(a, prompt) });
+}
+
+/// Prompt name sanitized for slash commands: trimmed, whitespace runs -> `-`.
+pub fn promptShort(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n\x0b\x0c");
+    var out: std.ArrayList(u8) = .empty;
+    var in_space = false;
+    for (trimmed) |ch| {
+        if (std.ascii.isWhitespace(ch)) {
+            if (!in_space) {
+                try out.append(a, '-');
+                in_space = true;
+            }
+        } else {
+            in_space = false;
+            try out.append(a, ch);
+        }
+    }
+    return out.items;
+}
+
 /// Other characters become `_`, runs of `_` one, and one at each end goes
 /// away, so that a segment cannot contain the separator. Names that are not
 /// ASCII also get a hash, or different ones would end up the same.
@@ -59,4 +86,7 @@ test "mcp names" {
     try std.testing.expectEqualStrings("mcp__a.b__*", try rule(a, "mcp__a.b__*"));
     try std.testing.expectEqualStrings("a_b", serverOf("mcp__a_b__c").?);
     try std.testing.expect(serverOf("mcp__a") == null and serverOf("Bash") == null);
+    try std.testing.expectEqualStrings("mcp__test-server__test-prompt", try promptQualified(a, "test-server", "test-prompt"));
+    try std.testing.expectEqualStrings("mcp__test-server__Prompt-Name", try promptQualified(a, "test-server", "  Prompt   Name  "));
+    try std.testing.expectEqualStrings("mcp__my_server_x__test-prompt", try promptQualified(a, "my server__x", "test-prompt"));
 }

@@ -18,6 +18,7 @@ const c = @import("../runtime/contracts.zig");
 const config = @import("config.zig");
 const http = @import("http.zig");
 const names = @import("names.zig");
+const prompt_mod = @import("prompts.zig");
 const schema = @import("schema.zig");
 const sdk = @import("sdk.zig");
 const stdio = @import("stdio.zig");
@@ -35,6 +36,7 @@ const default_request_ms = 30_000;
 const connect_budget_ms = 60_000;
 const stdio_probe_ms = 5_000;
 const max_tools = 1000;
+const max_prompts = 1000;
 const max_pages = 100;
 const max_tool_ms = 2_147_483_647;
 const default_tool_ms = 100_000_000;
@@ -79,13 +81,27 @@ pub const Tool = struct {
     read_only: bool,
 };
 
+pub const Prompt = struct {
+    client: *Client,
+    /// What the server calls it.
+    original: []const u8,
+    /// `mcp__<segment(server)>__<short>` as listed in `slash_commands`.
+    name: []const u8,
+    /// Trimmed name with whitespace runs collapsed to `-`.
+    short: []const u8,
+    description: []const u8,
+    arguments: []const prompt_mod.Arg,
+};
+
 pub const Events = struct {
     ptr: *anyopaque,
-    /// The tools or the status changed.
+    /// The tools, prompts or status changed.
     changed: *const fn (*anyopaque, *Client) void,
     /// The server refused a request for want of rights. `challenge` is its
     /// `WWW-Authenticate` header.
     needs_auth: *const fn (*anyopaque, *Client, scope: bool, challenge: []const u8) void,
+    /// Non-fatal diagnostic, e.g. a failed `prompts/list`.
+    warn: ?*const fn (*anyopaque, *Client, []const u8) void = null,
 };
 
 env: *const Env,
@@ -109,6 +125,10 @@ instructions: []const u8 = "",
 /// What `WWW-Authenticate` said last.
 challenge: []const u8 = "",
 has_tools: bool = true,
+has_prompts: bool = false,
+/// Initial catalog requests (`tools/list`, `prompts/list`) still in flight
+/// before the connection settles.
+init_pending: u8 = 0,
 
 /// Owns the tools and what they point to.
 catalog: std.heap.ArenaAllocator,
@@ -120,6 +140,12 @@ fresh: ?*Listing = null,
 list_again: bool = false,
 list_attempt: usize = 0,
 list_timer: ?c.Runtime.TimerId = null,
+
+/// Owns `prompts` and their arguments.
+prompt_catalog: std.heap.ArenaAllocator,
+prompts: []Prompt = &.{},
+fresh_prompts: ?*PromptListing = null,
+prompts_again: bool = false,
 
 next_id: i64 = 1,
 pending: std.ArrayList(*Request) = .empty,
@@ -142,7 +168,7 @@ pub fn create(env: *const Env, server: *const config.Server, events: Events) All
     const gpa = env.rt.gpa;
     const x = try gpa.create(Client);
     errdefer gpa.destroy(x);
-    x.* = .{ .env = env, .events = events, .arena = .init(gpa), .server = undefined, .catalog = .init(gpa) };
+    x.* = .{ .env = env, .events = events, .arena = .init(gpa), .server = undefined, .catalog = .init(gpa), .prompt_catalog = .init(gpa) };
     errdefer x.arena.deinit();
     x.server = try server.clone(x.arena.allocator());
     return x;
@@ -162,6 +188,7 @@ pub fn destroy(x: *Client) void {
     x.dropRetired();
     x.retired.deinit(gpa);
     x.catalog.deinit();
+    x.prompt_catalog.deinit();
     for ([_][]const u8{ x.problem, x.version, x.instructions, x.challenge }) |s| gpa.free(s);
     x.arena.deinit();
     x.pending = .empty;
@@ -256,9 +283,13 @@ fn drop(x: *Client, why: []const u8) void {
     x.shutLink();
     x.stale_ms = null;
     x.list_again = false;
+    x.prompts_again = false;
+    x.init_pending = 0;
     x.stopRetry();
     if (x.fresh) |f| f.destroy();
     x.fresh = null;
+    if (x.fresh_prompts) |f| f.destroy();
+    x.fresh_prompts = null;
     x.dropping = true;
     defer x.dropping = false;
     while (x.pending.items.len > 0) x.pending.items[0].fail(.{ .kind = .not_connected, .text = why });
@@ -402,12 +433,21 @@ fn useOldHttp(x: *Client) void {
 fn established(x: *Client, v: json.Value) Allocator.Error!void {
     x.set(&x.instructions, json.str(v, "instructions"));
     const abilities = json.get(v, "capabilities") orelse .null;
-    // One that says nothing is still asked.
+    // One that says nothing is still asked for tools; prompts only when declared.
     x.has_tools = abilities != .object or json.get(abilities, "tools") != null;
+    x.has_prompts = abilities == .object and if (json.get(abilities, "prompts")) |p| p != .null else false;
     if (x.link) |l| if (l.vtable.listen) |f| f(l.ptr, x.version);
     x.list_attempt = 0;
-    if (!x.has_tools) return x.listed(null);
-    try x.list();
+    x.init_pending = @as(u8, @intFromBool(x.has_tools)) + @as(u8, @intFromBool(x.has_prompts));
+    if (x.init_pending == 0) {
+        x.status = .connected;
+        x.set(&x.problem, "");
+        x.settle();
+        x.events.changed(x.events.ptr, x);
+        return;
+    }
+    if (x.has_tools) try x.list();
+    if (x.has_prompts) try x.listPrompts();
 }
 
 // ---- the list of tools ------------------------------------------------------
@@ -514,7 +554,9 @@ fn listed(x: *Client, problem: ?[]const u8) void {
         } else l.destroy();
     }
     const first = x.status == .connecting;
-    x.status = .connected;
+    if (first and x.init_pending > 0) x.init_pending -= 1;
+    const ready = first and x.init_pending == 0;
+    if (ready) x.status = .connected;
     x.stopRetry();
     if (problem) |why| {
         // The connection is fine; the list may come later.
@@ -527,11 +569,123 @@ fn listed(x: *Client, problem: ?[]const u8) void {
         x.set(&x.problem, "");
         x.list_attempt = 0;
     }
-    if (first) x.settle();
-    if (problem == null or first) x.events.changed(x.events.ptr, x);
+    if (ready) x.settle();
+    if (ready or (!first and problem == null)) x.events.changed(x.events.ptr, x);
     if (x.list_again) {
         x.list_again = false;
         x.list() catch {};
+    }
+}
+
+// ---- the list of prompts ----------------------------------------------------
+
+const PromptListing = struct {
+    arena: std.heap.ArenaAllocator,
+    gpa: Allocator,
+    prompts: std.ArrayList(Prompt) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    cursors: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn destroy(l: *PromptListing) void {
+        const gpa = l.gpa;
+        l.arena.deinit();
+        gpa.destroy(l);
+    }
+};
+
+/// Reads the prompt list again. The old list stays until the new one is complete.
+pub fn listPrompts(x: *Client) Allocator.Error!void {
+    if (x.fresh_prompts != null) {
+        x.prompts_again = true;
+        return;
+    }
+    const gpa = x.env.rt.gpa;
+    const l = try gpa.create(PromptListing);
+    l.* = .{ .arena = .init(gpa), .gpa = gpa };
+    x.fresh_prompts = l;
+    x.promptPage("");
+}
+
+fn promptPage(x: *Client, cursor: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
+    defer arena.deinit();
+    const params = json.object(arena.allocator(), .{ .cursor = @as(?[]const u8, if (cursor.len > 0) cursor else null) }) catch return x.promptsListed("Out of memory");
+    x.ask("prompts/list", params, if (x.status == .connecting) x.handshakeMs() else x.requestMs(), onPromptPage);
+}
+
+fn onPromptPage(x: *Client, r: Answer) Allocator.Error!void {
+    const l = x.fresh_prompts orelse return;
+    const v = switch (r) {
+        .result => |v| v,
+        .err => |e| {
+            // Matching QC: Method not found is treated as an empty prompt list.
+            if (e.code == -32601 or std.mem.find(u8, e.message, "Method not found") != null) return x.promptsListed(null);
+            return x.promptsListed(e.message);
+        },
+        .failed => |f| {
+            if (f.kind == .unauthorized) return x.needsAuth(f);
+            return x.promptsListed(f.text);
+        },
+    };
+    for (json.arr(v, "prompts")) |p| if (l.prompts.items.len < max_prompts) try x.addPrompt(l, p);
+    const cursor = json.str(v, "nextCursor");
+    if (cursor.len == 0) return x.promptsListed(null);
+    const slot = try l.cursors.getOrPut(l.arena.allocator(), cursor);
+    if (slot.found_existing) return x.promptsListed("MCP prompts/list pagination returned the same cursor twice; stopping");
+    slot.key_ptr.* = try l.arena.allocator().dupe(u8, cursor);
+    if (l.cursors.count() > max_pages) return x.promptsListed("MCP prompts/list pagination exceeded 100 pages; stopping");
+    x.promptPage(cursor);
+}
+
+fn addPrompt(x: *Client, l: *PromptListing, p: json.Value) Allocator.Error!void {
+    const a = l.arena.allocator();
+    const original = json.str(p, "name");
+    if (original.len == 0) return;
+    const short = try names.promptShort(a, original);
+    if (short.len == 0) return;
+    const full = try names.promptQualified(a, x.server.name, original);
+    const slot = try l.seen.getOrPut(a, full);
+    if (slot.found_existing) return;
+    var args: std.ArrayList(prompt_mod.Arg) = .empty;
+    for (json.arr(p, "arguments")) |arg| {
+        const aname = json.str(arg, "name");
+        if (aname.len == 0) continue;
+        try args.append(a, .{
+            .name = try a.dupe(u8, aname),
+            .description = try a.dupe(u8, json.str(arg, "description")),
+            .required = json.boolean(arg, "required"),
+        });
+    }
+    try l.prompts.append(a, .{
+        .client = x,
+        .original = try a.dupe(u8, original),
+        .name = full,
+        .short = short,
+        .description = try a.dupe(u8, json.str(p, "description")),
+        .arguments = args.items,
+    });
+}
+
+fn promptsListed(x: *Client, problem: ?[]const u8) void {
+    if (x.fresh_prompts) |l| {
+        x.fresh_prompts = null;
+        if (problem == null) {
+            x.prompt_catalog.deinit();
+            x.prompt_catalog = l.arena;
+            x.prompts = l.prompts.items;
+            l.gpa.destroy(l);
+        } else l.destroy();
+    }
+    if (problem) |why| if (!x.closed) if (x.events.warn) |f| f(x.events.ptr, x, why);
+    const first = x.status == .connecting;
+    if (first and x.init_pending > 0) x.init_pending -= 1;
+    const ready = first and x.init_pending == 0;
+    if (ready) x.status = .connected;
+    if (ready) x.settle();
+    if (ready or (!first and problem == null)) x.events.changed(x.events.ptr, x);
+    if (x.prompts_again) {
+        x.prompts_again = false;
+        if (x.status == .connected) x.listPrompts() catch {};
     }
 }
 
@@ -585,7 +739,7 @@ const Request = struct {
     idle_ms: u64 = 0,
     alive_ms: i64,
     token: ?ids.Uuid = null,
-    to: union(enum) { client: Handler, call: *Call },
+    to: union(enum) { client: Handler, call: *Call, prompt: *PromptCall },
 
     fn take(r: *Request) void {
         const list_ = &r.x.pending;
@@ -604,6 +758,7 @@ const Request = struct {
             // Whoever drops the connection decides what comes next.
             .client => |f| if (!x.dropping) f(x, a) catch x.fail("Out of memory"),
             .call => |call| call.answered(a),
+            .prompt => |p| p.answered(a),
         }
     }
 
@@ -619,7 +774,11 @@ fn ask(x: *Client, method: []const u8, params: json.Value, limit_ms: u64, handle
 fn request(x: *Client, method: []const u8, params: json.Value, target: []const u8, owner: ?*c.Scope, limit_ms: u64, idle_ms: u64, token: ?ids.Uuid, to: @FieldType(Request, "to")) Allocator.Error!void {
     const rt = x.env.rt;
     const l = x.link orelse {
-        if (to == .call) to.call.answered(.{ .failed = .{ .kind = .not_connected, .text = "The MCP server is not connected" } });
+        switch (to) {
+            .call => |k| k.answered(.{ .failed = .{ .kind = .not_connected, .text = "The MCP server is not connected" } }),
+            .prompt => |p| p.answered(.{ .failed = .{ .kind = .not_connected, .text = "The MCP server is not connected" } }),
+            .client => {},
+        }
         return;
     };
     var arena: std.heap.ArenaAllocator = .init(rt.gpa);
@@ -677,7 +836,7 @@ fn look(x: *Client, rt: *c.Runtime) void {
     var i: usize = 0;
     while (i < x.pending.items.len) {
         const r = x.pending.items[i];
-        const canceled = r.to == .call and r.to.call.call.cancel.requested();
+        const canceled = (r.to == .call and r.to.call.call.cancel.requested()) or (r.to == .prompt and r.to.prompt.cancel.requested());
         const late = now - r.started_ms >= r.limit_ms;
         const silent = r.idle_ms > 0 and now - r.alive_ms >= r.idle_ms;
         if (!canceled and !late and !silent) {
@@ -686,7 +845,7 @@ fn look(x: *Client, rt: *c.Runtime) void {
         }
         const id = r.id;
         if (x.link) |l| l.vtable.abort(l.ptr, id);
-        if (r.to == .call) x.giveUp(id, if (canceled) "The user cancelled the call" else "Request timed out");
+        if (r.to == .call or r.to == .prompt) x.giveUp(id, if (canceled) "The user cancelled the call" else "Request timed out");
         var buf: [160]u8 = undefined;
         r.fail(if (canceled) .{ .kind = .canceled, .text = "The call was cancelled" } else .{
             .kind = .timeout,
@@ -783,6 +942,8 @@ fn onMessage(ptr: *anyopaque, v: json.Value) void {
 fn told(x: *Client, method: []const u8, params: json.Value) void {
     if (std.mem.eql(u8, method, "notifications/tools/list_changed")) {
         if (x.status == .connected) x.list() catch {};
+    } else if (std.mem.eql(u8, method, "notifications/prompts/list_changed")) {
+        if (x.status == .connected and x.has_prompts) x.listPrompts() catch {};
     } else if (std.mem.eql(u8, method, "notifications/progress")) {
         const token = json.str(params, "progressToken");
         for (x.pending.items) |r| if (r.token) |*t| if (std.mem.eql(u8, t, token)) {
@@ -925,6 +1086,49 @@ pub fn callTool(x: *Client, call: *c.ToolCall, original: []const u8, args: json.
     k.start();
 }
 
+const PromptCall = struct {
+    x: *Client,
+    rt: *c.Runtime,
+    cancel: *const c.Cancel,
+    cont: CallCont,
+
+    fn answered(p: *PromptCall, a: Answer) void {
+        const x = p.x;
+        switch (a) {
+            .result => |v| p.finish(.{ .result = v }),
+            .err => |e| p.finish(.{ .failed = .{ .kind = .status, .text = e.message } }),
+            .failed => |f| {
+                switch (f.kind) {
+                    .unauthorized => if (!x.closed and x.status == .connected) x.needsAuth(f),
+                    .insufficient_scope => if (!x.closed) x.events.needs_auth(x.events.ptr, x, true, f.challenge),
+                    else => {},
+                }
+                p.finish(.{ .failed = f });
+            },
+        }
+    }
+
+    fn finish(p: *PromptCall, o: CallOutcome) void {
+        const rt = p.rt;
+        const cont = p.cont;
+        rt.gpa.destroy(p);
+        cont.func(cont.ctx, rt, o);
+    }
+};
+
+/// Calls `prompts/get` by the server's own prompt name. Calls `cont` exactly
+/// once on the main thread (possibly immediately when not connected).
+pub fn getPrompt(x: *Client, scope: *c.Scope, original: []const u8, args: json.Value, cont: CallCont) void {
+    if (x.status != .connected) return cont.func(cont.ctx, x.env.rt, .{ .failed = x.unavailable() });
+    const gpa = x.env.rt.gpa;
+    const p = gpa.create(PromptCall) catch return cont.func(cont.ctx, x.env.rt, .{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+    p.* = .{ .x = x, .rt = x.env.rt, .cancel = &scope.cancel, .cont = cont };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const params = json.object(arena.allocator(), .{ .name = original, .arguments = args }) catch return p.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+    x.request("prompts/get", params, original, scope, x.requestMs(), 0, null, .{ .prompt = p }) catch p.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+}
+
 // ---- tests ------------------------------------------------------------------
 
 /// A server that never says anything by itself.
@@ -961,6 +1165,62 @@ test "mcp client: the list of tools" {
     try testing.expectEqual(1 + ticking, t.rt.timers.items.len);
     x.destroy();
     try testing.expectEqual(0, t.rt.timers.items.len);
+}
+
+test "mcp client: prompts discovery, paging, list_changed and getPrompt" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    var nothing: u8 = 0;
+    const x = try create(&env, &.{ .name = "my server", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &nothing, .changed = Silent.changed, .needs_auth = Silent.needsAuthNow });
+    defer x.destroy();
+    x.link = .{ .ptr = &nothing, .vtable = &.{ .send = Silent.send, .abort = Silent.abort, .close = Silent.close } };
+    x.status = .connecting;
+    x.deadline_ms = util.monoMs(t.rt.io) + 60_000;
+    x.initialize();
+    // Server declares prompts only (no tools capability): settles once paged prompts/list finishes.
+    x.deliver(json.parseOrNull(a, "{\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"prompts\":{\"listChanged\":true}}}}").?);
+    try testing.expectEqual(.connecting, x.status);
+    try testing.expect(x.has_prompts and !x.has_tools);
+    x.deliver(json.parseOrNull(a, "{\"id\":2,\"result\":{\"prompts\":[{\"name\":\"  Greet User \",\"description\":\"Says hi\",\"arguments\":[{\"name\":\"who\",\"required\":true}]}],\"nextCursor\":\"p2\"}}").?);
+    try testing.expectEqual(.connecting, x.status);
+    x.deliver(json.parseOrNull(a, "{\"id\":3,\"result\":{\"prompts\":[{\"name\":\"plain\"}]}}").?);
+    try testing.expectEqual(.connected, x.status);
+    try testing.expectEqual(2, x.prompts.len);
+    try testing.expectEqualStrings("mcp__my_server__Greet-User", x.prompts[0].name);
+    try testing.expectEqualStrings("  Greet User ", x.prompts[0].original);
+    try testing.expectEqualStrings("who", x.prompts[0].arguments[0].name);
+    try testing.expect(x.prompts[0].arguments[0].required);
+    try testing.expectEqualStrings("mcp__my_server__plain", x.prompts[1].name);
+
+    // notifications/prompts/list_changed refreshes the catalog.
+    x.deliver(json.parseOrNull(a, "{\"method\":\"notifications/prompts/list_changed\"}").?);
+    x.deliver(json.parseOrNull(a, "{\"id\":4,\"result\":{\"prompts\":[{\"name\":\"updated\"}]}}").?);
+    try testing.expectEqual(1, x.prompts.len);
+    try testing.expectEqualStrings("mcp__my_server__updated", x.prompts[0].name);
+
+    // getPrompt returns the server's messages.
+    const Got = struct {
+        done: bool = false,
+        text: []const u8 = "",
+        a: Allocator,
+        fn on(ctx: *anyopaque, _: *c.Runtime, o: CallOutcome) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            g.done = true;
+            if (o == .result) g.text = json.stringify(g.a, o.result) catch "";
+        }
+    };
+    var got: Got = .{ .a = a };
+    var scope: c.Scope = undefined;
+    scope.cancel = .{};
+    x.getPrompt(&scope, "updated", json.emptyObject(), .{ .ctx = &got, .func = Got.on });
+    x.deliver(json.parseOrNull(a, "{\"id\":5,\"result\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"MCP-PROMPT-OK\"}}]}}").?);
+    try testing.expect(got.done);
+    try testing.expect(std.mem.find(u8, got.text, "MCP-PROMPT-OK") != null);
 }
 
 test "fuzz mcp messages" {

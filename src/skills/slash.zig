@@ -28,6 +28,8 @@ pub const Command = union(enum) {
     /// With further instructions for the summary, or "".
     compact: []const u8,
     skill: struct { skill: *const Skill, args: []const u8 },
+    /// `/mcp__<server>__<prompt> args` (or malformed `/mcp__...`).
+    mcp_prompt: struct { name: []const u8, args: []const u8 },
     /// Why nothing happens.
     rejected: []const u8,
     /// Goes to the model, with this explanation.
@@ -43,6 +45,7 @@ pub fn parse(a: Allocator, io: std.Io, catalog: *const Catalog, prompt: []const 
     if (name.len == 0) return .none;
     if (std.mem.eql(u8, name, "plan")) return .{ .rejected = "Plan mode is not available in headless mode." };
     for (compact_names) |s| if (std.mem.eql(u8, s, name)) return .{ .compact = args };
+    if (std.mem.startsWith(u8, name, "mcp__")) return .{ .mcp_prompt = .{ .name = name, .args = args } };
     const skills = try catalog.commands(a);
     for (skills) |x| if (std.mem.eql(u8, x.name, name)) return .{ .skill = .{ .skill = x, .args = args } };
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "_-:", ch) == null) return .none;
@@ -119,4 +122,9 @@ test "skills slash" {
     const text = (try parse(a, io, catalog, "/skil-creator x")).unknown;
     try testing.expect(std.mem.find(u8, text, "The closest available command is /skill-creator. Ask the user before running it. Slash commands available in this session: /agent-creator, /hook-config, /skill-creator, and 1 more. Treat") != null);
     try testing.expectEqualStrings("<command-message>a</command-message>\n<command-name>/a</command-name>\n<command-args>b</command-args>", try metadata(a, "a", "b"));
+    const mp = (try parse(a, io, catalog, "/mcp__t__hi --x=\"1 2\"")).mcp_prompt;
+    try testing.expectEqualStrings("mcp__t__hi", mp.name);
+    try testing.expectEqualStrings("--x=\"1 2\"", mp.args);
+    const mp_dot = (try parse(a, io, catalog, "/mcp__t__v1.0 arg")).mcp_prompt;
+    try testing.expectEqualStrings("mcp__t__v1.0", mp_dot.name);
 }

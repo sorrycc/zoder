@@ -30,7 +30,10 @@ const Background = @import("../agent/background.zig");
 const wind_down = @import("../agent/wind_down.zig");
 const HookEngine = @import("../hooks/Engine.zig");
 const hook_types = @import("../hooks/types.zig");
+const McpClient = @import("../mcp/Client.zig");
 const McpManager = @import("../mcp/Manager.zig");
+const mcp_names = @import("../mcp/names.zig");
+const mcp_prompts = @import("../mcp/prompts.zig");
 const mcp_tools = @import("../mcp/tools.zig");
 const ToolHost = @import("../tools/Host.zig");
 const Catalog = @import("../skills/Catalog.zig");
@@ -448,6 +451,7 @@ pub const Session = struct {
         var out: std.ArrayList([]const u8) = .empty;
         try out.appendSlice(a, &slash.own);
         for (try s.o.skills.commands(a)) |x| try out.append(a, x.name);
+        for (try s.o.mcp.sessionPrompts(a)) |p| try out.append(a, p.name);
         return out.items;
     }
 
@@ -503,12 +507,15 @@ pub const Session = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const command = try commandOf(a, s.rt.io, s.o.skills, user);
-        const started = switch (command) {
-            .none, .unknown => null,
+        var started: ?Started = null;
+        var started_mcp: ?StartedMcp = null;
+        switch (command) {
+            .none, .unknown => {},
             .rejected => |message| return s.reject(message, 500),
             .compact => |extra| return s.compactNow(a, extra),
-            .skill => |x| try s.expand(a, x.skill, x.args) orelse return,
-        };
+            .skill => |x| started = try s.expand(a, x.skill, x.args) orelse return,
+            .mcp_prompt => |x| started_mcp = try s.expandMcpPrompt(a, x.name, x.args) orelse return,
+        }
         const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
         if (said.stop or said.decision == .deny) return s.refuse(a, &said);
         try s.record(user[0].text.text);
@@ -530,13 +537,22 @@ pub const Session = struct {
         try blocks.appendSlice(a, about[0..cut]);
         for (try s.news(a)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         try blocks.appendSlice(a, about[cut..]);
-        if (started) |x| try blocks.append(a, .{ .text = .{ .text = x.metadata } }) else try blocks.appendSlice(a, user);
+        if (started) |x|
+            try blocks.append(a, .{ .text = .{ .text = x.metadata } })
+        else if (started_mcp) |x|
+            try blocks.append(a, .{ .text = .{ .text = x.metadata } })
+        else
+            try blocks.appendSlice(a, user);
         var messages: std.ArrayList(c.PendingInput) = .empty;
         try messages.append(a, .{ .message = .{ .role = .user, .blocks = blocks.items } });
-        const more: ?[]const u8 = if (started) |x| x.text else if (command == .unknown) command.unknown else null;
-        if (more) |text| {
-            const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
-            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+        if (started_mcp) |x| {
+            for (x.messages) |m| try messages.append(a, .{ .message = m, .synthetic = true });
+        } else {
+            const more: ?[]const u8 = if (started) |x| x.text else if (command == .unknown) command.unknown else null;
+            if (more) |text| {
+                const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
+                try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+            }
         }
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
@@ -561,6 +577,96 @@ pub const Session = struct {
         }
         s.caught_up = true;
         return out.items;
+    }
+
+    // ---- MCP prompts that the user starts -----------------------------------
+
+    const StartedMcp = struct { metadata: []const u8, messages: []const types.Message };
+
+    /// Resolves and invokes `/mcp__<server>__<prompt> args`. Reports any
+    /// error directly without sending raw text to the model.
+    fn expandMcpPrompt(s: *Session, a: Allocator, full_name: []const u8, raw_args: []const u8) error{OutOfMemory}!?StartedMcp {
+        if (mcp_names.serverOf(full_name) == null) {
+            s.notStarted(try std.fmt.allocPrint(a, "Invalid MCP prompt command '/{s}': expected /mcp__<server>__<prompt>.", .{full_name}));
+            return null;
+        }
+        const p = switch (s.o.mcp.lookupPrompt(full_name)) {
+            .found => |p| p,
+            .unknown_server => |seg| {
+                s.notStarted(try std.fmt.allocPrint(a, "MCP server '{s}' not found for prompt '/{s}'.", .{ seg, full_name }));
+                return null;
+            },
+            .server_unavailable => |info| {
+                const msg = switch (info.status) {
+                    .auth_required => try std.fmt.allocPrint(a, "MCP server '{s}' requires authentication; run: qodercli-zig mcp login {s}", .{ info.server, info.server }),
+                    .disabled => try std.fmt.allocPrint(a, "MCP server '{s}' is disabled.", .{info.server}),
+                    .blocked => if (info.reason.len > 0) info.reason else try std.fmt.allocPrint(a, "MCP server '{s}' is blocked.", .{info.server}),
+                    .pending, .connecting => try std.fmt.allocPrint(a, "MCP server '{s}' is still connecting.", .{info.server}),
+                    .disconnected => if (info.reason.len > 0)
+                        try std.fmt.allocPrint(a, "MCP server '{s}' is not connected: {s}", .{ info.server, info.reason })
+                    else
+                        try std.fmt.allocPrint(a, "MCP server '{s}' is not connected.", .{info.server}),
+                    .connected => unreachable,
+                };
+                s.notStarted(msg);
+                return null;
+            },
+            .unknown_prompt => |info| {
+                s.notStarted(try std.fmt.allocPrint(a, "Unknown MCP prompt '{s}' on server '{s}'.", .{ info.prompt, info.server }));
+                return null;
+            },
+        };
+        const args = switch (try mcp_prompts.parseArgs(a, raw_args, p.arguments)) {
+            .ok => |v| v,
+            .err => |why| {
+                s.notStarted(why);
+                return null;
+            },
+        };
+        const server_name = try a.dupe(u8, p.client.server.name);
+        const original = try a.dupe(u8, p.original);
+        const Wait = struct {
+            a: Allocator,
+            done: bool = false,
+            result: ?json.Value = null,
+            failed_text: ?[]const u8 = null,
+            canceled: bool = false,
+
+            fn on(ctx: *anyopaque, _: *Runtime, o: McpClient.CallOutcome) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx));
+                w.done = true;
+                switch (o) {
+                    .result => |v| w.result = json.clone(w.a, v) catch {
+                        w.failed_text = "Out of memory";
+                        return;
+                    },
+                    .failed => |f| {
+                        w.canceled = f.kind == .canceled;
+                        w.failed_text = w.a.dupe(u8, f.text) catch "Out of memory";
+                    },
+                }
+            }
+        };
+        var wait: Wait = .{ .a = a };
+        p.client.getPrompt(s.scope, original, args, .{ .ctx = &wait, .func = Wait.on });
+        s.rt.pumpUntil(&wait.done);
+        if (s.scope.cancel.requested() or wait.canceled) {
+            s.finish(.{ .outcome = .aborted, .aborted_while = .streaming, .not_started = true });
+            s.failed = true;
+            return null;
+        }
+        if (wait.failed_text) |why| {
+            s.notStarted(try std.fmt.allocPrint(a, "Error: {s}", .{why}));
+            return null;
+        }
+        const converted = try mcp_prompts.convertResult(a, server_name, wait.result.?);
+        switch (converted) {
+            .ok => |msgs| return .{ .metadata = try slash.metadata(a, full_name, raw_args), .messages = msgs },
+            .err => |why| {
+                s.notStarted(why);
+                return null;
+            },
+        }
     }
 
     // ---- skills that the user starts ----------------------------------------
