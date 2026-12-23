@@ -530,6 +530,37 @@ test "background: two messages start an agent once, as a new task" {
     }
 }
 
+test "background: a resumed agent works where it was, unless its type is denied" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", say("first") ++ answer(use("Bash", "{\"command\":\"touch here\"}")) ++ say("second"));
+    try w.run();
+    try w.settle();
+    const ws = w.scope.cwd;
+    try w.tmp.dir.createDirPath(testing.io, "ws/sub");
+    w.scope.cwd = try std.fs.path.join(a, &.{ ws, "sub" }); // the main conversation moved on
+    try w.background.wake(Background.targetOf(w.tasks.recipient("general-purpose").one), "m", null);
+    try w.settle();
+    try testing.expect(util.exists(testing.io, try std.fs.path.join(a, &.{ ws, "here" })));
+
+    const T = struct {
+        failed: bool = false,
+        fn on(ctx: *anyopaque, _: *c.Runtime, r: Background.Answer) void {
+            const t: *@This() = @ptrCast(@alignCast(ctx));
+            t.failed = r == .failed and std.mem.find(u8, r.failed, "is disabled via disallowedTools") != null;
+        }
+    };
+    var t: T = .{};
+    var view = w.scope.tools.*;
+    view.denied_agent_types = &.{"general-purpose"};
+    w.scope.tools = &view;
+    try w.background.wake(Background.targetOf(w.tasks.recipient("general-purpose").one), "m", .{ .ctx = &t, .func = T.on });
+    try w.settle();
+    try testing.expect(t.failed and w.told.items.len == 2);
+    try w.deinit();
+}
+
 test "background: a message after the last request is not lost" {
     var w: World = undefined;
     try w.init(answer(agent("one", "")) ++ say("done"));
@@ -558,6 +589,28 @@ test "background: an agent that cannot go on is given up after three attempts" {
     try testing.expect(w.told.items.len == 1 and !w.tasks.recipient("general-purpose").one.agent.?.waiting_for_shell);
     try holds(w.warnings.items, "is not available for local resume.");
     try testing.expectEqual(1, std.mem.count(u8, w.warnings.items, "\n"));
+    try w.registry.active.put(testing.allocator, gone.key, gone.value);
+    try w.deinit();
+}
+
+test "background: a command that reports while a message fails to wake the agent" {
+    var w: World = undefined;
+    try w.init(answer(agent("one", "")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.fake.route(a, "one", parks ++ say("never"));
+    try w.run();
+    while (w.told.items.len == 0) w.t.rt.pumpOnce();
+    const x = w.tasks.recipient("general-purpose").one;
+    const agent_id = x.agent.?.agent_id;
+    const gone = w.registry.active.fetchSwapRemove("general-purpose").?;
+    // The report arrives while the message starts the agent.
+    try w.background.wake(Background.targetOf(x), "m", null);
+    try w.inbox.push(.{ .target_agent_id = agent_id, .text = "n", .origin = .{ .task_notification = .local_bash } });
+    while (w.background.isStarting(agent_id)) w.t.rt.pumpOnce();
+    try testing.expectEqual(1, w.background.retries.count()); // it tries again for the report
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "go" }), "");
+    try w.settle();
+    try testing.expect(!x.agent.?.waiting_for_shell);
     try w.registry.active.put(testing.allocator, gone.key, gone.value);
     try w.deinit();
 }

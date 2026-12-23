@@ -191,7 +191,7 @@ pub const ControlSession = struct {
                 const r = s.waiting.orderedRemove(0);
                 defer r.destroy();
                 s.handle(r.id, r.name, r.body);
-            } else if (s.phase == .ready and s.queue.items.items.len > 0) {
+            } else if (s.phase == .ready and hasInput(s)) {
                 try next(s);
             } else if (s.input_ended or s.o.text_prompt != null) {
                 break;
@@ -334,21 +334,21 @@ pub const ControlSession = struct {
     // ---- turns --------------------------------------------------------------
 
     fn hasInput(ptr: *anyopaque) bool {
-        return from(ptr).queue.items.items.len > 0;
+        const s = from(ptr);
+        return s.session.ready(&s.queue);
     }
 
     /// Runs one message to its result.
     fn next(ptr: *anyopaque) error{OutOfMemory}!void {
         const s = from(ptr);
-        const item = s.queue.pop() orelse return;
+        // The host may have chosen another model since the last failure, but only
+        // a message says so.
+        if (!hasInput(s)) return;
+        s.session.hopeless = false;
+        const item = s.queue.pop().?;
         defer item.destroy(s.rt.gpa);
         const m = &item.input;
         defer s.session.o.tasks.retry(); // there is room for another one
-        // The host may have chosen another model since the last failure, but only
-        // a message says so.
-        if (headless.isReport(item)) {
-            if (s.session.hopeless) return;
-        } else s.session.hopeless = false;
         try s.describeServers(s.arena.allocator());
         s.joined.clearRetainingCapacity();
         s.running = true;

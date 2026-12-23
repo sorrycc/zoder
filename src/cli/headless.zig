@@ -310,7 +310,7 @@ pub const Session = struct {
                     s.abandoned_reader = true;
                     return;
                 }
-                if (s.queue.items.items.len > 0) try s.answerNext() else s.rt.pumpOnce();
+                if (s.ready(&s.queue)) try s.answerNext() else s.rt.pumpOnce();
             }
             const received = s.current.?;
             s.current = null;
@@ -910,13 +910,20 @@ pub const Session = struct {
 
     /// Nothing is running: the next message of `s.queue` gets a Turn.
     fn answerNext(s: *Session) error{OutOfMemory}!void {
-        const item = s.queue.pop() orelse return;
+        if (!s.ready(&s.queue)) return;
+        s.hopeless = false;
+        const item = s.queue.pop().?;
         defer item.destroy(s.rt.gpa);
         defer s.o.tasks.retry(); // there is room for another one
-        if (isReport(item)) {
-            if (s.hopeless) return;
-        } else s.hopeless = false;
         try s.answer(&s.queue, item);
+    }
+
+    /// Whether something in `queue` may start a turn. After an error that will
+    /// come again, reports stay there until somebody writes.
+    pub fn ready(s: *const Session, queue: *const InputQueue) bool {
+        if (!s.hopeless) return queue.items.items.len > 0;
+        for (queue.items.items) |i| if (!isReport(i)) return true;
+        return false;
     }
 
     /// A Turn for `item`, which was taken from `queue` and is not from the user.
@@ -942,7 +949,7 @@ pub const Session = struct {
             }
             fn waiting(ptr: *anyopaque) bool {
                 const x = of(ptr);
-                return if (x.driver) |d| d.waiting(d.ptr) else x.queue.items.items.len > 0;
+                return if (x.driver) |d| d.waiting(d.ptr) else x.ready(&x.queue);
             }
             fn next(ptr: *anyopaque) error{OutOfMemory}!void {
                 const x = of(ptr);
@@ -978,9 +985,8 @@ fn kindOf(o: c.Item.Origin) c.InputKind {
     };
 }
 
-/// Whether a report that nobody wrote brings `item`. After an error that will
-/// come again it starts no turn.
-pub fn isReport(item: *const InputQueue.Item) bool {
+/// Whether a report that nobody wrote brings `item`.
+fn isReport(item: *const InputQueue.Item) bool {
     const from = item.input.origin orelse return false;
     return from != .peer;
 }

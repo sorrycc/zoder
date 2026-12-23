@@ -76,6 +76,8 @@ pub const AgentPart = struct {
     agent_type: []const u8,
     model_key: []const u8,
     prompt: []const u8 = "",
+    /// Where it works; its parent may have moved on when it is resumed.
+    cwd: []const u8 = "",
     /// Not its first run: the summary of a failure leaves out its text, and as
     /// in QC there are fewer frames.
     resumed: bool = false,
@@ -217,7 +219,7 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     x.owner_agent_id = try dupeOptional(a, task.owner_agent_id);
     x.tool_use_id = try dupeOptional(a, task.tool_use_id);
     if (x.agent) |*g| {
-        inline for (.{ "agent_id", "name", "agent_type", "model_key", "prompt" }) |name| @field(g, name) = try a.dupe(u8, @field(g, name));
+        inline for (.{ "agent_id", "name", "agent_type", "model_key", "prompt", "cwd" }) |name| @field(g, name) = try a.dupe(u8, @field(g, name));
         inline for (.{ "result", "worktree_path", "worktree_branch" }) |name| @field(g, name) = try dupeOptional(a, @field(g, name));
         if (g.tools) |list| {
             const own = try a.alloc([]const u8, list.len);
@@ -423,7 +425,16 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
     const known = if (x.stop_reason) |r| r != .time_limit else false;
     if (known or t.closing or !x.backgrounded) x.notified = true;
     if (undelivered(x)) t.deliver(x);
+    t.releaseOwner(x);
     return true;
+}
+
+/// An agent that waits for its commands does so no longer when the last one
+/// ended without a report, because somebody stopped it.
+fn releaseOwner(t: *Tasks, x: *const Task) void {
+    const id = x.owner_agent_id orelse return;
+    const owner = t.agentById(id) orelse return;
+    if (owner.agent.?.waiting_for_shell and !t.waitsForShell(id)) owner.agent.?.waiting_for_shell = false;
 }
 
 pub fn markNotified(t: *Tasks, key: []const u8, run: u64) void {
@@ -942,6 +953,18 @@ test "tasks: stopping an agent" {
     try testing.expect(w.stopped == 1 and t.find("a2").?.status == .killed);
     _ = t.settle("b2", 1, .{ .status = .killed });
     try testing.expect(!w.inbox.hasFor("a2"));
+
+    // Without its command nothing wakes the agent, and the end of the session
+    // does not stop what has finished.
+    _ = try t.register(w.agent("a3", "t3", "Explore"));
+    _ = try t.register(w.shell("b3", "a3"));
+    _ = t.settle("a-a3", 1, .{ .status = .completed, .waiting_for_shell = true });
+    _ = try t.stop("b3", null, .task_stop);
+    try testing.expect(t.find("a3").?.agent.?.waiting_for_shell);
+    _ = t.settle("b3", 1, .{ .status = .killed });
+    try testing.expect(!t.find("a3").?.agent.?.waiting_for_shell);
+    t.stopAll(.shutdown);
+    try testing.expectEqual(.completed, t.find("a3").?.status);
     try w.deinit();
 }
 

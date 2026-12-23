@@ -348,6 +348,8 @@ pub const LaunchOptions = struct {
     started: ?StartedCont = null,
     /// An agent that ended before; `prompt` is what it gets to read now.
     earlier: ?*Earlier = null,
+    /// null for the directory of the parent.
+    cwd: ?[]const u8 = null,
 };
 
 /// What an agent goes on from.
@@ -435,6 +437,7 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         .description = try a.dupe(u8, o.description),
         .tool_use_id = if (o.tool_use_id) |id| try a.dupe(u8, id) else null,
         .model_key = try a.dupe(u8, o.model_key),
+        .cwd = try a.dupe(u8, o.cwd orelse o.parent.cwd),
         .agent_id = if (o.earlier) |e| e.agent_id else Tasks.newAgentId(s.rt.io),
         .task_id = (if (o.earlier) |e| e.task_id else null) orelse Tasks.newAgentId(s.rt.io),
         .started_ms = util.monoMs(s.rt.io),
@@ -469,6 +472,7 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
             .agent_type = o.definition.name,
             .model_key = if (x.model_key.len > 0) x.model_key else o.parent.modelKey(),
             .prompt = x.prompt,
+            .cwd = x.cwd,
         },
         .stop_ctx = x,
         .stop_fn = Child.stop,
@@ -531,6 +535,7 @@ const Child = struct {
     description: []const u8,
     tool_use_id: ?[]const u8,
     model_key: []const u8,
+    cwd: []const u8,
     agent_id: [17]u8,
     task_id: [17]u8,
     key: []const u8 = "",
@@ -615,7 +620,7 @@ const Child = struct {
             .effort = if (d.effort) |e| @tagName(e) else null,
             .temperature = d.temperature,
             .max_turns = d.max_turns,
-            .cwd = x.parent.cwd,
+            .cwd = x.cwd,
             .permission_mode = mode,
             .tools = tools.view,
             .parent = x.parent,

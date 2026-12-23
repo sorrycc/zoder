@@ -17,6 +17,7 @@ const Tasks = @import("../runtime/tasks.zig");
 const Sidechain = @import("../session/store.zig").Sidechain;
 const subagent = @import("subagent.zig");
 const task_record = @import("task_record.zig");
+const Registry = @import("registry.zig");
 const origin = @import("origin.zig");
 const Agents = subagent.Agents;
 const Allocator = std.mem.Allocator;
@@ -232,12 +233,14 @@ pub const Target = struct {
     model_key: []const u8,
     /// The call that its frames belong to.
     tool_use_id: ?[]const u8,
+    /// Where it worked; null when nobody knows.
+    cwd: ?[]const u8 = null,
     parent: *c.Scope,
 };
 
 pub fn targetOf(x: *const Tasks.Task) Target {
     const g = x.agent.?;
-    return .{ .agent_id = g.agent_id, .task_id = x.public_id, .name = g.name, .agent_type = g.agent_type, .description = x.description, .model_key = g.model_key, .tool_use_id = x.tool_use_id, .parent = x.scope };
+    return .{ .agent_id = g.agent_id, .task_id = x.public_id, .name = g.name, .agent_type = g.agent_type, .description = x.description, .model_key = g.model_key, .tool_use_id = x.tool_use_id, .cwd = g.cwd, .parent = x.scope };
 }
 
 /// Valid only during the call.
@@ -306,6 +309,7 @@ fn start(b: *Background, t: Target, why: Why, text: ?[]const u8, cont: ?AnswerCo
     errdefer if (x.history) |*h| h.deinit();
     inline for (.{ "agent_id", "task_id", "name", "agent_type", "description", "model_key" }) |name| @field(x.target, name) = try a.dupe(u8, @field(t, name));
     if (t.tool_use_id) |id| x.target.tool_use_id = try a.dupe(u8, id);
+    if (t.cwd) |dir| x.target.cwd = try a.dupe(u8, dir);
     if (text) |s_| try x.texts.append(a, try a.dupe(u8, s_));
     try b.starting.put(gpa, x.target.agent_id, x);
     errdefer _ = b.starting.swapRemove(x.target.agent_id);
@@ -345,8 +349,11 @@ fn loaded(ctx: ?*anyopaque, _: *Runtime, r: Runtime.Result) void {
     const problem = if (r.ok) b.go(x) catch "Out of memory" else r.text;
     if (problem) |why| {
         x.answer(.{ .failed = why });
-        if (x.why == .commands) b.again(x.target.agent_id, why);
+        const by_message = x.why == .message;
+        if (!by_message) b.again(x.target.agent_id, why);
         x.destroy();
+        // A command can have reported in the meantime.
+        if (by_message) b.look();
     }
 }
 
@@ -358,6 +365,8 @@ fn go(b: *Background, x: *Start) Allocator.Error!?[]const u8 {
     if (b.closed) return "The session is closing.";
     if (s.tasks.agentById(t.agent_id)) |task| if (task.status == .killed) return "Agent was stopped.";
     const d = s.registry.get(t.agent_type) orelse return try std.fmt.allocPrint(a, "Agent type \"{s}\" is not available for local resume.", .{t.agent_type});
+    // What rules forbid to start must not go on either.
+    if (try Registry.refusal(a, d, t.parent.tools, try s.engine.deniedAgents(a))) |why| return why;
     if (x.entries.len == 0) return "Its conversation was not saved.";
     var earlier: subagent.Earlier = .{
         .agent_id = t.agent_id[0..17].*,
@@ -385,6 +394,7 @@ fn go(b: *Background, x: *Start) Allocator.Error!?[]const u8 {
         .background = true,
         .started = .{ .ctx = x, .func = started },
         .earlier = &earlier,
+        .cwd = t.cwd,
     }, null) catch |e| {
         for (notices) |n| s.tasks.inbox.push(n) catch {}; // for the next attempt
         return e;

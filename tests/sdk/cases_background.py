@@ -185,6 +185,8 @@ def test_reports_wait_for_the_user_after_a_hopeless_error(model):
         s.until(is_end, "end")
         s.quiet(lambda f: f["type"] == "result", "turn about the report")
         s.user("again")
+        report = s.result()
+        equal((report["result"], report["origin"]), ("back", {"kind": "task-notification"}))
         equal(s.result()["result"], "back")
 
 

@@ -75,13 +75,19 @@ pub fn run(rt: *Runtime, tasks: *Tasks, background: *Background, recorder: *Reco
         }
         try pumpFor(rt, if (ceiling_ms > 0 and idle < ceiling_ms) @intCast(@min(500, ceiling_ms - idle)) else 500);
     }
-    const hurried = rt.root_cancel.requested();
+    var hurried = rt.root_cancel.requested();
     // No report starts a turn, and nobody goes on, from here on.
     tasks.closing = true;
     background.close();
     tasks.stopAll(if (hurried) .shutdown else .wait_ceiling);
-    const limit = util.monoMs(rt.io) + @as(i64, if (hurried) hurried_limit_ms else stop_limit_ms);
-    while ((tasks.running() > 0 or background.starting.count() > 0) and util.monoMs(rt.io) < limit) try pumpFor(rt, 100);
+    var limit = util.monoMs(rt.io) + @as(i64, if (hurried) hurried_limit_ms else stop_limit_ms);
+    while ((tasks.running() > 0 or background.starting.count() > 0) and util.monoMs(rt.io) < limit) {
+        try pumpFor(rt, 100);
+        if (hurried or !rt.root_cancel.requested()) continue;
+        // The signal came while they were stopping.
+        hurried = true;
+        limit = @min(limit, util.monoMs(rt.io) + hurried_limit_ms);
+    }
     if (tasks.running() == 0 and background.starting.count() == 0) return true;
 
     // The records say at least how far it got.

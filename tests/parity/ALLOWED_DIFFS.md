@@ -136,6 +136,8 @@ request; anything not listed here is a failure.
 | A refusal with `interrupt` ends an agent in the background as failed, with the words of the user | In QC the refusal stops the turn of the main conversation (D6) |
 | The result of a call that is cut off by stopping an agent says `[Request interrupted by user for tool use]`, without `tool_use_result` (`subagent-stop-tool`) | QC says that the user rejected the call, which nobody did |
 | An agent goes on, as a new task, with a message that arrived after its last request | It must not get lost; what QC does is not known |
+| Reports that arrive after an error that will come again wait until the user writes | QC drops them, so the model never hears what the agents found |
+| An agent whose type was denied in the meantime is not resumed | Otherwise a message could start what the Agent tool refuses |
 | An agent whose conversation cannot be read is not resumed | QC starts it without its conversation |
 | `SendMessage` has no teammates, structured messages, files or other sessions, and its description asks for the `agentId` | There are no teams, and the name of an agent is its type, which several can have |
 | Until phase 5 part 4, `isolation: worktree` fails, and `skills`, `mcpServers` and `hooks` of a definition are left out with a warning | Not there yet; sharing the directory instead would be worse than failing |
