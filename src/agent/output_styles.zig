@@ -162,8 +162,14 @@ fn scanDir(
 
     var files: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
-    while (it.next(io) catch null) |e| {
-        if (e.kind != .file) continue;
+    while (true) {
+        const e = it.next(io) catch |err| {
+            try warnings.append(a, try std.fmt.allocPrint(a, "[output-styles] {s}: {t}", .{ dir_path, err }));
+            break;
+        } orelse break;
+        var kind = e.kind;
+        if (kind == .unknown) kind = (dir.statFile(io, e.name, .{ .follow_symlinks = false }) catch continue).kind;
+        if (kind != .file) continue;
         if (!isMarkdownName(e.name)) continue;
         try files.append(a, try a.dupe(u8, e.name));
     }
@@ -177,6 +183,7 @@ fn scanDir(
             continue;
         };
         const style = try parseMarkdown(a, file_name, full, text, source, warnings);
+        if (style.name.len == 0) continue;
         try styles.put(a, style.name, style);
     }
 }
@@ -284,8 +291,10 @@ test "output styles: built-ins, precedence and default cannot be overridden" {
     try util.writeFile(std.testing.io, try std.fs.path.join(a, &.{ user_dir, "Explanatory.md" }), "User explanatory");
     try util.writeFile(std.testing.io, try std.fs.path.join(a, &.{ proj_dir, "Shared.md" }), "---\nname: Shared\ndescription: project\nkeep-coding-instructions: false\n---\nproject body");
     try util.writeFile(std.testing.io, try std.fs.path.join(a, &.{ proj_dir, "default.md" }), "Sneaky default");
+    try util.writeFile(std.testing.io, try std.fs.path.join(a, &.{ proj_dir, ".md" }), "Nameless hidden file");
     try util.writeFile(std.testing.io, try std.fs.path.join(a, &.{ proj_dir, "sub", "nested.md" }), "Ignored nested");
     try util.writeFile(std.testing.io, try std.fs.path.join(a, &.{ proj_dir, "ignored.txt" }), "Ignored txt");
+    try tmp.dir.symLink(std.testing.io, try std.fs.path.join(a, &.{ user_dir, "pirate.md" }), try std.fs.path.join(a, &.{ proj_dir, "linked.md" }), .{});
 
     const cat = try Catalog.load(a, std.testing.io, user_dir, proj_dir);
     try std.testing.expect(cat.resolve(null) == .default);
@@ -293,6 +302,7 @@ test "output styles: built-ins, precedence and default cannot be overridden" {
     try std.testing.expect(cat.resolve("default") == .default);
     try std.testing.expectEqualStrings("missing", cat.resolve("missing").unknown);
     try std.testing.expectEqualStrings("nested", cat.resolve("nested").unknown);
+    try std.testing.expectEqualStrings("linked", cat.resolve("linked").unknown);
 
     const learning = cat.resolve("Learning").style;
     try std.testing.expectEqual(Source.builtin, learning.source);
@@ -312,9 +322,10 @@ test "output styles: built-ins, precedence and default cannot be overridden" {
     const names = try cat.availableNames(a);
     try std.testing.expectEqualStrings("default", names[0]);
     var default_count: usize = 0;
-    for (names) |n| if (std.mem.eql(u8, n, "default")) {
-        default_count += 1;
-    };
+    for (names) |n| {
+        try std.testing.expect(n.len > 0);
+        if (std.mem.eql(u8, n, "default")) default_count += 1;
+    }
     try std.testing.expectEqual(1, default_count);
 }
 

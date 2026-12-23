@@ -48,10 +48,10 @@ pub fn system(arena: Allocator, o: SystemOptions) Allocator.Error![]const Block 
 }
 
 fn omitDoingTasks(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    const start_marker = "# Doing tasks\n";
-    const end_marker = "# Executing actions with care\n";
+    const start_marker = "\n\n# Doing tasks\n";
+    const end_marker = "\n\n# Executing actions with care\n";
     const start = std.mem.find(u8, text, start_marker) orelse return text;
-    const end = std.mem.findPos(u8, text, start, end_marker) orelse return text;
+    const end = std.mem.findPos(u8, text, start + start_marker.len, end_marker) orelse return text;
     return std.fmt.allocPrint(arena, "{s}{s}", .{ text[0..start], text[end..] });
 }
 
