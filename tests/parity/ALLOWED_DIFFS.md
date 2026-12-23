@@ -90,6 +90,7 @@ request; anything not listed here is a failure.
 |---|---|
 | `mcp_list`, `mcp_get` and `mcp_call` are offered only while a server has tools that are not declared | They would have nothing to list |
 | Inline JSON of `--mcp-config` is not repeated in warnings | It can hold tokens |
+| Hooks and `mcp_status` get the configuration of a server as it is written, also from the settings | Filled-in variables can hold keys |
 | Pictures are not scaled down; one of more than 5 MB becomes a note | There is no image library |
 | A new list of tools is announced with the next request | QC can be one request late |
 | Servers of an agent are visible to that agent only | QC shows them to the whole session |

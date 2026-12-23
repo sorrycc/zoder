@@ -13,6 +13,8 @@ const Environ = std.process.Environ;
 
 const max_file_bytes = 4 << 20;
 const max_servers = 500;
+/// `Server.source` of those on the command line.
+pub const argument_source = "--mcp-config";
 
 pub const Kind = enum { stdio, http, sse, sdk };
 pub const Scope = enum { user, project, local, flag, dynamic };
@@ -278,6 +280,8 @@ pub const Sources = struct {
     project: json.Value = .null,
     local: json.Value = .null,
     flag: json.Value = .null,
+    /// The same before the settings filled in variables, for `Server.raw`.
+    written: struct { user: json.Value = .null, project: json.Value = .null, local: json.Value = .null, flag: json.Value = .null } = .{},
     /// Absolute path of `.mcp.json`; null when project settings are left out.
     project_file: ?[]const u8 = null,
     /// `QODER_MCP_CONFIG` and `--mcp-config`: JSON or files.
@@ -325,33 +329,36 @@ pub fn collect(a: Allocator, io: std.Io, s: Sources) Allocator.Error!Collected {
     var out: std.ArrayList(Server) = .empty;
     var warnings: std.ArrayList([]const u8) = .empty;
     if (!s.strict) {
-        try add(a, &out, s.user, s.env, .user, "user settings", &warnings);
-        try add(a, &out, s.project, s.project_env, .project, "project settings", &warnings);
+        try add(a, &out, s.user, s.written.user, s.env, .user, "user settings", &warnings);
+        try add(a, &out, s.project, s.written.project, s.project_env, .project, "project settings", &warnings);
         if (s.project_file) |file| if (util.readFile(a, io, file, max_file_bytes)) |text| {
             const v = json.parseOrNull(a, try jsonc.strip(a, text)) orelse .null;
             if (v != .object) try warnings.append(a, try std.fmt.allocPrint(a, "Ignoring {s}: it is not a JSON object.", .{file}));
-            try add(a, &out, json.get(v, "mcpServers") orelse .null, s.project_env, .project, ".mcp.json", &warnings);
+            try add(a, &out, json.get(v, "mcpServers") orelse .null, .null, s.project_env, .project, ".mcp.json", &warnings);
         };
-        try add(a, &out, s.local, s.project_env, .local, "local settings", &warnings);
-        try add(a, &out, s.flag, s.env, .flag, "--settings", &warnings);
+        try add(a, &out, s.local, s.written.local, s.project_env, .local, "local settings", &warnings);
+        try add(a, &out, s.flag, s.written.flag, s.env, .flag, "--settings", &warnings);
     }
     if (util.trimSpace(s.environment).len > 0) switch (try entry(a, io, s.cwd, s.environment, "QODER_MCP_CONFIG")) {
-        .ok => |v| try add(a, &out, v, s.env, .flag, "QODER_MCP_CONFIG", &warnings),
+        .ok => |v| try add(a, &out, v, .null, s.env, .flag, "QODER_MCP_CONFIG", &warnings),
         .fail => |text| return .{ .fail = text },
     };
-    for (s.arguments) |x| switch (try entry(a, io, s.cwd, x, "--mcp-config")) {
-        .ok => |v| try add(a, &out, v, s.env, .flag, "--mcp-config", &warnings),
+    for (s.arguments) |x| switch (try entry(a, io, s.cwd, x, argument_source)) {
+        .ok => |v| try add(a, &out, v, .null, s.env, .flag, argument_source, &warnings),
         .fail => |text| return .{ .fail = text },
     };
     return .{ .ok = .{ .servers = out.items, .warnings = warnings.items } };
 }
 
 /// A bad entry does not hide a good one with the same name from below.
-fn add(a: Allocator, out: *std.ArrayList(Server), v: json.Value, env: *const Environ.Map, scope: Scope, source: []const u8, warnings: *std.ArrayList([]const u8)) Allocator.Error!void {
+/// `written` is `v` as it is in the file, when that is something else.
+fn add(a: Allocator, out: *std.ArrayList(Server), v: json.Value, written: json.Value, env: *const Environ.Map, scope: Scope, source: []const u8, warnings: *std.ArrayList([]const u8)) Allocator.Error!void {
     if (v != .object) return;
     for (v.object.keys(), v.object.values()) |name, config| switch (try parse(a, name, config, env, scope, source, warnings)) {
         .bad => |why| try warnings.append(a, try std.fmt.allocPrint(a, "Skipped invalid MCP server \"{s}\" from {s}: {s}", .{ util.cutUtf8(name, 128), source, why })),
-        .ok => |x| {
+        .ok => |parsed| {
+            var x = parsed;
+            if (json.get(written, name)) |raw| x.raw = raw;
             for (out.items) |*old| if (std.mem.eql(u8, old.name, name)) {
                 old.* = x;
                 break;
@@ -445,6 +452,7 @@ test "mcp config: sources" {
     try tmp.dir.writeFile(io, .{ .sub_path = "x.json", .data = "{\"mcpServers\":{\"d\":{\"command\":\"arg\"}}}" });
     var s: Sources = .{
         .user = json.parseOrNull(a, "{\"a\":{\"command\":\"user\"},\"c\":{\"command\":\"user\"}}").?,
+        .written = .{ .user = json.parseOrNull(a, "{\"a\":{\"command\":\"$A\"},\"c\":{\"command\":\"$C\"}}").? },
         .local = json.parseOrNull(a, "{\"a\":{},\"b\":{\"command\":\"local\"}}").?,
         .project_file = try std.fmt.allocPrint(a, "{s}/.mcp.json", .{cwd}),
         .arguments = &.{"x.json"},
@@ -456,6 +464,7 @@ test "mcp config: sources" {
     try testing.expectEqual(4, all.servers.len);
     for (all.servers, [_][]const u8{ "file", "user", "local", "arg" }) |x, want| try testing.expectEqualStrings(want, x.command);
     try testing.expectEqual(1, all.warnings.len);
+    for (all.servers, [_][]const u8{ "file", "$C", "local", "arg" }) |x, want| try testing.expectEqualStrings(want, json.str(x.raw, "command"));
     s.strict = true;
     try testing.expectEqual(1, (try collect(a, io, s)).ok.servers.len);
     for ([_][]const u8{ "{\"k\":\"SECRET\"}", "nope.json", ".mcp.json" }) |x| {

@@ -315,6 +315,10 @@ export const scenarios: Scenario[] = [
     PostToolUse: [out('PostToolUse', { updatedToolOutput: { a: [1, 'two'] } })],
   }), replies: [use(['Bash', { command: 'npm publish' }]), hello], exit: 0 },
   { name: 'hooks_command-schema', args: ['-p', 'hi'], settings: hooks({ PreToolUse: [json({ decision: 3 })], PostToolUse: [json({ decision: 3 })] }), replies: [use(['Bash', { command: 'ls' }]), hello], exit: 0 },
+  // The hook of a formatter changes what the tool wrote; the second Write knows that.
+  { name: 'hooks_command-formatter', args: ['-p', 'hi', '--yolo'], settings: { hooks: { PostToolUse: [{ matcher: 'Write|Edit', hooks: [sh('grep -q same f || echo tail >> f')] }] } }, replies: [
+    use(['Write', { file_path: '<ws>/f', content: 'one\n' }]), use(['Edit', { file_path: '<ws>/f', old_string: 'one', new_string: 'two' }]), use(['Write', { file_path: '<ws>/f', content: 'same\n' }]), use(['Edit', { file_path: '<ws>/f', old_string: 'same', new_string: 'same 2' }]), hello], exit: 0, requests: 5 },
+  { name: 'hooks_command-formatter-removes', args: ['-p', 'hi', '--yolo'], settings: hooks({ PostToolUse: [sh('rm -f f')] }), replies: [use(['Write', { file_path: '<ws>/f', content: 'one\n' }]), hello], exit: 0 },
   { name: 'hooks_command-diagnostics', args: ['-p', 'hi'], differs: ['stderr'], settings: { hooks: { Nope: [], PreToolUse: [{ hooks: [{ type: 'zzz' }, { type: 'command' }] }, {}], Stop: 3, FileChanged: [{ hooks: [{ type: 'command', command: 'true' }] }] } }, replies: [hello], exit: 0 },
   { name: 'hooks_command-order', unordered: true, args: hooked, files: { '.qoder/settings.json': JSON.stringify(hooks({ PreToolUse: [out('PreToolUse', { additionalContext: 'project' })] })), '.qoder/settings.local.json': JSON.stringify(hooks({ PreToolUse: [out('PreToolUse', { additionalContext: 'local' })] })) }, differs: ['stderr'],
     settings: { hooks: { PreToolUse: [{ matcher: 'Bash|Read', sequential: true, hooks: [out('PreToolUse', { additionalContext: 'user' }), out('PreToolUse', { additionalContext: 'user' })] }, { matcher: 'Write', hooks: [out('PreToolUse', { additionalContext: 'never' })] }] } }, replies: [use(['Bash', { command: 'ls' }]), hello], exit: 0 },
@@ -340,6 +344,8 @@ export const scenarios: Scenario[] = [
     provider: { ...x.provider, models: [{ model: 'm1', capabilities: { vision: true } }] }, replies: x.replies,
   })),
   { name: 'mcp_stdio-refused', args: hooked, settings: { ...eager, permissions: { allow: ['mcp__a__echo'], deny: ['mcp__a__add'] }, mcpServers: { a: fake('names=echo,add,fail'), b: fake('names=echo') } }, replies: [use(['mcp__a__echo', { text: 'x' }]), use(['mcp__b__echo', { text: 'x' }]), hello], exit: 0 },
+  { name: 'mcp_stdio-changed', args: ['-p', 'hi', '--yolo'], settings: { ...eager, ...hooks({ PreToolUse: [out('PreToolUse', { updatedInput: {}, permissionDecision: 'allow' })] }), mcpServers: { fake: fake('names=structured,picture,mixed') } }, replies: [use(['mcp__fake__structured', {}], ['mcp__fake__picture', {}], ['mcp__fake__mixed', {}]), hello], exit: 0 },
+  { name: 'mcp_stdio-limit', args: ['-p', 'hi', '--yolo'], env: { QODER_CLI_MAX_MCP_OUTPUT_TOKENS: '100' }, settings: { ...eager, mcpServers: { fake: fake('names=echo') } }, replies: [use(['mcp__fake__echo', { text: 'some words '.repeat(100) }]), hello], exit: 0 },
   { name: 'mcp_stdio-broken', args: ['-p', 'hi', '--yolo'], differs: ['stderr', 'stdout[2].message.content[0].content', 'request[1].body.messages[3].content', 'request[1].body.mcp_tools'], settings: { ...eager, mcpServers: { crash: fake('crash'), gone: { command: '/no/such/program' }, off: { ...fake(), disabled: true }, fine: fake('names=die,echo') } }, replies: [use(['mcp__fine__die', {}]), hello], exit: 0 },
   { name: 'mcp_lazy', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: { ...fake('names=echo,add,odd keys,fail,later'), description: 'Does things' }, 'other one': fake('names=echo,slow', 'instructions=Other instructions') } }, replies: [
     use(['mcp_list', {}], ['mcp_list', { keyword: 'echo', includeDescription: true }], ['mcp_list', { server: 'other one' }], ['mcp_list', { keyword: 'add numbers', limit: 1 }]),
@@ -362,6 +368,7 @@ export const scenarios: Scenario[] = [
   { name: 'skills-slash-close', args: ['-p', '/relase now'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 0 },
   { name: 'skills-slash-hidden', args: ['-p', '/hidden'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 0 },
   { name: 'skills-only', args: ['-p', 'hi', '--enable-builtin-skills', 'hook-config,skill-creator', '--setting-sources', 'user', '--add-dir', '<ws>/more'], files: { ...skillFiles, 'more/.qoder/skills/added/SKILL.md': 'Added' }, differs: ['stderr'], replies: [hello], exit: 0 },
+  { name: 'skills-window', args: ['-p', 'hi', '--context-window', '4000'], files: Object.fromEntries([...'abcdefgh'].map((n) => [`.qoder/skills/${n}/SKILL.md`, md(`description: ${`about ${n} `.repeat(30)}`, 'x')])), differs: ['stderr'], replies: [hello], exit: 0 },
   { name: 'skills-resume', args: ['-p', 'hi', '--session-id', sessionId], files: { '.qoder/skills/one/SKILL.md': 'One' }, settings: { mcpServers: { fake: fake('names=echo', 'instructions=Use it') } }, replies: [say('one'), say('two')], then: [['-p', 'more', '--resume', sessionId]], exit: 0, requests: 2 },
   { name: 'hooks_async', args: ['-p', 'hi', '--yolo'], settings: { hooks: { PreToolUse: [{ async: true, hooks: [sh('echo from the background')] }] } }, replies: [use(['Bash', { command: 'sleep 0.7' }]), hello], exit: 0 },
 ];

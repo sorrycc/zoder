@@ -82,7 +82,6 @@ pub fn cacheControl(arena: Allocator, ttl: providers.CacheTtl) Allocator.Error!V
     });
 }
 
-/// Compact JSON with keys in their original order.
 const no_vision_text = "[Image omitted: the current model does not support image input. Ask the user to switch to a vision-capable model if the image content is needed.]";
 
 /// The content of a tool result with a note in place of every picture that
@@ -105,6 +104,7 @@ pub fn imageUrl(arena: Allocator, block: Value) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ json.str(source, "media_type"), json.str(source, "data") });
 }
 
+/// Compact JSON with keys in their original order.
 pub fn compact(arena: Allocator, v: Value) Allocator.Error![]const u8 {
     return json.stringifyOpts(arena, v, .{ .sort_keys = false });
 }

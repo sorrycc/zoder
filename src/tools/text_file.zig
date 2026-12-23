@@ -41,6 +41,9 @@ pub const NotText = enum {
     }
 };
 
+/// What Edit and Write add when the agent knows the whole file.
+pub const current_hint = " The file state is current in your context; no need to read it back.";
+
 pub const Text = struct {
     /// LF, without byte-order mark.
     content: []const u8,

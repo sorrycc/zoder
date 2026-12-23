@@ -11,8 +11,6 @@ const Host = @import("Host.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
 
-const current_hint = " The file state is current in your context; no need to read it back.";
-
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
@@ -153,7 +151,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
             s.path,
             if (ready.old == null) "" else " has been updated successfully.",
             if (by_hook) " A hook modified the write parameters. Read the affected code before relying on its contents." else "",
-            if (by_hook) "" else current_hint,
+            if (by_hook) "" else text_file.current_hint,
         }) },
         .structured = try text_file.changeResult(a, s.path, old_text, new_text, new_text.len, ready.old != null),
     };

@@ -23,6 +23,7 @@ const HookEngine = @import("../hooks/Engine.zig");
 const McpClient = @import("../mcp/Client.zig");
 const McpManager = @import("../mcp/Manager.zig");
 const mcp_config = @import("../mcp/config.zig");
+const listing = @import("../skills/listing.zig");
 const sdk_mcp = @import("../protocol/sdk_mcp.zig");
 const auth = @import("../mcp/auth.zig");
 const OAuth = @import("../protocol/OAuth.zig");
@@ -558,7 +559,18 @@ pub const ControlSession = struct {
         s.session.scope.model_key = ref.model.key;
         s.session.o.model_display = ref.model.display_name;
         s.session.o.model_wire = ref.model.id;
+        s.updateBudget() catch {}; // the list of skills is only longer or shorter then
         return true;
+    }
+
+    /// The list of skills gets its share of what the new model can hold.
+    fn updateBudget(s: *ControlSession) Allocator.Error!void {
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const budget = &s.session.o.skill_budget;
+        const p = s.o.custom orelse return;
+        budget.context_tokens = try p.selector.window(arena.allocator(), s.session.scope.model_key) orelse listing.unknown_context;
+        budget.columns_per_token = try listing.columnsPerToken(arena.allocator(), s.session.o.model_wire);
     }
 
     /// Returns what is wrong with the mode, or null.

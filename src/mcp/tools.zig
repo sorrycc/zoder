@@ -21,9 +21,9 @@ const Allocator = std.mem.Allocator;
 pub const Host = struct {
     registry: *const c.Registry,
     data: ?DataPaths = null,
-    /// `MAX_MCP_OUTPUT_TOKENS`
+    /// `QODER_CLI_MAX_MCP_OUTPUT_TOKENS`
     max_tokens: ?usize = null,
-    /// `MAX_MCP_DESCRIPTION_LENGTH`
+    /// `QODER_MAX_MCP_DESCRIPTION_LENGTH`
     max_description: ?usize = null,
     /// Tokens that must not reach the model. In `a`.
     secrets: ?struct { ptr: *anyopaque, get: *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8 } = null,

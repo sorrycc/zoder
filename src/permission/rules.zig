@@ -22,7 +22,7 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Rule {
     const open = firstUnescaped(text, '(') orelse return whole;
     const close = lastUnescaped(text, ')') orelse return whole;
     if (open == 0 or close <= open or close != text.len - 1) return whole;
-    const tool = c.Registry.canonicalName(text[0..open]);
+    const tool = try mcp_names.rule(a, c.Registry.canonicalName(text[0..open]));
     const raw = text[open + 1 .. close];
     if (raw.len == 0 or std.mem.eql(u8, raw, "*")) return .{ .tool = tool, .text = text };
     var out: std.ArrayList(u8) = .empty;
@@ -144,6 +144,9 @@ test "permission rules: parsing" {
         try std.testing.expectEqualStrings(x[1], r.tool);
         if (x[2]) |want| try std.testing.expectEqualStrings(want, r.content.?) else try std.testing.expect(r.content == null);
     }
+    // All forms of a rule mean the tool as it is registered.
+    const name = try mcp_names.qualified(a, "搜索", "x");
+    for ([_][]const u8{ "mcp__搜索__x", "mcp__搜索__x()", "mcp__搜索__x(*)" }) |text| try std.testing.expectEqualStrings(name, (try parse(a, text)).tool);
 }
 
 test "permission rules: tool names" {

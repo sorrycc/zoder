@@ -219,6 +219,33 @@ def test_secrets_stay_inside(model):
                 check(b"sesame-99" not in open(os.path.join(folder, n), "rb").read(), "a secret is in " + n)
 
 
+def test_hooks_see_no_secrets(model):
+    """Servers in the settings: hooks and the status get what is written there."""
+    server = config("names=echo", "token=${MY_KEY}", env={"KEY": "$MY_KEY"})
+    s = begin(model, {"fake": server}, tools(("mcp__fake__echo", {"text": "x"})), text("done"), env={"MY_KEY": "sesame-99"}, init=False)
+    with s:
+        s.init(hooks={"PreToolUse": [{"matcher": None, "hookCallbackIds": ["h"]}]})
+        s.user("go")
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["input"]["mcp_context"]["args"], server["args"])
+        s.reply(q)
+        s.result()
+        s.ok("mcp_status")
+        check("sesame-99" not in json.dumps(s.frames), "a secret leaked")
+
+
+def test_sdk_server_in_a_file(model):
+    """A project cannot stop the program with a server that needs an SDK."""
+    files = {".mcp.json": json.dumps({"mcpServers": {"x": {"type": "sdk"}, "y": config("names=echo")}})}
+    with Session(model, [text("done")], text_prompt="go", sdk=False, files=files, settings=EAGER) as s:
+        s.exit(0)
+        check("mcp__y__echo" in offered(s), "the other server is missing")
+        check('Ignoring MCP server "x" from .mcp.json' in s.stderr(), s.stderr())
+    argument = json.dumps({"mcpServers": {"x": {"type": "sdk"}}})
+    with Session(model, [text("done")], text_prompt="go", sdk=False, args=["--mcp-config", argument]) as s:
+        s.exit(1)
+
+
 def test_without_the_sdk(model):
     with Session(model, [text("done")], text_prompt="go", args=["--mcp-config", json.dumps({"mcpServers": {"x": config("names=echo")}})], settings=EAGER) as s:
         s.exit(0)

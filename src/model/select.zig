@@ -33,6 +33,15 @@ pub const Selector = struct {
         return s.selection(arena, .{ .provider = main.provider, .model = model }, ctx);
     }
 
+    /// How much context the main conversation has with the model `key`.
+    pub fn window(s: *const Selector, arena: Allocator, key: []const u8) Allocator.Error!?u32 {
+        const x = s.choose(arena, .{ .purpose = .main, .session_id = "", .agent_id = null, .turn_index = 0, .main_key = key }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return x.params.context_window;
+    }
+
     fn selection(s: *const Selector, arena: Allocator, ref: providers.Ref, ctx: c.SelectContext) Allocator.Error!c.Selection {
         var prefs: providers.Preferences = if (s.settings) |st| try providers.preferencesFor(arena, st, ref.model.key) else .{};
         if (ctx.purpose == .main or (inherits(ctx.purpose) and std.mem.eql(u8, ref.model.key, ctx.main_key))) {
@@ -84,6 +93,10 @@ test "providers select: main, routing, parents and overrides" {
     const main = try s.choose(a, base);
     try std.testing.expectEqualStrings("big", main.model.id);
     try std.testing.expectEqual(5, main.params.max_output_tokens);
+    try std.testing.expectEqual(128_000, (try s.window(a, "p/big")).?);
+    const narrow: Selector = .{ .catalog = s.catalog, .overrides = .{ .preferences = .{ .context_window = 4000 } } };
+    try std.testing.expectEqual(4000, (try narrow.window(a, "p/big")).?);
+    try std.testing.expect(try s.window(a, "p/none") == null);
 
     const Case = struct { purpose: types.Purpose, want: []const u8, with_parent: bool = true };
     for ([_]Case{

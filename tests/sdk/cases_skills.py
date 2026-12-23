@@ -170,3 +170,14 @@ def test_broken_files(model):
     with begin(model, skills) as s:
         equal([x["name"] for x in s.frames_of_init["skills"]], ["odd"])
         check("Ignoring skill" in s.stderr() and "/bad/" in s.stderr(), s.stderr())
+
+
+def test_list_fits_the_model(model):
+    """The list gets its share of the context of the model that is chosen now."""
+    skills = {"s%d" % n: md("description: " + "about it " * 30, "x") for n in range(8)}
+    settings = {"model": {"preferences": {"p/m2": {"contextWindow": 1000}}}}
+    with begin(model, skills, settings=settings) as s:
+        s.ok("set_model", model="p/m2")
+        s.user("go")
+        s.result()
+        check("- s1" in sent(s) and "about it" not in sent(s), sent(s)[:2000])

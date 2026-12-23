@@ -174,7 +174,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     } else try out.print(a, "Successfully modified file: {s} ({d} replacements).", .{ s.path, plan.count });
     if (by_hook) try out.appendSlice(a, " A hook modified the edit parameters. Read the affected code before relying on its contents.");
     if (plan.stale) try out.appendSlice(a, " The file changed since your last read. Your edit was applied to the current contents; read it before relying on surrounding changes you have not seen.");
-    if (knows) try out.appendSlice(a, " The file state is current in your context; no need to read it back.");
+    if (knows) try out.appendSlice(a, text_file.current_hint);
     const mark = if (like.has_bom) "\u{FEFF}" else "";
     return .{
         .content = .{ .string = out.items },

@@ -350,7 +350,12 @@ const App = struct {
             return app.fail(exit_code.input, "Error: --permission-prompt-tool=stdio needs the prompt as an argument, because stdin carries the answers.\n", .{});
         const servers = try app.mcpServers(plan);
         var declared: std.ArrayList([]const u8) = .empty;
-        for (servers) |s| if (s.kind == .sdk) try declared.append(a, s.name);
+        for (servers) |s| if (s.kind == .sdk) {
+            // One in a file, perhaps of a cloned repository, must not end the program.
+            if (!(sdk and lines) and !std.mem.eql(u8, s.source, q.mcp_config.argument_source)) {
+                app.warn("Ignoring MCP server \"{s}\" from {s}: servers of type \"sdk\" need an SDK that runs them.", .{ s.name, s.source });
+            } else try declared.append(a, s.name);
+        };
         if (declared.items.len > 0 and !(sdk and lines))
             return app.fail(exit_code.failure, "Error: MCP servers of type \"sdk\" need an SDK that runs them.\n", .{});
         const loaded = choice.loaded orelse q.resume_session.Loaded{};
@@ -574,7 +579,7 @@ const App = struct {
                 .registry = &registry,
                 .data = plan.data,
                 .secrets = .{ .ptr = &sign_in, .get = q.oauth_flow.SignIn.secrets },
-                .max_tokens = app.positive("QODER_MAX_MCP_OUTPUT_TOKENS"),
+                .max_tokens = app.positive("QODER_CLI_MAX_MCP_OUTPUT_TOKENS"),
                 .max_description = app.positive("QODER_MAX_MCP_DESCRIPTION_LENGTH"),
             },
             .selection = try app.mcpSelection(plan),
@@ -608,7 +613,7 @@ const App = struct {
             .registry = &registry,
             .skills = skills,
             .skill_tool = &skill_tool,
-            .skill_budget = try app.skillBudget(plan, if (catalog.find(model_key)) |ref| ref.model.context_window else null, wire_model),
+            .skill_budget = try app.skillBudget(plan, if (fake == null) try custom.selector.window(a, model_key) else null, wire_model),
             .hidden_tools = never_shown,
             .hooks = &hooks,
             .hook_diagnostics = hook_problems,
@@ -716,11 +721,17 @@ const App = struct {
                 return q.json.get(x.expanded.get(layer), "mcpServers") orelse .null;
             }
         }.of;
+        const written = struct {
+            fn written(x: q.settings.Settings, layer: q.settings.Layer) q.json.Value {
+                return q.json.get(x.layers.get(layer), "mcpServers") orelse .null;
+            }
+        }.written;
         switch (try q.mcp_config.collect(a, app.io, .{
             .user = of(s, .user),
             .project = of(s, .project),
             .local = of(s, .local),
             .flag = of(s, .flag),
+            .written = .{ .user = written(s, .user), .project = written(s, .project), .local = written(s, .local), .flag = written(s, .flag) },
             .project_file = if (with_project) try std.fs.path.join(a, &.{ plan.cwd, ".mcp.json" }) else null,
             .environment = q.util.getenv(app.env, "QODER_MCP_CONFIG"),
             .arguments = plan.args.deferred.mcp_config,

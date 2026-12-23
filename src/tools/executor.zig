@@ -16,6 +16,7 @@ const update_json = @import("../permission/update_json.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const schema = @import("schema.zig");
 const spill = @import("spill.zig");
+const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
 
 pub const canceled_text = "[Request interrupted by user for tool use]";
@@ -209,6 +210,10 @@ const CallRun = struct {
     hook_stop: bool = false,
     /// Changes the mode after this call, not during it.
     late_updates: []const c.PermissionUpdate = &.{},
+    /// A hook gave another result.
+    replaced: bool = false,
+    /// What a hook left of the file that the call wrote; null: nothing readable.
+    file_now: ?c.FileState.State = null,
 
     fn start(x: *CallRun) void {
         const call = x.call;
@@ -579,11 +584,88 @@ const CallRun = struct {
         if (o.decision == .deny) x.blocked(o) catch {};
         const replacement = o.updated_output orelse if (x.tool.?.vtable.hook_context != null) o.updated_mcp_output else null;
         if (replacement) |v| if (!x.result.is_error) x.replaceOutput(v) catch {};
-        if (x.call.input_modified_by_hook) if (x.result.content == .string) {
-            const text = x.result.content.string;
-            x.result.content.string = std.fmt.allocPrint(x.call.arena, "{s}{s}[System] Tool input parameters were modified by a hook before execution.", .{ text, if (text.len > 0) "\n\n" else "" }) catch text;
-        };
+        if (o.ran and !x.result.is_error and x.written() != null)
+            if (x.run.rt.spawn(.{ .ctx = x, .func = lookedAgain }, lookAgain, x)) |_| return else |_| {};
+        x.conclude();
+    }
+
+    fn conclude(x: *CallRun) void {
+        if (x.call.input_modified_by_hook) x.addNotice("[System] Tool input parameters were modified by a hook before execution.") catch {};
         x.shorten();
+    }
+
+    /// Puts `text` behind what the tool said, in front of its pictures. As in
+    /// QC, the answer of an MCP server is a block of its own.
+    fn addNotice(x: *CallRun, text: []const u8) Allocator.Error!void {
+        const a = x.call.arena;
+        const content = &x.result.content;
+        if (content.* == .string) {
+            const old = content.string;
+            content.* = .{ .string = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ old, if (old.len == 0) "" else if (x.tool.?.vtable.hook_context != null and !x.replaced) "\n\n\n" else "\n\n", text }) };
+        } else if (content.* == .array) {
+            var list = json.emptyArray(a);
+            const last = for (0..content.array.items.len) |i| {
+                const at = content.array.items.len - 1 - i;
+                if (std.mem.eql(u8, json.str(content.array.items[at], "type"), "text")) break at;
+            } else null;
+            if (last == null) try json.push(&list, try json.object(a, .{ .type = "text", .text = try std.mem.concat(a, u8, &.{ "\n\n", text }) }));
+            for (content.array.items, 0..) |b, i| try json.push(&list, if (last == i)
+                try json.object(a, .{ .type = "text", .text = try std.fmt.allocPrint(a, "{s}\n\n\n{s}", .{ json.str(b, "text"), text }) })
+            else
+                b);
+            content.* = list;
+        }
+    }
+
+    // ---- files that hooks change --------------------------------------------
+
+    /// The state of the file that an Edit or Write call has just written.
+    fn written(x: *CallRun) ?c.FileState.State {
+        const name = x.tool.?.spec.name;
+        if (!std.mem.eql(u8, name, "Edit") and !std.mem.eql(u8, name, "Write")) return null;
+        return x.call.scope.read_state.get(json.str(x.call.input, "file_path"));
+    }
+
+    /// Formatters run as PostToolUse hooks. Without another look the agent
+    /// would be told that it knows the file, and its next Write be refused.
+    fn lookAgain(_: Allocator, x: *CallRun) c.Runtime.Result {
+        const t = text_file.read(x.call.arena, x.call.scope.rt.io, json.str(x.call.input, "file_path")) catch return .{};
+        if (t.not_text == null) x.file_now = .{ .hash = text_file.hash(t.content), .mtime_ms = t.mtime_ms, .full = true };
+        return .{};
+    }
+
+    fn lookedAgain(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx.?));
+        x.refreshFile() catch {};
+        x.conclude();
+    }
+
+    fn refreshFile(x: *CallRun) Allocator.Error!void {
+        const known = &x.call.scope.read_state;
+        const file = json.str(x.call.input, "file_path");
+        const old = x.written() orelse return;
+        const now = x.file_now orelse {
+            known.remove(file);
+            return x.dropHint();
+        };
+        var state = old;
+        state.mtime_ms = now.mtime_ms;
+        const changed = !std.mem.eql(u8, &old.hash, &now.hash);
+        if (changed) {
+            state = now;
+            state.not_in_context = true;
+        }
+        known.put(file, state) catch known.remove(file);
+        if (!changed) return;
+        x.dropHint();
+        if (x.result.content != .string) return;
+        x.result.content = .{ .string = try std.fmt.allocPrint(x.call.arena, "{s}\nA PostToolUse hook changed the file after your edit. The current file baseline was refreshed; read it before relying on surrounding contents.", .{x.result.content.string}) };
+    }
+
+    fn dropHint(x: *CallRun) void {
+        if (x.result.content != .string) return;
+        const text = x.result.content.string;
+        if (std.mem.endsWith(u8, text, text_file.current_hint)) x.result.content = .{ .string = text[0 .. text.len - text_file.current_hint.len] };
     }
 
     fn blocked(x: *CallRun, o: *const c.HookOutcome) Allocator.Error!void {
@@ -602,6 +684,7 @@ const CallRun = struct {
         } else own == .array;
         x.result.content = if (own == .string or blocks) own else .{ .string = try json.stringifyOpts(a, own, .{ .sort_keys = false }) };
         x.result.structured = own;
+        x.replaced = true;
         // The agent has not seen the file after all.
         const file = json.str(x.call.input, "file_path");
         if (std.mem.eql(u8, x.tool.?.spec.name, "Read")) if (x.call.scope.read_state.get(file)) |s| {
