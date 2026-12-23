@@ -80,7 +80,7 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
         const lower = std.ascii.allocLowerString(call.arena, uri.scheme) catch uri.scheme;
         return std.fmt.allocPrint(call.arena, "Unsupported protocol: \"{s}:\". Only http and https are supported.", .{lower}) catch "Unsupported protocol.";
     }
-    if (uri.host == null)
+    if (uri.host == null or uri.host.?.isEmpty())
         return std.fmt.allocPrint(call.arena, "Invalid URL: \"{s}\"", .{url}) catch "Invalid URL.";
     return null;
 }
@@ -153,7 +153,7 @@ pub const Cache = struct {
     }
 
     pub fn put(cache: *Cache, io: Io, gpa: Allocator, key: []const u8, page: CachedPage) Allocator.Error!void {
-        const size_bytes = page.content.len;
+        const size_bytes = @max(page.content.len, 1) + key.len;
         if (size_bytes > cache.max_bytes) return;
         cache.mutex.lockUncancelable(io);
         defer cache.mutex.unlock(io);
@@ -378,6 +378,7 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
                     if (util.trimSpace(location).len == 0) return .{ .failed = "Redirect missing Location header" };
                     const next_url = try url_mod.resolve(a, current_url, util.trimSpace(location)) orelse
                         return .{ .failed = "Redirect target URL is not valid" };
+                    if (next_url.len > max_url_length) return .{ .failed = "Redirect target URL is not valid" };
                     redirect_count += 1;
                     if (redirect_count > max_redirects) {
                         return .{ .failed = try std.fmt.allocPrint(a, "Too many redirects (exceeded {d})", .{max_redirects}) };
@@ -435,9 +436,11 @@ pub fn validateAndUpgradeUrl(a: Allocator, url: []const u8, allow_loopback: bool
         if (!(allow_loopback and net_guard.isLocalName(bare))) return null;
     }
     const keep_http = allow_loopback and net_guard.isLocalName(bare);
+    const orig_default_port: u16 = if (std.mem.eql(u8, p.scheme, "https")) 443 else 80;
     const scheme = if (std.mem.eql(u8, p.scheme, "http") and !keep_http) "https" else p.scheme;
     const default_port: u16 = if (std.mem.eql(u8, scheme, "https")) 443 else 80;
-    const port_part = if (p.explicit_port and p.port != default_port)
+    const keep_port = p.explicit_port and p.port != orig_default_port and p.port != default_port;
+    const port_part = if (keep_port)
         try std.fmt.allocPrint(a, ":{d}", .{p.port})
     else
         "";
@@ -730,6 +733,8 @@ test "web_fetch: URL validation, upgrade, and same-origin redirects" {
     const a = arena.allocator();
 
     try testing.expectEqualStrings("https://example.com/", (try validateAndUpgradeUrl(a, "http://example.com", false)).?);
+    try testing.expectEqualStrings("https://example.com/p", (try validateAndUpgradeUrl(a, "http://example.com:80/p", false)).?);
+    try testing.expectEqualStrings("https://example.com:8080/p", (try validateAndUpgradeUrl(a, "http://example.com:8080/p", false)).?);
     try testing.expectEqualStrings("https://example.com/a?b=1", (try validateAndUpgradeUrl(a, "https://Example.COM/a?b=1", false)).?);
     try testing.expect((try validateAndUpgradeUrl(a, "https://user:pass@example.com/", false)) == null);
     try testing.expect((try validateAndUpgradeUrl(a, "https://intranet/path", false)) == null);
@@ -880,11 +885,12 @@ test "web_fetch: redirect limit and cache LRU eviction" {
     try testing.expect(r_loop.is_error);
     try testing.expect(std.mem.find(u8, r_loop.content.string, "Too many redirects") != null);
 
-    // LRU eviction test.
-    var cache: Cache = .{ .max_bytes = 10, .ttl_ms = 60_000 };
+    // LRU eviction test (including key size accounting so empty pages cannot grow unboundedly).
+    var cache: Cache = .{ .max_bytes = 12, .ttl_ms = 60_000 };
     defer cache.deinit(testing.allocator);
     try cache.put(h.threaded.io(), testing.allocator, "k1", .{ .content = "123456", .fetched_at = "t", .bytes = 6, .code = 200, .code_text = "OK" });
     try cache.put(h.threaded.io(), testing.allocator, "k2", .{ .content = "abcdef", .fetched_at = "t", .bytes = 6, .code = 200, .code_text = "OK" });
     try testing.expect((try cache.get(h.threaded.io(), testing.allocator, a, "k1")) == null);
     try testing.expectEqualStrings("abcdef", (try cache.get(h.threaded.io(), testing.allocator, a, "k2")).?.content);
+    try testing.expect(cache.total_bytes <= cache.max_bytes);
 }

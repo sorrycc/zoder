@@ -63,10 +63,60 @@ pub fn formatIp(a: Allocator, ip: Io.net.IpAddress) Allocator.Error![]const u8 {
 
 /// A name that always means this machine.
 pub fn isLocalName(host: []const u8) bool {
-    const bare = std.mem.trim(u8, host, "[]");
+    const bare = std.mem.trimEnd(u8, std.mem.trim(u8, host, "[]"), ".");
     if (std.ascii.eqlIgnoreCase(bare, "localhost") or std.ascii.endsWithIgnoreCase(bare, ".localhost")) return true;
-    const ip = Io.net.IpAddress.parse(bare, 0) catch return false;
+    const ip = parseIpLiteral(bare, 0) orelse return false;
     return classify(ip) == .loopback;
+}
+
+/// Parses standard IPv4/IPv6 literals as well as non-canonical `inet_aton` IPv4
+/// forms (`127.1`, `0177.0.0.1`, `0x7f000001`, `2130706433`) so proxies cannot
+/// reinterpret them into loopback/private/link-local addresses.
+pub fn parseIpLiteral(host: []const u8, port: u16) ?Io.net.IpAddress {
+    const bare = std.mem.trimEnd(u8, std.mem.trim(u8, host, "[]"), ".");
+    if (bare.len == 0) return null;
+    if (Io.net.IpAddress.parse(bare, port)) |ip| return ip else |_| {}
+    if (parseLegacyIpv4(bare)) |bytes| return .{ .ip4 = .{ .bytes = bytes, .port = port } };
+    return null;
+}
+
+fn parseLegacyIpv4(s: []const u8) ?[4]u8 {
+    var parts: [4]u32 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or count >= 4) return null;
+        parts[count] = parseIpv4Part(seg) orelse return null;
+        count += 1;
+    }
+    const val: u32 = switch (count) {
+        1 => parts[0],
+        2 => blk: {
+            if (parts[0] > 0xff or parts[1] > 0xffffff) return null;
+            break :blk (parts[0] << 24) | parts[1];
+        },
+        3 => blk: {
+            if (parts[0] > 0xff or parts[1] > 0xff or parts[2] > 0xffff) return null;
+            break :blk (parts[0] << 24) | (parts[1] << 16) | parts[2];
+        },
+        4 => blk: {
+            if (parts[0] > 0xff or parts[1] > 0xff or parts[2] > 0xff or parts[3] > 0xff) return null;
+            break :blk (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+        },
+        else => return null,
+    };
+    return .{ @intCast((val >> 24) & 0xff), @intCast((val >> 16) & 0xff), @intCast((val >> 8) & 0xff), @intCast(val & 0xff) };
+}
+
+fn parseIpv4Part(seg: []const u8) ?u32 {
+    if (std.mem.startsWith(u8, seg, "0x") or std.mem.startsWith(u8, seg, "0X")) {
+        if (seg.len == 2) return null;
+        return std.fmt.parseInt(u32, seg[2..], 16) catch null;
+    }
+    if (seg.len > 1 and seg[0] == '0') {
+        return std.fmt.parseInt(u32, seg[1..], 8) catch null;
+    }
+    return std.fmt.parseInt(u32, seg, 10) catch null;
 }
 
 pub fn classify(ip: Io.net.IpAddress) Kind {
@@ -145,12 +195,12 @@ pub fn resolvePublic(
     if (isLocalName(bare) and !allow_loopback) return .{ .refused = blockedReason(.loopback) };
 
     const proxied = try isProxied(hc, a, scheme, host, port);
-    if (Io.net.IpAddress.parse(bare, port)) |ip| {
+    if (parseIpLiteral(bare, port)) |ip| {
         const kind = classify(ip);
         if (!allowed(kind, allow_loopback)) return .{ .refused = blockedReason(kind) };
         if (proxied) return .{ .places = try a.dupe(?[]const u8, &.{null}) };
         return .{ .places = try a.dupe(?[]const u8, &.{try formatIp(a, ip)}) };
-    } else |_| {}
+    }
 
     if (proxied) return .{ .places = try a.dupe(?[]const u8, &.{null}) };
 
@@ -213,7 +263,7 @@ test "net_guard: IP classification and local names" {
         .{ "2001:4860:4860::8888", .public },
     }) |x| try testing.expectEqual(x[1], classify(try .parse(x[0], 0)));
 
-    for ([_][]const u8{ "localhost", "LOCALHOST", "a.localhost", "127.1.1.1", "::1", "[::1]" }) |h|
+    for ([_][]const u8{ "localhost", "LOCALHOST", "localhost.", "a.localhost.", "127.1.1.1", "127.1", "0177.0.0.1", "0x7f000001", "::1", "[::1]" }) |h|
         try testing.expect(isLocalName(h));
     for ([_][]const u8{ "localhost.example.com", "10.0.0.1", "example.com" }) |h|
         try testing.expect(!isLocalName(h));
@@ -255,6 +305,11 @@ test "net_guard: resolvePublic blocks private and loopback addresses" {
     defer proxied_hc.deinit();
     try testing.expect((try resolvePublic(&proxied_hc, a, "https", "169.254.169.254", 443, false)) == .refused);
     try testing.expect((try resolvePublic(&proxied_hc, a, "https", "localhost", 443, false)) == .refused);
+    try testing.expect((try resolvePublic(&proxied_hc, a, "https", "localhost.", 443, false)) == .refused);
+    try testing.expect((try resolvePublic(&proxied_hc, a, "https", "127.1", 443, false)) == .refused);
+    try testing.expect((try resolvePublic(&proxied_hc, a, "https", "0177.0.0.1", 443, false)) == .refused);
+    try testing.expect((try resolvePublic(&proxied_hc, a, "https", "0x7f.0.0.1", 443, false)) == .refused);
+    try testing.expect((try resolvePublic(&proxied_hc, a, "https", "169.254.43518", 443, false)) == .refused);
     const via_proxy = try resolvePublic(&proxied_hc, a, "https", "93.184.216.34", 443, false);
     try testing.expect(via_proxy == .places and via_proxy.places.len == 1 and via_proxy.places[0] == null);
     // Proxied hostnames let the proxy resolve DNS (e.g. corporate or TUN fake-IP networks).

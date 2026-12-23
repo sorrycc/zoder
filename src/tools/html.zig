@@ -248,6 +248,7 @@ const Converter = struct {
     /// When inside `<a>`, inline text is accumulated here until `</a>`.
     link_buf: std.ArrayList(u8) = .empty,
     link_href: ?[]const u8 = null,
+    link_leading_space: bool = false,
     /// Tag name currently skipping all body content (e.g. `script`, `style`).
     skip_tag: ?[]const u8 = null,
     pre_depth: u16 = 0,
@@ -308,12 +309,15 @@ const Converter = struct {
     fn flushLink(c: *Converter) Allocator.Error!void {
         const href = c.link_href orelse return;
         c.link_href = null;
+        const leading_space = c.link_leading_space;
+        c.link_leading_space = false;
+        const trailing_space = c.pending_space;
+        c.pending_space = false;
         const text = util.trimSpace(c.link_buf.items);
         if (text.len > 0) {
             if (c.line_start and c.blockquote_depth > 0) try c.emitQuotePrefix();
-            if (c.pending_space and !c.line_start) {
+            if (leading_space and !c.line_start) {
                 try c.out.append(c.a, ' ');
-                c.pending_space = false;
             }
             if (href.len > 0 and !isUnsafeHref(href)) {
                 try c.out.print(c.a, "[{s}]({s})", .{ text, href });
@@ -322,6 +326,9 @@ const Converter = struct {
             }
             c.line_start = false;
             c.newline_run = 0;
+            if (trailing_space) c.pending_space = true;
+        } else if (leading_space or trailing_space) {
+            if (!c.line_start) c.pending_space = true;
         }
         c.link_buf.clearRetainingCapacity();
     }
@@ -379,7 +386,9 @@ const Converter = struct {
             return;
         }
         if (!closing and isSkippedTag(name)) {
-            if (!isSelfClosing(attrs)) c.skip_tag = skippedTagStatic(name);
+            // In HTML5 only foreign elements like <svg/> can self-close; raw-text
+            // elements like <script src=https://x/> never self-close.
+            if (!(std.mem.eql(u8, name, "svg") and isSelfClosing(attrs))) c.skip_tag = skippedTagStatic(name);
             return;
         }
 
@@ -518,6 +527,8 @@ const Converter = struct {
                 const raw_href = findAttr(attrs, "href") orelse "";
                 var href_buf: std.ArrayList(u8) = .empty;
                 try decodeEntities(c.a, &href_buf, util.trimSpace(raw_href));
+                c.link_leading_space = c.pending_space;
+                c.pending_space = false;
                 c.link_href = href_buf.items;
                 c.link_buf.clearRetainingCapacity();
             } else {
@@ -896,8 +907,8 @@ test "html: example.com and rich markdown conversion" {
     );
 
     // Modern example.com has <title> in <head> and only <p> in <body>.
-    const title_only = "<!doctype html><html lang=en><head><title>Example Domain</title><style>body{}</style></head><body><p>Body text.</p><script src=/s.js></script></body></html>";
-    try testing.expectEqualStrings("Example Domain\n\nBody text.", try toMarkdown(a, title_only));
+    const title_only = "<!doctype html><html lang=en><head><title>Example Domain</title><style>body{}</style></head><body><p>See <a href=\"https://example.org\">docs</a> now.</p><script src=https://example.com/>alert(1)</script></body></html>";
+    try testing.expectEqualStrings("Example Domain\n\nSee [docs](https://example.org) now.", try toMarkdown(a, title_only));
 
     const rich =
         \\<h2>List &amp; Code &#x2713;</h2>

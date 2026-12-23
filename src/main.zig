@@ -401,17 +401,24 @@ const App = struct {
         // For everything but the model.
         var net: q.fetch.HttpClient = undefined;
         net.init(app.gpa, app.io, app.env);
-        // Runs before `rt.deinit`: jobs must end while their client exists.
+        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1");
+        var host: q.ToolHost = .{ .rt = rt, .data = plan.data, .home = plan.paths.home, .config_dir_name = plan.paths.dir_name };
+        var web_fetch: q.web_fetch_tool = .{
+            .host = &host,
+            .client = &net,
+            .allow_loopback = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_WEBFETCH_ALLOW_LOOPBACK"), "1"),
+        };
+        // Runs before `rt.deinit`: jobs must end while their client and cache exist.
         defer if (!app.leave_now) {
             rt.root_cancel.set();
             while (rt.inflight > 0) rt.pumpOnce();
+            web_fetch.deinit(app.gpa);
             if (fake == null) custom.deinit();
             net.deinit();
         };
 
         var registry: q.contracts.Registry = .init(app.gpa);
         defer registry.deinit();
-        var host: q.ToolHost = .{ .rt = rt, .data = plan.data, .home = plan.paths.home, .config_dir_name = plan.paths.dir_name };
         var inbox: q.inbox = .init(app.gpa);
         defer inbox.deinit();
         var tasks: q.tasks = .{ .rt = rt, .output = undefined, .inbox = &inbox };
@@ -442,13 +449,6 @@ const App = struct {
         agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
         agents.messages = agents.sessions and q.send_message.enabled(app.env);
         var background: q.background = undefined;
-        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1");
-        var web_fetch: q.web_fetch_tool = .{
-            .host = &host,
-            .client = &net,
-            .allow_loopback = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_WEBFETCH_ALLOW_LOOPBACK"), "1"),
-        };
-        defer if (!app.leave_now) web_fetch.deinit(app.gpa);
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
         if (agents.messages) try builtin.append(a, try q.send_message.tool(a, &background));
         try builtin.appendSlice(a, &.{

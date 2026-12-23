@@ -154,11 +154,13 @@ pub fn check(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error!
     }
     const parsed = try url_mod.parse(a, url);
     if (parsed) |p| {
-        if (try matchRules(a, s, p.host, p.path)) |d| return d;
-        if (isPreapprovedHost(p.host, p.path)) return .{ .allow = .{} };
+        const host = normalizeHost(p.host);
+        const path = try normalizePath(a, p.path);
+        if (try matchRules(a, s, host, path)) |d| return d;
+        if (isPreapprovedHost(host, path)) return .{ .allow = .{} };
     }
     const suggestion_rule = if (parsed) |p|
-        try std.fmt.allocPrint(a, "WebFetch({s})", .{p.host})
+        try std.fmt.allocPrint(a, "WebFetch({s})", .{normalizeHost(p.host)})
     else
         try a.dupe(u8, "WebFetch");
     const suggestions = try a.alloc(c.PermissionUpdate, 1);
@@ -174,10 +176,12 @@ pub fn check(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error!
 pub fn denied(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error!?c.Reason {
     if (url.len == 0) return .{ .kind = .other, .message = "No URL was provided, so it cannot be checked." };
     const p = try url_mod.parse(a, url) orelse return null;
+    const host = normalizeHost(p.host);
+    const path = try normalizePath(a, p.path);
     for (s.list(.deny)) |r| {
         const content = r.content orelse continue;
         if (!rules.toolMatches(r.tool, "WebFetch")) continue;
-        if (ruleContentMatches(content, p.host, p.path)) {
+        if (ruleContentMatches(content, host, path)) {
             return .{
                 .kind = .rule,
                 .message = try std.fmt.allocPrint(a, "Permission to use WebFetch has been denied by rule {s}.", .{r.text}),
@@ -186,6 +190,43 @@ pub fn denied(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error
         }
     }
     return null;
+}
+
+fn normalizeHost(host: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, host, ".");
+}
+
+/// Resolves `.` and `..` segments (including `%2e` / `%2E` and backslashes) so
+/// path traversal cannot bypass preapproved path prefixes or path deny rules.
+fn normalizePath(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len == 0) return "/";
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitAny(u8, std.mem.trimStart(u8, raw, "/"), "/\\");
+    while (it.next()) |seg| {
+        const dots = dotCount(seg);
+        if (dots == 2) {
+            _ = parts.pop();
+        } else if (dots == 0) {
+            try parts.append(a, seg);
+        } else if (it.peek() == null) {
+            try parts.append(a, "");
+        }
+    }
+    if (parts.items.len == 0) return "/";
+    return std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", parts.items)});
+}
+
+fn dotCount(name: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < name.len) : (n += 1) {
+        if (name[i] == '.') {
+            i += 1;
+        } else if (std.ascii.startsWithIgnoreCase(name[i..], "%2e")) {
+            i += 3;
+        } else return 0;
+    }
+    return if (n <= 2) n else 0;
 }
 
 fn matchRules(a: Allocator, s: *const Snapshot, host: []const u8, path: []const u8) Allocator.Error!?c.Decision {
@@ -292,4 +333,14 @@ test "permission web_fetch: precedence and suggestions" {
     });
     const allow_d = try check(a, s, "https://example.com/page");
     try testing.expect(allow_d == .allow and allow_d.allow.explicit);
+
+    // Path traversal cannot bypass preapproved path prefixes or deny rules.
+    try testing.expect((try check(a, s, "https://github.com/QwenLM/../OtherOwner/repo")) == .ask);
+    try testing.expect((try check(a, s, "https://github.com/QwenLM/%2e%2e/OtherOwner/repo")) == .ask);
+    try testing.expect((try check(a, s, "https://nodejs.org./api/fs.html")) == .deny);
+    s.deny = try s.arena.allocator().dupe(rules.Rule, &.{
+        try rules.parse(s.arena.allocator(), "WebFetch(nodejs.org/api/fs.html)"),
+    });
+    try testing.expect((try check(a, s, "https://nodejs.org/api/./fs.html")) == .deny);
+    try testing.expect((try check(a, s, "https://nodejs.org/api/x/../fs.html")) == .deny);
 }
