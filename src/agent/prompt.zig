@@ -147,7 +147,7 @@ pub const Context = struct {
     bypass: bool = false,
 };
 
-const bypass_text =
+pub const bypass_text =
     \\<system-reminder>
     \\While bypass permissions mode is active:
     \\

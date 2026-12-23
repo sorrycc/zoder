@@ -13,6 +13,7 @@ const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const history = @import("../model/history.zig");
 const tokens = @import("../model/tokens.zig");
+const attachments = @import("attachments.zig");
 const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
@@ -135,7 +136,7 @@ fn dropRounds(a: Allocator, messages: []const Message, n: usize) Allocator.Error
     if (n == 0 or starts.len < 2) return messages;
     const rest = messages[starts[@min(n, starts.len - 1)]..];
     // The agent still has to know where it is.
-    const first = try std.mem.concat(a, Block, &.{ contextBlocks(messages), &.{.{ .text = .{ .text = truncated_text } }} });
+    const first = try std.mem.concat(a, Block, &.{ try contextBlocks(a, messages), &.{.{ .text = .{ .text = truncated_text } }} });
     return std.mem.concat(a, Message, &.{ &.{.{ .role = .user, .blocks = first }}, rest });
 }
 
@@ -273,13 +274,23 @@ fn summaryMessage(a: Allocator, summary: []const u8, transcript: ?[]const u8, go
     return out.items;
 }
 
-/// The blocks in front of the first prompt that describe the environment.
-fn contextBlocks(messages: []const Message) []const Block {
+/// The blocks in front of the first prompt that describe the environment,
+/// skipping any per-turn `@` attachments interleaved before `bypass_text`.
+fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]const Block {
     if (messages.len == 0 or messages[0].role != .user) return &.{};
     const blocks = messages[0].blocks;
-    var n: usize = 0;
-    while (n < blocks.len and blocks[n] == .text and std.mem.startsWith(u8, blocks[n].text.text, "<system-reminder>")) n += 1;
-    return blocks[0..n];
+    var out: std.ArrayList(Block) = .empty;
+    var i: usize = 0;
+    while (i < blocks.len and blocks[i] == .text) : (i += 1) {
+        const text = blocks[i].text.text;
+        if (std.mem.startsWith(u8, text, attachments.tool_pair_prefix)) {
+            if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.truncated_note_prefix)) i += 1;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, text, "<system-reminder>")) break;
+        try out.append(a, blocks[i]);
+    }
+    return out.items;
 }
 
 /// Whether the user messages already say `text`.
@@ -652,7 +663,7 @@ const Job = struct {
         const a = j.arena.allocator();
         const transcript = if (j.m.store) |s| s.path() else null;
         var first: std.ArrayList(Block) = .empty;
-        try first.appendSlice(a, contextBlocks(j.all));
+        try first.appendSlice(a, try contextBlocks(a, j.all));
         try first.append(a, .{ .text = .{ .text = try summaryMessage(a, j.summary, transcript, j.parts.unanswered.len == 0) } });
         if (j.parts.tail.len > 0) {
             j.note = if (j.with_tail) seen_text else unseen_text;
@@ -801,7 +812,7 @@ const Job = struct {
             }) });
         }
         const first = j.messages.items[0].blocks;
-        for (first[contextBlocks(j.all).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
+        for (first[(try contextBlocks(a, j.all)).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
         log.vtable.barrier(log.ptr, j.cont(written));
     }
 
@@ -1009,4 +1020,21 @@ test "compact: the request" {
     const with = try directiveText(a, "qwen3", " keep names\n", true);
     try expect(std.mem.find(u8, with, "\n\nAdditional Instructions:\nkeep names\n\n") != null);
     try expect(std.mem.endsWith(u8, with, "the work that it asks for."));
+}
+
+test "compact: contextBlocks skips per-turn @ attachments and keeps bypass reminder" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const blocks = [_]Block{
+        .{ .text = .{ .text = "<system-reminder>\n# Environment\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "<system-reminder>\nToday's date is 2026-01-02.\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "<system-reminder>\n[tool_use: Read { path: \"/w/a.txt\" }]\n[tool_result: <content>\nhi\n</content>]\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "Note: The file /w/a.txt was too large and has been truncated to the first 1 lines.\n" } },
+        .{ .text = .{ .text = "<system-reminder>\nWhile bypass permissions mode is active:\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "check @a.txt" } },
+    };
+    const msgs = [_]Message{.{ .role = .user, .blocks = &blocks }};
+    const kept = try contextBlocks(arena.allocator(), &msgs);
+    try expectEqual(3, kept.len);
+    try std.testing.expect(std.mem.startsWith(u8, kept[2].text.text, "<system-reminder>\nWhile bypass"));
 }

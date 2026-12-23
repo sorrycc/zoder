@@ -661,6 +661,7 @@ const App = struct {
             .args = args,
             .env = app.env,
             .user_root = plan.paths.user_root,
+            .home = plan.paths.home,
             .cwd = plan.cwd,
             .model_display = display,
             .model_wire = wire_model,

@@ -48,6 +48,7 @@ request; anything not listed here is a failure.
 | `auto-compact`, `overflow-compact`, `manual-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
+| `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
 
 ## Not covered by a scenario
 
@@ -67,7 +68,8 @@ request; anything not listed here is a failure.
 | Two processes cannot continue the same session | QC lets both write |
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
 | In a small context window, automatic compaction reserves at most half of it for the summary, and a quarter of the rest as a buffer | QC's fixed reserves can leave nothing, so that it compacts before every request |
-| Images, PDF files and notebooks cannot be read | Out of scope |
+| Images, PDF files and notebooks cannot be read | Out of scope; `@` references to them attach an unsupported notice instead of file content |
+| `@` references apply the full `Read` permission check (allowed directories, symlinks, tool-wide `Read` deny, and `Read` ask rules) and hide denied entries inside `@dir` listings | QC's `isFileReadDenied` only checks lexical `Read(...)` content deny rules, letting `@` bypass directory boundaries, symlinks, `Read` tool denies, and `ask` rules |
 | An error inside a Gemini stream is reported with its text, and repeated only when it is transient | QC ignores the event and repeats every request until the attempts run out |
 | An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
 | Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |

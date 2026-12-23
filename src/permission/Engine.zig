@@ -322,8 +322,13 @@ pub const Access = struct {
 
     /// For files found below a directory without following links.
     pub fn hides(x: Access, a: Allocator, path: []const u8) Allocator.Error!bool {
+        return x.hidesFacts(a, .{ .lexical = path, .real = null });
+    }
+
+    /// Like `hides`, checking both the lexical path and its resolved target.
+    pub fn hidesFacts(x: Access, a: Allocator, facts: paths.Facts) Allocator.Error!bool {
         const s = x.s orelse return false;
-        return try paths.readDeny(a, s, try s.workspace(a, x.scope.workspace), .{ .lexical = path, .real = null }) != null;
+        return try paths.readDeny(a, s, try s.workspace(a, x.scope.workspace), facts) != null;
     }
 };
 

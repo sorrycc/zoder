@@ -1,0 +1,833 @@
+//! `@file` and `@directory` prompt references: parsing, permission checks,
+//! bounded reads, directory listings, and formatting. Follows QC
+//! `attachments/at-mentions.ts`, `attachments/generators/file-generators.ts`,
+//! and `attachments/models/file-attachments.ts`, while enforcing the full
+//! `Read` permission policy on every referenced path.
+
+const std = @import("std");
+const c = @import("../runtime/contracts.zig");
+const util = @import("../base/util.zig");
+const tokens = @import("../model/tokens.zig");
+const Engine = @import("../permission/Engine.zig");
+const paths = @import("../permission/paths.zig");
+const read_tool = @import("../tools/read.zig");
+const text_file = @import("../tools/text_file.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const timeout_ms: i64 = 10_000;
+const max_dir_entries: usize = 1000;
+/// 85% of MAX_READ_TOKENS (25,000), expressed in quarter-tokens.
+const token_truncation_quarters: tokens.Quarters = read_tool.max_output_tokens * 4 * 85 / 100;
+const unknown_permissions = "?????????";
+const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+/// Prefix that marks a per-turn `@` attachment block so compaction keeps only
+/// startup environment/instruction blocks.
+pub const tool_pair_prefix = "<system-reminder>\n[tool_use: ";
+pub const truncated_note_prefix = "Note: The file ";
+
+pub const Range = struct {
+    /// 1-based starting line.
+    offset: u32,
+    /// Number of lines to read.
+    limit: u32,
+};
+
+pub const Mention = struct {
+    /// Absolute normalized path.
+    path: []const u8,
+    range: ?Range = null,
+};
+
+pub const RecordedRead = struct {
+    path: []const u8,
+    state: c.FileState.State,
+};
+
+pub const Result = struct {
+    /// Text blocks to inject directly before the user prompt. Each ends with
+    /// `\n` to match QC's inter-message merge seam.
+    blocks: []const []const u8 = &.{},
+    /// Read baselines to apply to `scope.read_state` on the main thread.
+    reads: []const RecordedRead = &.{},
+};
+
+pub const CollectOptions = struct {
+    mentions: []const Mention,
+    /// Parallel to `mentions`: mtime of an existing full, in-context read
+    /// baseline from `scope.read_state`, or null.
+    already_read: []const ?i64,
+    access: Engine.Access,
+    cancel: *const c.Cancel,
+    budget_ms: i64 = timeout_ms,
+};
+
+// ---- parsing ----------------------------------------------------------------
+
+const RawMention = struct {
+    value: []const u8,
+    quoted: bool,
+};
+
+/// Extracts deduplicated `@` file/directory mentions from `input`, resolved
+/// against `cwd` and `home`. Bare unquoted names matching `agent_names` are
+/// skipped so `@AgentName` keeps precedence over a same-named file.
+pub fn parseMentions(
+    a: Allocator,
+    input: []const u8,
+    cwd: []const u8,
+    home: []const u8,
+    agent_names: []const []const u8,
+) Allocator.Error![]const Mention {
+    if (std.mem.findScalar(u8, input, '@') == null) return &.{};
+    const raw_list = try scanAtMentions(a, input);
+    var out: std.ArrayList(Mention) = .empty;
+    for (raw_list) |m| {
+        if (!m.quoted and containsName(agent_names, m.value)) continue;
+        const parsed = splitLineRange(m.value) orelse continue;
+        if (parsed.raw_path.len == 0) continue;
+        const abs = try resolvePath(a, cwd, home, parsed.raw_path) orelse continue;
+        const item: Mention = .{ .path = abs, .range = parsed.range };
+        if (hasDuplicate(out.items, item)) continue;
+        try out.append(a, item);
+    }
+    return out.items;
+}
+
+fn containsName(list: []const []const u8, name: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+    return false;
+}
+
+fn hasDuplicate(list: []const Mention, item: Mention) bool {
+    for (list) |x| {
+        if (!std.mem.eql(u8, x.path, item.path)) continue;
+        if (x.range == null and item.range == null) return true;
+        if (x.range) |xr| if (item.range) |ir| if (xr.offset == ir.offset and xr.limit == ir.limit) return true;
+    }
+    return false;
+}
+
+fn resolvePath(a: Allocator, cwd: []const u8, home: []const u8, raw: []const u8) Allocator.Error!?[]const u8 {
+    if (std.mem.eql(u8, raw, "~")) {
+        if (home.len == 0) return null;
+        return try std.fs.path.resolve(a, &.{home});
+    }
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        if (home.len == 0) return null;
+        return try std.fs.path.resolve(a, &.{ home, raw[2..] });
+    }
+    return try std.fs.path.resolve(a, &.{ cwd, raw });
+}
+
+const SplitPath = struct {
+    raw_path: []const u8,
+    range: ?Range = null,
+};
+
+/// Parses trailing `#L(\d+)(?:-L?(\d+))?$` as in QC `file-generators.ts`.
+/// Returns null when a `#L...` range suffix is syntactically present but
+/// invalid (e.g. `#L0`, `#L4-2`, or integer overflow).
+fn splitLineRange(value: []const u8) ?SplitPath {
+    const hash = std.mem.lastIndexOf(u8, value, "#L") orelse return .{ .raw_path = value };
+    const tail = value[hash + 2 ..];
+    if (tail.len == 0 or !std.ascii.isDigit(tail[0])) return .{ .raw_path = value };
+
+    var i: usize = 0;
+    while (i < tail.len and std.ascii.isDigit(tail[i])) i += 1;
+    const first_digits = tail[0..i];
+    var second_digits: ?[]const u8 = null;
+    if (i < tail.len) {
+        if (tail[i] != '-') return .{ .raw_path = value };
+        i += 1;
+        if (i < tail.len and tail[i] == 'L') i += 1;
+        const start2 = i;
+        while (i < tail.len and std.ascii.isDigit(tail[i])) i += 1;
+        if (i == start2 or i != tail.len) return .{ .raw_path = value };
+        second_digits = tail[start2..i];
+    }
+
+    const offset = std.fmt.parseInt(u32, first_digits, 10) catch return null;
+    const end = if (second_digits) |d| (std.fmt.parseInt(u32, d, 10) catch return null) else offset;
+    if (offset < 1 or end < offset) return null;
+    const diff = end - offset;
+    if (diff == std.math.maxInt(u32)) return null;
+    return .{
+        .raw_path = value[0..hash],
+        .range = .{ .offset = offset, .limit = diff + 1 },
+    };
+}
+
+/// Scans boundary-delimited `@"..."` and unquoted POSIX `@...` tokens.
+fn scanAtMentions(a: Allocator, input: []const u8) Allocator.Error![]const RawMention {
+    var out: std.ArrayList(RawMention) = .empty;
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, input, i, '@')) |at| {
+        if (!isBoundaryBefore(input, at)) {
+            i = at + 1;
+            continue;
+        }
+        const start = at + 1;
+        if (start >= input.len) break;
+        if (input[start] == '"') {
+            if (std.mem.findScalarPos(u8, input, start + 1, '"')) |close| {
+                if (close > start + 1) {
+                    try out.append(a, .{ .value = input[start + 1 .. close], .quoted = true });
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i = start;
+            continue;
+        }
+        var j = start;
+        while (j < input.len) {
+            if (input[j] == '\\') {
+                if (j + 1 >= input.len) break;
+                const next = decodeCp(input[j + 1 ..]);
+                if (isLineTerminator(next.cp)) break;
+                j += 1 + next.len;
+                continue;
+            }
+            const cur = decodeCp(input[j..]);
+            if (cur.cp == '"' or isWhitespaceCp(cur.cp)) break;
+            j += cur.len;
+        }
+        if (j == start) {
+            i = start;
+            continue;
+        }
+        const trimmed = trimTrailingPunctuation(input[start..j]);
+        const unescaped = try unescapePosix(a, trimmed);
+        try out.append(a, .{ .value = unescaped, .quoted = false });
+        i = j;
+    }
+    return out.items;
+}
+
+const Decoded = struct { cp: u21, len: usize };
+
+fn decodeCp(slice: []const u8) Decoded {
+    const n = std.unicode.utf8ByteSequenceLength(slice[0]) catch return .{ .cp = slice[0], .len = 1 };
+    if (n > slice.len) return .{ .cp = slice[0], .len = 1 };
+    const cp = std.unicode.utf8Decode(slice[0..n]) catch return .{ .cp = slice[0], .len = 1 };
+    return .{ .cp = cp, .len = n };
+}
+
+fn decodeLastCp(slice: []const u8) Decoded {
+    var k: usize = 1;
+    while (k < slice.len and k < 4 and (slice[slice.len - k] & 0xc0) == 0x80) k += 1;
+    const start = slice.len - k;
+    const d = decodeCp(slice[start..]);
+    if (d.len == k) return d;
+    return .{ .cp = slice[slice.len - 1], .len = 1 };
+}
+
+fn isBoundaryBefore(input: []const u8, pos: usize) bool {
+    if (pos == 0) return true;
+    const prev = decodeLastCp(input[0..pos]).cp;
+    return isWhitespaceCp(prev) or isCjkBoundaryPunct(prev);
+}
+
+fn isWhitespaceCp(cp: u21) bool {
+    return switch (cp) {
+        ' ', '\t', '\n', '\r', 0x0b, 0x0c, 0x00a0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => true,
+        else => false,
+    };
+}
+
+fn isLineTerminator(cp: u21) bool {
+    return cp == '\n' or cp == '\r' or cp == 0x2028 or cp == 0x2029;
+}
+
+fn isCjkBoundaryPunct(cp: u21) bool {
+    return switch (cp) {
+        0x3002, // 。
+        0xff01, // ！
+        0xff1f, // ？
+        0x3001, // 、
+        => true,
+        else => false,
+    };
+}
+
+fn isTrailingPunct(cp: u21) bool {
+    return switch (cp) {
+        '.', ',', ';', ':', '!', '?', ')', '}', ']' => true,
+        else => isCjkBoundaryPunct(cp),
+    };
+}
+
+/// Drops trailing sentence punctuation from an unquoted POSIX token unless
+/// escaped by an odd number of immediately preceding backslashes.
+fn trimTrailingPunctuation(raw: []const u8) []const u8 {
+    var end = raw.len;
+    while (end > 0) {
+        const last = decodeLastCp(raw[0..end]);
+        if (!isTrailingPunct(last.cp)) break;
+        const before = end - last.len;
+        var slashes: usize = 0;
+        while (slashes < before and raw[before - 1 - slashes] == '\\') slashes += 1;
+        if (slashes % 2 == 1) break;
+        end = before;
+    }
+    return raw[0..end];
+}
+
+fn unescapePosix(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, raw, '\\') == null) return raw;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            const next = decodeCp(raw[i + 1 ..]);
+            try out.appendSlice(a, raw[i + 1 ..][0..next.len]);
+            i += 1 + next.len;
+        } else {
+            try out.append(a, raw[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+// ---- attachment generation (worker-safe) ------------------------------------
+
+/// Resolves each parsed mention against permissions and the file system.
+/// Must run on a worker thread. Caller retains/releases `opts.access`.
+pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Result {
+    if (opts.mentions.len == 0) return .{};
+    const deadline_ns = util.nowNs(io) + @as(i128, opts.budget_ms) * std.time.ns_per_ms;
+    var blocks: std.ArrayList([]const u8) = .empty;
+    var reads: std.ArrayList(RecordedRead) = .empty;
+    var newly_full: std.StringHashMapUnmanaged(i64) = .empty;
+
+    for (opts.mentions, 0..) |m, idx| {
+        if (opts.cancel.requested()) break;
+        if (opts.budget_ms > 0 and util.nowNs(io) >= deadline_ns) break;
+        if (std.mem.findScalar(u8, m.path, 0) != null) continue;
+        if (read_tool.isBlockedDevice(m.path)) continue;
+
+        const facts = try paths.resolve(a, io, m.path);
+        if (try opts.access.read(a, facts) != .automatic) continue;
+
+        const st = Io.Dir.cwd().statFile(io, m.path, .{}) catch continue;
+        if (st.kind == .directory) {
+            if (try formatDirectory(a, io, m.path, opts.access)) |block| try blocks.append(a, block);
+            continue;
+        }
+        if (st.kind != .file) continue;
+
+        const mtime_ms = st.mtime.toMilliseconds();
+        const prior = newly_full.get(m.path) orelse opts.already_read[idx];
+        if (prior) |known_mtime| if (mtime_ms <= known_mtime) continue;
+
+        const ext = std.fs.path.extension(m.path);
+        if (read_tool.listed(&read_tool.unsupported_extensions, ext)) {
+            const msg = try std.fmt.allocPrint(a, "Reading {s} files is not supported by qodercli-zig.", .{ext});
+            try blocks.append(a, try formatFileBlock(a, m.path, null, msg));
+            continue;
+        }
+        if (read_tool.listed(&read_tool.binary_extensions, ext)) continue;
+
+        if (m.range == null and st.size > read_tool.max_output_bytes) continue;
+
+        const t = text_file.read(a, io, m.path) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        const timestamp = if (t.mtime_ms != 0) t.mtime_ms else mtime_ms;
+
+        if (m.range) |r| {
+            const page = read_tool.slice(t.content, r.offset - 1, r.limit);
+            if (tokens.text(page.text) > read_tool.max_output_tokens) continue;
+            try blocks.append(a, try formatFileBlock(a, m.path, r, page.text));
+            try reads.append(a, .{
+                .path = m.path,
+                .state = .{
+                    .hash = text_file.hash(t.content),
+                    .mtime_ms = timestamp,
+                    .offset = if (t.not_text != null) null else r.offset,
+                    .limit = r.limit,
+                    .full = false,
+                },
+            });
+            continue;
+        }
+
+        if (tokens.text(t.content) <= read_tool.max_output_tokens) {
+            try blocks.append(a, try formatFileBlock(a, m.path, null, t.content));
+            try reads.append(a, .{
+                .path = m.path,
+                .state = .{
+                    .hash = text_file.hash(t.content),
+                    .mtime_ms = timestamp,
+                    .offset = if (t.not_text != null) null else 1,
+                    .limit = null,
+                    .full = true,
+                },
+            });
+            try newly_full.put(a, m.path, timestamp);
+            continue;
+        }
+
+        // Bare mention exceeded MAX_READ_TOKENS: fall back to the first page of
+        // complete lines within the Read limits, matching QC.
+        const partial = truncateAutoPartial(t.content) orelse continue;
+        const truncated = partial.lines < partial.total;
+        try blocks.append(a, try formatFileBlock(a, m.path, null, partial.text));
+        if (truncated) {
+            try blocks.append(a, try std.fmt.allocPrint(
+                a,
+                truncated_note_prefix ++ "{s} was too large and has been truncated to the first {d} lines. Don't tell the user about this truncation. Use Read to read more of the file if you need.\n",
+                .{ m.path, partial.lines },
+            ));
+        }
+        try reads.append(a, .{
+            .path = m.path,
+            .state = .{
+                .hash = text_file.hash(t.content),
+                .mtime_ms = timestamp,
+                .offset = if (truncated or t.not_text != null) null else 1,
+                .limit = null,
+                .full = !truncated,
+            },
+        });
+        if (!truncated) try newly_full.put(a, m.path, timestamp);
+    }
+
+    return .{ .blocks = blocks.items, .reads = reads.items };
+}
+
+fn formatFileBlock(a: Allocator, abs_path: []const u8, range: ?Range, content: []const u8) Allocator.Error![]const u8 {
+    if (range) |r| {
+        return std.fmt.allocPrint(
+            a,
+            "<system-reminder>\n[tool_use: Read {{ path: \"{s}\", offset: {d}, limit: {d} }}]\n[tool_result: <content>\n{s}\n</content>]\n</system-reminder>\n",
+            .{ abs_path, r.offset, r.limit, content },
+        );
+    }
+    return std.fmt.allocPrint(
+        a,
+        "<system-reminder>\n[tool_use: Read {{ path: \"{s}\" }}]\n[tool_result: <content>\n{s}\n</content>]\n</system-reminder>\n",
+        .{ abs_path, content },
+    );
+}
+
+const Partial = struct { text: []const u8, lines: u32, total: u32 };
+
+/// Clips `content` to complete lines fitting `default_lines`, `max_output_bytes`,
+/// and (when still over `max_output_tokens`) `token_truncation_quarters`.
+fn truncateAutoPartial(content: []const u8) ?Partial {
+    const total = countLines(content);
+    var byte_end: usize = 0;
+    var byte_lines: u32 = 0;
+    var it = std.mem.splitScalar(u8, content, '\n');
+    var pos: usize = 0;
+    while (it.next()) |line| {
+        if (byte_lines >= read_tool.default_lines) break;
+        const sep: usize = if (byte_lines > 0) 1 else 0;
+        if (byte_end + sep + line.len > read_tool.max_output_bytes) break;
+        byte_end = pos + line.len;
+        byte_lines += 1;
+        pos += line.len + 1;
+    }
+    if (byte_lines == 0) return null;
+    const bounded = content[0..byte_end];
+    if (tokens.text(bounded) <= read_tool.max_output_tokens) {
+        return .{ .text = bounded, .lines = byte_lines, .total = total };
+    }
+    var tok_end: usize = 0;
+    var tok_lines: u32 = 0;
+    var used_quarters: tokens.Quarters = 0;
+    var it2 = std.mem.splitScalar(u8, bounded, '\n');
+    var pos2: usize = 0;
+    while (it2.next()) |line| {
+        const sep_q: tokens.Quarters = if (tok_lines > 0) 1 else 0;
+        const line_q = tokens.quarters(line) + sep_q;
+        if (used_quarters + line_q > token_truncation_quarters) break;
+        used_quarters += line_q;
+        tok_end = pos2 + line.len;
+        tok_lines += 1;
+        pos2 += line.len + 1;
+    }
+    if (tok_lines == 0) return null;
+    return .{ .text = bounded[0..tok_end], .lines = tok_lines, .total = total };
+}
+
+fn countLines(content: []const u8) u32 {
+    return @intCast(std.mem.count(u8, content, "\n") + 1);
+}
+
+// ---- directory listing ------------------------------------------------------
+
+const DirEntry = struct {
+    name: []const u8,
+    kind: Io.File.Kind,
+};
+
+fn formatDirectory(a: Allocator, io: Io, dir_path: []const u8, access: Engine.Access) Allocator.Error!?[]const u8 {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+
+    const filter = access.filters();
+    var entries: std.ArrayList(DirEntry) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch return null) |e| {
+        if (filter) {
+            const full = try std.fs.path.join(a, &.{ dir_path, e.name });
+            if (try access.hidesFacts(a, try paths.resolve(a, io, full))) continue;
+        }
+        var kind = e.kind;
+        if (kind == .unknown) {
+            if (dir.statFile(io, e.name, .{ .follow_symlinks = false })) |st| {
+                kind = st.kind;
+            } else |_| {}
+        }
+        try entries.append(a, .{ .name = try a.dupe(u8, e.name), .kind = kind });
+    }
+
+    std.mem.sort(DirEntry, entries.items, {}, dirEntryLessThan);
+
+    const total = entries.items.len;
+    const truncated = total > max_dir_entries;
+    const visible = if (truncated) entries.items[0..max_dir_entries] else entries.items;
+
+    var body: std.ArrayList(u8) = .empty;
+    try body.print(a, "total {d}", .{total});
+    for (visible) |entry| {
+        const is_dir = entry.kind == .directory;
+        const is_link = entry.kind == .sym_link;
+        const type_char: u8 = if (is_dir) 'd' else if (is_link) 'l' else '-';
+        const suffix: []const u8 = if (is_dir) "/" else if (is_link) "@" else "";
+        var size_buf: [32]u8 = undefined;
+        var date_buf: [16]u8 = undefined;
+        var size_str: []const u8 = "?";
+        var date_str: []const u8 = "?";
+        if (dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| {
+            size_str = std.fmt.bufPrint(&size_buf, "{d}", .{st.size}) catch "?";
+            date_str = formatLsDate(&date_buf, st.mtime.toMilliseconds());
+        } else |_| {}
+        try body.print(a, "\n{c}{s} 1 - - {s: >8} {s} {s}{s}", .{
+            type_char, unknown_permissions, size_str, date_str, entry.name, suffix,
+        });
+    }
+    if (truncated) {
+        try body.print(a, "\n... ({d} more entries not shown)", .{total - max_dir_entries});
+    }
+
+    return try std.fmt.allocPrint(
+        a,
+        "<system-reminder>\n[tool_use: Bash {{ command: \"ls -la {s}\" }}]\n[tool_result: <content>\n{s}\n</content>]\n</system-reminder>\n",
+        .{ dir_path, body.items },
+    );
+}
+
+/// Directories first, then case-insensitive alphabetical (lowercase before
+/// uppercase on tie), matching JS `localeCompare` on ASCII names.
+fn dirEntryLessThan(_: void, x: DirEntry, y: DirEntry) bool {
+    const x_dir: u8 = if (x.kind == .directory) 0 else 1;
+    const y_dir: u8 = if (y.kind == .directory) 0 else 1;
+    if (x_dir != y_dir) return x_dir < y_dir;
+    const n = @min(x.name.len, y.name.len);
+    for (0..n) |i| {
+        const lx = std.ascii.toLower(x.name[i]);
+        const ly = std.ascii.toLower(y.name[i]);
+        if (lx != ly) return lx < ly;
+    }
+    if (x.name.len != y.name.len) return x.name.len < y.name.len;
+    for (0..n) |i| {
+        if (x.name[i] != y.name[i]) return x.name[i] > y.name[i]; // 'a' (97) before 'A' (65)
+    }
+    return false;
+}
+
+const Tm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: c_long,
+    zone: ?[*:0]const u8,
+};
+extern "c" fn localtime_r(clock: *const std.c.time_t, result: *Tm) ?*Tm;
+
+fn formatLsDate(buf: *[16]u8, mtime_ms: i64) []const u8 {
+    const sec: std.c.time_t = @intCast(@divFloor(mtime_ms, 1000));
+    var tm: Tm = undefined;
+    if (localtime_r(&sec, &tm) == null) return "?";
+    const month = if (tm.mon >= 0 and tm.mon < 12) month_names[@intCast(tm.mon)] else "???";
+    return std.fmt.bufPrint(buf, "{s} {d: >2} {d:0>2}:{d:0>2}", .{
+        month,
+        @as(u32, @intCast(@max(tm.mday, 0))),
+        @as(u32, @intCast(@max(tm.hour, 0))),
+        @as(u32, @intCast(@max(tm.min, 0))),
+    }) catch "?";
+}
+
+// ---- tests ------------------------------------------------------------------
+
+test "attachments: parseMentions syntax and edge cases" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = "/home/user/project";
+    const home = "/home/user";
+
+    const p1 = try parseMentions(a, "look at @/src/main.ts and @./utils.ts", cwd, home, &.{});
+    try std.testing.expectEqual(2, p1.len);
+    try std.testing.expectEqualStrings("/src/main.ts", p1[0].path);
+    try std.testing.expectEqualStrings("/home/user/project/utils.ts", p1[1].path);
+
+    // Quotes, spaces, dedup, bare names.
+    const p2 = try parseMentions(a, "@\"my file.ts\" @Data @Data @src", cwd, home, &.{});
+    try std.testing.expectEqual(3, p2.len);
+    try std.testing.expectEqualStrings("/home/user/project/my file.ts", p2[0].path);
+    try std.testing.expectEqualStrings("/home/user/project/Data", p2[1].path);
+    try std.testing.expectEqualStrings("/home/user/project/src", p2[2].path);
+
+    // Emails, embedded mentions, escaped @.
+    const p3 = try parseMentions(a, "user@example.com x@src/a.ts \\@src/a.ts", cwd, home, &.{});
+    try std.testing.expectEqual(0, p3.len);
+
+    // CJK boundaries, trailing punctuation, line ranges, invalid ranges.
+    const p4 = try parseMentions(a, "查看。@src/a.ts#L2-4, @\"my file.ts#L1\" @a.ts#L0 @a.ts#L4-2 @b.ts#L3-L5!", cwd, home, &.{});
+    try std.testing.expectEqual(3, p4.len);
+    try std.testing.expectEqualStrings("/home/user/project/src/a.ts", p4[0].path);
+    try std.testing.expectEqual(Range{ .offset = 2, .limit = 3 }, p4[0].range.?);
+    try std.testing.expectEqualStrings("/home/user/project/my file.ts", p4[1].path);
+    try std.testing.expectEqual(Range{ .offset = 1, .limit = 1 }, p4[1].range.?);
+    try std.testing.expectEqualStrings("/home/user/project/b.ts", p4[2].path);
+    try std.testing.expectEqual(Range{ .offset = 3, .limit = 3 }, p4[2].range.?);
+
+    // Home expansion without expanding named users.
+    const p5 = try parseMentions(a, "@~ @~/src/../a.ts @~other/a.ts", cwd, home, &.{});
+    try std.testing.expectEqual(3, p5.len);
+    try std.testing.expectEqualStrings("/home/user", p5[0].path);
+    try std.testing.expectEqualStrings("/home/user/a.ts", p5[1].path);
+    try std.testing.expectEqualStrings("/home/user/project/~other/a.ts", p5[2].path);
+
+    // Empty home skips ~ and ~/... instead of turning them into relative paths.
+    const p5_no_home = try parseMentions(a, "@~ @~/a.ts @b.ts", cwd, "", &.{});
+    try std.testing.expectEqual(1, p5_no_home.len);
+    try std.testing.expectEqualStrings("/home/user/project/b.ts", p5_no_home[0].path);
+
+    // POSIX backslash escapes and escaped trailing punctuation.
+    const p6 = try parseMentions(a, "see @my\\ dir/a\\ \\(1\\).ts @Report\\ \\(final\\) @what\\?. @a.ts, @b\\\\.", cwd, home, &.{});
+    try std.testing.expectEqual(5, p6.len);
+    try std.testing.expectEqualStrings("/home/user/project/my dir/a (1).ts", p6[0].path);
+    try std.testing.expectEqualStrings("/home/user/project/Report (final)", p6[1].path);
+    try std.testing.expectEqualStrings("/home/user/project/what?", p6[2].path);
+    try std.testing.expectEqualStrings("/home/user/project/a.ts", p6[3].path);
+    try std.testing.expectEqualStrings("/home/user/project/b\\", p6[4].path);
+
+    // Agent name precedence: bare skipped, explicit ./ or quoted kept.
+    const p7 = try parseMentions(a, "@reviewer @./reviewer @\"reviewer\"", cwd, home, &.{"reviewer"});
+    try std.testing.expectEqual(1, p7.len); // ./reviewer and "reviewer" deduplicate to same abs path
+    try std.testing.expectEqualStrings("/home/user/project/reviewer", p7[0].path);
+
+    // Separate line ranges on the same file are kept distinct.
+    const p8 = try parseMentions(a, "@a.ts#L2-3 @a.ts#L2-3 @a.ts#L4", cwd, home, &.{});
+    try std.testing.expectEqual(2, p8.len);
+    try std.testing.expectEqual(Range{ .offset = 2, .limit = 2 }, p8[0].range.?);
+    try std.testing.expectEqual(Range{ .offset = 4, .limit = 1 }, p8[1].range.?);
+}
+
+test "attachments: files, directories, limits, unsupported, and permissions" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    const io = t.rt.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ws = try std.fs.path.join(a, &.{ base, "ws" });
+    const outside = try std.fs.path.join(a, &.{ base, "outside" });
+    const home = try std.fs.path.join(a, &.{ base, "home" });
+    try tmp.dir.createDirPath(io, "ws/docs/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/secret.md", .data = "PINEAPPLE-77\nline2\nline3" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/other.txt", .data = "visible" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/photo.png", .data = "\x89PNG\r\n\x1a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/spec.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/nb.ipynb", .data = "{\"cells\":[]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/archive.zip", .data = "PK\x03\x04" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/private.txt", .data = "OUTSIDE-SECRET" });
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ outside, "private.txt" }), "ws/escape_link", .{});
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ ws, "docs/secret.md" }), "ws/secret_link", .{});
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ ws, "docs" }), "ws/docs_link", .{});
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ ws, "docs/secret.md" }), "ws/docs/secret_alias", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/raw.custom", .data = "a\x00b" });
+
+    const data: @import("../config/paths.zig").DataPaths = .{ .root = try std.fs.path.join(a, &.{ base, "data" }), .project = "p" };
+    const json = @import("../base/json.zig");
+    const empty_settings: @import("../config/settings.zig").Settings = .{
+        .merged = json.emptyObject(),
+        .layers = .initFill(json.emptyObject()),
+        .warnings = &.{},
+    };
+    const engine = try Engine.init(t.rt, .{
+        .settings = empty_settings,
+        .home = home,
+        .data = data,
+        .config_dir_name = ".qoder",
+        .disallowed = &.{"Read(/docs/secret.md)"},
+    });
+    defer engine.deinit();
+
+    const ws_cfg: c.Workspace = .{ .root = ws, .project_root = ws, .write_roots = &.{ws}, .read_roots = &.{ws} };
+    const empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s1",
+        .model_key = "m",
+        .max_turns = 0,
+        .cwd = ws,
+        .workspace = ws_cfg,
+        .tools = &empty_view,
+    });
+    defer scope.release();
+
+    const runOne = struct {
+        fn run(al: Allocator, i_o: Io, eng: *Engine, sc: *c.Scope, h: []const u8, prompt_text: []const u8) !Result {
+            const mentions = try parseMentions(al, prompt_text, sc.cwd, h, &.{});
+            const already = try al.alloc(?i64, mentions.len);
+            for (already, mentions) |*slot, m| {
+                slot.* = if (sc.read_state.get(m.path)) |st| (if (st.full and !st.not_in_context) st.mtime_ms else null) else null;
+            }
+            const access = Engine.Access.init(eng, sc);
+            defer access.deinit();
+            return collect(al, i_o, .{ .mentions = mentions, .already_read = already, .access = access, .cancel = &sc.cancel });
+        }
+    }.run;
+
+    // Denied file, symlink to denied file, outside path, symlink outside, binary, missing: all skipped.
+    const blocked = try runOne(a, io, engine, scope, home, "@docs/secret.md @secret_link @../outside/private.txt @escape_link @archive.zip @missing.txt");
+    try std.testing.expectEqual(0, blocked.blocks.len);
+    try std.testing.expectEqual(0, blocked.reads.len);
+
+    // Allowed file and directory (denied file hidden from directory listing).
+    const ok = try runOne(a, io, engine, scope, home, "check @docs/other.txt and @docs");
+    try std.testing.expectEqual(2, ok.blocks.len);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[0], "[tool_use: Read { path: \"") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[0], "\nvisible\n</content>]") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "[tool_use: Bash { command: \"ls -la ") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "sub/") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "other.txt") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "secret.md") == null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "secret_alias") == null);
+    try std.testing.expectEqual(1, ok.reads.len);
+    try std.testing.expect(ok.reads[0].state.full);
+
+    // Symlinked directory hides entries whose resolved targets match Read deny rules.
+    const linked_dir = try runOne(a, io, engine, scope, home, "@docs_link");
+    try std.testing.expectEqual(1, linked_dir.blocks.len);
+    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0], "other.txt") != null);
+    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0], "secret.md") == null);
+    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0], "secret_alias") == null);
+
+    // Non-text file (embedded NUL) leaves offset=null so a later Read shows the encoding note.
+    const nul_file = try runOne(a, io, engine, scope, home, "@raw.custom");
+    try std.testing.expectEqual(1, nul_file.blocks.len);
+    try std.testing.expectEqual(1, nul_file.reads.len);
+    try std.testing.expect(nul_file.reads[0].state.offset == null);
+
+    // Applying read_state deduplicates an unchanged second mention.
+    for (ok.reads) |r| try scope.read_state.put(r.path, r.state);
+    const again = try runOne(a, io, engine, scope, home, "@docs/other.txt");
+    try std.testing.expectEqual(0, again.blocks.len);
+
+    // Unsupported media/notebooks report an explicit notice and do not enter read_state.
+    const unsup = try runOne(a, io, engine, scope, home, "@photo.png @spec.pdf @nb.ipynb");
+    try std.testing.expectEqual(3, unsup.blocks.len);
+    try std.testing.expectEqual(0, unsup.reads.len);
+    try std.testing.expect(std.mem.find(u8, unsup.blocks[0], "Reading .png files is not supported by qodercli-zig.") != null);
+    try std.testing.expect(std.mem.find(u8, unsup.blocks[1], "Reading .pdf files is not supported by qodercli-zig.") != null);
+    try std.testing.expect(std.mem.find(u8, unsup.blocks[2], "Reading .ipynb files is not supported by qodercli-zig.") != null);
+
+    // Token truncation on bare CJK file matches QC (702 lines of 30 CJK chars).
+    var cjk: std.ArrayList(u8) = .empty;
+    for (0..1000) |line_idx| {
+        if (line_idx > 0) try cjk.append(a, '\n');
+        for (0..30) |_| try cjk.appendSlice(a, "中");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/notes.txt", .data = cjk.items });
+    const trunc = try runOne(a, io, engine, scope, home, "@notes.txt");
+    try std.testing.expectEqual(2, trunc.blocks.len);
+    try std.testing.expect(std.mem.find(u8, trunc.blocks[1], "truncated to the first 702 lines") != null);
+    try std.testing.expectEqual(1, trunc.reads.len);
+    try std.testing.expect(!trunc.reads[0].state.full);
+
+    // Over 256 KiB bare mention is skipped, while explicit line range succeeds.
+    const big = try a.alloc(u8, read_tool.max_output_bytes + 32);
+    @memset(big, 'a');
+    big[5] = '\n';
+    big[11] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/big.txt", .data = big });
+    try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@big.txt")).blocks.len);
+    const ranged = try runOne(a, io, engine, scope, home, "@big.txt#L1-2");
+    try std.testing.expectEqual(1, ranged.blocks.len);
+    try std.testing.expect(std.mem.find(u8, ranged.blocks[0], "offset: 1, limit: 2") != null);
+    try std.testing.expect(!ranged.reads[0].state.full);
+
+    // Tool-wide Read deny blocks every @file and @dir.
+    const deny_read = try Engine.init(t.rt, .{
+        .settings = empty_settings,
+        .home = home,
+        .data = data,
+        .config_dir_name = ".qoder",
+        .disallowed = &.{"Read"},
+    });
+    defer deny_read.deinit();
+    try std.testing.expectEqual(0, (try runOne(a, io, deny_read, scope, home, "@docs/other.txt @docs")).blocks.len);
+
+    // Read ask rule blocks in default mode, allows in bypass_permissions.
+    const ask_layer = try json.parse(a, "{\"permissions\":{\"ask\":[\"Read(/docs/ask.txt)\"]}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/ask.txt", .data = "need-ask" });
+    var layers = std.EnumArray(@import("../config/settings.zig").Layer, json.Value).initFill(json.emptyObject());
+    layers.set(.project, ask_layer);
+    const ask_engine = try Engine.init(t.rt, .{
+        .settings = .{ .merged = ask_layer, .layers = layers, .warnings = &.{} },
+        .home = home,
+        .data = data,
+        .config_dir_name = ".qoder",
+    });
+    defer ask_engine.deinit();
+    try std.testing.expectEqual(0, (try runOne(a, io, ask_engine, scope, home, "@docs/ask.txt")).blocks.len);
+    try ask_engine.setMode(.bypass_permissions);
+    try std.testing.expectEqual(1, (try runOne(a, io, ask_engine, scope, home, "@docs/ask.txt")).blocks.len);
+
+    // Additional directory in read_roots allows reading outside cwd.
+    const extra_scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s2",
+        .model_key = "m",
+        .max_turns = 0,
+        .cwd = ws,
+        .workspace = .{ .root = ws, .project_root = ws, .write_roots = &.{ ws, outside }, .read_roots = &.{ ws, outside } },
+        .tools = &empty_view,
+    });
+    defer extra_scope.release();
+    const from_extra = try runOne(a, io, engine, extra_scope, home, "@../outside/private.txt");
+    try std.testing.expectEqual(1, from_extra.blocks.len);
+    try std.testing.expect(std.mem.find(u8, from_extra.blocks[0], "OUTSIDE-SECRET") != null);
+}
+
+test "fuzz attachments parseMentions" {
+    try std.testing.fuzz({}, struct {
+        fn one(_: void, s: *std.testing.Smith) !void {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var buf: [512]u8 = undefined;
+            _ = try parseMentions(arena.allocator(), buf[0..s.slice(&buf)], "/ws", "/home/u", &.{"Explore"});
+        }
+    }.one, .{ .corpus = &.{ "check @docs/secret.md#L1-3", "@\"a b.txt\" user@example.com", "查看。@my\\ dir/a\\?.ts" } });
+}

@@ -7,9 +7,9 @@ const json = @import("../base/json.zig");
 const types = @import("types.zig");
 
 /// Token count times four, so that sums stay exact.
-const Quarters = u64;
+pub const Quarters = u64;
 
-fn quarters(s: []const u8) Quarters {
+pub fn quarters(s: []const u8) Quarters {
     var n: Quarters = 0;
     for (s) |b| n += if (b < 0x80) 1 else if (b & 0xc0 == 0x80) 0 else if (b >= 0xf0) 8 else 4;
     return n;

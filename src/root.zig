@@ -111,6 +111,7 @@ pub const InputQueue = @import("protocol/InputQueue.zig");
 pub const git = @import("base/git.zig");
 pub const prompt = @import("agent/prompt.zig");
 pub const output_styles = @import("agent/output_styles.zig");
+pub const attachments = @import("agent/attachments.zig");
 pub const instructions = @import("agent/instructions.zig");
 pub const git_context = @import("agent/git_context.zig");
 pub const input = @import("cli/input.zig");

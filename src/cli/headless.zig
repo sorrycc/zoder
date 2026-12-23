@@ -21,6 +21,8 @@ const Store = @import("../session/store.zig").Store;
 const compact = @import("../agent/compact.zig");
 const Compactor = compact.Compactor;
 const prompt = @import("../agent/prompt.zig");
+const attachments = @import("../agent/attachments.zig");
+const agent_registry = @import("../agent/registry.zig");
 const InputQueue = @import("../protocol/InputQueue.zig");
 const origin = @import("../agent/origin.zig");
 const instructions = @import("../agent/instructions.zig");
@@ -65,6 +67,7 @@ pub const Options = struct {
     args: args_mod.Args,
     env: *const std.process.Environ.Map,
     user_root: []const u8,
+    home: []const u8 = "",
     /// Absolute, with symbolic links resolved.
     cwd: []const u8,
     model_display: []const u8,
@@ -536,7 +539,16 @@ pub const Session = struct {
         const cut = @min(prompt.general_blocks, about.len);
         try blocks.appendSlice(a, about[0..cut]);
         for (try s.news(a)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
-        try blocks.appendSlice(a, about[cut..]);
+        const has_bypass = about.len > cut and about[about.len - 1] == .text and std.mem.eql(u8, about[about.len - 1].text.text, prompt.bypass_text);
+        const before_bypass = if (has_bypass) about.len - 1 else about.len;
+        try blocks.appendSlice(a, about[cut..before_bypass]);
+        const mention_input = if (started) |x| x.text else if (started_mcp != null) "" else if (user.len > 0 and user[user.len - 1] == .text) user[user.len - 1].text.text else "";
+        const attached = try s.collectAttachments(a, mention_input);
+        for (attached.blocks) |text| try blocks.append(a, .{ .text = .{ .text = text } });
+        if (!s.scope.cancel.requested()) {
+            for (attached.reads) |r| s.scope.read_state.put(r.path, r.state) catch {};
+        }
+        if (has_bypass) try blocks.append(a, about[before_bypass]);
         if (started) |x|
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
         else if (started_mcp) |x|
@@ -556,6 +568,55 @@ pub const Session = struct {
         }
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
+    }
+
+    /// Resolves `@file` and `@directory` references on a worker thread.
+    fn collectAttachments(s: *Session, a: Allocator, text: []const u8) error{OutOfMemory}!attachments.Result {
+        if (std.mem.findScalar(u8, text, '@') == null) return .{};
+        var agent_names: std.ArrayList([]const u8) = .empty;
+        if (s.scope.tools.contains("Agent")) {
+            const denied = try s.o.engine.deniedAgents(a);
+            for (s.o.agents.registry.active.values()) |d| {
+                if (try agent_registry.refusal(a, d, s.scope.tools, denied) == null) try agent_names.append(a, d.name);
+            }
+        }
+        const mentions = try attachments.parseMentions(a, text, s.scope.cwd, s.o.home, agent_names.items);
+        if (mentions.len == 0) return .{};
+
+        const already = try a.alloc(?i64, mentions.len);
+        for (already, mentions) |*slot, m| {
+            slot.* = if (s.scope.read_state.get(m.path)) |st| (if (st.full and !st.not_in_context) st.mtime_ms else null) else null;
+        }
+        const Job = struct {
+            a: Allocator,
+            io: Io,
+            opts: attachments.CollectOptions,
+            done: bool = false,
+            out: Allocator.Error!attachments.Result = .{},
+
+            fn work(_: Allocator, j: *@This()) Runtime.Result {
+                j.out = attachments.collect(j.a, j.io, j.opts);
+                return .{};
+            }
+            fn onDone(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
+                @as(*@This(), @ptrCast(@alignCast(ctx.?))).done = true;
+            }
+        };
+        const access = Engine.Access.init(s.o.engine, s.scope);
+        defer access.deinit();
+        var job: Job = .{
+            .a = a,
+            .io = s.rt.io,
+            .opts = .{
+                .mentions = mentions,
+                .already_read = already,
+                .access = access,
+                .cancel = &s.scope.cancel,
+            },
+        };
+        try s.rt.spawn(.{ .ctx = &job, .func = Job.onDone }, Job.work, &job);
+        s.rt.pumpUntil(&job.done);
+        return job.out;
     }
 
     /// What the model has to hear about agents, skills and MCP servers now.

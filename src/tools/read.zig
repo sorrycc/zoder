@@ -9,9 +9,9 @@ const Host = @import("Host.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
 
-const default_lines = 2000;
-const max_output_bytes = 256 * 1024;
-const max_output_tokens = 25_000;
+pub const default_lines = 2000;
+pub const max_output_bytes = 256 * 1024;
+pub const max_output_tokens = 25_000;
 /// Stands for content that is somewhere earlier in the conversation.
 pub const unchanged_text = "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead.";
 
@@ -37,19 +37,24 @@ fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
     return .{ .read_only = true, .concurrency_safe = true };
 }
 
-const blocked_devices = [_][]const u8{
+pub const blocked_devices = [_][]const u8{
     "/dev/zero",   "/dev/random", "/dev/urandom", "/dev/full", "/dev/stdin", "/dev/tty", "/dev/console",
     "/dev/stdout", "/dev/stderr", "/dev/fd/0",    "/dev/fd/1", "/dev/fd/2",
 };
-const binary_extensions = [_][]const u8{
+pub const binary_extensions = [_][]const u8{
     ".7z",  ".a",   ".bin", ".bmp", ".bz2", ".class", ".dat", ".dll", ".doc", ".docx", ".dylib", ".exe", ".gz",   ".jar", ".lib",  ".o",
     ".obj", ".odp", ".ods", ".odt", ".ppt", ".pptx",  ".pyc", ".pyo", ".rar", ".so",   ".tar",   ".war", ".wasm", ".xls", ".xlsx", ".zip",
 };
-const unsupported_extensions = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ipynb" };
+pub const unsupported_extensions = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ipynb" };
 
-fn listed(list: []const []const u8, s: []const u8) bool {
+pub fn listed(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
     return false;
+}
+
+pub fn isBlockedDevice(path: []const u8) bool {
+    const proc = std.mem.startsWith(u8, path, "/proc/") and (std.mem.endsWith(u8, path, "/fd/0") or std.mem.endsWith(u8, path, "/fd/1") or std.mem.endsWith(u8, path, "/fd/2"));
+    return proc or listed(&blocked_devices, path);
 }
 
 fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
@@ -58,8 +63,7 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     host.pinPath(call, "file_path");
     const path = json.str(call.input, "file_path");
     if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
-    const proc = std.mem.startsWith(u8, path, "/proc/") and (std.mem.endsWith(u8, path, "/fd/0") or std.mem.endsWith(u8, path, "/fd/1") or std.mem.endsWith(u8, path, "/fd/2"));
-    if (proc or listed(&blocked_devices, path))
+    if (isBlockedDevice(path))
         return std.fmt.allocPrint(call.arena, "Cannot read '{s}': this device file would block or produce infinite output.", .{path}) catch "Cannot read this device file.";
     const ext = std.fs.path.extension(path);
     if (listed(&binary_extensions, ext)) {
@@ -185,11 +189,11 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     };
 }
 
-const Page = struct { text: []const u8, lines: u32, total: u32 };
+pub const Page = struct { text: []const u8, lines: u32, total: u32 };
 
 /// Up to `count` lines after the first `skip`. A final newline starts an empty
 /// line, as in QC.
-fn slice(content: []const u8, skip: u32, count: u32) Page {
+pub fn slice(content: []const u8, skip: u32, count: u32) Page {
     var start: ?usize = null;
     var end: usize = content.len;
     var line: u32 = 0;
