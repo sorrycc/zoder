@@ -126,6 +126,39 @@ pub const Selection = struct {
     provider: *const providers.ProviderConfig,
     model: *const providers.ModelInfo,
     params: providers.GenParams,
+
+    /// Independent of where the host's policy or a request keeps it.
+    pub fn clone(s: Selection, a: Allocator) Allocator.Error!Selection {
+        const p = try a.create(providers.ProviderConfig);
+        p.* = s.provider.*;
+        inline for (.{ "id", "base_url", "api_key", "default_model" }) |name| @field(p, name) = try a.dupe(u8, @field(p, name));
+        inline for (comptime std.meta.fieldNames(providers.Routing)) |name| {
+            if (@field(p.routing, name)) |text| @field(p.routing, name) = try a.dupe(u8, text);
+        }
+        const models = try a.alloc(providers.ModelInfo, p.models.len);
+        for (models, p.models) |*out, *m| out.* = try cloneModel(m, a);
+        p.models = models;
+        const own = for (models) |*m| {
+            if (std.mem.eql(u8, m.key, s.model.key)) break m;
+        } else blk: {
+            const m = try a.create(providers.ModelInfo);
+            m.* = try cloneModel(s.model, a);
+            break :blk m;
+        };
+        var params = s.params;
+        const stop = try a.alloc([]const u8, params.stop.len);
+        for (stop, params.stop) |*x, text| x.* = try a.dupe(u8, text);
+        params.stop = stop;
+        return .{ .provider = p, .model = own, .params = params };
+    }
+
+    fn cloneModel(m: *const providers.ModelInfo, a: Allocator) Allocator.Error!providers.ModelInfo {
+        var out = m.*;
+        inline for (.{ "id", "key", "display_name" }) |name| @field(out, name) = try a.dupe(u8, @field(out, name));
+        out.thinking_modes = try a.dupe(providers.ThinkingMode, m.thinking_modes);
+        out.efforts = try a.dupe(providers.Effort, m.efforts);
+        return out;
+    }
 };
 
 pub const Request = struct {

@@ -176,16 +176,31 @@ pub fn hiddenTools(e: *const Engine, a: Allocator, names: []const []const u8) Al
     return out.items;
 }
 
+pub const DeniedAgents = struct { all: bool = false, types: []const []const u8 = &.{} };
+
+/// The types of agents that deny rules for the Agent tool name.
+pub fn deniedAgents(e: *const Engine, a: Allocator) Allocator.Error!DeniedAgents {
+    var types: std.ArrayList([]const u8) = .empty;
+    for (e.snapshot.list(.deny)) |r| if (std.mem.eql(u8, r.tool, "Agent") or std.mem.eql(u8, r.tool, "*")) {
+        const content = r.content orelse return .{ .all = true };
+        try types.append(a, try a.dupe(u8, content));
+    };
+    return .{ .types = types.items };
+}
+
 // ---- mode -------------------------------------------------------------------
 
-/// The mode that applies to `scope` right now. Strict and permissive modes of
-/// the session win over what a child declares.
+/// The mode that applies to `scope` right now. What an agent declares counts
+/// only while the session is in the default mode. In a chain of agents the
+/// outermost declaration wins, so that none can lift what bounds its parent.
 pub fn effectiveMode(e: *const Engine, scope: *const c.Scope) c.PermissionMode {
-    if (scope.parent == null) return e.mode;
-    return switch (e.mode) {
-        .dont_ask, .bypass_permissions, .accept_edits => e.mode,
-        else => scope.declared_permission_mode orelse effectiveMode(e, scope.parent.?),
-    };
+    if (e.mode != .default) return e.mode;
+    var mode = e.mode;
+    var next = scope;
+    while (next.parent) |parent| : (next = parent) {
+        if (next.declared_permission_mode) |m| mode = m;
+    }
+    return if (mode == .bypass_permissions and e.bypass_disabled) .accept_edits else mode;
 }
 
 pub fn setMode(e: *Engine, m: c.PermissionMode) error{ UnsupportedMode, Disabled }!void {

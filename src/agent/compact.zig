@@ -390,7 +390,7 @@ pub const Compactor = struct {
 
     fn moreRounds(m: *Compactor, a: Allocator, scope: *const c.Scope, e: types.ModelError) Allocator.Error!usize {
         const dropped = scope.compaction.dropped_rounds;
-        const provider = std.mem.sliceTo(scope.model_key, '/');
+        const provider = if (scope.selection) |s| s.provider.id else std.mem.sliceTo(scope.model_key, '/');
         const all = try history.normalize(a, try m.log.vtable.messages(m.log.ptr, a, null), provider);
         const starts = try rounds(a, all);
         if (dropped >= starts.len) return 0;
@@ -541,7 +541,10 @@ const Job = struct {
             .session_id = j.scope.session_id,
             .agent_id = j.scope.agent_id,
             .turn_index = 0,
-            .main_key = j.scope.model_key,
+            .main_key = j.scope.modelKey(),
+            // The model of an agent does not follow from the settings alone.
+            // Between Turns, `main_key` names one of its own.
+            .parent = if (j.scope.agent_id == null) null else if (j.scope.selection) |s| s.* else if (j.scope.model_key.len > 0) null else j.scope.inherited,
         }, &j.scope.cancel, .{ .ctx = j, .func = onSelect });
     }
 
@@ -832,7 +835,7 @@ const Job = struct {
 
     fn afterStartHook(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
         try j.remind(o);
-        if (j.scope.agent_id == null) if (j.m.retell) |x| try j.add(try x.func(x.ptr, j.arena.allocator()));
+        if (j.m.retell) |x| try j.add(try x.func(x.ptr, j.arena.allocator()));
         j.finish(.{ .done = .{ .before = j.count, .after = j.after } });
     }
 

@@ -1,4 +1,4 @@
-//! Background tasks: shell commands now, agents in phase 5. Knows their state,
+//! Tasks: shell commands in the background, and agents. Knows their state,
 //! emits their frames and tells their owner, exactly once, when they end.
 //! Main thread only.
 
@@ -6,39 +6,53 @@ const Tasks = @This();
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
 const c = @import("contracts.zig");
 const Inbox = @import("inbox.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { local_bash, local_agent };
+pub const Kind = c.TaskKind;
 pub const Status = enum { running, completed, failed, killed };
 pub const StopReason = enum { task_stop, sdk_stop, wait_ceiling, owner_exit, shutdown, time_limit };
 
 /// How long a finished task can still be looked up.
 const keep_ms = 30_000;
+/// Of a description or an error in a summary. Results have more room.
+const max_summary_part = 64 << 10;
+
+const completion_note = "A task-notification fires each time this agent stops with no live background children of its own. The agent-id identifies this agent across runs. Resuming a completed agent starts a new run with its own task-id.";
+const waiting_note = "This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.";
+const time_limit_note = "If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it. Either way, report that it was stopped.";
+
+const limit_text = "Reached the maximum turn limit ({d}); partial progress returned.";
 
 pub const Task = struct {
     /// Registry key. "a-<agent_id>" for agents, the public id for shells.
     key: []const u8,
     /// What the model knows as `task_id`.
     public_id: []const u8,
-    /// Changes when an agent is resumed; guards against late completions.
+    /// Set by `register`: one more than the last run with this key. Guards
+    /// against late completions.
     run: u64 = 1,
     kind: Kind,
     status: Status = .running,
     /// null for the main conversation.
     owner_agent_id: ?[]const u8,
     tool_use_id: ?[]const u8,
+    /// Of an agent, never empty: its type stands in for a missing one.
     description: []const u8,
     /// Of a shell task.
     command: []const u8 = "",
+    /// "" when nothing is written to disk.
     output_path: []const u8,
+    /// false for an agent that a tool call waits for.
+    backgrounded: bool = true,
     /// Visible to stop, never announced.
     silent: bool = false,
     notified: bool = false,
     started_ms: i64,
     ended_ms: ?i64 = null,
-    /// Wall clock, when the task is stopped by itself.
+    /// Wall clock, when a shell task is stopped by itself.
     deadline_ms: ?i64 = null,
     agent: ?AgentPart = null,
     stop_reason: ?StopReason = null,
@@ -48,24 +62,45 @@ pub const Task = struct {
     /// Idempotent. The end arrives later through `settle`.
     stop_ctx: *anyopaque,
     stop_fn: *const fn (*anyopaque, *c.Runtime, StopReason) void,
-    /// For frames; retained while the task runs.
+    /// For frames; retained until the task settled.
     scope: *c.Scope,
 };
 
 pub const AgentPart = struct {
     agent_id: []const u8,
+    /// Usually the same as the type, so often not unique.
     name: []const u8,
     agent_type: []const u8,
     model_key: []const u8,
+    prompt: []const u8 = "",
+    /// Resumed by a message: the summary of a failure leaves out its text.
+    resumed: bool = false,
+    /// What the model reads: the final text, or the error.
     result: ?[]const u8 = null,
+    /// Stopped, but its own background commands will wake it.
     waiting_for_shell: bool = false,
+    max_turns: ?u32 = null,
+    usage: ?AgentUsage = null,
+    worktree_path: ?[]const u8 = null,
+    worktree_branch: ?[]const u8 = null,
 };
 
+/// `tokens` is input plus output; cached tokens are part of the input.
+pub const AgentUsage = struct { tokens: u64, tool_uses: u32, duration_ms: u64 };
+
 pub const Outcome = struct {
+    /// Never `running`.
     status: Status,
     exit_code: ?i32 = null,
     exit_note: []const u8 = "",
+    // Of agents.
     result: ?[]const u8 = null,
+    waiting_for_shell: bool = false,
+    /// The limit that ended the run.
+    max_turns: ?u32 = null,
+    usage: ?AgentUsage = null,
+    worktree_path: ?[]const u8 = null,
+    worktree_branch: ?[]const u8 = null,
 };
 
 rt: *c.Runtime,
@@ -73,14 +108,28 @@ output: c.Output,
 inbox: *Inbox,
 /// Receives notifications for the main conversation.
 main_input: ?c.MainInput = null,
+/// Runs in the order they were registered.
 list: std.ArrayList(*Entry) = .empty,
+/// Agents started by the Agent tool that have not settled. Resumed agents and
+/// skills take no slot.
+slots: u32 = 0,
+/// Of the last `background_tasks_changed` frame.
+listed: ?u64 = null,
 /// No more notifications: the session is over.
 closing: bool = false,
 /// Called when a task ended or a notification was delivered.
 changed: ?c.Runtime.Cont = null,
 
 /// Owns the strings of its task.
-const Entry = struct { arena: std.heap.ArenaAllocator, task: Task };
+const Entry = struct {
+    arena: std.heap.ArenaAllocator,
+    task: Task,
+    /// Whoever runs it is done, so the scope was released.
+    settled: bool = false,
+    /// Another run has the same key; lookups find only that one.
+    superseded: bool = false,
+    stop_claimed: bool = false,
+};
 
 pub fn deinit(t: *Tasks) void {
     for (t.list.items) |e| t.free(e);
@@ -88,7 +137,7 @@ pub fn deinit(t: *Tasks) void {
 }
 
 fn free(t: *Tasks, e: *Entry) void {
-    if (e.task.status == .running) e.task.scope.release();
+    if (!e.settled) e.task.scope.release();
     e.arena.deinit();
     t.rt.gpa.destroy(e);
 }
@@ -108,7 +157,39 @@ pub fn newShellId(io: std.Io) [9]u8 {
     return out;
 }
 
-/// Copies every string of `task` and announces it.
+/// `a` and 16 hexadecimal digits: the id of an agent, or of one of its runs.
+pub fn newAgentId(io: std.Io) [17]u8 {
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    return ("a" ++ std.fmt.bytesToHex(random, .lower)).*;
+}
+
+// ---- slots ------------------------------------------------------------------
+
+/// Held from the launch until the agent has settled.
+pub const Slot = struct {
+    tasks: *Tasks,
+    held: bool = true,
+
+    /// Idempotent.
+    pub fn release(s: *Slot) void {
+        if (!s.held) return;
+        s.held = false;
+        s.tasks.slots -= 1;
+    }
+};
+
+/// null when `max` agents are running already. Nobody waits for a slot.
+pub fn acquireAgentSlot(t: *Tasks, max: u32) ?Slot {
+    if (t.slots >= max) return null;
+    t.slots += 1;
+    return .{ .tasks = t };
+}
+
+// ---- the table --------------------------------------------------------------
+
+/// Copies every string of `task` and announces it. A task with the same key is
+/// an earlier run of the same agent.
 pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     try t.list.ensureUnusedCapacity(t.rt.gpa, 1);
     const e = try t.rt.gpa.create(Entry);
@@ -117,89 +198,163 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     errdefer e.arena.deinit();
     const a = e.arena.allocator();
     const x = &e.task;
-    x.key = try a.dupe(u8, task.key);
-    x.public_id = try a.dupe(u8, task.public_id);
-    x.owner_agent_id = if (task.owner_agent_id) |s| try a.dupe(u8, s) else null;
-    x.tool_use_id = if (task.tool_use_id) |s| try a.dupe(u8, s) else null;
-    x.description = try a.dupe(u8, task.description);
-    x.command = try a.dupe(u8, task.command);
-    x.output_path = try a.dupe(u8, task.output_path);
+    inline for (.{ "key", "public_id", "description", "command", "output_path" }) |name| @field(x, name) = try a.dupe(u8, @field(task, name));
+    x.owner_agent_id = try dupeOptional(a, task.owner_agent_id);
+    x.tool_use_id = try dupeOptional(a, task.tool_use_id);
+    if (x.agent) |*g| {
+        inline for (.{ "agent_id", "name", "agent_type", "model_key", "prompt" }) |name| @field(g, name) = try a.dupe(u8, @field(g, name));
+        inline for (.{ "result", "worktree_path", "worktree_branch" }) |name| @field(g, name) = try dupeOptional(a, @field(g, name));
+        if (util.trimSpace(x.description).len == 0) x.description = g.agent_type;
+    }
+    for (t.list.items) |old| if (std.mem.eql(u8, old.task.key, x.key)) {
+        x.run = @max(x.run, old.task.run + 1);
+        old.superseded = true;
+        // The new run takes over what the old one waited for.
+        if (old.task.agent) |*g| g.waiting_for_shell = false;
+    };
     x.scope.retain();
     t.list.appendAssumeCapacity(e);
     t.evict();
     if (x.silent) return x;
-    t.emitList(x.scope);
-    t.emit(x.scope, .{ .type = "system", .subtype = "task_started", .task_id = x.public_id, .tool_use_id = x.tool_use_id, .description = x.description, .task_type = @as([]const u8, @tagName(x.kind)) });
+    if (x.kind == .local_bash) t.emitList(x.scope);
+    t.emit(x.scope, .{
+        .type = "system",
+        .subtype = "task_started",
+        .task_id = x.public_id,
+        .tool_use_id = x.tool_use_id,
+        .description = x.description,
+        .task_type = @as([]const u8, @tagName(x.kind)),
+        .subagent_type = if (x.agent) |g| @as(?[]const u8, g.agent_type) else null,
+        .prompt = if (x.agent) |g| @as(?[]const u8, g.prompt) else null,
+    });
+    if (x.kind == .local_agent and x.backgrounded) t.emitList(x.scope);
     return x;
 }
 
+fn dupeOptional(a: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
+    return if (s) |x| try a.dupe(u8, x) else null;
+}
+
+/// By task id, key, agent id or name. A name that several agents have finds
+/// none of them.
 pub fn find(t: *Tasks, id: []const u8) ?*Task {
-    for (t.list.items) |e| if (std.mem.eql(u8, e.task.public_id, id) or std.mem.eql(u8, e.task.key, id)) return &e.task;
-    for (t.list.items) |e| if (e.task.agent) |x| if (std.mem.eql(u8, x.agent_id, id) or std.mem.eql(u8, x.name, id)) return &e.task;
+    for (t.list.items) |e| if (!e.superseded and (std.mem.eql(u8, e.task.public_id, id) or std.mem.eql(u8, e.task.key, id))) return &e.task;
+    var found: ?*Task = null;
+    for (t.list.items) |e| if (!e.superseded) if (e.task.agent) |g| {
+        if (std.mem.eql(u8, g.agent_id, id)) return &e.task;
+        if (!std.mem.eql(u8, g.name, id)) continue;
+        if (found != null) return null;
+        found = &e.task;
+    };
+    return found;
+}
+
+fn entry(t: *const Tasks, key: []const u8, run: u64) ?*Entry {
+    for (t.list.items) |e| if (e.task.run == run and std.mem.eql(u8, e.task.key, key)) return e;
     return null;
 }
 
+/// Tasks that still do something. Killed agents count until they settled.
 pub fn running(t: *const Tasks) usize {
     var n: usize = 0;
-    for (t.list.items) |e| n += @intFromBool(e.task.status == .running);
+    for (t.list.items) |e| n += @intFromBool(!e.settled);
+    return n;
+}
+
+pub fn runningShells(t: *const Tasks) usize {
+    var n: usize = 0;
+    for (t.list.items) |e| n += @intFromBool(e.task.kind == .local_bash and !e.settled);
     return n;
 }
 
 /// A finished task whose owner does not know yet.
 pub fn hasUndelivered(t: *const Tasks) bool {
-    for (t.list.items) |e| if (e.task.status != .running and !e.task.notified and !e.task.silent) return true;
+    for (t.list.items) |e| if (undelivered(&e.task)) return true;
     return false;
 }
 
+fn undelivered(x: *const Task) bool {
+    return x.status != .running and !x.notified and !x.silent;
+}
+
 pub fn ownsLiveShell(t: *const Tasks, agent_id: []const u8) bool {
-    for (t.list.items) |e| if (e.task.kind == .local_bash and e.task.status == .running) if (e.task.owner_agent_id) |o| if (std.mem.eql(u8, o, agent_id)) return true;
+    for (t.list.items) |e| if (ownedShell(&e.task, agent_id)) return true;
     return false;
+}
+
+fn ownedShell(x: *const Task, agent_id: []const u8) bool {
+    const owner = x.owner_agent_id orelse return false;
+    return x.kind == .local_bash and x.status == .running and std.mem.eql(u8, owner, agent_id);
 }
 
 /// The latest deadline of the running shells, or null when one has none.
 pub fn lastDeadline(t: *const Tasks) ?i64 {
     var out: ?i64 = null;
-    for (t.list.items) |e| if (e.task.status == .running) {
+    for (t.list.items) |e| if (e.task.kind == .local_bash and e.task.status == .running) {
         out = @max(out orelse 0, e.task.deadline_ms orelse return null);
     };
     return out;
 }
 
-/// Records the end of a run and notifies the owner. False for a stale run.
+/// Records the end of a run and notifies the owner. Every run ends with it,
+/// also after `stop`. False when that changed nothing any more.
 pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
-    const e = for (t.list.items) |x| {
-        if (std.mem.eql(u8, x.task.key, key)) break x;
-    } else return false;
+    std.debug.assert(outcome.status != .running);
+    const e = t.entry(key, run) orelse return false;
+    if (e.settled) return false;
+    e.settled = true;
     const x = &e.task;
-    if (x.run != run or x.status != .running) return false;
+    defer {
+        x.scope.release();
+        if (t.changed) |cont| t.rt.complete(cont, .{});
+    }
+    if (x.status != .running) return false; // stopped, and that was told
+    const a = e.arena.allocator();
     x.status = outcome.status;
     x.exit_code = outcome.exit_code;
-    x.exit_note = e.arena.allocator().dupe(u8, outcome.exit_note) catch "";
+    x.exit_note = a.dupe(u8, outcome.exit_note) catch "";
     x.ended_ms = std.Io.Clock.real.now(t.rt.io).toMilliseconds();
-    if (!x.silent) {
-        t.emit(x.scope, .{ .type = "system", .subtype = "task_updated", .task_id = x.public_id, .patch = .{ .status = @as([]const u8, @tagName(x.status)), .end_time = x.ended_ms.? } });
-        t.emitEnded(x);
-        t.emitList(x.scope);
+    if (x.agent) |*g| {
+        g.result = dupeOptional(a, outcome.result) catch null;
+        g.waiting_for_shell = outcome.waiting_for_shell and x.backgrounded and !e.superseded;
+        g.max_turns = outcome.max_turns;
+        g.usage = outcome.usage;
+        g.worktree_path = dupeOptional(a, outcome.worktree_path) catch null;
+        g.worktree_branch = dupeOptional(a, outcome.worktree_branch) catch null;
+        if (x.status == .killed) {
+            t.told(e);
+            return true;
+        }
     }
-    // Whoever stopped it knows already.
-    const told = if (x.stop_reason) |r| r != .time_limit else false;
-    if (told or t.closing) x.notified = true;
-    if (!x.notified and !x.silent) t.deliver(x);
-    x.scope.release();
-    if (t.changed) |cont| t.rt.complete(cont, .{});
+    if (!x.silent) t.emitEnd(x);
+    // Whoever stopped it knows already, and a tool call has its own result.
+    const known = if (x.stop_reason) |r| r != .time_limit else false;
+    if (known or t.closing or !x.backgrounded) x.notified = true;
+    if (undelivered(x)) t.deliver(x);
     return true;
+}
+
+pub fn markNotified(t: *Tasks, key: []const u8, run: u64) void {
+    if (t.entry(key, run)) |e| e.task.notified = true;
+}
+
+/// True exactly once per run; decides who emits the "stopped" frame.
+pub fn claimStopped(t: *Tasks, key: []const u8, run: u64) bool {
+    const e = t.entry(key, run) orelse return false;
+    defer e.stop_claimed = true;
+    return !e.stop_claimed;
 }
 
 /// Tries again to deliver what did not fit into a queue before.
 pub fn retry(t: *Tasks) void {
-    for (t.list.items) |e| if (e.task.status != .running and !e.task.notified and !e.task.silent) t.deliver(&e.task);
+    for (t.list.items) |e| if (undelivered(&e.task)) t.deliver(&e.task);
 }
 
 fn deliver(t: *Tasks, x: *Task) void {
     var arena: std.heap.ArenaAllocator = .init(t.rt.gpa);
     defer arena.deinit();
     const text = notification(arena.allocator(), x) catch return; // tried again by `retry`
-    const item: c.Item = .{ .target_agent_id = x.owner_agent_id, .text = text, .origin = .task_notification };
+    const item: c.Item = .{ .target_agent_id = x.owner_agent_id, .text = text, .origin = .{ .task_notification = x.kind } };
     if (x.owner_agent_id != null) {
         t.inbox.push(item) catch return;
     } else if (t.main_input) |m| {
@@ -208,23 +363,54 @@ fn deliver(t: *Tasks, x: *Task) void {
     x.notified = true;
 }
 
+// ---- stopping ---------------------------------------------------------------
+
 pub const StopError = error{ NotFound, NotRunning, NotOwner };
 
-/// Asks a task to end. `caller` is null for the main conversation.
+/// Asks a task to end. `caller` is null for the main conversation. A shell
+/// counts as running until it ended; an agent counts as killed at once.
 pub fn stop(t: *Tasks, id: []const u8, caller: ?[]const u8, reason: StopReason) StopError!*Task {
     const x = t.find(id) orelse return error.NotFound;
     if (caller) |agent| if (x.owner_agent_id == null or !std.mem.eql(u8, x.owner_agent_id.?, agent)) return error.NotOwner;
-    if (x.status != .running) return error.NotRunning;
-    x.stop_reason = x.stop_reason orelse reason;
-    x.stop_fn(x.stop_ctx, t.rt, reason);
+    const parked = if (x.agent) |g| g.waiting_for_shell else false;
+    if (x.status != .running and !parked) return error.NotRunning;
+    t.end(@fieldParentPtr("task", x), reason);
     return x;
 }
 
 pub fn stopAll(t: *Tasks, reason: StopReason) void {
-    for (t.list.items) |e| if (e.task.status == .running) {
-        e.task.stop_reason = e.task.stop_reason orelse reason;
-        e.task.stop_fn(e.task.stop_ctx, t.rt, reason);
-    };
+    for (t.list.items) |e| if (e.task.status == .running) t.end(e, reason);
+}
+
+/// Those of an agent that will not read what they report.
+pub fn stopOwnedShells(t: *Tasks, agent_id: []const u8) void {
+    for (t.list.items) |e| if (ownedShell(&e.task, agent_id)) t.end(e, .owner_exit);
+}
+
+fn end(t: *Tasks, e: *Entry, reason: StopReason) void {
+    const x = &e.task;
+    x.stop_reason = x.stop_reason orelse reason;
+    if (x.status == .running) x.stop_fn(x.stop_ctx, t.rt, reason);
+    if (x.agent == null) return;
+    // What it was told while it worked has no reader any more.
+    t.inbox.purge(x.agent.?.agent_id);
+    t.stopOwnedShells(x.agent.?.agent_id);
+    x.status = .killed;
+    x.ended_ms = std.Io.Clock.real.now(t.rt.io).toMilliseconds();
+    t.told(e);
+}
+
+/// The frames of an agent that was stopped. The model is not notified.
+fn told(t: *Tasks, e: *Entry) void {
+    const x = &e.task;
+    x.agent.?.waiting_for_shell = false;
+    x.notified = true;
+    if (!t.claimStopped(x.key, x.run) or x.silent) return;
+    // Canceled together with the call that waits for it.
+    if (!x.backgrounded and x.stop_reason == null) return t.emitNotification(x);
+    t.emitUpdated(x);
+    t.emitNotification(x);
+    t.emitList(x.scope);
 }
 
 fn evict(t: *Tasks) void {
@@ -232,7 +418,8 @@ fn evict(t: *Tasks) void {
     var i: usize = 0;
     while (i < t.list.items.len) {
         const e = t.list.items[i];
-        if (e.task.status != .running and (e.task.notified or e.task.silent) and now - e.task.ended_ms.? > keep_ms) {
+        const waiting = if (e.task.agent) |g| g.waiting_for_shell else false;
+        if (e.settled and !waiting and !undelivered(&e.task) and now - e.task.ended_ms.? > keep_ms) {
             t.free(e);
             _ = t.list.orderedRemove(i);
         } else i += 1;
@@ -248,22 +435,53 @@ fn emit(t: *Tasks, scope: *c.Scope, fields: anytype) void {
     t.output.emit(t.output.ptr, scope, .{ .system = v });
 }
 
+/// The order differs, as in QC.
+fn emitEnd(t: *Tasks, x: *const Task) void {
+    if (!x.backgrounded) return t.emitNotification(x);
+    if (x.kind == .local_agent) t.emitList(x.scope);
+    t.emitUpdated(x);
+    t.emitNotification(x);
+    if (x.kind == .local_bash) t.emitList(x.scope);
+}
+
+/// The background tasks that run now, unless that was the last thing said.
 fn emitList(t: *Tasks, scope: *c.Scope) void {
     var arena: std.heap.ArenaAllocator = .init(t.rt.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var tasks = json.emptyArray(a);
-    for (t.list.items) |e| if (e.task.status == .running and !e.task.silent) json.push(&tasks, json.object(a, .{
-        .task_id = e.task.public_id,
-        .task_type = @as([]const u8, @tagName(e.task.kind)),
-        .description = e.task.description,
-    }) catch return) catch return;
+    var hash: std.hash.Wyhash = .init(0);
+    for (t.list.items) |e| {
+        const x = &e.task;
+        if (x.status != .running or x.silent or !x.backgrounded) continue;
+        json.push(&tasks, json.object(a, .{
+            .task_id = x.public_id,
+            .task_type = @as([]const u8, @tagName(x.kind)),
+            .description = x.description,
+        }) catch return) catch return;
+        for ([_][]const u8{ x.public_id, x.description }) |s| {
+            hash.update(s);
+            hash.update("\x00");
+        }
+    }
+    const now = hash.final();
+    if (t.listed == now) return;
+    t.listed = now;
     t.emit(scope, .{ .type = "system", .subtype = "background_tasks_changed", .tasks = tasks });
 }
 
-fn emitEnded(t: *Tasks, x: *const Task) void {
+fn emitUpdated(t: *Tasks, x: *const Task) void {
+    t.emit(x.scope, .{ .type = "system", .subtype = "task_updated", .task_id = x.public_id, .patch = .{ .status = @as([]const u8, @tagName(x.status)), .end_time = x.ended_ms.? } });
+}
+
+fn emitNotification(t: *Tasks, x: *const Task) void {
     var arena: std.heap.ArenaAllocator = .init(t.rt.gpa);
     defer arena.deinit();
+    const a = arena.allocator();
+    // These have shorter texts.
+    const plain = x.kind == .local_agent and (x.status == .killed or !x.backgrounded);
+    const limit = if (x.agent) |g| g.max_turns else null;
+    const text = if (!plain) summary(a, x) else if (limit) |n| std.fmt.allocPrint(a, "{s}: " ++ limit_text, .{ x.description, n }) else x.description;
     t.emit(x.scope, .{
         .type = "system",
         .subtype = "task_notification",
@@ -271,24 +489,40 @@ fn emitEnded(t: *Tasks, x: *const Task) void {
         .tool_use_id = x.tool_use_id,
         // The SDK calls it "stopped".
         .status = @as([]const u8, if (x.status == .killed) "stopped" else @tagName(x.status)),
-        .output_file = x.output_path,
-        .summary = summary(arena.allocator(), x) catch return,
+        .output_file = if (x.backgrounded) x.output_path else "",
+        .summary = text catch return,
     });
 }
 
 fn summary(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
-    const what = if (x.kind == .local_bash) "Background command" else "Background agent";
+    if (x.agent) |g| return agentSummary(a, x, g);
+    const what = x.description;
     switch (x.status) {
         .running => return "",
         .completed => {
-            const code = x.exit_code orelse return std.fmt.allocPrint(a, "{s} \"{s}\" completed", .{ what, x.description });
-            return std.fmt.allocPrint(a, "{s} \"{s}\" completed (exit code {d}{s}{s})", .{ what, x.description, code, if (x.exit_note.len > 0) ": " else "", x.exit_note });
+            const code = x.exit_code orelse return std.fmt.allocPrint(a, "Background command \"{s}\" completed", .{what});
+            return std.fmt.allocPrint(a, "Background command \"{s}\" completed (exit code {d}{s}{s})", .{ what, code, if (x.exit_note.len > 0) ": " else "", x.exit_note });
         },
         .failed => {
-            const code = x.exit_code orelse return std.fmt.allocPrint(a, "{s} \"{s}\" failed", .{ what, x.description });
-            return std.fmt.allocPrint(a, "{s} \"{s}\" failed with exit code {d}", .{ what, x.description, code });
+            const code = x.exit_code orelse return std.fmt.allocPrint(a, "Background command \"{s}\" failed", .{what});
+            return std.fmt.allocPrint(a, "Background command \"{s}\" failed with exit code {d}", .{ what, code });
         },
-        .killed => return std.fmt.allocPrint(a, "{s} \"{s}\" was stopped{s}", .{ what, x.description, if (x.stop_reason == .time_limit) " after reaching its background time limit" else "" }),
+        .killed => return std.fmt.allocPrint(a, "Background command \"{s}\" was stopped{s}", .{ what, if (x.stop_reason == .time_limit) " after reaching its background time limit" else "" }),
+    }
+}
+
+fn agentSummary(a: Allocator, x: *const Task, g: AgentPart) Allocator.Error![]const u8 {
+    const label = util.cutUtf8(x.description, max_summary_part);
+    if (g.max_turns) |n| return std.fmt.allocPrint(a, "Agent \"{s}\": " ++ limit_text, .{ label, n });
+    switch (x.status) {
+        .running => return "",
+        .completed => return std.fmt.allocPrint(a, "Agent \"{s}\" {s}", .{ label, if (g.waiting_for_shell) "is waiting on its own background work" else "finished" }),
+        .failed => {
+            if (g.resumed) return std.fmt.allocPrint(a, "Agent \"{s}\" failed", .{label});
+            const why = util.cutUtf8(g.result orelse "", max_summary_part);
+            return std.fmt.allocPrint(a, "Agent \"{s}\" failed: {s}", .{ label, if (why.len > 0) why else "Unknown error" });
+        },
+        .killed => return std.fmt.allocPrint(a, "Agent \"{s}\" was stopped", .{label}),
     }
 }
 
@@ -301,90 +535,352 @@ fn xml(a: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!voi
     };
 }
 
-/// What the model reads about a finished task.
-fn notification(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.print(a, "<task-notification>\n<task-id>{s}</task-id>", .{x.public_id});
-    if (x.tool_use_id) |id| try out.print(a, "\n<tool-use-id>{s}</tool-use-id>", .{id});
-    if (x.output_path.len > 0) {
-        try out.appendSlice(a, "\n<output-file>");
-        try xml(a, &out, x.output_path);
-        try out.appendSlice(a, "</output-file>");
-    }
-    try out.print(a, "\n<status>{t}</status>\n<summary>", .{x.status});
-    try xml(a, &out, try summary(a, x));
-    try out.appendSlice(a, "</summary>");
-    if (x.stop_reason == .time_limit) try out.appendSlice(a, "\n<note>If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it. Either way, report that it was stopped.</note>");
-    try out.appendSlice(a, "\n</task-notification>");
-    return out.items;
+fn tag(a: Allocator, out: *std.ArrayList(u8), comptime name: []const u8, text: []const u8) Allocator.Error!void {
+    try out.appendSlice(a, "\n<" ++ name ++ ">");
+    try xml(a, out, text);
+    try out.appendSlice(a, "</" ++ name ++ ">");
 }
 
-test "tasks: one notification per run, retried when the queue is full" {
-    const T = struct {
-        frames: usize = 0,
-        full: bool = true,
-        got: std.ArrayList([]const u8) = .empty,
-        stopped: usize = 0,
-        fn emitFrame(ctx: *anyopaque, _: *const c.Scope, _: c.Frame) void {
-            const x: *@This() = @ptrCast(@alignCast(ctx));
-            x.frames += 1;
+/// What the model reads about a finished task, at most `Inbox.max_item_bytes`.
+fn notification(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
+    var head: std.ArrayList(u8) = .empty;
+    try head.print(a, "<task-notification>\n<task-id>{s}</task-id>", .{x.public_id});
+    if (x.agent) |g| try tag(a, &head, "agent-id", g.agent_id);
+    if (x.tool_use_id) |id| try head.print(a, "\n<tool-use-id>{s}</tool-use-id>", .{id});
+    if (x.output_path.len > 0) try tag(a, &head, "output-file", x.output_path);
+    try head.print(a, "\n<status>{t}</status>", .{x.status});
+    try tag(a, &head, "summary", try summary(a, x));
+    if (x.stop_reason == .time_limit) try tag(a, &head, "note", time_limit_note);
+
+    var tail: std.ArrayList(u8) = .empty;
+    if (x.agent) |g| {
+        try tag(a, &head, "note", if (g.waiting_for_shell and g.max_turns == null) waiting_note else completion_note);
+        if (g.usage) |u| try tail.print(a, "\n<usage><subagent_tokens>{d}</subagent_tokens><tool_uses>{d}</tool_uses><duration_ms>{d}</duration_ms></usage>", .{ u.tokens, u.tool_uses, u.duration_ms });
+        if (g.worktree_path) |path| {
+            try tail.appendSlice(a, "\n<worktree><worktreePath>");
+            try xml(a, &tail, path);
+            try tail.appendSlice(a, "</worktreePath>");
+            if (g.worktree_branch) |branch| {
+                try tail.appendSlice(a, "<worktreeBranch>");
+                try xml(a, &tail, branch);
+                try tail.appendSlice(a, "</worktreeBranch>");
+            }
+            try tail.appendSlice(a, "</worktree>");
         }
-        fn push(ctx: *anyopaque, i: c.Item) error{ OutOfMemory, Full }!void {
-            const x: *@This() = @ptrCast(@alignCast(ctx));
-            if (x.full) return error.Full;
-            try x.got.append(std.testing.allocator, try std.testing.allocator.dupe(u8, i.text));
+        const text = g.result orelse "";
+        if (text.len > 0) {
+            const cut = if (x.output_path.len > 0) "\n[The result was cut off here. The complete content is in the output-file.]" else "\n[The result was cut off here.]";
+            const room = Inbox.max_item_bytes -| (head.items.len + tail.items.len + cut.len + 64);
+            const shown = fitting(text, room);
+            try head.appendSlice(a, "\n<result>");
+            try xml(a, &head, shown);
+            if (shown.len < text.len) try head.appendSlice(a, cut);
+            try head.appendSlice(a, "</result>");
         }
-        fn stopFn(ctx: *anyopaque, _: *c.Runtime, _: StopReason) void {
-            const x: *@This() = @ptrCast(@alignCast(ctx));
-            x.stopped += 1;
-        }
-    };
-    const env: c.Runtime.Testing = try .init();
-    defer env.deinit();
-    var x: T = .{};
-    defer {
-        for (x.got.items) |s| std.testing.allocator.free(s);
-        x.got.deinit(std.testing.allocator);
     }
-    var inbox: Inbox = .init(std.testing.allocator);
-    defer inbox.deinit();
-    const view: c.ToolView = .{};
-    const scope = try @import("Scope.zig").create(env.rt, .{ .session_id = "s", .cwd = "/w", .tools = &view });
-    defer scope.release();
-    var t: Tasks = .{ .rt = env.rt, .output = .{ .ptr = &x, .emit = T.emitFrame }, .inbox = &inbox, .main_input = .{ .ptr = &x, .push = T.push } };
-    defer t.deinit();
-    const base: Task = .{ .key = "b1", .public_id = "b1", .kind = .local_bash, .owner_agent_id = null, .tool_use_id = "c1", .description = "a & \"b\"", .output_path = "/o", .started_ms = 0, .stop_ctx = &x, .stop_fn = T.stopFn, .scope = scope };
-    _ = try t.register(base);
-    try std.testing.expect(t.settle("b1", 1, .{ .status = .failed, .exit_code = 3 }));
-    try std.testing.expect(!t.settle("b1", 1, .{ .status = .completed }));
-    try std.testing.expect(t.hasUndelivered() and x.got.items.len == 0);
-    x.full = false;
+    try tail.appendSlice(a, "\n</task-notification>");
+    try head.appendSlice(a, tail.items);
+    return head.items;
+}
+
+/// The longest start of `s` that takes at most `room` bytes when escaped.
+fn fitting(s: []const u8, room: usize) []const u8 {
+    var used: usize = 0;
+    for (s, 0..) |ch, i| {
+        used += switch (ch) {
+            '&' => 5,
+            '<', '>' => 4,
+            else => 1,
+        };
+        if (used > room) return util.cutUtf8(s, i);
+    }
+    return s;
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// Collects frames and what the main conversation is told.
+const World = struct {
+    env: c.Runtime.Testing,
+    arena: std.heap.ArenaAllocator,
+    inbox: Inbox,
+    view: c.ToolView = .{},
+    scope: *c.Scope = undefined,
+    t: Tasks = undefined,
+    /// Subtypes, with the status when there is one.
+    frames: std.ArrayList(u8) = .empty,
+    last: json.Value = .null,
+    full: bool = false,
+    got: std.ArrayList(c.Item) = .empty,
+    stopped: usize = 0,
+
+    fn init(w: *World) !void {
+        w.* = .{ .env = try .init(), .arena = .init(testing.allocator), .inbox = .init(testing.allocator) };
+        w.scope = try @import("Scope.zig").create(w.env.rt, .{ .session_id = "s", .cwd = "/w", .tools = &w.view });
+        w.t = .{ .rt = w.env.rt, .output = .{ .ptr = w, .emit = emitFrame }, .inbox = &w.inbox, .main_input = .{ .ptr = w, .push = push } };
+    }
+
+    fn deinit(w: *World) !void {
+        w.t.deinit();
+        // Every task gave back its scope.
+        try testing.expectEqual(1, w.scope.refs);
+        w.scope.release();
+        w.inbox.deinit();
+        w.arena.deinit();
+        w.env.deinit();
+    }
+
+    fn emitFrame(ctx: *anyopaque, _: *const c.Scope, f: c.Frame) void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        const a = w.arena.allocator();
+        w.last = json.clone(a, f.system) catch return;
+        const state = json.str(f.system, "status");
+        const patch = if (json.get(f.system, "patch")) |p| json.str(p, "status") else "";
+        w.frames.print(a, "{s}{s}{s}{s} ", .{ json.str(f.system, "subtype"), if (state.len + patch.len > 0) ":" else "", state, patch }) catch {};
+        if (json.get(f.system, "tasks")) |list| w.frames.print(a, "[{d}] ", .{json.items(list).len}) catch {};
+    }
+
+    fn push(ctx: *anyopaque, i: c.Item) error{ OutOfMemory, Full }!void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        if (w.full) return error.Full;
+        const a = w.arena.allocator();
+        var copy = i;
+        copy.text = try a.dupe(u8, i.text);
+        try w.got.append(a, copy);
+    }
+
+    fn stopFn(ctx: *anyopaque, _: *c.Runtime, _: StopReason) void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        w.stopped += 1;
+    }
+
+    fn shell(w: *World, id: []const u8, owner: ?[]const u8) Task {
+        return .{ .key = id, .public_id = id, .kind = .local_bash, .owner_agent_id = owner, .tool_use_id = "c1", .description = "a & \"b\"", .output_path = "/o", .started_ms = 0, .stop_ctx = w, .stop_fn = stopFn, .scope = w.scope };
+    }
+
+    fn agent(w: *World, comptime id: []const u8, task_id: []const u8, name: []const u8) Task {
+        var x = w.shell(task_id, null);
+        x.key = "a-" ++ id;
+        x.kind = .local_agent;
+        x.agent = .{ .agent_id = id, .name = name, .agent_type = "Explore", .model_key = "p/m", .prompt = "do <it>" };
+        return x;
+    }
+
+    fn expectFrames(w: *World, want: []const u8) !void {
+        try testing.expectEqualStrings(want, w.frames.items);
+        w.frames.clearRetainingCapacity();
+    }
+};
+
+test "tasks: one notification per run, retried when the queue is full" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    w.full = true;
+    _ = try t.register(w.shell("b1", null));
+    try testing.expect(t.settle("b1", 1, .{ .status = .failed, .exit_code = 3 }));
+    try testing.expect(!t.settle("b1", 1, .{ .status = .completed }));
+    try testing.expect(t.hasUndelivered() and w.got.items.len == 0);
+    w.full = false;
     t.retry();
     t.retry();
-    try std.testing.expectEqual(1, x.got.items.len);
-    try std.testing.expectEqualStrings("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>c1</tool-use-id>\n<output-file>/o</output-file>\n<status>failed</status>\n<summary>Background command \"a &amp; \"b\"\" failed with exit code 3</summary>\n</task-notification>", x.got.items[0]);
-    try std.testing.expectEqual(5, x.frames);
+    try testing.expectEqual(1, w.got.items.len);
+    try testing.expectEqualStrings("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>c1</tool-use-id>\n<output-file>/o</output-file>\n<status>failed</status>\n<summary>Background command \"a &amp; \"b\"\" failed with exit code 3</summary>\n</task-notification>", w.got.items[0].text);
+    try testing.expectEqual(c.TaskKind.local_bash, w.got.items[0].origin.task_notification);
+    try w.expectFrames("background_tasks_changed [1] task_started task_updated:failed task_notification:failed background_tasks_changed [0] ");
 
     // A task that belongs to an agent.
-    var owned = base;
-    owned.key = "b2";
-    owned.public_id = "b2";
-    owned.owner_agent_id = "a1";
-    _ = try t.register(owned);
-    try std.testing.expect(t.ownsLiveShell("a1") and t.running() == 1);
-    try std.testing.expectError(error.NotOwner, t.stop("b2", "a2", .task_stop));
-    try std.testing.expectError(error.NotRunning, t.stop("b1", null, .task_stop));
-    try std.testing.expectError(error.NotFound, t.stop("zz", null, .task_stop));
+    _ = try t.register(w.shell("b2", "a1"));
+    try testing.expect(t.ownsLiveShell("a1") and t.running() == 1);
+    try testing.expectError(error.NotOwner, t.stop("b2", "a2", .task_stop));
+    try testing.expectError(error.NotRunning, t.stop("b1", null, .task_stop));
+    try testing.expectError(error.NotFound, t.stop("zz", null, .task_stop));
     _ = try t.stop("b2", "a1", .task_stop);
-    try std.testing.expectEqual(1, x.stopped);
+    try testing.expectEqual(1, w.stopped);
     _ = t.settle("b2", 1, .{ .status = .killed });
-    try std.testing.expect(!inbox.hasFor("a1")); // the agent stopped it itself
-    owned.key = "b3";
-    owned.public_id = "b3";
-    _ = try t.register(owned);
+    try testing.expect(!w.inbox.hasFor("a1")); // the agent stopped it itself
+    _ = try t.register(w.shell("b3", "a1"));
     _ = t.settle("b3", 1, .{ .status = .completed, .exit_code = 1, .exit_note = "No matches found" });
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const got = try inbox.take("a1", arena.allocator());
-    try std.testing.expect(std.mem.find(u8, got[0].text, "completed (exit code 1: No matches found)") != null);
+    const got = try w.inbox.take("a1", w.arena.allocator());
+    try testing.expect(std.mem.find(u8, got[0].text, "completed (exit code 1: No matches found)") != null);
+    try w.deinit();
+}
+
+test "tasks: an agent in the background" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    _ = try t.register(w.agent("a1", "t1", "Explore"));
+    try w.expectFrames("task_started background_tasks_changed [1] ");
+    try testing.expect(t.settle("a-a1", 1, .{
+        .status = .completed,
+        .result = "x </result> & y",
+        .usage = .{ .tokens = 12, .tool_uses = 3, .duration_ms = 45 },
+        .worktree_path = "/w/<t>",
+        .worktree_branch = "b&c",
+    }));
+    try w.expectFrames("background_tasks_changed [0] task_updated:completed task_notification:completed ");
+    try testing.expectEqualStrings("Agent \"a & \"b\"\" finished", json.str(w.last, "summary"));
+    try testing.expectEqualStrings("/o", json.str(w.last, "output_file"));
+    try testing.expectEqual(c.TaskKind.local_agent, w.got.items[0].origin.task_notification);
+    try testing.expectEqualStrings("<task-notification>\n<task-id>t1</task-id>\n<agent-id>a1</agent-id>\n<tool-use-id>c1</tool-use-id>\n<output-file>/o</output-file>\n<status>completed</status>\n<summary>Agent \"a &amp; \"b\"\" finished</summary>\n<note>" ++ completion_note ++ "</note>\n<result>x &lt;/result&gt; &amp; y</result>\n<usage><subagent_tokens>12</subagent_tokens><tool_uses>3</tool_uses><duration_ms>45</duration_ms></usage>\n<worktree><worktreePath>/w/&lt;t&gt;</worktreePath><worktreeBranch>b&amp;c</worktreeBranch></worktree>\n</task-notification>", w.got.items[0].text);
+
+    const Case = struct { o: Outcome, resumed: bool = false, want: []const u8 };
+    for ([_]Case{
+        .{ .o = .{ .status = .failed, .result = "boom" }, .want = "<summary>Agent \"L\" failed: boom</summary>" },
+        .{ .o = .{ .status = .failed }, .want = "<summary>Agent \"L\" failed: Unknown error</summary>" },
+        .{ .o = .{ .status = .failed, .result = "boom" }, .resumed = true, .want = "<summary>Agent \"L\" failed</summary>" },
+        .{ .o = .{ .status = .completed, .waiting_for_shell = true }, .want = "<summary>Agent \"L\" is waiting on its own background work</summary>\n<note>This agent stopped with" },
+        .{ .o = .{ .status = .completed, .max_turns = 7, .result = "part" }, .want = "<summary>Agent \"L\": Reached the maximum turn limit (7); partial progress returned.</summary>\n<note>A task-notification fires" },
+    }) |x| {
+        var task = w.agent("a1", "t1", "Explore");
+        task.description = "L";
+        task.agent.?.resumed = x.resumed;
+        const run = (try t.register(task)).run;
+        try testing.expect(t.settle("a-a1", run, x.o));
+        try testing.expect(std.mem.find(u8, w.got.items[w.got.items.len - 1].text, x.want) != null);
+    }
+
+    // A description may be missing, and a result may be huge.
+    var task = w.agent("a2", "t2", "Explore");
+    task.description = " ";
+    _ = try t.register(task);
+    const huge = try w.arena.allocator().alloc(u8, Inbox.max_item_bytes);
+    @memset(huge, '<');
+    _ = t.settle("a-a2", 1, .{ .status = .completed, .result = huge });
+    const text = w.got.items[w.got.items.len - 1].text;
+    try testing.expect(text.len <= Inbox.max_item_bytes and text.len > Inbox.max_item_bytes - 200);
+    try testing.expect(std.mem.find(u8, text, "Agent \"Explore\" finished") != null and std.mem.find(u8, text, "&lt;\n[The result was cut off here. The complete content is in the output-file.]</result>") != null);
+    try w.deinit();
+}
+
+test "tasks: an agent that a call waits for is not listed or notified" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    var task = w.agent("a1", "t1", "Explore");
+    task.backgrounded = false;
+    _ = try t.register(task);
+    try testing.expectEqualStrings("Explore", json.str(w.last, "subagent_type"));
+    try testing.expectEqualStrings("do <it>", json.str(w.last, "prompt"));
+    try testing.expectEqualStrings("local_agent", json.str(w.last, "task_type"));
+    _ = t.settle("a-a1", 1, .{ .status = .completed, .result = "r", .waiting_for_shell = true });
+    try w.expectFrames("task_started task_notification:completed ");
+    try testing.expectEqualStrings("a & \"b\"", json.str(w.last, "summary"));
+    try testing.expectEqualStrings("", json.str(w.last, "output_file"));
+    // Out of turns, canceled with its call, and stopped by its id.
+    for ([_]Outcome{ .{ .status = .completed, .max_turns = 7 }, .{ .status = .killed } }, [_][]const u8{ "a & \"b\": Reached the maximum turn limit (7); partial progress returned.", "a & \"b\"" }, [_][]const u8{ "completed", "stopped" }) |o, text, state| {
+        const run = (try t.register(task)).run;
+        _ = t.settle("a-a1", run, o);
+        try testing.expectEqualStrings(text, json.str(w.last, "summary"));
+        try w.expectFrames(try std.fmt.allocPrint(w.arena.allocator(), "task_started task_notification:{s} ", .{state}));
+    }
+    const run = (try t.register(task)).run;
+    _ = try t.stop("t1", null, .task_stop);
+    _ = t.settle("a-a1", run, .{ .status = .killed });
+    try w.expectFrames("task_started task_updated:killed task_notification:stopped background_tasks_changed [0] ");
+    // Of a skill nothing is told at all.
+    task = w.agent("a2", "t2", "Explore");
+    task.silent = true;
+    _ = try t.register(task);
+    _ = try t.stop("a2", null, .task_stop);
+    _ = t.settle("a-a2", 1, .{ .status = .completed });
+    try w.expectFrames("");
+    try testing.expect(w.got.items.len == 0 and !t.hasUndelivered());
+    try w.deinit();
+}
+
+test "tasks: stopping an agent" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    _ = try t.register(w.agent("a1", "t1", "Explore"));
+    _ = try t.register(w.shell("b1", "a1"));
+    try w.inbox.push(.{ .target_agent_id = "a1", .text = "m", .origin = .coordinator });
+    w.frames.clearRetainingCapacity();
+    const x = try t.stop("t1", null, .sdk_stop);
+    try testing.expectEqual(2, w.stopped); // with its command
+    try testing.expect(x.status == .killed and !w.inbox.hasFor("a1"));
+    try w.expectFrames("task_updated:killed task_notification:stopped background_tasks_changed [1] ");
+    try testing.expectError(error.NotRunning, t.stop("t1", null, .sdk_stop));
+    // It still winds down; a late success changes nothing.
+    try testing.expectEqual(2, t.running());
+    try testing.expect(!t.settle("a-a1", 1, .{ .status = .completed, .result = "late" }));
+    try testing.expect(!t.settle("a-a1", 1, .{ .status = .completed, .result = "later" }));
+    _ = t.settle("b1", 1, .{ .status = .killed });
+    try testing.expect(t.running() == 0 and w.got.items.len == 0 and !w.inbox.hasFor("a1"));
+    try testing.expect(!t.claimStopped("a-a1", 1));
+
+    // One that ended itself, but waits for its command.
+    _ = try t.register(w.agent("a2", "t2", "Explore"));
+    _ = try t.register(w.shell("b2", "a2"));
+    _ = t.settle("a-a2", 1, .{ .status = .completed, .waiting_for_shell = true });
+    w.stopped = 0;
+    _ = try t.stop("a2", null, .task_stop);
+    try testing.expect(w.stopped == 1 and t.find("a2").?.status == .killed);
+    _ = t.settle("b2", 1, .{ .status = .killed });
+    try testing.expect(!w.inbox.hasFor("a2"));
+    try w.deinit();
+}
+
+test "tasks: resuming starts a new run" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    try testing.expectEqual(1, (try t.register(w.agent("a1", "t1", "Explore"))).run);
+    w.full = true;
+    _ = t.settle("a-a1", 1, .{ .status = .completed, .result = "first" });
+    // Notifications of the old run still arrive, but lookups find the new one.
+    const second = try t.register(w.agent("a1", "t2", "Explore"));
+    try testing.expectEqual(2, second.run);
+    try testing.expect(t.find("t1") == null and t.find("a1") == second and t.find("Explore") == second);
+    w.full = false;
+    t.retry();
+    try testing.expect(w.got.items.len == 1 and std.mem.find(u8, w.got.items[0].text, "first") != null);
+    try testing.expect(!t.settle("a-a1", 1, .{ .status = .failed }));
+    try testing.expectEqual(.running, second.status);
+    t.markNotified("a-a1", 2);
+    try testing.expect(t.settle("a-a1", 2, .{ .status = .completed }));
+    try testing.expectEqual(1, w.got.items.len);
+
+    // Another agent with the same name makes the name useless.
+    const other = try t.register(w.agent("a2", "t3", "Explore"));
+    try testing.expect(t.find("Explore") == null and t.find("a2") == other);
+    try testing.expectError(error.NotFound, t.stop("Explore", null, .task_stop));
+    _ = t.settle("a-a2", 1, .{ .status = .completed });
+    try w.deinit();
+}
+
+test "tasks: slots, shells and what is kept" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+    var held: [20]Slot = undefined;
+    for (&held) |*s| s.* = t.acquireAgentSlot(20).?;
+    try testing.expect(t.acquireAgentSlot(20) == null);
+    held[3].release();
+    held[3].release();
+    held[3] = t.acquireAgentSlot(20).?;
+    try testing.expect(t.acquireAgentSlot(20) == null);
+    for (&held) |*s| s.release();
+    try testing.expectEqual(0, t.slots);
+
+    // Agents have no deadline and do not count as commands.
+    _ = try t.register(w.agent("a1", "t1", "Explore"));
+    var shell = w.shell("b1", null);
+    shell.deadline_ms = 5;
+    _ = try t.register(shell);
+    try testing.expect(t.lastDeadline().? == 5 and t.runningShells() == 1 and t.running() == 2);
+
+    _ = t.settle("a-a1", 1, .{ .status = .completed, .waiting_for_shell = true });
+    _ = t.settle("b1", 1, .{ .status = .completed });
+    for (t.list.items) |e| e.task.ended_ms = 0;
+    t.evict();
+    try testing.expect(t.find("b1") == null and t.find("a1") != null);
+    const id = newAgentId(testing.io);
+    try testing.expect(id[0] == 'a' and id.len == 17);
+    for (id[1..]) |ch| try testing.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
+    try w.deinit();
 }

@@ -5,6 +5,7 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
+const providers = @import("../config/providers.zig");
 const frontmatter = @import("frontmatter.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -279,9 +280,12 @@ fn isTrue(v: json.Value) bool {
     };
 }
 
+/// A level, or a number of thinking tokens as the level it falls into.
 fn effort(v: json.Value) ?[]const u8 {
+    if (v == .integer) return if (v.integer > 0) @tagName(providers.effortOfBudget(@intCast(v.integer))) else null;
     if (v != .string) return null;
     const s = util.trimSpace(v.string);
+    if (std.fmt.parseInt(u63, s, 10)) |n| return if (n > 0) @tagName(providers.effortOfBudget(n)) else null else |_| {}
     for ([_][]const u8{ "none", "low", "medium", "high", "xhigh", "max" }) |x| if (std.ascii.eqlIgnoreCase(x, s)) return x;
     return if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "disabled")) "none" else null;
 }
@@ -387,6 +391,10 @@ test "skills loader: fields" {
     try testing.expectEqualStrings("Bash(git tag *, x)", x.allowed_tools[1]);
     try testing.expectEqual(3, x.allowed_tools.len);
     try testing.expectEqualStrings("high", x.effort.?);
+    for ([_][2][]const u8{ .{ "2048", "medium" }, .{ "\"1024\"", "low" } }) |e|
+        try testing.expectEqualStrings(e[1], (try parse(&s, try std.fmt.allocPrint(a, "---\ndescription: d\neffort: {s}\n---\nB", .{e[0]}), "f")).?.effort.?);
+    for ([_][]const u8{ "0", "-1", "1.5", "much" }) |e|
+        try testing.expect((try parse(&s, try std.fmt.allocPrint(a, "---\ndescription: d\neffort: {s}\n---\nB", .{e}), "f")).?.effort == null);
     try testing.expect(x.disable_model_invocation and !x.user_invocable and x.fork and x.hooks == .object);
     try testing.expectEqualStrings("src/b", x.paths[1]);
     try testing.expectEqual(3, x.paths.len);

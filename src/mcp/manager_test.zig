@@ -140,7 +140,7 @@ test "mcp manager: agents share a server that nobody else sees" {
     try testing.expect((try main.derive(&w.registry, a, .{ .add = one.tools, .allow = &.{} })).contains("mcp__db__query"));
     // The session neither lists it nor hears about it.
     try testing.expectEqual(0, (try w.m.statuses(a)).len);
-    try testing.expectEqual(0, (try w.m.reminders(a, main)).len);
+    try testing.expectEqual(0, (try w.m.reminders(a, null, main)).len);
 
     w.m.release("a1");
     w.m.release("a1");
@@ -156,6 +156,50 @@ test "mcp manager: agents share a server that nobody else sees" {
     w.t.rt.pumpUntil(&one.done);
     try testing.expectEqual(1, one.tools.len);
     try testing.expectEqual(2, try w.started());
+    try w.deinit();
+}
+
+test "mcp manager: each agent is told on its own" {
+    var w: World = undefined;
+    try w.init();
+    w.m.o.lazy = true;
+    const a = w.arena.allocator();
+    try w.m.configure(&.{try w.server("db", "0", "query")});
+    var ready = false;
+    try w.m.start(5000, .{ .ctx = &ready, .func = struct {
+        fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+            @as(*bool, @ptrCast(ctx.?)).* = true;
+        }
+    }.on });
+    w.t.rt.pumpUntil(&ready);
+    _ = try w.m.sync();
+    var one: Agent = .{ .w = &w };
+    try one.acquire("a1", &.{try w.server("own", "0", "look")});
+    w.t.rt.pumpUntil(&one.done);
+    const main: *c.ToolView = try .mainView(a, &w.registry, .{});
+    const child = try main.derive(&w.registry, a, .{ .add = one.tools });
+    const bare = try main.derive(&w.registry, a, .{ .allow = &.{} });
+
+    const has = struct {
+        fn has(list: []const []const u8, text: []const u8) bool {
+            for (list) |x| if (std.mem.find(u8, x, text) != null) return true;
+            return false;
+        }
+    }.has;
+    const first = try w.m.reminders(a, null, main);
+    try testing.expect(has(first, "mcp__db__query") and !has(first, "mcp__own__look"));
+    const own = try w.m.reminders(a, "a1", child);
+    try testing.expect(has(own, "mcp__db__query") and has(own, "mcp__own__look"));
+    // Neither the main conversation nor another agent changes that.
+    try testing.expectEqual(0, (try w.m.reminders(a, null, main)).len);
+    try testing.expectEqual(0, (try w.m.reminders(a, "a1", child)).len);
+    try testing.expectEqual(0, (try w.m.reminders(a, "a2", bare)).len);
+    w.m.forget("a1");
+    try testing.expectEqual(0, (try w.m.reminders(a, null, main)).len);
+    try testing.expect(has(try w.m.reminders(a, "a1", child), "mcp__own__look"));
+    w.m.dropAgent("a1");
+    w.m.dropAgent("a1");
+    w.m.release("a1");
     try w.deinit();
 }
 

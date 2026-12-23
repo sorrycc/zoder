@@ -9,7 +9,8 @@ const c = @import("../runtime/contracts.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const MemoryLog = @import("memory.zig").MemoryLog;
 const transcript = @import("transcript.zig");
-const repairPairs = @import("resume.zig").repairPairs;
+const resume_session = @import("resume.zig");
+const repairPairs = resume_session.repairPairs;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -297,12 +298,23 @@ pub fn validAgentId(id: []const u8) bool {
     return true;
 }
 
+/// Whether nothing may be written there, as opposed to a disk that fails.
+/// `reason` is the name of an error.
+pub fn isDenied(reason: []const u8) bool {
+    for ([_][]const u8{ "AccessDenied", "PermissionDenied", "ReadOnlyFileSystem" }) |x| if (std.mem.eql(u8, x, reason)) return true;
+    return false;
+}
+
 /// The transcript of a child agent, next to that of its session.
+///
+/// To resume: `load` on a worker, `open`, `restore`, and rebuild the file state
+/// with `resume.restoreFiles`. New messages then follow the last one.
 pub const Sidechain = struct {
     store: Store,
     arena: std.heap.ArenaAllocator,
     closed: bool = false,
     on_closed: c.Runtime.Cont = .{},
+    trouble: ?Trouble = null,
 
     pub fn file(a: Allocator, data: DataPaths, session_id: []const u8, agent_id: []const u8) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(a, "{s}/agent-{s}.jsonl", .{ try data.subagents(a, session_id), agent_id });
@@ -333,6 +345,47 @@ pub const Sidechain = struct {
 
     pub fn log(s: *Sidechain) c.SessionLog {
         return s.store.log();
+    }
+
+    pub const Loaded = struct {
+        /// Oldest first; each is the parent of the next.
+        entries: []const c.Entry,
+        /// The parent of what comes next.
+        leaf: c.Uuid,
+    };
+
+    /// Reads an earlier run, whatever state a crash left it in. Blocking. null
+    /// when there is nothing to continue.
+    pub fn load(a: Allocator, io: Io, data: DataPaths, session_id: []const u8, agent_id: []const u8) error{ OutOfMemory, TooLarge }!?Loaded {
+        if (!validAgentId(agent_id)) return null;
+        const got = resume_session.load(a, io, try file(a, data, session_id, agent_id)) catch |e| switch (e) {
+            error.NotFound => return null,
+            error.OutOfMemory, error.TooLarge => |x| return x,
+        };
+        if (got.entries.len == 0) return null;
+        return .{ .entries = got.entries, .leaf = got.entries[got.entries.len - 1].uuid };
+    }
+
+    /// Before the first new message: what is on disk already.
+    pub fn restore(s: *Sidechain, entries: []const c.Entry) error{OutOfMemory}!void {
+        for (entries) |e| try s.store.restore(e);
+    }
+
+    pub const Trouble = struct {
+        ctx: *anyopaque,
+        /// Once, on the main thread. The conversation goes on in memory. With
+        /// `denied` that is all; otherwise the agent should fail.
+        func: *const fn (*anyopaque, denied: bool, reason: []const u8) void,
+    };
+
+    pub fn onTrouble(s: *Sidechain, t: Trouble) void {
+        s.trouble = t;
+        s.store.onBroken(s, broken);
+    }
+
+    fn broken(ctx: *anyopaque, reason: []const u8) void {
+        const s: *Sidechain = @ptrCast(@alignCast(ctx));
+        if (s.trouble) |t| t.func(t.ctx, isDenied(reason), reason);
     }
 
     /// Writes what is left, closes the file and frees the object. `cont` runs
@@ -472,4 +525,96 @@ test "transcript sidechain" {
     t.rt.pumpUntil(&f.done);
     const text = util.readFile(a, io, try Sidechain.file(a, data, "s", id), 1 << 20).?;
     try std.testing.expect(std.mem.find(u8, text, "\"isSidechain\":true,\"agentId\":\"a0123456789abcdef\"") != null);
+}
+
+test "transcript sidechain: an interrupted run goes on from its last message" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const data: DataPaths = .{ .root = root, .project = try std.fs.path.join(a, &.{ root, "projects/p" }) };
+    const header: transcript.Header = .{ .session_id = "s", .cwd = "/w", .version = "0" };
+    const id = "a0123456789abcdef";
+    try std.testing.expect(try Sidechain.load(a, io, data, "s", id) == null);
+    try std.testing.expect(try Sidechain.load(a, io, data, "s", "../../x") == null);
+
+    // Wrote a file, then died while a command was running.
+    {
+        const s = try Sidechain.open(t.rt, data, header, id);
+        const l = s.log();
+        const add = struct {
+            fn add(log: c.SessionLog, role: @FieldType(c.Message, "role"), blocks: []const c.Block) !void {
+                try log.vtable.append(log.ptr, .{ .uuid = ids.newUuid(std.testing.io), .parent = log.vtable.tip(log.ptr), .timestamp_ms = 1, .message = .{ .role = role, .blocks = blocks } });
+            }
+        }.add;
+        try add(l, .user, &.{.{ .text = .{ .text = "task" } }});
+        try add(l, .assistant, &.{ .{ .text = .{ .text = "ok" } }, .{ .tool_use = .{ .id = "w", .name = "Write", .input = try json.parse(a, "{\"file_path\":\"/w/f\",\"content\":\"x\"}") } } });
+        try add(l, .user, &.{.{ .tool_result = .{ .tool_use_id = "w", .content = .{ .string = "done" } } }});
+        try add(l, .assistant, &.{.{ .tool_use = .{ .id = "b", .name = "Bash", .input = json.emptyObject() } }});
+        var f: Flag = .{};
+        s.close(f.cont());
+        t.rt.pumpUntil(&f.done);
+    }
+    const loaded = (try Sidechain.load(a, io, data, "s", id)).?;
+    try std.testing.expectEqual(4, loaded.entries.len);
+
+    const s = try Sidechain.open(t.rt, data, header, id);
+    try s.restore(loaded.entries);
+    const l = s.log();
+    try std.testing.expectEqualStrings(&loaded.leaf, &l.vtable.tip(l.ptr).?);
+    var state: c.FileState = .init(std.testing.allocator);
+    defer state.deinit();
+    try resume_session.restoreFiles(&state, loaded.entries);
+    try std.testing.expect(state.get("/w/f").?.full);
+    try l.vtable.append(l.ptr, userEntry(io, l.vtable.tip(l.ptr), "go on"));
+    // The call that never ended gets a result, right behind it.
+    const messages = try l.vtable.messages(l.ptr, a, null);
+    try std.testing.expectEqual(6, messages.len);
+    try std.testing.expect(messages[4].blocks[0].tool_result.is_error and std.mem.eql(u8, messages[4].blocks[0].tool_result.tool_use_id, "b"));
+    try std.testing.expectEqualStrings("go on", messages[5].blocks[0].text.text);
+    var f: Flag = .{};
+    s.close(f.cont());
+    t.rt.pumpUntil(&f.done);
+
+    // One root, and nothing was written twice.
+    const text = util.readFile(a, io, try Sidechain.file(a, data, "s", id), 1 << 20).?;
+    try std.testing.expectEqual(1, std.mem.count(u8, text, "\"parentUuid\":null"));
+    try std.testing.expectEqual(1, std.mem.count(u8, text, "\"task\""));
+    const again = (try Sidechain.load(a, io, data, "s", id)).?;
+    try std.testing.expectEqual(5, again.entries.len);
+    try std.testing.expectEqualStrings(&loaded.leaf, &again.entries[4].parent.?);
+}
+
+test "transcript sidechain: in memory, and when the disk refuses" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    const io = std.testing.io;
+    const header: transcript.Header = .{ .session_id = "s", .cwd = "/w", .version = "0" };
+    const T = struct {
+        times: usize = 0,
+        denied: bool = false,
+        fn on(ctx: *anyopaque, denied: bool, _: []const u8) void {
+            const x: *@This() = @ptrCast(@alignCast(ctx));
+            x.times += 1;
+            x.denied = denied;
+        }
+    };
+    var trouble: T = .{};
+    for ([_]?DataPaths{ null, .{ .root = "/dev/null", .project = "/dev/null/p" } }, 0..) |data, n| {
+        const s = try Sidechain.open(t.rt, data, header, "a0123456789abcdef");
+        s.onTrouble(.{ .ctx = &trouble, .func = T.on });
+        const l = s.log();
+        try l.vtable.append(l.ptr, userEntry(io, null, "x"));
+        var f: Flag = .{};
+        s.close(f.cont());
+        t.rt.pumpUntil(&f.done);
+        try std.testing.expect(f.ok == (n == 0) and trouble.times == n);
+    }
+    try std.testing.expect(!trouble.denied); // it is no directory at all
+    try std.testing.expect(isDenied("AccessDenied") and isDenied("ReadOnlyFileSystem") and !isDenied("NoSpaceLeft"));
 }

@@ -192,6 +192,7 @@ fn prepare(t: *Turn) error{OutOfMemory}!void {
             x.finish(.{ .outcome = .max_turns, .max_turns = x.scope.max_turns, .stop_reason = x.last_stop });
         }
     }.after);
+    t.scope.selection = null; // it lives in the step
     _ = t.step.reset(.retain_capacity);
     if (t.opts.drain_input) |d| {
         for (try d.func(d.ptr, t.scope, t.step.allocator(), t.after_tools)) |i| try t.append(i.message, .{ .synthetic = i.synthetic });
@@ -209,9 +210,12 @@ fn select(t: *Turn) error{OutOfMemory}!void {
         .session_id = t.scope.session_id,
         .agent_id = t.scope.agent_id,
         .turn_index = t.num_turns,
-        .requested_key = if (t.overlay) |o| o.model_key else null,
-        .effort = if (t.overlay) |o| o.effort else null,
-        .main_key = t.scope.model_key,
+        .requested_key = (if (t.overlay) |o| o.model_key else null) orelse
+            if (t.scope.agent_id != null and t.scope.model_key.len > 0) t.scope.model_key else null,
+        .effort = (if (t.overlay) |o| o.effort else null) orelse t.scope.effort,
+        .temperature = t.scope.temperature,
+        .main_key = t.scope.modelKey(),
+        .parent = t.scope.inherited,
     }, &t.scope.cancel, .{ .ctx = t, .func = onSelect });
 }
 
@@ -220,6 +224,7 @@ fn onSelect(ctx: *anyopaque, _: *Runtime, r: c.SelectResult) void {
     switch (r) {
         .ok => |s| {
             t.selection = s;
+            t.scope.selection = &t.selection;
             t.buildRequest() catch t.fail(oom);
         },
         .fail => |f| t.selectFailed(f) catch t.fail(oom),
@@ -234,7 +239,7 @@ fn selectFailed(t: *Turn, f: c.SelectFailure) error{OutOfMemory}!void {
         error.ModelNotFound => if (t.overlay != null and t.overlay.?.model_key != null)
             .{ .invalid_request, try std.fmt.allocPrint(a, "Skill model \"{s}\" is not available in the current model list. Load the model through the model list before activating the Skill.", .{t.overlay.?.model_key.?}) }
         else
-            .{ .model_not_found, try std.fmt.allocPrint(a, "Model \"{s}\" is not available.", .{t.scope.model_key}) },
+            .{ .model_not_found, try std.fmt.allocPrint(a, "Model \"{s}\" is not available.", .{t.scope.modelKey()}) },
         error.NoModelConfigured => .{ .model_not_found, "No model is configured." },
         error.PolicyFailed => .{ .unknown, "Model policy request failed." },
         error.OutOfMemory => .{ .unknown, oom.message },
@@ -373,6 +378,7 @@ fn deliver(t: *Turn, r: *const types.Response, aborted: bool) error{OutOfMemory}
     }
     const a = t.arena.allocator();
     try t.usage.add(a, r.model, r.usage);
+    try t.scope.usage.add(t.scope.arena.allocator(), r.model, r.usage);
     if (r.request_id.len > 0) t.last_request_id = try a.dupe(u8, r.request_id);
     if (r.context_usage_ratio) |x| t.context_usage_ratio = x;
     t.last_stop = r.stop_reason;
@@ -621,6 +627,7 @@ fn runTools(t: *Turn) error{OutOfMemory}!void {
         };
         try calls.append(a, call);
     };
+    t.scope.tool_uses +|= @intCast(calls.items.len);
     const results = try a.alloc(?c.ToolResult, calls.items.len);
     @memset(results, null);
     t.batch = .{
@@ -755,6 +762,7 @@ fn finish(t: *Turn, partial_result: c.TurnResult) void {
     r.context_usage_ratio = t.context_usage_ratio;
     r.denials = t.denials.items;
     t.scope.busy = false;
+    t.scope.selection = null;
     const done = t.opts.on_done;
     done.func(done.ctx, t.rt, &r);
     // The caller may still be inside this Turn's arenas.

@@ -175,18 +175,10 @@ fn cancelWhere(p: *Pending, scope: *c.Scope, kind: ?Kind, cause: CancelCause) vo
     var i: usize = 0;
     while (i < p.map.count()) {
         const e = p.map.values()[i];
-        const wanted = belongs(e.owner, scope) and (kind == null or e.kind == kind.?);
+        const owner = if (e.owner) |s| s.within(scope) else false;
+        const wanted = owner and (kind == null or e.kind == kind.?);
         if (!wanted) i += 1 else _ = p.cancel(&e.id, cause); // removes entry `i`
     }
-}
-
-fn belongs(owner: ?*c.Scope, scope: *c.Scope) bool {
-    var x = owner;
-    while (x) |s| : (x = s.parent) {
-        if (s == scope) return true;
-        if (s.background) return false;
-    }
-    return false;
 }
 
 /// For the end of the input and of the session.

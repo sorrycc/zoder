@@ -116,6 +116,22 @@ request; anything not listed here is a failure.
 | Built-in slash commands of the terminal UI are refused | QC sends some of them to the model as text |
 | Hooks for `/skill` get the model of the session | QC leaves it out |
 
+## Agents
+
+| Difference | Reason |
+|---|---|
+| Files in one directory are read in byte order, so the last of two agents with the same name always wins | QC takes them as the file system returns them |
+| Problems with a definition have other words; the types of the fields of MCP servers are checked when they start | Different validator |
+| `settings.agents.overrides` has no effect | Not planned |
+| There is no `statusline-setup` agent | It configures the terminal UI |
+| An agent type is matched without regard to case and separators only in ASCII | Unicode normalization is not worth its tables |
+| `disallowedTools` accepts `mcp__*`, `mcp__<server>__*` and `mcp__<server>`, does not regard case in `Agent(<type>)`, takes the whole Agent tool away with `Agent(*)`, and warns about entries such as `Bash(rm *)` | QC ignores both, so a restriction gets lost |
+| `permissionMode: auto` is ignored with a warning; an unknown mode is ignored with a warning, too | There is no classifier model; QC says nothing about the second |
+| `permissionMode: plan` fails | There is no plan mode |
+| `TaskStop` with a name that several agents have finds none of them | QC stops the first one |
+| `AGENTS.md` in subdirectories is not loaded while working there | Not planned; the main conversation does the same |
+| A conversation kept only in memory starts with a note when its start was dropped | A request has to start with the user |
+
 ## Control protocol
 
 QC removed its one-process-per-session protocol after 1.1.80, so that version is

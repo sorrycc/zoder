@@ -72,8 +72,19 @@ pub const Scope = struct {
 
     /// "provider/model"
     model_key: []const u8,
+    /// A level or a number of thinking tokens; null inherits.
+    effort: ?[]const u8 = null,
+    temperature: ?f64 = null,
     /// 0 = unlimited
     max_turns: u32,
+    /// What the running Turn uses. Valid from the selection to the end of the
+    /// tool batch; null in between.
+    selection: ?*const Selection = null,
+    /// What the parent used when it started this agent; in `arena`.
+    inherited: ?Selection = null,
+    /// Of all Turns in this scope.
+    usage: UsageByModel = .{},
+    tool_uses: u32 = 0,
 
     /// Shell working directory; may change.
     cwd: []const u8,
@@ -89,6 +100,25 @@ pub const Scope = struct {
 
     pub fn retain(s: *Scope) void {
         s.refs += 1;
+    }
+
+    /// The key of the model that this conversation uses, also for an agent
+    /// that has the one of its parent. "" when none is known.
+    pub fn modelKey(s: *const Scope) []const u8 {
+        if (s.model_key.len > 0) return s.model_key;
+        if (s.inherited) |x| return x.model.key;
+        return if (s.parent) |p| p.modelKey() else "";
+    }
+
+    /// Whether `s` is `other` or one of its foreground descendants. Background
+    /// agents belong to nobody.
+    pub fn within(s: *const Scope, other: *const Scope) bool {
+        var next: ?*const Scope = s;
+        while (next) |x| : (next = x.parent) {
+            if (x == other) return true;
+            if (x.background) return false;
+        }
+        return false;
     }
 
     /// Frees the scope with its last reference, and releases its parent.
@@ -470,19 +500,29 @@ pub const Asker = struct {
 
 // ---- messages between agents ------------------------------------------------
 
+pub const TaskKind = enum { local_bash, local_agent };
+
 pub const Item = struct {
     /// null: the main conversation.
     target_agent_id: ?[]const u8,
+    /// As it was sent; `agent/origin.zig` wraps it for the model.
     text: []const u8,
     origin: Origin,
     seq: u64 = 0,
 
     pub const Origin = union(enum) {
-        task_notification,
+        task_notification: TaskKind,
+        /// A background hook wants the model to go on.
+        hook,
+        /// The main conversation wrote to an agent.
         coordinator,
+        /// The name of the agent that wrote.
         peer: []const u8,
     };
 };
+
+/// `origin.kind` in frames, for input that is not from the user.
+pub const InputKind = enum { @"task-notification", peer };
 
 /// Delivers to the main conversation. `Full` means: try again later.
 pub const MainInput = struct {
@@ -504,9 +544,12 @@ pub const SelectContext = struct {
     turn_index: u32,
     /// Explicit override
     requested_key: ?[]const u8 = null,
-    /// Wins over every setting.
+    /// A level or a number of thinking tokens. Wins over every setting.
     effort: ?[]const u8 = null,
+    temperature: ?f64 = null,
+    /// The model of the conversation that asks.
     main_key: []const u8,
+    /// For an agent: what its parent uses. For its compaction: what it uses.
     parent: ?Selection = null,
 };
 
@@ -774,8 +817,8 @@ pub const TurnResult = struct {
     terminal: ?[]const u8 = null,
     /// For stderr.
     note: []const u8 = "",
-    /// The Turn answered a background task, not the user.
-    notification: bool = false,
+    /// What the Turn answered; null for the user.
+    origin: ?InputKind = null,
     /// Shown instead of `usage`, even where token counts are hidden.
     shown_usage: ?types.Usage = null,
 };
@@ -817,8 +860,10 @@ pub const Frame = union(enum) {
         timestamp_ms: i64,
         synthetic: bool = false,
         structured: ?json.Value = null,
-        /// It comes from a background task.
-        notification: bool = false,
+        /// Who wrote it; null for the user, tools and this program.
+        origin: ?InputKind = null,
+        /// It joined a running turn.
+        replay: bool = false,
         /// Why a call did not run, such as "permission-rule".
         denial_kind: ?[]const u8 = null,
     };

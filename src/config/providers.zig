@@ -178,6 +178,22 @@ pub fn parseEffort(text: []const u8) ?Effort {
     return null;
 }
 
+/// Agents and skills may also name a number of thinking tokens. Requests carry
+/// the level it falls into, as in QC `config/model-values.ts`.
+pub fn effortOrBudget(text: []const u8) ?Effort {
+    if (parseEffort(text)) |e| return e;
+    const budget = std.fmt.parseInt(u64, util.trimSpace(text), 10) catch return null;
+    return if (budget == 0) null else effortOfBudget(budget);
+}
+
+pub fn effortOfBudget(budget: u64) Effort {
+    if (budget == 0) return .none;
+    if (budget <= 1024) return .low;
+    if (budget <= 8192) return .medium;
+    if (budget <= 24576) return .high;
+    return if (budget <= 49152) .xhigh else .max;
+}
+
 /// Reads one `model.preferences` entry; unusable fields are ignored.
 pub fn parsePreferences(arena: Allocator, v: Value) Allocator.Error!Preferences {
     var out: Preferences = .{

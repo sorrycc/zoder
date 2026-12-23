@@ -332,7 +332,7 @@ fn prepared(ctx: ?*anyopaque, rt: *c.Runtime, res: c.Runtime.Result) void {
     const r: *Run = @ptrCast(@alignCast(ctx.?));
     const a = r.call.?.arena;
     if (r.call.?.cancel.requested()) return giveUp(r, .{ .content = .{ .string = "Command was cancelled by user before it could start." }, .is_error = true });
-    if (r.background and r.b.tasks.running() >= max_background) return giveUp(r, Host.failure(a, "Too many background commands are running. Stop one with TaskStop first.", false));
+    if (r.background and r.b.tasks.runningShells() >= max_background) return giveUp(r, Host.failure(a, "Too many background commands are running. Stop one with TaskStop first.", false));
     if (!res.ok) return giveUp(r, Host.failure(a, "Out of memory", false));
     launch(r) catch return giveUp(r, Host.failure(a, "Out of memory", false));
     _ = rt;
@@ -426,7 +426,7 @@ fn onDeadline(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
     const r: *Run = @ptrCast(@alignCast(ctx.?));
     const p = r.process.?;
     if (r.call.?.cancel.requested()) return; // the worker sees it as well
-    if (r.b.tasks.running() >= max_background) return p.stop(.timeout);
+    if (r.b.tasks.runningShells() >= max_background) return p.stop(.timeout);
     detach(r) catch return p.stop(.timeout);
     p.extend(r.b.background_timeout_ms, &rt.root_cancel);
     rt.spawn(.{ .ctx = r, .func = afterTail }, readTail, r) catch afterTail(r, rt, .{});

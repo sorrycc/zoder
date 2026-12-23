@@ -17,11 +17,12 @@ pub const Selector = struct {
     overrides: providers.Overrides = .{},
 
     pub fn choose(s: *const Selector, arena: Allocator, ctx: c.SelectContext) c.SelectError!c.Selection {
+        if (ctx.purpose == .subagent) if (ctx.parent) |parent| return s.forAgent(arena, ctx, parent);
         if (ctx.requested_key) |key| {
             const ref = s.catalog.find(key) orelse return error.ModelNotFound;
             return s.selection(arena, ref, ctx);
         }
-        if (inherits(ctx.purpose)) if (ctx.parent) |parent| {
+        if (ctx.purpose == .compact) if (ctx.parent) |parent| {
             const target = routed(parent.provider.routing, ctx.purpose) orelse return parent;
             const model = parent.provider.findModel(target) orelse return parent;
             return s.selection(arena, .{ .provider = parent.provider, .model = model }, ctx);
@@ -31,6 +32,32 @@ pub const Selector = struct {
         const target = routed(main.provider.routing, ctx.purpose) orelse return s.selection(arena, main, ctx);
         const model = main.provider.findModel(target) orelse main.model;
         return s.selection(arena, .{ .provider = main.provider, .model = model }, ctx);
+    }
+
+    /// An agent with the model of its parent has all its parameters. With
+    /// another one it only keeps the effort. `routing.subagent` has no effect,
+    /// as in QC.
+    fn forAgent(s: *const Selector, arena: Allocator, ctx: c.SelectContext, parent: c.Selection) c.SelectError!c.Selection {
+        const key = ctx.requested_key orelse parent.model.key;
+        const own: providers.Preferences = .{ .effort = if (ctx.effort) |text| providers.effortOrBudget(text) else null, .temperature = ctx.temperature };
+        if (std.mem.eql(u8, key, parent.model.key)) {
+            var out = parent;
+            if (own.effort) |e| {
+                out.params.effort = e;
+                if (e != .none) if (out.params.thinking) |t| if (t == .disabled) {
+                    out.params.thinking = null;
+                };
+            }
+            if (own.temperature) |t| out.params.temperature = t;
+            return out;
+        }
+        const ref = s.catalog.find(key) orelse return error.ModelNotFound;
+        const stored: providers.Preferences = if (s.settings) |st| try providers.preferencesFor(arena, st, key) else .{};
+        const inherited: providers.Preferences = .{
+            .max_output_tokens = stored.max_output_tokens,
+            .effort = if (ref.model.supportsThinking()) parent.params.effort else null,
+        };
+        return .{ .provider = ref.provider, .model = ref.model, .params = providers.resolveParams(ref.model, inherited.merge(own)) };
     }
 
     /// How much context the main conversation has with the model `key`.
@@ -44,14 +71,16 @@ pub const Selector = struct {
 
     fn selection(s: *const Selector, arena: Allocator, ref: providers.Ref, ctx: c.SelectContext) Allocator.Error!c.Selection {
         var prefs: providers.Preferences = if (s.settings) |st| try providers.preferencesFor(arena, st, ref.model.key) else .{};
-        if (ctx.purpose == .main or (inherits(ctx.purpose) and std.mem.eql(u8, ref.model.key, ctx.main_key))) {
+        const for_main = ctx.agent_id == null and (ctx.purpose == .main or (inherits(ctx.purpose) and std.mem.eql(u8, ref.model.key, ctx.main_key)));
+        if (for_main) {
             if (s.overrides.reset_effort) prefs.effort = null;
             if (s.overrides.reset_thinking) prefs.thinking = null;
             prefs = prefs.merge(s.overrides.preferences);
         }
-        if (ctx.effort) |text| if (std.meta.stringToEnum(providers.Effort, text)) |e| {
+        if (ctx.effort) |text| if (providers.effortOrBudget(text)) |e| {
             prefs = prefs.merge(.{ .effort = e });
         };
+        if (ctx.temperature) |t| prefs.temperature = t;
         return .{ .provider = ref.provider, .model = ref.model, .params = providers.resolveParams(ref.model, prefs) };
     }
 };
@@ -62,9 +91,8 @@ fn inherits(purpose: types.Purpose) bool {
 
 fn routed(r: providers.Routing, purpose: types.Purpose) ?[]const u8 {
     return switch (purpose) {
-        .main => null,
+        .main, .subagent => null,
         .compact => r.compact,
-        .subagent => r.subagent,
         .title => r.session_title orelse r.utility,
         .web_fetch, .hook_prompt => r.utility,
     };
@@ -101,8 +129,8 @@ test "providers select: main, routing, parents and overrides" {
     const Case = struct { purpose: types.Purpose, want: []const u8, with_parent: bool = true };
     for ([_]Case{
         .{ .purpose = .title, .want = "small" },                        .{ .purpose = .web_fetch, .want = "small" },
-        .{ .purpose = .subagent, .want = "sub" },                       .{ .purpose = .compact, .want = "big" },
-        .{ .purpose = .subagent, .want = "sub", .with_parent = false },
+        .{ .purpose = .subagent, .want = "big" },                       .{ .purpose = .compact, .want = "big" },
+        .{ .purpose = .subagent, .want = "big", .with_parent = false },
     }) |case| {
         var ctx = base;
         ctx.purpose = case.purpose;
@@ -111,7 +139,7 @@ test "providers select: main, routing, parents and overrides" {
     }
     // Without a parent, compaction and subagents keep the parameters of the
     // main model, but not for another one.
-    for ([_]types.Purpose{ .compact, .subagent, .title }, [_]u32{ 5, 32_000, 32_000 }) |purpose, want| {
+    for ([_]types.Purpose{ .compact, .subagent, .title }, [_]u32{ 5, 5, 32_000 }) |purpose, want| {
         var ctx = base;
         ctx.purpose = purpose;
         try std.testing.expectEqual(want, (try s.choose(a, ctx)).params.max_output_tokens);
@@ -126,4 +154,51 @@ test "providers select: main, routing, parents and overrides" {
         "Invalid model \"auto\".\nAvailable models:\n  - big\n  - small\n  - sub\nUse -m <provider>/<model> to choose one.\n",
         try invalidModelText(a, s.catalog, ""),
     );
+}
+
+test "providers select: subagent parameters" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const thinks = .{ .thinking_modes = &.{providers.ThinkingMode.enabled}, .efforts = &.{ .low, .medium, .high } };
+    const models = [_]providers.ModelInfo{
+        .{ .id = "big", .key = "p/big", .display_name = "Big", .thinking_modes = thinks.thinking_modes, .efforts = thinks.efforts },
+        .{ .id = "other", .key = "p/other", .display_name = "Other", .thinking_modes = thinks.thinking_modes, .efforts = thinks.efforts },
+        .{ .id = "plain", .key = "p/plain", .display_name = "Plain" },
+    };
+    const list = [_]providers.ProviderConfig{.{ .id = "p", .base_url = "", .api_key = "", .protocol = .chat, .auth = .bearer, .default_model = "big", .models = &models, .routing = .{ .subagent = "plain" } }};
+    // Command-line parameters reach the main conversation only.
+    const s: Selector = .{ .catalog = .{ .providers = &list }, .overrides = .{ .preferences = .{ .max_output_tokens = 5, .effort = .high, .top_k = 3 } } };
+    const main = try s.choose(a, .{ .purpose = .main, .session_id = "s", .agent_id = null, .turn_index = 0, .main_key = "p/big" });
+    const base: c.SelectContext = .{ .purpose = .subagent, .session_id = "s", .agent_id = "a1", .turn_index = 0, .main_key = "p/big", .parent = main };
+    const same = try s.choose(a, base);
+    try std.testing.expectEqualStrings("p/big", same.model.key);
+    try std.testing.expect(same.params.max_output_tokens == 5 and same.params.effort == .high and same.params.top_k.? == 3);
+
+    var ctx = base;
+    ctx.requested_key = "p/other";
+    ctx.main_key = "p/other";
+    const other = try s.choose(a, ctx);
+    try std.testing.expect(other.params.max_output_tokens == 32_000 and other.params.effort == .high and other.params.top_k == null);
+    ctx.purpose = .compact;
+    ctx.requested_key = null;
+    ctx.parent = null;
+    try std.testing.expectEqual(32_000, (try s.choose(a, ctx)).params.max_output_tokens);
+
+    const Case = struct { text: []const u8, want: providers.Effort };
+    for ([_]Case{ .{ .text = "low", .want = .low }, .{ .text = "1024", .want = .low }, .{ .text = "1025", .want = .medium }, .{ .text = "8193", .want = .high }, .{ .text = "24577", .want = .xhigh }, .{ .text = "49153", .want = .max }, .{ .text = "bogus", .want = .high } }) |x| {
+        ctx = base;
+        ctx.effort = x.text;
+        ctx.temperature = 0.5;
+        const got = try s.choose(a, ctx);
+        try std.testing.expect(got.params.effort == x.want and got.params.temperature.? == 0.5);
+    }
+    ctx = base;
+    ctx.requested_key = "p/plain";
+    try std.testing.expectEqual(.none, (try s.choose(a, ctx)).params.effort.?);
+    ctx.requested_key = "p/none"; // never the parent's instead
+    try std.testing.expectError(error.ModelNotFound, s.choose(a, ctx));
+
+    const copy = try other.clone(a);
+    try std.testing.expect(copy.model != other.model and copy.model == copy.provider.findModel("other").?);
 }

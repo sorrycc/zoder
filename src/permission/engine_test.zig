@@ -314,3 +314,56 @@ test "worktree_paths: Bash and files of a sealed checkout" {
     try w.engine.applyUpdates(&.{.{ .replace_rules = .{ .rules = &.{}, .behavior = .allow, .destination = .cli } }});
     for ([_][]const u8{ "X=<P>; echo x > $X/a", "python -c \"open('<P>/a','w')\"", "make install" }) |s| try w.expectBash(ask_first, s);
 }
+
+test "effective mode: sessions, declarations and nesting" {
+    var w: World = undefined;
+    try w.init(.{ .deny = &.{ "Agent(Plan)", "Agent(explore)" } });
+    defer w.deinit();
+    const e = w.engine;
+    const T = struct {
+        fn child(x: *World, parent: *c.Scope, mode: ?c.PermissionMode) !*c.Scope {
+            const s = try Scope.create(x.t.rt, .{ .session_id = "s", .cwd = x.ws, .tools = &x.view, .parent = parent, .permission_mode = mode });
+            parent.release(); // the child holds it
+            return s;
+        }
+    };
+    const Case = struct { chain: []const ?c.PermissionMode, want: c.PermissionMode };
+    for ([_]Case{
+        .{ .chain = &.{null}, .want = .default },
+        .{ .chain = &.{.accept_edits}, .want = .accept_edits },
+        .{ .chain = &.{ null, .dont_ask }, .want = .dont_ask },
+        .{ .chain = &.{ .dont_ask, null }, .want = .dont_ask },
+        // Nobody lifts what bounds its parent, not even an explicit default.
+        .{ .chain = &.{ .dont_ask, .bypass_permissions }, .want = .dont_ask },
+        .{ .chain = &.{ .default, .bypass_permissions }, .want = .default },
+        .{ .chain = &.{ null, .accept_edits, .bypass_permissions }, .want = .accept_edits },
+    }) |x| {
+        w.scope.retain();
+        var s = w.scope;
+        for (x.chain) |mode| s = try T.child(&w, s, mode);
+        defer s.release();
+        try e.setMode(.default);
+        try std.testing.expectEqual(x.want, e.effectiveMode(s));
+        // Any other mode of the session wins, at once.
+        for (all_modes[1..]) |mode| {
+            try e.setMode(mode);
+            try std.testing.expectEqual(mode, e.effectiveMode(s));
+        }
+        try e.setMode(.default);
+    }
+    w.scope.retain();
+    const s = try T.child(&w, w.scope, .bypass_permissions);
+    defer s.release();
+    try std.testing.expectEqual(.bypass_permissions, e.effectiveMode(s));
+    e.bypass_disabled = true;
+    try std.testing.expectEqual(.accept_edits, e.effectiveMode(s));
+
+    const a = w.arena.allocator();
+    const denied = try e.deniedAgents(a);
+    try std.testing.expect(!denied.all and denied.types.len == 2);
+    try std.testing.expectEqualStrings("Plan", denied.types[0]);
+    var other: World = undefined;
+    try other.init(.{ .deny = &.{ "Agent(Plan)", "Agent" } });
+    defer other.deinit();
+    try std.testing.expect((try other.engine.deniedAgents(a)).all);
+}

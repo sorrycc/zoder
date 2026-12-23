@@ -6,6 +6,8 @@ export interface Reply {
   body: string;
   /** Keep the connection open after the body, until the client leaves. */
   hang?: boolean;
+  /** Milliseconds before the answer starts. */
+  delay?: number;
 }
 
 const data = (o: unknown, event?: string) =>

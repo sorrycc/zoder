@@ -355,7 +355,7 @@ pub const ControlSession = struct {
         s.session.failed = false;
         // The host may have chosen another model since the last failure.
         s.session.hopeless = false;
-        if (m.source != .host) return s.session.answerTask(m.blocks[0].text.text);
+        if (m.origin != null) return s.session.answer(&s.queue, item);
         if (m.uuid) |id| s.session.message_uuid = id[0..36].*;
         if (m.problem) |text| {
             if (m.uuid) |id| s.lifecycle(id, .started);
@@ -403,10 +403,13 @@ pub const ControlSession = struct {
         const items = try s.queue.drainForStep(a);
         defer for (items) |i| i.destroy(s.rt.gpa);
         var out: std.ArrayList(c.PendingInput) = .empty;
+        const with_user = for (items) |i| {
+            if (i.input.origin == null) break true;
+        } else false;
         for (items) |i| {
             const m = &i.input;
-            if (m.source != .host) {
-                try out.appendSlice(a, try s.session.joinTask(a, m.blocks[0].text.text));
+            if (m.origin) |from_| {
+                try out.append(a, try s.session.admit(a, m.blocks[0].text.text, from_, .{ .mid_turn = true, .with_user = with_user }));
                 continue;
             }
             const uuid: ids.Uuid = if (m.uuid) |id| id[0..36].* else ids.newUuid(s.rt.io);
@@ -538,9 +541,10 @@ pub const ControlSession = struct {
             .stop_task => {
                 const task = json.str(body, "task_id");
                 if (task.len == 0) return k.fail(id, "missing task_id", null);
-                // A task that is gone or finished counts as stopped.
-                _ = s.session.o.tasks.stop(task, null, .sdk_stop) catch {};
+                // A task that is gone or finished counts as stopped. The frames
+                // about the others follow the answer.
                 k.reply(id, null);
+                _ = s.session.o.tasks.stop(task, null, .sdk_stop) catch {};
             },
             .get_models => k.reply(id, try json.object(a, .{ .models = try s.models(a) })),
         }

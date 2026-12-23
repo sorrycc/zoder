@@ -29,13 +29,13 @@ pub const SkillTool = struct {
         return .{ .ptr = s, .spec = try ToolHost.spec(arena, "Skill"), .vtable = &vtable };
     }
 
-    /// The text reached the conversation: from now on its hooks count, and it
-    /// is told again after a compaction.
-    pub fn consumed(s: *SkillTool, skill: *const Skill, text: []const u8) void {
+    /// The text reached the conversation of `agent`, null for the main one: from
+    /// now on its hooks count, and it is told again after a compaction.
+    pub fn consumed(s: *SkillTool, agent: ?[]const u8, skill: *const Skill, text: []const u8) void {
         var buf: [512]u8 = undefined;
         const owner = std.fmt.bufPrint(&buf, "skill:{s}", .{util.cutUtf8(skill.name, 500)}) catch return;
         if (skill.hooks == .object) s.hooks.registerScoped(owner, skill.hooks) catch {} else s.hooks.clearScoped(owner);
-        s.catalog.activated(skill, text) catch {};
+        s.catalog.activated(agent, skill, text) catch {};
     }
 
     /// What the skill changes for the rest of the turn.
@@ -131,7 +131,7 @@ const Run = struct {
         const a = x.call.arena;
         const skill = x.skill;
         const text = try a.dupe(u8, text_);
-        x.s.consumed(skill, text);
+        x.s.consumed(x.call.scope.agent_id, skill, text);
         const blocks = try a.dupe(c.Block, &.{.{ .text = .{ .text = text } }});
         return .{
             .content = .{ .string = try std.fmt.allocPrint(a, "Launching skill: {s}", .{skill.name}) },

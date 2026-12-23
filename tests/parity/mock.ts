@@ -34,6 +34,7 @@ export function startMock() {
         body,
       });
       const reply = script[Math.min(seen.length, script.length) - 1];
+      if (reply.delay) await Bun.sleep(reply.delay);
       const stream = new ReadableStream({
         start(controller) {
           // Every response has an id of its own; QC joins answers with the same one.

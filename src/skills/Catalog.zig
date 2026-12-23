@@ -49,7 +49,27 @@ const Told = struct {
     shown: u64,
 };
 
-const Activation = struct { name: []const u8, path: []const u8, body: []const u8, serial: u64 };
+const Activation = struct { name: []const u8, path: []const u8, body: []const u8 };
+
+/// What one agent was told and which skills it started. No agent sees what
+/// others were told.
+const Memory = struct {
+    told: std.StringArrayHashMapUnmanaged(Told) = .empty,
+    /// Expanded texts, for the time after a compaction.
+    activations: std.ArrayList(Activation) = .empty,
+
+    fn forget(m: *Memory, gpa: Allocator) void {
+        for (m.told.keys()) |k| gpa.free(k);
+        m.told.clearRetainingCapacity();
+    }
+
+    fn deinit(m: *Memory, gpa: Allocator) void {
+        m.forget(gpa);
+        m.told.deinit(gpa);
+        for (m.activations.items) |x| gpa.free(x.body);
+        m.activations.deinit(gpa);
+    }
+};
 
 gpa: Allocator,
 arena: std.heap.ArenaAllocator,
@@ -62,10 +82,10 @@ warnings: []const []const u8 = &.{},
 allowlist: ?[]const []const u8 = null,
 /// Skills with `paths` that were touched.
 awake: []bool = &.{},
-told: std.StringArrayHashMapUnmanaged(Told) = .empty,
-/// Expanded texts, for the time after a compaction.
-activations: std.ArrayList(Activation) = .empty,
-serial: u64 = 0,
+/// Of the main conversation.
+main: Memory = .{},
+/// Of other agents, by id. Keys are in `gpa`.
+agents: std.StringArrayHashMapUnmanaged(Memory) = .empty,
 
 const builtin_files = [_][2][]const u8{
     .{ "agent-creator", @embedFile("builtin/agent-creator.md") },
@@ -122,12 +142,32 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
 
 pub fn destroy(c: *Catalog) void {
     const gpa = c.gpa;
-    c.forget();
-    c.told.deinit(gpa);
-    for (c.activations.items) |x| c.freeActivation(x);
-    c.activations.deinit(gpa);
+    c.main.deinit(gpa);
+    for (c.agents.keys(), c.agents.values()) |k, *m| {
+        gpa.free(k);
+        m.deinit(gpa);
+    }
+    c.agents.deinit(gpa);
     c.arena.deinit();
     gpa.destroy(c);
+}
+
+/// `agent`: its id, or null for the main conversation. The pointer is valid
+/// until the next new agent.
+fn memory(c: *Catalog, agent: ?[]const u8) Allocator.Error!*Memory {
+    const id = agent orelse return &c.main;
+    if (c.agents.getPtr(id)) |m| return m;
+    const key = try c.gpa.dupe(u8, id);
+    errdefer c.gpa.free(key);
+    try c.agents.put(c.gpa, key, .{});
+    return c.agents.getPtr(id).?;
+}
+
+/// The agent is gone.
+pub fn dropAgent(c: *Catalog, agent: []const u8) void {
+    var old = c.agents.fetchSwapRemove(agent) orelse return;
+    c.gpa.free(old.key);
+    old.value.deinit(c.gpa);
 }
 
 fn wanted(list: ?[]const []const u8, name: []const u8) bool {
@@ -276,11 +316,13 @@ fn hash(seed: u64, parts: []const []const u8) u64 {
 }
 
 /// The list of skills, or what changed since the last time; null for nothing.
-pub fn reminder(c: *Catalog, a: Allocator, b: listing.Budget, main: bool) Allocator.Error!?[]const u8 {
-    const visible = try c.modelVisible(a, main);
-    const first = c.told.count() == 0;
+/// `agent` is null for the main conversation.
+pub fn reminder(c: *Catalog, a: Allocator, b: listing.Budget, agent: ?[]const u8) Allocator.Error!?[]const u8 {
+    const visible = try c.modelVisible(a, agent == null);
+    const told = &(try c.memory(agent)).told;
+    const first = told.count() == 0;
     var gone: std.ArrayList([]const u8) = .empty;
-    for (c.told.keys()) |k| {
+    for (told.keys()) |k| {
         for (visible) |x| {
             if (std.mem.eql(u8, x.name, k)) break;
         } else try gone.append(a, try a.dupe(u8, k));
@@ -291,7 +333,7 @@ pub fn reminder(c: *Catalog, a: Allocator, b: listing.Budget, main: bool) Alloca
         const only_name = c.state(x) == .@"name-only";
         const e: listing.Entry = .{ .name = x.name, .description = if (only_name) "" else x.description, .when_to_use = if (only_name) "" else x.when_to_use, .builtin = x.source == .builtin };
         const d = hash(@intFromBool(e.builtin), &.{ e.description, e.when_to_use });
-        if (c.told.get(x.name)) |t| if (t.digest == d) continue;
+        if (told.get(x.name)) |t| if (t.digest == d) continue;
         try entries.append(a, e);
         try digests.append(a, d);
     }
@@ -302,7 +344,7 @@ pub fn reminder(c: *Catalog, a: Allocator, b: listing.Budget, main: bool) Alloca
         // One that looks the same as before is no news, and leaves room.
         var kept: usize = 0;
         for (lines, 0..) |line, i| {
-            const t = c.told.getPtr(entries.items[i].name);
+            const t = told.getPtr(entries.items[i].name);
             if (t != null and t.?.shown == hash(0, &.{line})) {
                 t.?.digest = digests.items[i];
                 continue;
@@ -326,11 +368,11 @@ pub fn reminder(c: *Catalog, a: Allocator, b: listing.Budget, main: bool) Alloca
         for (gone.items) |n| try out.print(a, "\n- {s}", .{try listing.oneLine(a, n)});
     }
     try out.appendSlice(a, "\n</system-reminder>\n");
-    for (gone.items) |n| if (c.told.fetchOrderedRemove(n)) |old| c.gpa.free(old.key);
+    for (gone.items) |n| if (told.fetchOrderedRemove(n)) |old| c.gpa.free(old.key);
     for (entries.items, digests.items, lines) |e, d, line| {
-        const slot = try c.told.getOrPut(c.gpa, e.name);
+        const slot = try told.getOrPut(c.gpa, e.name);
         if (!slot.found_existing) slot.key_ptr.* = c.gpa.dupe(u8, e.name) catch |err| {
-            _ = c.told.swapRemove(e.name);
+            _ = told.swapRemove(e.name);
             return err;
         };
         slot.value_ptr.* = .{ .digest = d, .shown = hash(0, &.{line}) };
@@ -338,44 +380,42 @@ pub fn reminder(c: *Catalog, a: Allocator, b: listing.Budget, main: bool) Alloca
     return out.items;
 }
 
-/// The model does not know any more what it was told.
-pub fn forget(c: *Catalog) void {
-    for (c.told.keys()) |k| c.gpa.free(k);
-    c.told.clearRetainingCapacity();
+/// This agent does not know any more what it was told.
+pub fn forget(c: *Catalog, agent: ?[]const u8) void {
+    const m = if (agent) |id| c.agents.getPtr(id) orelse return else &c.main;
+    m.forget(c.gpa);
 }
 
 // ---- after a compaction -----------------------------------------------------
 
-/// Remembers the expanded text of a skill that was started.
-pub fn activated(c: *Catalog, x: *const Skill, body: []const u8) Allocator.Error!void {
-    try c.activations.ensureUnusedCapacity(c.gpa, 1);
+/// Remembers the expanded text of a skill that `agent` started.
+pub fn activated(c: *Catalog, agent: ?[]const u8, x: *const Skill, body: []const u8) Allocator.Error!void {
+    const list = &(try c.memory(agent)).activations;
+    try list.ensureUnusedCapacity(c.gpa, 1);
     const own = try c.gpa.dupe(u8, body);
-    for (c.activations.items, 0..) |old, i| if (std.mem.eql(u8, old.path, x.location)) {
-        c.freeActivation(old);
-        _ = c.activations.orderedRemove(i);
+    for (list.items, 0..) |old, i| if (std.mem.eql(u8, old.path, x.location)) {
+        c.gpa.free(old.body);
+        _ = list.orderedRemove(i);
         break;
     };
-    c.serial += 1;
     // Name and path live as long as the catalog.
-    c.activations.appendAssumeCapacity(.{ .name = x.name, .path = x.location, .body = own, .serial = c.serial });
-}
-
-fn freeActivation(c: *Catalog, x: Activation) void {
-    c.gpa.free(x.body);
+    list.appendAssumeCapacity(.{ .name = x.name, .path = x.location, .body = own });
 }
 
 const max_restored_tokens = 25_000;
 const max_skill_tokens = 5_000;
 const cut_notice = "\n\n[Skill content truncated during compaction recovery. Read the skill file if full instructions are needed.]";
 
-/// The texts of started skills, the latest first; null when there are none.
-pub fn invoked(c: *Catalog, a: Allocator) Allocator.Error!?[]const u8 {
+/// The texts of the skills that `agent` started, the latest first; null when
+/// there are none.
+pub fn invoked(c: *const Catalog, a: Allocator, agent: ?[]const u8) Allocator.Error!?[]const u8 {
+    const m = if (agent) |id| c.agents.getPtr(id) orelse return null else &c.main;
     var out: std.ArrayList(u8) = .empty;
     var total: u64 = 0;
-    var i = c.activations.items.len;
+    var i = m.activations.items.len;
     while (i > 0) {
         i -= 1;
-        const x = c.activations.items[i];
+        const x = m.activations.items[i];
         var body = x.body;
         if (tokens.text(body) > max_skill_tokens) body = try std.mem.concat(a, u8, &.{ fit(body, max_skill_tokens - tokens.text(cut_notice)), cut_notice });
         const n = tokens.text(body);
@@ -452,15 +492,24 @@ test "skills catalog: precedence, visibility and overrides" {
     }.list;
     try testing.expectEqualStrings("added both quiet skill-creator ", try list(a, try c.modelVisible(a, true)));
     try testing.expectEqualStrings("added both mine skill-creator ts ", try list(a, try c.commands(a)));
-    const text = (try c.reminder(a, .{}, true)).?;
+    const text = (try c.reminder(a, .{}, null)).?;
     try testing.expectEqualStrings("<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- added: added\n- both: user\n- quiet\n- skill-creator: Own\n</system-reminder>\n", text);
-    try testing.expect(try c.reminder(a, .{}, true) == null);
+    try testing.expect(try c.reminder(a, .{}, null) == null);
+    // Another agent has not heard about them yet.
+    try testing.expectEqualStrings(text, (try c.reminder(a, .{}, "a1")).?);
+    try testing.expect(try c.reminder(a, .{}, "a1") == null);
+    c.forget("a1");
+    try testing.expect(try c.reminder(a, .{}, null) == null);
+    try testing.expectEqualStrings(text, (try c.reminder(a, .{}, "a1")).?);
+    c.dropAgent("a1");
+    c.dropAgent("a1");
+    try testing.expectEqual(0, c.agents.count());
     for ([_][]const u8{ "/abs/src/a.ts", "../src/a.ts", "src/a.js", "a.ts" }) |p| c.noteTouched(p);
-    try testing.expect(try c.reminder(a, .{}, true) == null);
+    try testing.expect(try c.reminder(a, .{}, null) == null);
     c.noteTouched("src/x/a.ts");
-    try testing.expectEqualStrings("<system-reminder>\nThe following skills are available for use with the Skill tool. For a skill listed again, use its latest description.\n\n- ts: TS\n</system-reminder>\n", (try c.reminder(a, .{}, true)).?);
+    try testing.expectEqualStrings("<system-reminder>\nThe following skills are available for use with the Skill tool. For a skill listed again, use its latest description.\n\n- ts: TS\n</system-reminder>\n", (try c.reminder(a, .{}, null)).?);
     try c.setAllowlist(&.{"both"});
-    try testing.expect(std.mem.find(u8, (try c.reminder(a, .{}, true)).?, "no longer available for use with the Skill tool. Follow the latest availability update for each skill.\n\n- added\n- quiet") != null);
+    try testing.expect(std.mem.find(u8, (try c.reminder(a, .{}, null)).?, "no longer available for use with the Skill tool. Follow the latest availability update for each skill.\n\n- added\n- quiet") != null);
 
     try testing.expect(try c.refusal(a, c.get("both").?, false, true) == null);
     try testing.expectEqualStrings("Skill \"added\" is not in this session's skills allowlist.", (try c.refusal(a, c.get("added").?, false, true)).?.text);
@@ -486,11 +535,15 @@ test "skills catalog: after a compaction" {
     const a = arena.allocator();
     const c = try load(testing.allocator, testing.io, .{ .cwd = "/no", .config_dir_name = ".q", .user_root = "/no", .home = "/no", .project = false, .user = false });
     defer c.destroy();
-    try testing.expect(try c.invoked(a) == null);
-    try c.activated(&c.skills[0], "first");
-    try c.activated(&c.skills[1], &@as([40_000]u8, @splat('x')));
-    try c.activated(&c.skills[0], "again");
-    const text = (try c.invoked(a)).?;
+    try testing.expect(try c.invoked(a, null) == null);
+    try c.activated(null, &c.skills[0], "first");
+    try c.activated(null, &c.skills[1], &@as([40_000]u8, @splat('x')));
+    try c.activated(null, &c.skills[0], "again");
+    try testing.expect(try c.invoked(a, "a1") == null);
+    try c.activated("a1", &c.skills[2], "of the agent");
+    try testing.expect(std.mem.find(u8, (try c.invoked(a, "a1")).?, "of the agent") != null);
+    const text = (try c.invoked(a, null)).?;
+    try testing.expect(std.mem.find(u8, text, "of the agent") == null);
     const one = std.mem.find(u8, text, "### Historical skill: agent-creator\nPath: agent-creator\n\nagain\n\n---\n\n### Historical skill: hook-config").?;
     try testing.expect(std.mem.find(u8, text[one..], cut_notice) != null);
     try testing.expect(text.len < 21_500 and std.mem.find(u8, text, "first") == null);

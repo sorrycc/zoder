@@ -6,11 +6,16 @@ const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
     session_id: []const u8,
+    /// "" for an agent that uses the model of its parent.
     model_key: []const u8 = "",
+    effort: ?[]const u8 = null,
+    temperature: ?f64 = null,
     max_turns: u32 = default_max_turns,
     /// Absolute.
     cwd: []const u8,
-    permission_mode: ?c.PermissionMode = .default,
+    /// What an agent declares; null follows its parent. The mode of the session
+    /// is in the permission engine.
+    permission_mode: ?c.PermissionMode = null,
     tools: *const c.ToolView,
     parent: ?*c.Scope = null,
     parent_tool_use_id: ?[]const u8 = null,
@@ -58,6 +63,9 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
         .cancel = .{ .parent = token_parent },
         .depth = if (opts.parent) |p| p.depth + 1 else 0,
         .model_key = try a.dupe(u8, opts.model_key),
+        .effort = try dupeOptional(a, opts.effort),
+        .temperature = opts.temperature,
+        .inherited = if (opts.parent) |p| (if (p.selection) |x| try x.clone(a) else if (p.inherited) |x| try x.clone(a) else null) else null,
         .max_turns = opts.max_turns,
         .cwd = cwd,
         .workspace = workspace,
@@ -106,6 +114,8 @@ test "runtime scope: references and cancellation" {
     root.cancel.set();
     try std.testing.expect(child.cancel.requested() and !background.cancel.requested());
     try std.testing.expectEqual(1, child.depth);
+    try std.testing.expect(child.within(root) and child.within(child) and !root.within(child));
+    try std.testing.expect(!background.within(root) and background.within(background));
     child.release();
     background.release();
 }

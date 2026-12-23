@@ -83,7 +83,7 @@ test "tasks inbox: order, targets and limit" {
     defer arena.deinit();
     var q: Inbox = .init(std.testing.allocator);
     defer q.deinit();
-    try q.push(.{ .target_agent_id = "a", .text = "1", .origin = .task_notification });
+    try q.push(.{ .target_agent_id = "a", .text = "1", .origin = .{ .task_notification = .local_agent } });
     try q.push(.{ .target_agent_id = "b", .text = "2", .origin = .{ .peer = "x" } });
     try q.push(.{ .target_agent_id = "a", .text = "3", .origin = .coordinator });
     const got = try q.take("a", arena.allocator());

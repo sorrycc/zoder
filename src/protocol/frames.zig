@@ -182,7 +182,7 @@ pub const Encoder = struct {
             try json.object(e.arena, .{ .type = "text", .text = u.block.text.text })
         else
             try e.block(u.block);
-        const origin: ?Value = if (u.notification) try json.object(e.arena, .{ .kind = "task-notification" }) else null;
+        const origin: ?Value = if (u.origin) |kind| try json.object(e.arena, .{ .kind = @as([]const u8, @tagName(kind)) }) else null;
         var meta: ?Value = null;
         if (u.denial_kind) |kind| if (u.block == .tool_result) {
             meta = json.emptyArray(e.arena);
@@ -198,6 +198,7 @@ pub const Encoder = struct {
             .uuid = @as([]const u8, try e.arena.dupe(u8, &u.uuid)),
             .timestamp = try time.iso(e.arena, u.timestamp_ms),
             .isSynthetic = u.synthetic,
+            .isReplay = @as(?bool, if (u.replay) true else null),
             .tool_use_result = u.structured,
         });
     }
@@ -307,7 +308,7 @@ pub const Encoder = struct {
             if (err.provider_message) |m| try json.put(a, &v, "error_message", .{ .string = m });
         }
         if (!r.not_started or r.refused) try json.put(a, &v, "fast_mode_state", .{ .string = "off" });
-        if (r.notification) try json.put(a, &v, "origin", try json.object(a, .{ .kind = "task-notification" }));
+        if (r.origin) |kind| try json.put(a, &v, "origin", try json.object(a, .{ .kind = @as([]const u8, @tagName(kind)) }));
         return e.identify(v);
     }
 };

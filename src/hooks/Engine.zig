@@ -418,7 +418,7 @@ const Call = struct {
                     .input = run.input,
                     .session_id = run.scope.session_id,
                     .agent_id = run.scope.agent_id,
-                    .main_key = run.scope.model_key,
+                    .main_key = run.scope.modelKey(),
                     .timeout_ms = run.timeoutOf(h),
                     .cancel = run.cancel(),
                 }, .{ .ctx = call, .func = onEnded });
@@ -693,7 +693,7 @@ const Background = struct {
             },
             .prompt => |x| {
                 const provider = e.provider orelse return b.drop();
-                try prompt.start(e.rt, .{ .provider = provider, .prompt = x, .event = b.hook.event, .input = b.input, .session_id = scope.session_id, .agent_id = scope.agent_id, .main_key = scope.model_key, .timeout_ms = b.hook.timeout_ms, .cancel = &e.background_cancel }, .{ .ctx = b, .func = onEnded });
+                try prompt.start(e.rt, .{ .provider = provider, .prompt = x, .event = b.hook.event, .input = b.input, .session_id = scope.session_id, .agent_id = scope.agent_id, .main_key = scope.modelKey(), .timeout_ms = b.hook.timeout_ms, .cancel = &e.background_cancel }, .{ .ctx = b, .func = onEnded });
             },
             .callback => return b.drop(), // the host has its own marker for this
         }
@@ -1089,4 +1089,34 @@ test "hooks engine: HTTP hooks do not see the keys of model providers" {
     try f.e.add(&.{.{ .event = .Stop, .source = .project, .name = url, .action = .{ .http = .{ .url = url, .headers = &.{.{ "X-Keys", "[$MODEL_KEY][$HOOK_KEY]" }} } } }});
     try testing.expect(f.run(.Stop, "{}").ran);
     try testing.expect(std.mem.find(u8, server.seen.items, "[][visible]") != null);
+}
+
+test "hooks prompt: an agent without a model of its own" {
+    const T = struct {
+        right: bool = false,
+        fn select(ptr: *anyopaque, rt: *c.Runtime, arena: Allocator, ctx: c.SelectContext, _: *const c.Cancel, cont: c.SelectCont) error{OutOfMemory}!void {
+            const x: *@This() = @ptrCast(@alignCast(ptr));
+            x.right = std.mem.eql(u8, ctx.main_key, "p/m"); // gone afterwards
+            const own = try arena.create(c.SelectCont);
+            own.* = cont;
+            rt.complete(.{ .ctx = own, .func = answer }, .{});
+        }
+        fn answer(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+            const cont: *c.SelectCont = @ptrCast(@alignCast(ctx.?));
+            cont.func(cont.ctx, rt, .{ .fail = .{ .err = error.ModelNotFound } });
+        }
+        fn inference(_: *anyopaque, _: *c.Runtime, _: Allocator, _: c.Selection, _: *const @import("../model/types.zig").Request, _: c.EventSink) error{OutOfMemory}!void {
+            unreachable; // no model was selected
+        }
+    };
+    var f: Fixture = undefined;
+    try f.init("{\"PreToolUse\":[{\"hooks\":[{\"type\":\"prompt\",\"prompt\":\"ok?\"}]}]}");
+    defer f.deinit();
+    var x: T = .{};
+    f.e.provider = .{ .ptr = &x, .vtable = &.{ .select = T.select, .inference = T.inference } };
+    const parent = f.scope;
+    f.scope = try @import("../runtime/Scope.zig").create(f.t.rt, .{ .session_id = "S", .cwd = "/", .tools = &.{}, .parent = parent, .agent_id = "a1" });
+    parent.release();
+    _ = f.run(.PreToolUse, "{\"tool_name\":\"Bash\",\"tool_input\":{}}");
+    try testing.expect(x.right);
 }

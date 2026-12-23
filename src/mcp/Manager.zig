@@ -61,6 +61,23 @@ const Entry = struct {
     }
 };
 
+/// What one agent was told. No agent sees what others were told.
+const Told = struct {
+    tools: std.StringArrayHashMapUnmanaged(void) = .empty,
+    servers: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn forget(t: *Told, gpa: Allocator) void {
+        clearSet(gpa, &t.tools);
+        clearSet(gpa, &t.servers);
+    }
+
+    fn deinit(t: *Told, gpa: Allocator) void {
+        t.forget(gpa);
+        t.tools.deinit(gpa);
+        t.servers.deinit(gpa);
+    }
+};
+
 rt: *Runtime,
 o: Options,
 entries: std.ArrayList(*Entry) = .empty,
@@ -68,9 +85,10 @@ entries: std.ArrayList(*Entry) = .empty,
 graveyard: std.ArrayList(*Entry) = .empty,
 meta_arena: std.heap.ArenaAllocator,
 meta_shown: bool = false,
-/// What the model was told. Keys are in `rt.gpa`.
-told_tools: std.StringArrayHashMapUnmanaged(void) = .empty,
-told_servers: std.StringArrayHashMapUnmanaged(void) = .empty,
+/// What the main conversation was told.
+told: Told = .{},
+/// What other agents were told, by id. Keys are in `rt.gpa`.
+agents: std.StringArrayHashMapUnmanaged(Told) = .empty,
 needs_auth: ?auth.NeedsAuthCallback = null,
 /// Told about missing rights; false when nobody should hear about it.
 on_scope: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *Client, []const u8) bool } = null,
@@ -105,10 +123,12 @@ pub fn deinit(m: *Manager) void {
         for (list.items) |e| m.destroyEntry(e);
         list.deinit(gpa);
     }
-    for ([_]*std.StringArrayHashMapUnmanaged(void){ &m.told_tools, &m.told_servers }) |set| {
-        clearSet(gpa, set);
-        set.deinit(gpa);
+    m.told.deinit(gpa);
+    for (m.agents.keys(), m.agents.values()) |k, *t| {
+        gpa.free(k);
+        t.deinit(gpa);
     }
+    m.agents.deinit(gpa);
     m.meta_arena.deinit();
     gpa.destroy(m);
 }
@@ -589,16 +609,35 @@ pub fn acquired(m: *const Manager, owner: []const u8, a: Allocator) Allocator.Er
 
 // ---- what the model is told -------------------------------------------------
 
-/// News about servers since the last call, ready to append. `view` is what the
-/// main agent sees.
-pub fn reminders(m: *Manager, a: Allocator, view: *const c.ToolView) Allocator.Error![]const []const u8 {
+/// The pointer is valid until the next new agent.
+fn toldOf(m: *Manager, agent: ?[]const u8) Allocator.Error!*Told {
+    const id = agent orelse return &m.told;
+    if (m.agents.getPtr(id)) |t| return t;
+    const key = try m.rt.gpa.dupe(u8, id);
+    errdefer m.rt.gpa.free(key);
+    try m.agents.put(m.rt.gpa, key, .{});
+    return m.agents.getPtr(id).?;
+}
+
+/// An agent hears about its own servers, and about others whose tools it has.
+fn concerns(m: *const Manager, e: *const Entry, agent: ?[]const u8, view: *const c.ToolView) bool {
+    const id = agent orelse return e.session;
+    for (e.owners.items) |o| if (std.mem.eql(u8, o, id)) return true;
+    for (e.client.tools) |t| if (view.contains(t.name) and m.o.registry.find(t.name) != null) return true;
+    return false;
+}
+
+/// News about servers since the last call, ready to append. `agent` is null for
+/// the main conversation, and `view` is what it sees.
+pub fn reminders(m: *Manager, a: Allocator, agent: ?[]const u8, view: *const c.ToolView) Allocator.Error![]const []const u8 {
+    const told = try m.toldOf(agent);
     var out: std.ArrayList([]const u8) = .empty;
     var servers: std.ArrayList(lazy.Server) = .empty;
     var current: std.StringArrayHashMapUnmanaged(void) = .empty;
     var declared: std.ArrayList([]const u8) = .empty;
     var live: std.ArrayList(lazy.Server) = .empty;
     for (m.entries.items) |e| {
-        if (!e.session or !e.client.usable()) continue;
+        if (!e.client.usable() or !m.concerns(e, agent, view)) continue;
         const x = e.client;
         const about = json.str(x.server.raw, "description");
         try live.append(a, .{ .name = e.name(), .instructions = x.instructions, .tools = &.{} });
@@ -615,38 +654,38 @@ pub fn reminders(m: *Manager, a: Allocator, view: *const c.ToolView) Allocator.E
         }
         if (list.items.len > 0) try servers.append(a, .{ .name = e.name(), .description = about, .instructions = x.instructions, .tools = list.items });
     }
-    if (try m.instructionNews(a, live.items)) |text| try out.append(a, text);
-    if (try m.catalogNews(a, servers.items, &current, declared.items)) |text| try out.append(a, text);
+    if (try m.instructionNews(a, told, live.items)) |text| try out.append(a, text);
+    if (try m.catalogNews(a, told, servers.items, &current, declared.items)) |text| try out.append(a, text);
     for (out.items) |*x| x.* = try std.fmt.allocPrint(a, "<system-reminder>\n{s}\n</system-reminder>\n", .{x.*});
     return out.items;
 }
 
-fn catalogNews(m: *Manager, a: Allocator, servers: []const lazy.Server, current: *const std.StringArrayHashMapUnmanaged(void), declared: []const []const u8) Allocator.Error!?[]const u8 {
+fn catalogNews(m: *Manager, a: Allocator, told: *Told, servers: []const lazy.Server, current: *const std.StringArrayHashMapUnmanaged(void), declared: []const []const u8) Allocator.Error!?[]const u8 {
     var added: std.ArrayList([]const u8) = .empty;
     var removed: std.ArrayList([]const u8) = .empty;
-    for (current.keys()) |k| if (!m.told_tools.contains(k)) try added.append(a, k);
-    for (m.told_tools.keys()) |k| if (!current.contains(k)) try removed.append(a, try a.dupe(u8, k));
+    for (current.keys()) |k| if (!told.tools.contains(k)) try added.append(a, k);
+    for (told.tools.keys()) |k| if (!current.contains(k)) try removed.append(a, try a.dupe(u8, k));
     if (added.items.len == 0 and removed.items.len == 0) return null;
     const whole = try lazy.catalog(a, servers);
-    const change = if (m.told_tools.count() > 0) try lazy.changes(a, servers, added.items, removed.items, declared) else null;
+    const change = if (told.tools.count() > 0) try lazy.changes(a, servers, added.items, removed.items, declared) else null;
     const text = if (whole != null and (change == null or util.utf16Len(whole.?) <= util.utf16Len(change.?))) whole else change;
-    clearSet(m.rt.gpa, &m.told_tools);
-    for (current.keys()) |k| try remember(m.rt.gpa, &m.told_tools, k);
+    clearSet(m.rt.gpa, &told.tools);
+    for (current.keys()) |k| try remember(m.rt.gpa, &told.tools, k);
     return text;
 }
 
-fn instructionNews(m: *Manager, a: Allocator, live: []const lazy.Server) Allocator.Error!?[]const u8 {
+fn instructionNews(m: *Manager, a: Allocator, told: *Told, live: []const lazy.Server) Allocator.Error!?[]const u8 {
     var new: std.ArrayList(lazy.Server) = .empty;
     var gone: std.ArrayList([]const u8) = .empty;
-    for (live) |s| if (!m.told_servers.contains(s.name)) try new.append(a, s);
-    for (m.told_servers.keys()) |k| {
+    for (live) |s| if (!told.servers.contains(s.name)) try new.append(a, s);
+    for (told.servers.keys()) |k| {
         for (live) |s| {
             if (std.mem.eql(u8, s.name, k)) break;
         } else try gone.append(a, try a.dupe(u8, k));
     }
     const news = try lazy.instructions(a, new.items, gone.items, m.o.host.max_description orelse 4096) orelse return null;
-    for (gone.items) |k| if (m.told_servers.fetchSwapRemove(k)) |old| m.rt.gpa.free(old.key);
-    for (news.told) |k| try remember(m.rt.gpa, &m.told_servers, k);
+    for (gone.items) |k| if (told.servers.fetchSwapRemove(k)) |old| m.rt.gpa.free(old.key);
+    for (news.told) |k| try remember(m.rt.gpa, &told.servers, k);
     return news.text;
 }
 
@@ -656,11 +695,18 @@ fn remember(gpa: Allocator, set: *std.StringArrayHashMapUnmanaged(void), key: []
     try set.put(gpa, own, {});
 }
 
-/// The conversation was summarized: the model does not know any more what it
-/// was told.
-pub fn forget(m: *Manager) void {
-    clearSet(m.rt.gpa, &m.told_tools);
-    clearSet(m.rt.gpa, &m.told_servers);
+/// The conversation of `agent`, null for the main one, was summarized: it does
+/// not know any more what it was told.
+pub fn forget(m: *Manager, agent: ?[]const u8) void {
+    const t = if (agent) |id| m.agents.getPtr(id) orelse return else &m.told;
+    t.forget(m.rt.gpa);
+}
+
+/// The agent is gone. Its servers are given up with `release`.
+pub fn dropAgent(m: *Manager, agent: []const u8) void {
+    var old = m.agents.fetchSwapRemove(agent) orelse return;
+    m.rt.gpa.free(old.key);
+    old.value.deinit(m.rt.gpa);
 }
 
 // ---- status and control -----------------------------------------------------

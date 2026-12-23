@@ -44,6 +44,8 @@ const Script = struct {
     /// Used after the first request.
     second_model: ?*const providers.ModelInfo = null,
     params: providers.GenParams = .{},
+    /// The latest selection asked for this, while the scope had that one.
+    asked: ?c.SelectContext = null,
     sent: std.ArrayList(Sent) = .empty,
 
     const Sent = struct { messages: []const types.Message, limit: ?u32 };
@@ -107,6 +109,7 @@ const World = struct {
     fn select(ptr: *anyopaque, rt: *Runtime, arena: Allocator, ctx: c.SelectContext, _: *const c.Cancel, cont: c.SelectCont) error{OutOfMemory}!void {
         const p = try arena.create(Selecting);
         p.* = .{ .s = cast(ptr).scripts.get(ctx.session_id).?, .cont = cont };
+        p.s.asked = ctx;
         rt.complete(.{ .ctx = p, .func = Selecting.poll }, .{});
     }
 
@@ -910,6 +913,115 @@ test "turn: three Turns run independently" {
     gate = true;
     w.t.rt.pumpUntil(&b.done);
     try std.testing.expectEqualStrings("b1b2", b.result.text);
+}
+
+test "turn: an agent asks with its own model, effort and parent" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{try call(a, "1", "{\"text\":\"x\"}")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{text("done")} } },
+    }, 0);
+    defer k.deinit();
+    const parent = k.scope;
+    const used: c.Selection = .{ .provider = &config, .model = &model, .params = .{ .top_k = 7 } };
+    parent.selection = &used;
+    k.scope = try Scope.create(w.t.rt, .{ .session_id = "s", .model_key = "p/own", .effort = "2000", .temperature = 0.25, .cwd = "/w", .tools = w.view, .parent = parent, .agent_id = "a1", .max_turns = 0 });
+    parent.selection = null;
+    parent.release();
+    try std.testing.expectEqual(.end_turn, (try k.run()).outcome);
+    const asked = k.script.asked.?;
+    try std.testing.expect(asked.purpose == .subagent and asked.temperature.? == 0.25);
+    try std.testing.expectEqualStrings("p/own", asked.requested_key.?);
+    try std.testing.expectEqualStrings("2000", asked.effort.?);
+    try std.testing.expectEqualStrings("p/m", asked.parent.?.model.key);
+    try std.testing.expect(asked.parent.?.model != &model and asked.parent.?.params.top_k.? == 7);
+    // Two requests and one call; nothing points into the finished Turn.
+    try std.testing.expectEqual(20, k.scope.usage.total().input);
+    try std.testing.expect(k.scope.tool_uses == 1 and k.scope.selection == null);
+}
+
+test "compact: an agent is summarized by its own model and told on its own" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &.{text(&@as([4000]u8, @splat('a')))} } }, .{ .say = .{ .blocks = &.{text("<summary>S</summary>")} } } }, 0);
+    defer k.deinit();
+    const parent = k.scope;
+    const used: c.Selection = .{ .provider = &config, .model = &model, .params = .{} };
+    parent.selection = &used;
+    k.scope = try Scope.create(w.t.rt, .{ .session_id = "s", .cwd = "/w", .tools = w.view, .parent = parent, .agent_id = "a1", .max_turns = 0 });
+    parent.selection = null;
+    parent.release();
+    _ = try k.run();
+    const T = struct {
+        told: usize = 0,
+        done: bool = false,
+        fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.told += 1;
+            return a.dupe([]const u8, &.{"agents and skills"});
+        }
+        fn compacted(ptr: *anyopaque, _: *Runtime, o: compact.Outcome) void {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.done = o == .done;
+        }
+    };
+    var t: T = .{};
+    var m: Compactor = .{ .rt = w.t.rt, .svc = &w.svc, .log = k.log.log(), .system = &.{}, .retell = .{ .ptr = &t, .func = T.retell } };
+    m.compactNow(k.scope, "", .{ .ctx = &t, .func = T.compacted });
+    w.t.rt.pumpUntil(&t.done);
+    try std.testing.expect(t.told == 1);
+    try std.testing.expect(k.script.asked.?.purpose == .compact);
+    try std.testing.expectEqualStrings("p/m", k.script.asked.?.parent.?.model.key);
+}
+
+test "compact: an idle agent keeps a model of its own" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &.{text(&@as([4000]u8, @splat('a')))} } }, .{ .say = .{ .blocks = &.{text("<summary>S</summary>")} } } }, 0);
+    defer k.deinit();
+    const parent = k.scope;
+    const used: c.Selection = .{ .provider = &config, .model = &model, .params = .{} };
+    parent.selection = &used;
+    k.scope = try Scope.create(w.t.rt, .{ .session_id = "s", .model_key = "p/own", .cwd = "/w", .tools = w.view, .parent = parent, .agent_id = "a1", .max_turns = 0 });
+    parent.selection = null;
+    parent.release();
+    _ = try k.run();
+    const T = struct {
+        fn compacted(ptr: *anyopaque, _: *Runtime, _: compact.Outcome) void {
+            @as(*bool, @ptrCast(ptr)).* = true;
+        }
+    };
+    var done = false;
+    var m: Compactor = .{ .rt = w.t.rt, .svc = &w.svc, .log = k.log.log(), .system = &.{} };
+    m.compactNow(k.scope, "", .{ .ctx = &done, .func = T.compacted });
+    w.t.rt.pumpUntil(&done);
+    const asked = k.script.asked.?;
+    try std.testing.expect(asked.purpose == .compact and asked.parent == null);
+    try std.testing.expectEqualStrings("p/own", asked.main_key);
+}
+
+test "turn: an agent started while its parent is idle uses the model of the parent" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{.{ .say = .{ .blocks = &.{text("done")} } }}, 0);
+    defer k.deinit();
+    const parent = k.scope;
+    parent.model_key = "p/m";
+    k.scope = try Scope.create(w.t.rt, .{ .session_id = "s", .cwd = "/w", .tools = w.view, .parent = parent, .agent_id = "a1", .max_turns = 0 });
+    parent.release();
+    try std.testing.expectEqual(.end_turn, (try k.run()).outcome);
+    try std.testing.expect(k.script.asked.?.requested_key == null);
+    try std.testing.expectEqualStrings("p/m", k.script.asked.?.main_key);
 }
 
 test "turn: canceling the parent ends every child" {

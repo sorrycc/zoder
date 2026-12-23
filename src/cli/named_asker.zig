@@ -121,10 +121,62 @@ pub const NamedAsker = struct {
         while (next) |q| : (next = q.next) if (q.scope == scope and std.mem.eql(u8, q.asked_id, tool_use_id)) return drop(q);
     }
 
-    /// The calls themselves are canceled too, which ends the tool.
+    /// Includes foreground descendants. The calls themselves are canceled too,
+    /// which ends the tool.
     fn withdrawScope(ptr: *anyopaque, scope: *c.Scope) void {
         const s: *NamedAsker = @ptrCast(@alignCast(ptr));
         var next = s.open;
-        while (next) |q| : (next = q.next) if (q.scope == scope) q.cancel.set();
+        while (next) |q| : (next = q.next) if (q.scope.within(scope)) q.cancel.set();
     }
 };
+
+test "named asker: withdrawing a scope includes foreground descendants only" {
+    const Scope = @import("../runtime/Scope.zig");
+    const T = struct {
+        open: std.ArrayList(c.ToolCont) = .empty,
+        fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
+            return .{ .read_only = true, .concurrency_safe = true };
+        }
+        fn validate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
+            return null;
+        }
+        fn target(_: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
+            return .{ .tool = "Ask", .kind = .none };
+        }
+        fn run(ptr: *anyopaque, _: *c.ToolCall, cont: c.ToolCont) void {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.open.append(std.testing.allocator, cont) catch {};
+        }
+        fn answered(_: *anyopaque, _: *c.Runtime, _: *const c.AskOutcome) void {}
+    };
+    const env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var t: T = .{};
+    defer t.open.deinit(std.testing.allocator);
+    var registry: c.Registry = .init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.setOwned(.builtin, &.{.{ .ptr = &t, .spec = .{ .name = "Ask", .description = "", .input_schema = .null }, .vtable = &.{ .traits = T.traits, .validate = T.validate, .permission_target = T.target, .run = T.run } }});
+    const view: c.ToolView = .{};
+    const root = try Scope.create(env.rt, .{ .session_id = "s", .cwd = "/w", .tools = &view });
+    defer root.release();
+    const child = try Scope.create(env.rt, .{ .session_id = "s", .cwd = "/w", .tools = &view, .parent = root });
+    defer child.release();
+    const background = try Scope.create(env.rt, .{ .session_id = "s", .cwd = "/w", .tools = &view, .parent = root, .background = true });
+    defer background.release();
+    var named: NamedAsker = .{ .rt = env.rt, .registry = &registry, .name = "Ask" };
+    const asker = named.asker();
+    var calls: [2]c.ToolCall = undefined;
+    for (&calls, [_]*c.Scope{ child, background }) |*x, scope| {
+        // Separate tokens: only withdrawing may cancel the questions here.
+        x.* = .{ .scope = scope, .id = "t", .name = "Bash", .input = json.emptyObject(), .message_uuid = undefined, .arena = arena.allocator(), .cancel = &env.rt.root_cancel };
+        asker.ask(asker.ptr, x, &.{ .allow = .{} }, .{ .ctx = &t, .func = T.answered });
+    }
+    asker.withdrawScope(asker.ptr, root);
+    const late = named.open.?; // the background agent asked last
+    try std.testing.expect(late.scope == background and !late.cancel.requested());
+    try std.testing.expect(late.next.?.scope == child and late.next.?.cancel.requested());
+    for (t.open.items) |cont| cont.func(cont.ctx, env.rt, null);
+    try std.testing.expect(named.open == null);
+}

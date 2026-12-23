@@ -7,6 +7,7 @@ const InputQueue = @This();
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
+const util = @import("../base/util.zig");
 const Allocator = std.mem.Allocator;
 
 /// About as many as the ids that are remembered.
@@ -14,9 +15,10 @@ pub const max_queued_user_messages = 10_000;
 pub const max_seen_uuids = 10_000;
 /// Background tasks keep what does not fit and try again.
 const max_queued_notifications = 1000;
+/// How much background commands may report in one turn, in UTF-16 units.
+const max_merged_chars = 100_000;
 
 pub const Priority = enum(u2) { now, next, later };
-pub const Source = enum { host, task_notification, agent_message };
 pub const State = enum {
     queued,
     started,
@@ -37,7 +39,8 @@ pub const UserInput = struct {
     blocks: []const types.Block,
     uuid: ?[]const u8 = null,
     priority: Priority = .next,
-    source: Source = .host,
+    /// null: from the host. Others have one text block, not wrapped yet.
+    origin: ?c.Item.Origin = null,
     /// false: goes into the history without asking the model.
     should_query: bool = true,
     /// Starts with "/": never joins a running turn.
@@ -79,7 +82,7 @@ pub fn deinit(q: *InputQueue) void {
 /// Copies the message. A repeated id is not queued again.
 pub fn push(q: *InputQueue, m: UserInput) Allocator.Error!PushResult {
     if (m.uuid) |id| if (q.seen.contains(id)) return .duplicate;
-    if (m.source == .host) {
+    if (m.origin == null) {
         if (q.items.items.len - q.notifications >= max_queued_user_messages) return .full;
     } else if (q.notifications >= max_queued_notifications) return .full;
     const item = try copy(q.gpa, m);
@@ -87,7 +90,7 @@ pub fn push(q: *InputQueue, m: UserInput) Allocator.Error!PushResult {
     try q.items.ensureUnusedCapacity(q.gpa, 1);
     if (item.input.uuid) |id| try q.remember(id);
     q.items.appendAssumeCapacity(item);
-    if (m.source != .host) q.notifications += 1;
+    if (m.origin != null) q.notifications += 1;
     return .accepted;
 }
 
@@ -101,6 +104,9 @@ fn copy(gpa: Allocator, m: UserInput) Allocator.Error!*Item {
     out.blocks = cloned.blocks;
     if (m.uuid) |id| out.uuid = try a.dupe(u8, id);
     if (m.problem) |text| out.problem = try a.dupe(u8, text);
+    if (m.origin) |o| if (o == .peer) {
+        out.origin = .{ .peer = try a.dupe(u8, o.peer) };
+    };
     item.* = .{ .arena = arena, .input = out };
     return item;
 }
@@ -113,8 +119,7 @@ pub fn mainInput(q: *InputQueue) c.MainInput {
 fn pushItem(ptr: *anyopaque, item: c.Item) error{ OutOfMemory, Full }!void {
     const q: *InputQueue = @ptrCast(@alignCast(ptr));
     const blocks = [_]types.Block{.{ .text = .{ .text = item.text } }};
-    const source: Source = if (item.origin == .task_notification) .task_notification else .agent_message;
-    switch (try q.push(.{ .blocks = &blocks, .source = source })) {
+    switch (try q.push(.{ .blocks = &blocks, .origin = item.origin })) {
         .accepted => {},
         .duplicate => unreachable, // it has no id
         .full => return error.Full,
@@ -123,11 +128,40 @@ fn pushItem(ptr: *anyopaque, item: c.Item) error{ OutOfMemory, Full }!void {
 
 /// The next message for an idle session. The caller destroys it.
 pub fn pop(q: *InputQueue) ?*Item {
+    return q.removeAt(q.first() orelse return null);
+}
+
+fn first(q: *const InputQueue) ?usize {
     var best: ?usize = null;
     for (q.items.items, 0..) |i, at| {
         if (best == null or @backingInt(i.input.priority) < @backingInt(q.items.items[best.?].input.priority)) best = at;
     }
-    return q.removeAt(best orelse return null);
+    return best;
+}
+
+/// The texts for the turn of `popped`, which did not come from the host. What
+/// other background commands reported right behind it joins the same turn;
+/// everything else gets a turn of its own.
+pub fn merged(q: *InputQueue, a: Allocator, popped: *const Item) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.append(a, popped.input.blocks[0].text.text);
+    if (!ofShell(&popped.input)) return out.items;
+    var chars = util.utf16Len(out.items[0]);
+    while (q.first()) |at| {
+        const m = &q.items.items[at].input;
+        if (!ofShell(m) or m.priority != popped.input.priority) break;
+        const text = m.blocks[0].text.text;
+        chars += util.utf16Len(text);
+        if (chars > max_merged_chars) break;
+        try out.append(a, try a.dupe(u8, text));
+        q.removeAt(at).destroy(q.gpa);
+    }
+    return out.items;
+}
+
+fn ofShell(m: *const UserInput) bool {
+    const o = m.origin orelse return false;
+    return o == .task_notification and o.task_notification == .local_bash;
 }
 
 /// What joins the running turn: everything but `later` and commands. The
@@ -170,13 +204,13 @@ pub fn uuids(q: *const InputQueue, a: Allocator) Allocator.Error![]const []const
 pub fn clearHost(q: *InputQueue) void {
     var at: usize = 0;
     while (at < q.items.items.len) {
-        if (q.items.items[at].input.source != .host) at += 1 else q.removeAt(at).destroy(q.gpa);
+        if (q.items.items[at].input.origin != null) at += 1 else q.removeAt(at).destroy(q.gpa);
     }
 }
 
 fn removeAt(q: *InputQueue, at: usize) *Item {
     const item = q.items.orderedRemove(at);
-    if (item.input.source != .host) q.notifications -= 1;
+    if (item.input.origin != null) q.notifications -= 1;
     return item;
 }
 
@@ -247,14 +281,49 @@ test "InputQueue: what joins a running turn" {
     _ = try q.push(message("l", null, .later));
     _ = try q.push(message("a", null, .next));
     _ = try q.push(message("/compact", null, .next));
-    try q.mainInput().push(&q, .{ .target_agent_id = null, .text = "task", .origin = .task_notification });
+    try q.mainInput().push(&q, .{ .target_agent_id = null, .text = "task", .origin = .{ .task_notification = .local_bash } });
     const got = try q.drainForStep(arena.allocator());
     try testing.expectEqual(2, got.len);
     try testing.expectEqualStrings("a", got[0].input.blocks[0].text.text);
-    try testing.expectEqual(.task_notification, got[1].input.source);
+    try testing.expect(got[1].input.origin.? == .task_notification);
     for (got) |i| i.destroy(q.gpa);
     try expectPop(&q, "/compact");
     try expectPop(&q, "l");
+}
+
+test "InputQueue inbox: which notifications share a turn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var q: InputQueue = .init(testing.allocator);
+    defer q.deinit();
+    const m = q.mainInput();
+    const T = struct { text: []const u8, origin: ?c.Item.Origin };
+    const bash: c.Item.Origin = .{ .task_notification = .local_bash };
+    const agent: c.Item.Origin = .{ .task_notification = .local_agent };
+    const long = try a.alloc(u8, max_merged_chars - 2);
+    @memset(long, 'x');
+    for ([_]T{
+        .{ .text = "b1", .origin = bash },              .{ .text = "b2", .origin = bash },
+        .{ .text = "a1", .origin = agent },             .{ .text = "a2", .origin = agent },
+        .{ .text = "p", .origin = .{ .peer = "ann" } }, .{ .text = "b3", .origin = bash },
+        .{ .text = "hi", .origin = null },              .{ .text = "b4", .origin = bash },
+        .{ .text = "h", .origin = .hook },              .{ .text = "b5", .origin = bash },
+        .{ .text = long, .origin = bash },
+        .{ .text = "é", .origin = bash },
+    }) |x| if (x.origin) |o| try m.push(&q, .{ .target_agent_id = null, .text = x.text, .origin = o }) else {
+        _ = try q.push(message(x.text, null, .next));
+    };
+    // The long one fits behind "b5" exactly, then nothing more does.
+    for ([_][]const u8{ "b1\nb2", "a1", "a2", "p", "b3", "hi", "b4", "h", try std.mem.concat(a, u8, &.{ "b5\n", long }), "é" }) |want| {
+        const i = q.pop().?;
+        defer i.destroy(q.gpa);
+        if (i.input.origin) |o| {
+            if (o == .peer) try testing.expectEqualStrings("ann", o.peer);
+            try testing.expectEqualStrings(want, try std.mem.join(a, "\n", try q.merged(a, i)));
+        } else try testing.expectEqualStrings(want, i.input.blocks[0].text.text);
+    }
+    try testing.expect(q.pop() == null and q.notifications == 0);
 }
 
 test "InputQueue: repeated ids and their states" {
@@ -277,7 +346,7 @@ test "InputQueue: clearing keeps notifications" {
     defer arena.deinit();
     _ = try q.push(message("a", "1", .next));
     _ = try q.push(message("b", null, .later));
-    try q.mainInput().push(&q, .{ .target_agent_id = null, .text = "task", .origin = .task_notification });
+    try q.mainInput().push(&q, .{ .target_agent_id = null, .text = "task", .origin = .{ .task_notification = .local_bash } });
     const ids = try q.uuids(arena.allocator());
     try testing.expectEqual(1, ids.len);
     q.clearHost();
@@ -289,7 +358,7 @@ test "InputQueue: limits" {
     var q: InputQueue = .init(testing.allocator);
     defer q.deinit();
     const m = q.mainInput();
-    const note: c.Item = .{ .target_agent_id = null, .text = "t", .origin = .task_notification };
+    const note: c.Item = .{ .target_agent_id = null, .text = "t", .origin = .{ .task_notification = .local_bash } };
     for (0..max_queued_notifications) |_| try m.push(&q, note);
     try testing.expectError(error.Full, m.push(&q, note));
     // Notifications do not use up the room of the host.
