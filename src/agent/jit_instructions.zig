@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
@@ -130,8 +131,8 @@ pub const Tracker = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
 
-        const best_root = findBestRoot(accessed_path, workspace_roots) orelse return;
         const allowed_roots = try expandAllowedRoots(a, t.io, workspace_roots);
+        const best_root = findBestRoot(accessed_path, allowed_roots) orelse return;
         const ceiling = try instructions.gitRoot(a, t.io, best_root) orelse best_root;
 
         // Match QC's candidate order:
@@ -260,11 +261,12 @@ pub const Tracker = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
 
-        // Seed startup paths, startup @import children, and startup budgets
-        // from the leading context block.
+        // Seed startup paths, startup omitted paths, startup @import children,
+        // and startup budgets from the leading context block.
         if (entries.len > 0 and entries[0].message.role == .user) {
             var startup_sections: std.ArrayList(StartupSection) = .empty;
-            try extractStartupSectionsFromMessage(a, entries[0].message, &startup_sections);
+            var startup_omitted: std.ArrayList([]const u8) = .empty;
+            try extractStartupSectionsFromMessage(a, entries[0].message, &startup_sections, &startup_omitted);
             var startup_rule_bytes: usize = 0;
             var startup_agents_md_bytes: usize = 0;
             for (startup_sections.items) |sec| {
@@ -298,6 +300,16 @@ pub const Tracker = struct {
                             }
                         }
                     } else |_| {}
+                }
+            }
+            for (startup_omitted.items) |omitted_path| {
+                const real = Io.Dir.cwd().realPathFileAlloc(t.io, omitted_path, a) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => omitted_path,
+                };
+                if (!t.startup_seen.contains(real)) {
+                    const owned_real = try t.arena.allocator().dupe(u8, real);
+                    try t.startup_seen.put(t.gpa, owned_real, {});
                 }
             }
             if (startup_rule_bytes > instructions.rule_total_budget) startup_rule_bytes = instructions.rule_total_budget;
@@ -460,6 +472,18 @@ pub const Tracker = struct {
     };
 
     fn renderItem(t: *const Tracker, a: Allocator, item: LoadedItem, budgets: Budgets) Allocator.Error!?[]const u8 {
+        // Re-verify workspace and symlink containment before re-reading from disk
+        // (protects against post-discovery symlink swaps, removed --add-dir, and
+        // out-of-workspace entries restored from a transcript before compaction).
+        if (item.kind != .rule) {
+            if (t.opts.scope) |scope| {
+                const access = Engine.Access.init(t.opts.engine, scope);
+                defer access.deinit();
+                const roots = try access.workspaceRoots(a);
+                const allowed = try expandAllowedRoots(a, t.io, roots);
+                if (!try t.isWithinWorkspace(a, item.path, allowed)) return null;
+            }
+        }
         const raw = readUtf8(a, t.io, item.path) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -585,6 +609,8 @@ fn wrapReminder(a: Allocator, sections: []const []const u8) Allocator.Error!?[]c
 }
 
 fn readUtf8(a: Allocator, io: Io, file_path: []const u8) ![]const u8 {
+    const st = try Io.Dir.cwd().statFile(io, file_path, .{});
+    if (st.kind != .file) return error.NotFile;
     const text = try Io.Dir.cwd().readFileAlloc(io, file_path, a, .limited(instructions.max_file_bytes));
     if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
     return text;
@@ -600,16 +626,11 @@ fn findBestRoot(target: []const u8, roots: []const []const u8) ?[]const u8 {
     return best;
 }
 
-fn isSubpath(root_raw: []const u8, target: []const u8) bool {
-    return permission_paths.below(root_raw, target) != null;
-}
-
 fn classifyPath(opts: Options, file_path: []const u8) Kind {
     const ext = fs_path.extension(file_path);
     if (std.mem.eql(u8, ext, ".md") or std.mem.eql(u8, ext, ".mdc")) {
-        if (isSubpath(opts.user_root, file_path)) {
-            const sub = file_path[std.mem.trimEnd(u8, opts.user_root, "/").len..];
-            if (std.mem.startsWith(u8, sub, "/" ++ instructions.rules_dir_name ++ "/")) return .rule;
+        if (permission_paths.below(opts.user_root, file_path)) |rel| {
+            if (std.mem.startsWith(u8, rel, instructions.rules_dir_name ++ "/")) return .rule;
         }
         // 64 Unicode codepoints (max config_dir_name) can take up to 256 UTF-8 bytes.
         var marker_buf: [300]u8 = undefined;
@@ -670,7 +691,13 @@ fn measureStartupBodyBytes(raw_section: []const u8) usize {
     return body.len;
 }
 
-fn extractStartupSectionsFromMessage(a: Allocator, m: types.Message, out: *std.ArrayList(StartupSection)) Allocator.Error!void {
+fn extractStartupSectionsFromMessage(
+    a: Allocator,
+    m: types.Message,
+    out: *std.ArrayList(StartupSection),
+    omitted_out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const omitted_header = "The automatic instruction limit omitted files.";
     for (m.blocks) |b| if (b == .text) {
         const text = b.text.text;
         var pos: usize = 0;
@@ -683,11 +710,13 @@ fn extractStartupSectionsFromMessage(a: Allocator, m: types.Message, out: *std.A
             var cur_path: ?[]const u8 = null;
             var cur_tier: StartupTier = .project;
             var body_start: usize = 0;
+            var in_omitted = false;
             var i: usize = 0;
             while (i < inner.len) {
                 const nl = std.mem.findScalarPos(u8, inner, i, '\n') orelse inner.len;
                 const line = std.mem.trimEnd(u8, inner[i..nl], "\r");
                 if (parseStartupHeader(line)) |hdr| {
+                    in_omitted = false;
                     if (cur_path) |p| {
                         try out.append(a, .{
                             .path = p,
@@ -698,6 +727,16 @@ fn extractStartupSectionsFromMessage(a: Allocator, m: types.Message, out: *std.A
                     cur_path = hdr.path;
                     cur_tier = hdr.tier;
                     body_start = if (nl < inner.len) nl + 1 else inner.len;
+                } else if (std.mem.startsWith(u8, line, omitted_header)) {
+                    in_omitted = true;
+                } else if (in_omitted) {
+                    if (std.mem.startsWith(u8, line, "- \"")) {
+                        if (json.parse(a, line[2..]) catch null) |v| if (v == .string and v.string.len > 0 and v.string[0] == '/') {
+                            try omitted_out.append(a, v.string);
+                        };
+                    } else if (!std.mem.startsWith(u8, line, "Additional omitted files:")) {
+                        in_omitted = false;
+                    }
                 }
                 if (nl == inner.len) break;
                 i = nl + 1;
@@ -884,7 +923,6 @@ test "jit_instructions: respects rule byte budget and Read deny rules" {
     const view: c.ToolView = .{};
     const scope = try @import("../runtime/Scope.zig").create(rt_t.rt, .{ .session_id = "s", .cwd = repo, .tools = &view });
     defer scope.release();
-    const json = @import("../base/json.zig");
     const engine = try Engine.init(rt_t.rt, .{
         .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
         .home = e.root,
@@ -1215,4 +1253,91 @@ test "jit_instructions: subdir AGENTS.md resume, startup @import dedup, and comp
     const reemitted = (try tracker.reconcileAfterCompact(a, &summary_only)).?;
     try std.testing.expect(std.mem.find(u8, reemitted, "SUB-99") != null);
     try std.testing.expect(std.mem.find(u8, reemitted, "SUB-LOCAL-99") != null);
+}
+
+test "jit_instructions: review hardening (classifyPath aliases, omitted startup dedup, post-compact symlink swap, runtime add_directories)" {
+    var e: TestEnv = try .init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+
+    // 1. classifyPath handles /private/var <-> /var alias safely without slicing panic.
+    const alias_opts: Options = .{ .user_root = "/private/var/folders/x/.qoder" };
+    if (builtin.os.tag.isDarwin()) {
+        try std.testing.expectEqual(Kind.rule, classifyPath(alias_opts, "/var/folders/x/.qoder/rules/u.md"));
+        try std.testing.expectEqual(Kind.agents_md, classifyPath(alias_opts, "/var/folders/x/.qoder"));
+    }
+
+    // 2. Startup omitted files listed under the omission hint are seeded into startup_seen on resume.
+    try e.write("repo/.git/HEAD", "");
+    try e.write("repo/sub/AGENTS.md", "OMITTED-AT-START\n");
+    try e.write("repo/sub/f.txt", "1\n");
+    const repo = try e.pathOf("repo");
+    const sub_agents = try e.pathOf("repo/sub/AGENTS.md");
+    const user_root = try e.pathOf("home/.qoder");
+    const omitted_block = try std.fmt.allocPrint(
+        a,
+        "<system-reminder>\nThe automatic instruction limit omitted files. Use Read if you need their contents.\n- {s}\n</system-reminder>\n",
+        .{try json.quote(a, sub_agents)},
+    );
+    const e_omitted: c.Entry = .{
+        .uuid = "11111111-2222-4333-8444-555555555559".*,
+        .parent = null,
+        .timestamp_ms = 1,
+        .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = omitted_block } }} },
+        .meta = .{},
+    };
+    var t_omitted: Tracker = .init(std.testing.allocator, std.testing.io, .{ .user_root = user_root });
+    defer t_omitted.deinit();
+    try t_omitted.restoreFromEntries(&.{e_omitted});
+    try t_omitted.noteAccess(try e.pathOf("repo/sub/f.txt"), &.{repo});
+    try std.testing.expect((try t_omitted.drain(a)) == null);
+
+    // 3. Re-reading on compaction blocks symlink swaps outside workspace and out-of-workspace transcript entries,
+    //    and respects runtime add_directories via Engine.Access.workspaceRoots.
+    try e.write("outside/secret.md", "SECRET-ESCAPE\n");
+    try e.write("extra/pkg/AGENTS.md", "RUNTIME-EXTRA\n");
+    try e.write("extra/pkg/f.txt", "1\n");
+    try e.write("repo/swap/AGENTS.md", "INITIAL-OK\n");
+    try e.write("repo/swap/f.txt", "1\n");
+
+    const rt_t: c.Runtime.Testing = try .init();
+    defer rt_t.deinit();
+    const view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(rt_t.rt, .{ .session_id = "s", .cwd = repo, .tools = &view });
+    defer scope.release();
+    const engine = try Engine.init(rt_t.rt, .{
+        .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = e.root,
+        .data = .{ .root = e.root, .project = e.root },
+        .config_dir_name = ".qoder",
+    });
+    defer engine.deinit();
+
+    var tracker: Tracker = .init(std.testing.allocator, std.testing.io, .{
+        .user_root = user_root,
+        .engine = engine,
+        .scope = scope,
+    });
+    defer tracker.deinit();
+
+    // Load swap/AGENTS.md while it is a legitimate file inside repo.
+    try tracker.noteAccess(try e.pathOf("repo/swap/f.txt"), &.{repo});
+    const first = (try tracker.drain(a)).?;
+    try std.testing.expect(std.mem.find(u8, first, "INITIAL-OK") != null);
+
+    // Replace swap/AGENTS.md with a symlink pointing outside workspace before compaction.
+    try Io.Dir.cwd().deleteFile(std.testing.io, try e.pathOf("repo/swap/AGENTS.md"));
+    try Io.Dir.cwd().symLink(std.testing.io, try e.pathOf("outside/secret.md"), try e.pathOf("repo/swap/AGENTS.md"), .{});
+    const summary_only = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = .{ .text = "Summary" } }} }};
+    try std.testing.expect((try tracker.reconcileAfterCompact(a, &summary_only)) == null);
+
+    // Runtime add_directories allows loading from the newly added directory.
+    const extra_dir = try e.pathOf("extra");
+    try engine.applyUpdates(&.{.{ .add_directories = .{ .directories = &.{extra_dir}, .destination = .session } }});
+    const access = Engine.Access.init(engine, scope);
+    defer access.deinit();
+    const eff_roots = try access.workspaceRoots(a);
+    try tracker.noteAccess(try e.pathOf("extra/pkg/f.txt"), eff_roots);
+    const out_extra = (try tracker.drain(a)).?;
+    try std.testing.expect(std.mem.find(u8, out_extra, "RUNTIME-EXTRA") != null);
 }

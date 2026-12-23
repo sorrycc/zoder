@@ -925,6 +925,8 @@ fn walkImports(
         } else false;
         if (again) continue;
         if (filter) |f| if (!try f.allow(f.ctx, a, full)) continue;
+        const st = Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+        if (st.kind != .file) continue;
         const imported = Io.Dir.cwd().readFileAlloc(io, full, a, .limited(max_file_bytes)) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
@@ -944,7 +946,11 @@ fn isSpace(ch: u8) bool {
 }
 
 fn isBelow(root: []const u8, file: []const u8) bool {
-    if (!std.mem.startsWith(u8, file, root)) return false;
+    const match_prefix = if (builtin.os.tag.isDarwin())
+        std.ascii.startsWithIgnoreCase(file, root)
+    else
+        std.mem.startsWith(u8, file, root);
+    if (!match_prefix) return false;
     return file.len == root.len or std.mem.endsWith(u8, root, "/") or file[root.len] == '/';
 }
 

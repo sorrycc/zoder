@@ -594,8 +594,11 @@ pub const Session = struct {
         for (attached.blocks) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         if (!s.scope.cancel.requested()) {
             for (attached.reads) |r| s.scope.read_state.put(r.path, r.state) catch {};
-            for (attached.mentioned_paths) |p| try s.jit_rules.noteAccess(p, s.scope.workspace.write_roots);
-            if (try s.jit_rules.drain(a)) |text| try blocks.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "{s}\n", .{text}) } });
+            if (attached.mentioned_paths.len > 0) {
+                const roots = try s.effectiveWorkspaceRoots(a);
+                for (attached.mentioned_paths) |p| try s.jit_rules.noteAccess(p, roots);
+                if (try s.jit_rules.drain(a)) |text| try blocks.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "{s}\n", .{text}) } });
+            }
         }
         if (has_bypass) try blocks.append(a, about[before_bypass]);
         if (started) |x|
@@ -907,10 +910,20 @@ pub const Session = struct {
         s.o.skills.noteTouched(rel);
     }
 
-    /// A Read tool call succeeded; load matching conditional rules on demand.
+    fn effectiveWorkspaceRoots(s: *Session, a: Allocator) Allocator.Error![]const []const u8 {
+        const access = Engine.Access.init(s.o.engine, s.scope);
+        defer access.deinit();
+        return access.workspaceRoots(a);
+    }
+
+    /// A Read tool call succeeded; load matching conditional rules and
+    /// subdirectory AGENTS.md files on demand.
     pub fn onRead(ptr: *anyopaque, path: []const u8) void {
         const s: *Session = @ptrCast(@alignCast(ptr));
-        s.jit_rules.noteAccess(path, s.scope.workspace.write_roots) catch {};
+        var scratch: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer scratch.deinit();
+        const roots = s.effectiveWorkspaceRoots(scratch.allocator()) catch s.scope.workspace.write_roots;
+        s.jit_rules.noteAccess(path, roots) catch {};
     }
 
     // ---- hooks --------------------------------------------------------------

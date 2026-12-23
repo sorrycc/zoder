@@ -331,6 +331,12 @@ pub const Access = struct {
         const s = x.s orelse return false;
         return try paths.readDeny(a, s, try s.workspace(a, x.scope.workspace), facts) != null;
     }
+
+    /// Effective workspace roots, including directories added while the session runs.
+    pub fn workspaceRoots(x: Access, a: Allocator) Allocator.Error![]const []const u8 {
+        const s = x.s orelse return x.scope.workspace.write_roots;
+        return (try s.workspace(a, x.scope.workspace)).write_roots;
+    }
 };
 
 const Check = struct {
