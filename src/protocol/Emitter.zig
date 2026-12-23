@@ -15,8 +15,12 @@ rt: *c.Runtime,
 writer: *std.Io.Writer,
 format: Format,
 expose_usage: bool,
-/// The reader went away; nothing more is written.
+/// Where `writer` writes to; tells why writing failed.
+file: ?*const std.Io.File.Writer = null,
+/// The reader went away or writing failed; nothing more is written.
 broken: bool = false,
+/// Set together with `broken` when output was lost although somebody wanted it.
+lost: ?anyerror = null,
 /// Set together with `broken` when a line was too long to send.
 oversized: bool = false,
 
@@ -36,21 +40,23 @@ pub fn emit(e: *Emitter, scope: *const c.Scope, f: c.Frame) void {
     if (e.format != .@"stream-json" and f != .result) return;
     var arena: std.heap.ArenaAllocator = .init(e.rt.gpa);
     defer arena.deinit();
-    e.write(arena.allocator(), scope, f) catch {
-        // Losing output silently would be worse than stopping.
-        e.broken = true;
-        e.rt.root_cancel.set();
-    };
+    // Losing output silently would be worse than stopping.
+    e.write(arena.allocator(), scope, f) catch |err| e.stop(err);
+}
+
+fn stop(e: *Emitter, err: anyerror) void {
+    e.broken = true;
+    const cause = if (err != error.WriteFailed) err else if (e.file) |f| f.err orelse err else error.BrokenPipe;
+    // A closed stdout has no reader either.
+    if (cause != error.BrokenPipe and cause != error.NotOpenForWriting) e.lost = cause;
+    e.rt.root_cancel.set();
 }
 
 /// Writes a control envelope. Only with stream-json, where every line is JSON.
 pub fn control(e: *Emitter, v: json.Value) void {
     if (e.broken) return;
     std.debug.assert(e.format == .@"stream-json");
-    e.writeLine(v) catch {
-        e.broken = true;
-        e.rt.root_cancel.set();
-    };
+    e.writeLine(v) catch |err| e.stop(err);
 }
 
 fn writeLine(e: *Emitter, v: json.Value) !void {
@@ -117,7 +123,31 @@ test "frames emitter: formats and broken output" {
     var small: [8]u8 = undefined;
     w = .fixed(&small);
     e.emit(&scope, .{ .result = &ok });
-    try std.testing.expect(e.broken and t.rt.root_cancel.requested());
+    try std.testing.expect(e.broken and e.lost == null and t.rt.root_cancel.requested());
+}
+
+test "frames emitter: a failed write is not a reader that left" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var scope: c.Scope = undefined;
+    scope.session_id = "S";
+    scope.parent_tool_use_id = null;
+    const io = std.testing.io;
+    const r: c.TurnResult = .{ .outcome = .end_turn, .text = "hello" };
+    for ([_]struct { std.Io.File.Writer.Error, ?anyerror }{
+        .{ error.NoSpaceLeft, error.NoSpaceLeft },
+        .{ error.BrokenPipe, null },
+        .{ error.NotOpenForWriting, null },
+    }) |x| {
+        var small: [2]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&small);
+        var file: std.Io.File.Writer = .initStreaming(.stdout(), io, &.{});
+        file.err = x[0];
+        var e: Emitter = .{ .rt = t.rt, .writer = &w, .format = .text, .expose_usage = false, .file = &file };
+        e.emit(&scope, .{ .result = &r });
+        try std.testing.expect(e.broken);
+        try std.testing.expectEqual(x[1], e.lost);
+    }
 }
 
 test "frames emitter: control lines, and one that is too long" {

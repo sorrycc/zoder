@@ -134,7 +134,7 @@ const App = struct {
 
     fn resolveCwd(app: *App, process_cwd: []const u8, flag: ?[]const u8) Error![]const u8 {
         const wanted = if (flag) |f| try std.fs.path.resolve(app.arena, &.{ process_cwd, f }) else process_cwd;
-        var dir = Io.Dir.cwd().openDir(app.io, wanted, .{}) catch |e| return app.fail(1, "Error: cannot use working directory {s}: {t}\n", .{ wanted, e });
+        var dir = Io.Dir.cwd().openDir(app.io, wanted, .{}) catch |e| return app.fail(exit_code.input, "Error: cannot use working directory {s}: {t}\n", .{ wanted, e });
         defer dir.close(app.io);
         return Io.Dir.cwd().realPathFileAlloc(app.io, wanted, app.arena) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -143,7 +143,11 @@ const App = struct {
     }
 
     fn textOrFile(app: *App, text: ?[]const u8, file: ?[]const u8, cwd: []const u8) Error!?[]const u8 {
-        const name = file orelse return text;
+        // As in QC, text wins over a file, and an empty value is no value: the
+        // Python SDK passes `--system-prompt ""` to ask for the default prompt.
+        if (text) |t| if (t.len > 0) return t;
+        const name = file orelse return null;
+        if (name.len == 0) return null;
         const full = try std.fs.path.resolve(app.arena, &.{ cwd, name });
         return Io.Dir.cwd().readFileAlloc(app.io, full, app.arena, .limited(max_prompt_file_bytes)) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -392,6 +396,7 @@ const App = struct {
         var emitter: q.Emitter = .{
             .rt = rt,
             .writer = app.stdout,
+            .file = @alignCast(@fieldParentPtr("interface", app.stdout)),
             .format = switch (plan.format) {
                 inline else => |f| @field(q.Emitter.Format, @tagName(f)),
             },

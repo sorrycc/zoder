@@ -65,18 +65,25 @@ pub fn collect(arena: Allocator, io: Io, o: Options) Allocator.Error!?[]const u8
         for (dirs.items) |d| try loader.add(&files, &seen, try path.join(arena, &.{ d, file_name }), .project);
         for (dirs.items) |d| try loader.add(&files, &seen, try path.join(arena, &.{ d, local_file_name }), .local);
     }
-    try applyBudget(arena, files.items);
+    const omitted = try applyBudget(arena, files.items);
 
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "<system-reminder>\n" ++ header);
     var any = false;
+    var hinted = omitted.len == 0;
     for (files.items) |f| {
+        // Directly after the project files.
+        if (!hinted and f.tier == .local) {
+            hinted = true;
+            try hintOmitted(arena, &out, omitted);
+        }
         const body = util.trimSpace(f.body);
         if (body.len == 0) continue;
         any = true;
         try out.print(arena, "\n\nContents of {s} ({s}):\n\n{s}", .{ f.path, f.tier.label(), body });
     }
-    if (!any) return null;
+    if (!hinted) try hintOmitted(arena, &out, omitted);
+    if (!any) return null; // files are only omitted after others used the budget
     try out.appendSlice(arena, "\n</system-reminder>\n");
     return out.items;
 }
@@ -107,8 +114,26 @@ pub fn gitBranch(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]co
     return if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else "HEAD";
 }
 
-/// Files closer to the root get their share first.
-fn applyBudget(arena: Allocator, files: []File) Allocator.Error!void {
+/// Names the files that did not fit, at most five of them and 1 KiB.
+fn hintOmitted(arena: Allocator, out: *std.ArrayList(u8), omitted: []const []const u8) Allocator.Error!void {
+    try out.appendSlice(arena, "\n\nThe automatic instruction limit omitted files. Use Read if you need their contents.");
+    var shown: usize = 0;
+    var left: usize = 1024;
+    for (omitted) |file| {
+        if (shown == 5) break;
+        const line = try std.fmt.allocPrint(arena, "\n- {s}", .{try json.quote(arena, file)});
+        if (line.len > left) continue;
+        left -= line.len;
+        shown += 1;
+        try out.appendSlice(arena, line);
+    }
+    if (shown < omitted.len) try out.print(arena, "\nAdditional omitted files: {d}.", .{omitted.len - shown});
+}
+
+/// Files closer to the root get their share first. Returns the paths of those
+/// that got nothing.
+fn applyBudget(arena: Allocator, files: []File) Allocator.Error![]const []const u8 {
+    var omitted: std.ArrayList([]const u8) = .empty;
     var remaining: usize = project_total_budget;
     for (files) |*f| {
         if (f.tier != .project) continue;
@@ -120,12 +145,16 @@ fn applyBudget(arena: Allocator, files: []File) Allocator.Error!void {
         }
         const kept = std.mem.trimEnd(u8, util.cutUtf8(body, limit), " \t\r\n");
         remaining -= kept.len;
-        f.body = if (kept.len == 0) "" else try std.fmt.allocPrint(
+        if (kept.len == 0) {
+            try omitted.append(arena, f.path);
+            f.body = "";
+        } else f.body = try std.fmt.allocPrint(
             arena,
             "{s}\n\nThe instruction file {s} was truncated by the automatic instruction budget. Use Read with offset and limit if you need more.",
             .{ kept, try json.quote(arena, f.path) },
         );
     }
+    return omitted.items;
 }
 
 const Loader = struct {
@@ -298,7 +327,7 @@ fn stripComments(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
                 while (n < rest.len and rest[n] == rest[0]) n += 1;
                 if (fence) |f| {
                     if (f.char == rest[0] and n >= f.len and util.trimSpace(rest[n..]).len == 0) fence = null;
-                } else if (n >= 3) fence = .{ .char = rest[0], .len = n };
+                } else if (n >= 3 and (rest[0] == '~' or std.mem.findScalar(u8, rest[n..], '`') == null)) fence = .{ .char = rest[0], .len = n };
             } else if (fence == null and std.mem.startsWith(u8, rest, "<!--")) {
                 if (std.mem.findPos(u8, text, i + indent, "-->")) |close| {
                     var end = if (std.mem.findScalarPos(u8, text, close, '\n')) |n| n else text.len;
@@ -443,6 +472,14 @@ test "instructions: budgets" {
     try std.testing.expect(std.mem.find(u8, text, "x\n\nThe instruction file \"$/AGENTS.md\" was truncated by") != null);
     try std.testing.expect(std.mem.find(u8, text, "The instruction file \"$/sub/AGENTS.md\" was truncated") != null);
     try std.testing.expect(text.len < project_total_budget + 1200);
+    try std.testing.expect(std.mem.find(u8, text, "omitted") == null);
+
+    // The budget is used up; the rest is at least named.
+    try f.write("sub/a/AGENTS.md", "lost");
+    try f.write("sub/a/AGENTS.local.md", "mine");
+    const deep = try f.collectText("sub/a", false, true);
+    try std.testing.expect(std.mem.find(u8, deep, "lost") == null);
+    try std.testing.expect(std.mem.find(u8, deep, "if you need more.\n\nThe automatic instruction limit omitted files. Use Read if you need their contents.\n- \"$/sub/a/AGENTS.md\"\n\nContents of $/sub/a/AGENTS.local.md (") != null);
 }
 
 test "instructions: comments and unreadable files" {
@@ -455,6 +492,8 @@ test "instructions: comments and unreadable files" {
         .{ "a <!-- x -->", "a <!-- x -->" },
         .{ "```\n<!-- x -->\n```\n", "```\n<!-- x -->\n```\n" },
         .{ "    <!-- x -->", "    <!-- x -->" },
+        // Code within a line does not open a fence.
+        .{ "```a``` b\n\n<!-- x -->\nc", "```a``` b\n\nc" },
         .{ "<!-- open", "<!-- open" },
     };
     for (cases) |x| try std.testing.expectEqualStrings(x[1], try stripComments(a, x[0]));

@@ -267,8 +267,9 @@ const Parser = struct {
                     try p.positionals.append(p.arena, arg);
                     continue;
                 };
-                if (eq != null and opt.arity != .flag) {
-                    try p.apply(opt, arg[eq.? + 1 ..]);
+                if (eq != null) {
+                    // A flag takes no value: `--yolo=false` must not turn it on.
+                    if (opt.arity == .flag) try p.positionals.append(p.arena, arg) else try p.apply(opt, arg[eq.? + 1 ..]);
                 } else i += try p.take(opt, argv[i..]);
             } else if (arg.len > 1 and arg[0] == '-') {
                 i += try p.shorts(arg, argv[i..]);
@@ -632,6 +633,7 @@ test "args: value forms, clusters and positionals" {
     // As in QC, an unknown long option is reported even after "--".
     try t.fails(&.{ "-p", "--", "--nope" }, "error: unknown option '--nope'");
     try t.fails(&.{ "-p", "hi", "--nope=1" }, "error: unknown option '--nope'");
+    try t.fails(&.{ "-p", "hi", "--yolo=false" }, "error: unknown option '--yolo'");
     try std.testing.expectEqualStrings("yo", (try t.ok(&.{ "--prompt", "yo" })).prompt.?);
 }
 

@@ -11,12 +11,22 @@ const Io = std.Io;
 pub const max_text_bytes = 8 << 20;
 pub const max_line_bytes = 32 << 20;
 
-/// Reads stdin to its end.
-pub fn readText(arena: Allocator, io: Io) error{ OutOfMemory, TooLong, ReadFailed }![]const u8 {
+/// How long to wait for the first byte of stdin when there is a prompt.
+pub const silence_ms = 3_000;
+
+/// Reads `file` to its end. With `patience`, gives up when nothing at all
+/// arrives in that many milliseconds: a pipe inherited from a program that
+/// neither writes to it nor closes it would block for ever.
+pub fn readText(arena: Allocator, io: Io, file: Io.File, patience: ?u31) error{ OutOfMemory, TooLong, ReadFailed, Silent }![]const u8 {
+    if (patience) |ms| {
+        var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, ms) catch 1; // then the read decides
+        if (ready == 0) return error.Silent;
+    }
     var buf: [64 * 1024]u8 = undefined;
     var out: std.ArrayList(u8) = .empty;
     while (true) {
-        const n = Io.File.stdin().readStreaming(io, &.{&buf}) catch |e| switch (e) {
+        const n = file.readStreaming(io, &.{&buf}) catch |e| switch (e) {
             error.EndOfStream => return out.items,
             else => return error.ReadFailed,
         };
@@ -195,6 +205,24 @@ test "headless input: lines" {
     try std.testing.expectEqualStrings("b", two[1].text.text);
     try std.testing.expectEqualStrings(image_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\"}]}}")).rejected);
     try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\"}]}}")).rejected);
+}
+
+test "headless input: a silent stdin" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.pipe(&fds));
+    const in: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const out: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer in.close(io);
+    try std.testing.expectError(error.Silent, readText(gpa, io, in, 20));
+    try out.writeStreamingAll(io, "data");
+    out.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("data", try readText(arena.allocator(), io, in, 20));
+    // An end without data is not silence.
+    try std.testing.expectEqualStrings("", try readText(arena.allocator(), io, in, 20));
 }
 
 test "headless input: reader keeps lines apart and ends" {

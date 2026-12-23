@@ -52,7 +52,7 @@ Sessions, long tool output and saved rules are in `~/.qodercli-zig`
 |---|---|
 | 0 | Success |
 | 1 | The run or the arguments failed |
-| 42 | No input, no usable model, or no such session |
+| 42 | No input, no usable model, no such session, or no such working directory |
 | 130, 143 | Stopped by SIGINT, SIGTERM |
 
 ## Agent SDKs

@@ -31,6 +31,7 @@ request; anything not listed here is a failure.
 | `cut-complete-tool` | A finished tool call of a cut stream is not run, but recorded as not executed | Tools start only after the whole message arrived (01 §9.4) |
 | `conn-refused` | Wording after `ECONNREFUSED:` | QC repeats Bun's text |
 | `effort-invalid`, `thinking-no-budget` | No "unexpected critical error" prefix and stack trace | They are usage errors |
+| `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
 | `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
@@ -42,6 +43,8 @@ request; anything not listed here is a failure.
 | Difference | Reason |
 |---|---|
 | `-m` with an unknown model fails | QC falls back to `auto`; a silent model change is worse |
+| With a prompt, the first data on stdin may take 3 seconds, and going on without it prints a warning; without a prompt there is no limit | QC waits half a second in both cases and silently drops what a slower program writes |
+| Output that cannot be written, for example on a full disk, ends with exit code 1 | QC treats it like a reader that left and exits with 0 |
 | `--settings` overrides `model.name` | QC ignores that key in `--settings`; the design makes the flag the highest layer |
 | `--permission-mode auto` fails; as a default in the settings it becomes `default` with a warning | There is no classifier model |
 | `--yolo` fails when the settings disable it | QC warns and uses `default`; an explicit flag should not be ignored |

@@ -106,7 +106,8 @@ pub const Session = struct {
     notifying: bool = false,
     /// What background tasks reported and no request has seen yet.
     queue: std.ArrayList([]const u8) = .empty,
-    /// The latest result, copied. The json format prints only the last one.
+    /// The latest result, copied. The json format prints only one: the first
+    /// that failed, which also decides the exit code, or else the last.
     result_arena: std.heap.ArenaAllocator,
     result: ?c.TurnResult = null,
     compacted: ?compact.Outcome = null,
@@ -173,6 +174,10 @@ pub const Session = struct {
             s.say("Error: an output line is larger than {d} MiB.", .{Emitter.max_frame_bytes >> 20});
             return exit_code.failure;
         }
+        if (s.emitter.lost) |e| {
+            s.say("Error: cannot write the output: {t}.", .{e});
+            return exit_code.failure;
+        }
         if (s.emitter.broken) return exit_code.success; // the reader left; nothing went wrong here
         if (signals.received()) |code| return code;
         return s.fatal orelse if (s.failed) exit_code.failure else exit_code.success;
@@ -190,7 +195,8 @@ pub const Session = struct {
         var text = s.o.args.prompt orelse "";
         const stdin: Io.File = .stdin();
         if (!(stdin.isTty(s.rt.io) catch false)) {
-            const piped = input.readText(a, s.rt.io) catch |e| switch (e) {
+            const patience: ?u31 = if (text.len > 0) input.silence_ms else null;
+            const piped = input.readText(a, s.rt.io, stdin, patience) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.TooLong => {
                     s.say("Error: stdin is larger than {d} MiB.", .{input.max_text_bytes >> 20});
@@ -198,6 +204,10 @@ pub const Session = struct {
                     return;
                 },
                 error.ReadFailed => "", // a closed stdin counts as empty
+                error.Silent => blk: {
+                    s.say("Warning: no data on stdin for {d} seconds, going on with the prompt alone. Use < /dev/null to skip the wait.", .{input.silence_ms / 1000});
+                    break :blk "";
+                },
             };
             if (piped.len > 0) text = if (text.len > 0) try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ piped, text }) else piped;
         }
@@ -381,7 +391,6 @@ pub const Session = struct {
         s.keep(r) catch {
             s.result = .{ .outcome = .err, .err = .{ .kind = .unknown, .message = "Out of memory." } };
         };
-        s.result.?.notification = s.notifying;
         if (r.outcome != .end_turn) s.failed = true;
         if (r.err) |e| switch (e.kind) {
             .auth, .quota_exhausted, .model_not_found => s.hopeless = true,
@@ -400,10 +409,12 @@ pub const Session = struct {
 
     /// Copies a result that is valid only during a callback.
     fn keep(s: *Session, r: *const c.TurnResult) error{OutOfMemory}!void {
+        if (s.emitter.format == .json) if (s.result) |old| if (old.outcome != .end_turn) return;
         s.result = null;
         _ = s.result_arena.reset(.retain_capacity);
         const a = s.result_arena.allocator();
         var out = r.*;
+        out.notification = s.notifying;
         out.text = try a.dupe(u8, r.text);
         out.last_request_id = try a.dupe(u8, r.last_request_id);
         out.usage = .{};
@@ -617,14 +628,16 @@ const Command = union(enum) {
 
 /// Only `/compact` exists yet. Paths such as `/usr/bin` are not commands.
 fn slashCommand(arena: Allocator, user: []const Block) Allocator.Error!Command {
-    if (user.len != 1) return .none;
-    const text = util.trimSpace(user[0].text.text);
+    var all: std.ArrayList(u8) = .empty;
+    for (user) |b| try all.appendSlice(arena, b.text.text);
+    const text = util.trimSpace(all.items);
     if (text.len < 2 or text[0] != '/') return .none;
     const end = std.mem.findAny(u8, text, " \t\r\n") orelse text.len;
     const name = text[1..end];
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return .none;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "_-:.", ch) == null) return .none;
     if (std.mem.eql(u8, name, "plan")) return .{ .rejected = .{ .message = "Plan mode is not available in headless mode." } };
+    if (user.len != 1) return .none;
     for ([_][]const u8{ "compact", "compress", "summarize" }) |s| if (std.mem.eql(u8, s, name))
         return .{ .compact = util.trimSpace(text[end..]) };
     return .{ .unknown = try std.fmt.allocPrint(arena, "The user's message starts with the slash command /{s}, but no command with that name is available in this session, so it did not run. No slash commands are available in this session. Treat the message as a plain request and do the task with the tools you have. If the task needs that command, tell the user it is not installed in this session. The user can add it as an organization plugin or a project skill. Do not give installation steps you are not sure of. Do not say the command ran.", .{name}) };
@@ -765,4 +778,9 @@ test "headless: slash commands" {
     try std.testing.expectEqualStrings("keep\nnames", (try of(a, "/compress keep\nnames ")).compact);
     try std.testing.expect(std.mem.startsWith(u8, (try of(a, "/foo bar")).unknown, "The user's message starts with the slash command /foo, but"));
     try std.testing.expect(try of(a, "/planner") == .unknown);
+    // Only /plan is recognized in a message of several blocks.
+    const blocks = [_]Block{ .{ .text = .{ .text = "/plan" } }, .{ .text = .{ .text = " x" } } };
+    try std.testing.expect(try slashCommand(a, &blocks) == .rejected);
+    const other = [_]Block{ .{ .text = .{ .text = "/compact" } }, .{ .text = .{ .text = " x" } } };
+    try std.testing.expect(try slashCommand(a, &other) == .none);
 }
