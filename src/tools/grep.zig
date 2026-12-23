@@ -133,6 +133,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         error.OutOfMemory => error.OutOfMemory,
         error.Rejected => Host.failure(a, try std.mem.concat(a, u8, &.{ rejected, problem }), false),
         error.NoSuchPath => try Host.failed(a, false, "Path does not exist: {s}", .{root}),
+        error.Unreadable => try Host.failed(a, false, "Error during grep search operation: {s}: {s}", .{ root, problem }),
     };
     if (found.outcome == .timed_out and found.files.len == 0) return Host.failure(a, "Search timed out. The search did not finish within 20 seconds. Use a narrower path, glob or type.", false);
     return try format(a, s.call.scope, p, found);
@@ -163,9 +164,15 @@ pub const FileHits = struct {
     pub const Line = struct { number: usize, text: []const u8, kind: enum { match, context, separator } };
 };
 
-pub const Found = struct { files: []const FileHits, outcome: walk.Outcome, single: bool };
+pub const Found = struct {
+    files: []const FileHits,
+    outcome: walk.Outcome,
+    single: bool,
+    /// Files over `max_file_bytes`, which were not searched.
+    too_large: usize = 0,
+};
 
-pub const Error = error{ OutOfMemory, Rejected, NoSuchPath };
+pub const Error = error{ OutOfMemory, Rejected, NoSuchPath, Unreadable };
 
 const Search = struct {
     a: Allocator,
@@ -178,6 +185,9 @@ const Search = struct {
     out: std.ArrayList(FileHits) = .empty,
     idle: std.ArrayList(*regex.Matcher) = .empty,
     collected: std.atomic.Value(usize) = .init(0),
+    too_large: std.atomic.Value(usize) = .init(0),
+    /// Why the file that was named directly could not be read.
+    unreadable: ?[]const u8 = null,
 
     fn matcher(s: *Search) Allocator.Error!*regex.Matcher {
         {
@@ -199,8 +209,21 @@ const Search = struct {
 
     fn one(s: *Search, dir: Io.Dir, name: []const u8, rel: []const u8, abs: []const u8, explicit: bool) Allocator.Error!void {
         if (s.collected.load(.monotonic) > max_collected_bytes) return;
-        const raw = dir.readFileAlloc(s.io, name, s.gpa, .limited(max_file_bytes)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else {};
+        var raw = dir.readFileAlloc(s.io, name, s.gpa, .limited(max_file_bytes)) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            if (e == error.StreamTooLong) _ = s.too_large.fetchAdd(1, .monotonic);
+            if (explicit) s.unreadable = switch (e) {
+                error.StreamTooLong => std.fmt.comptimePrint("the file is larger than {d} MB, so it was not searched", .{max_file_bytes >> 20}),
+                error.AccessDenied, error.PermissionDenied => "permission denied",
+                else => @errorName(e),
+            };
+            return;
+        };
         defer s.gpa.free(raw);
+        if (try fromUtf16(s.gpa, raw)) |converted| {
+            s.gpa.free(raw);
+            raw = converted;
+        }
         var text: []const u8 = raw;
         var hits: FileHits = .{ .rel = rel, .abs = abs };
         if (std.mem.findScalar(u8, raw, 0)) |at| {
@@ -211,7 +234,6 @@ const Search = struct {
         }
         var owned: ?[]u8 = null;
         defer if (owned) |o| s.gpa.free(o);
-        if (std.mem.startsWith(u8, raw, "\xff\xfe") and hits.binary_at == null) return;
         if (std.mem.startsWith(u8, raw, "\u{FEFF}")) text = raw[3..];
         // In multi-line mode the pattern may mean `\r\n` itself.
         if (!s.p.multiline and std.mem.find(u8, text, "\r\n") != null) {
@@ -312,6 +334,15 @@ const Search = struct {
     }
 };
 
+/// The text behind a UTF-16 byte-order mark as UTF-8, like ripgrep, or null.
+fn fromUtf16(gpa: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
+    const endian: std.builtin.Endian = if (std.mem.startsWith(u8, raw, "\xff\xfe")) .little else if (std.mem.startsWith(u8, raw, "\xfe\xff")) .big else return null;
+    const units = try gpa.alloc(u16, (raw.len - 2) / 2);
+    defer gpa.free(units);
+    for (units, 0..) |*u, i| u.* = std.mem.nativeToLittle(u16, std.mem.readInt(u16, raw[2 + 2 * i ..][0..2], endian));
+    return try std.fmt.allocPrint(gpa, "{f}", .{std.unicode.fmtUtf16Le(units)});
+}
+
 /// `a` must be a thread-safe arena; `gpa` holds file contents for a moment.
 pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, problem: *[]const u8) Error!Found {
     if (!p.multiline and mentionsNewline(p.pattern)) {
@@ -361,6 +392,10 @@ pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, probl
     if (st.kind != .directory) {
         const hidden = if (x.access) |access| try access.hides(a, p.root) else false;
         if (st.kind == .file and !hidden) try s.one(cwd, p.root, std.fs.path.basename(p.root), p.root, true);
+        if (s.unreadable) |why| {
+            problem.* = why;
+            return error.Unreadable;
+        }
         return .{ .files = s.out.items, .outcome = .complete, .single = true };
     }
     const outcome = try walk.walk(a, io, p.root, .{
@@ -380,7 +415,7 @@ pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, probl
         }
     }.lt);
     const full = s.collected.load(.monotonic) > max_collected_bytes;
-    return .{ .files = s.out.items, .outcome = if (full and outcome == .complete) .too_many else outcome, .single = false };
+    return .{ .files = s.out.items, .outcome = if (full and outcome == .complete) .too_many else outcome, .single = false, .too_large = s.too_large.load(.monotonic) };
 }
 
 fn mentionsNewline(pattern: []const u8) bool {
@@ -422,6 +457,9 @@ fn format(a: Allocator, scope: *const c.Scope, p: Params, found: Found) Allocato
         .too_many => "\n\n(There are too many results to collect them all. Use a narrower pattern, path, glob or type.)",
     };
     if (note) |n| r.content = .{ .string = try std.mem.concat(a, u8, &.{ r.content.string, n }) };
+    if (found.too_large > 0) r.content = .{ .string = try std.fmt.allocPrint(a, "{s}\n\n({d} file{s} larger than {d} MB {s} not searched.)", .{
+        r.content.string, found.too_large, if (found.too_large == 1) "" else "s", max_file_bytes >> 20, if (found.too_large == 1) "was" else "were",
+    }) };
     return r;
 }
 
@@ -571,4 +609,31 @@ fn formatCount(a: Allocator, scope: *const c.Scope, p: Params, found: Found) All
         .appliedOffset = if (total > 0) x.offset else null,
         .truncated = x.limit != null or (x.offset != null and total > 0) or short.len < out.items.len or found.outcome != .complete,
     }) };
+}
+
+test "grep: UTF-16 is searched, and a file that cannot be read is an error" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "le", .data = "\xff\xfea\x00\n\x00h\x00i\x00\n\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "be", .data = "\xfe\xff\x00h\x00i" });
+    {
+        const big = try tmp.dir.createFile(io, "big", .{});
+        defer big.close(io);
+        try big.setLength(io, max_file_bytes + 1); // sparse
+    }
+    const cancel: c.Cancel = .{};
+    const x: Context = .{ .config_dir_name = ".qoder", .home = "/none", .cancel = &cancel };
+    var problem: []const u8 = "";
+    const found = try search(a, std.testing.allocator, io, .{ .pattern = "^hi$", .root = root, .mode = .content }, x, &problem);
+    try std.testing.expectEqual(2, found.files.len);
+    try std.testing.expectEqualStrings("be", found.files[0].rel);
+    try std.testing.expectEqual(2, found.files[1].lines[0].number);
+    try std.testing.expectEqual(1, found.too_large);
+    const big = try std.fs.path.join(a, &.{ root, "big" });
+    try std.testing.expectError(error.Unreadable, search(a, std.testing.allocator, io, .{ .pattern = "hi", .root = big }, x, &problem));
 }

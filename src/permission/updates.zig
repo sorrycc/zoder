@@ -56,9 +56,15 @@ pub fn save(a: Allocator, io: Io, data: DataPaths, list: []const c.PermissionUpd
         defer lock.close(io);
 
         var root = json.emptyObject();
-        if (util.readFile(a, io, name, max_file_bytes)) |text| if (json.parseOrNull(a, text)) |v| if (v == .object) {
-            root = v;
-        };
+        // Starting from nothing would lose the rules in a file that is damaged.
+        if (Io.Dir.cwd().readFileAlloc(io, name, a, .limited(max_file_bytes))) |text| {
+            if (util.trimSpace(text).len > 0) root = json.parseOrNull(a, text) orelse return error.Unreadable;
+            if (root != .object) return error.Unreadable;
+        } else |e| switch (e) {
+            error.FileNotFound => {},
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unreadable,
+        }
         var section = json.get(root, @tagName(source)) orelse json.emptyObject();
         if (section != .object) section = json.emptyObject();
         for (list) |u| {
@@ -113,4 +119,22 @@ test "permission updates: saved per source" {
     try std.testing.expectEqual(0, (try load(a, io, data, .project)).get(.allow).len);
     const mode = (try Io.Dir.cwd().statFile(io, try data.permissions(a, .project), .{})).permissions.toMode() & 0o777;
     try std.testing.expectEqual(0o600, mode);
+}
+
+test "permission updates: a damaged file is kept" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const data: DataPaths = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/-ws", .{root}) };
+    const name = try data.permissions(a, .user);
+    const update = [_]c.PermissionUpdate{.{ .add_rules = .{ .rules = &.{"Bash(a)"}, .behavior = .deny, .destination = .user } }};
+    try save(a, io, data, &update);
+    const damaged = "{ \"user\": { \"deny\": [\"Read(/x)\"], } oops";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = damaged });
+    try std.testing.expectError(error.Unreadable, @as(anyerror!void, save(a, io, data, &update)));
+    try std.testing.expectEqualStrings(damaged, util.readFile(a, io, name, max_file_bytes).?);
 }

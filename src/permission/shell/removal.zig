@@ -34,7 +34,10 @@ pub fn check(a: Allocator, x: analyze.Analysis, ctx: Context) Allocator.Error!?[
     if (count > max_substitutions) return try std.fmt.allocPrint(a, "This command contains {d} command substitutions — too many to analyze for catastrophic removals. This requires explicit approval and cannot be auto-allowed by permission rules.", .{count});
     for (x.execs) |e| {
         if (!analyze.oneOf(&.{ "rm", "rmdir" }, e.name)) continue;
-        if (try judge(a, e, ctx, changes_directory)) |why| return why;
+        // `cd / && rm -rf usr` removes /usr.
+        var here = ctx;
+        here.cwd = (try analyze.directory(a, x, e.command, ctx.cwd, ctx.home)).path;
+        if (try judge(a, e, here, changes_directory)) |why| return why;
     }
     return null;
 }

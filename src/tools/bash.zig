@@ -226,8 +226,10 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
         .leaves_children = x.incomplete != null or x.base.background,
         .exit_one = expectedExitOne(x),
     };
-    try rt.spawn(.{ .ctx = r, .func = prepared }, prepare, r);
+    // After the last allocation above, which a copy would not know about, and
+    // before `prepare` starts, which allocates here on another thread.
     r.arena = arena;
+    try rt.spawn(.{ .ctx = r, .func = prepared }, prepare, r);
     r.scope.retain();
 }
 
@@ -307,7 +309,9 @@ fn script(r: *Run) Allocator.Error![]const u8 {
     if (std.mem.startsWith(u8, name, "zsh")) {
         try out.appendSlice(a, " && { setopt NO_EXTENDED_GLOB 2>/dev/null || true; }");
     } else if (std.mem.startsWith(u8, name, "bash")) try out.appendSlice(a, " && { shopt -u extglob 2>/dev/null || true; }");
-    try out.print(a, " && eval {s} && pwd -P >| {s}", .{ try quoted(a, r.command), try quoted(a, r.cwd_file) });
+    try out.print(a, " && eval {s}", .{try quoted(a, r.command)});
+    // Nothing follows a background command.
+    if (!r.background) try out.print(a, " && pwd -P >| {s}", .{try quoted(a, r.cwd_file)});
     return out.items;
 }
 
@@ -495,6 +499,8 @@ fn onExit(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
 
 fn finishTask(r: *Run) void {
     const e = r.process.?.exit;
+    // A command that moved to the background still wrote it; nobody reads it.
+    if (!r.background) Io.Dir.cwd().deleteFile(r.rt.io, r.cwd_file) catch {};
     const expected = e.code == 1 and e.signal == null and r.exit_one.len > 0;
     if (e.why == .timeout) if (r.b.tasks.find(&r.id)) |t| {
         t.stop_reason = .time_limit;

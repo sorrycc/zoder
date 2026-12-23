@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const preview_chars = 2000;
+/// How every preview of a saved text begins.
+pub const persisted_start = "<persisted-output>\n";
 
 /// Worker threads only. Never fails because of the file system: without a file
 /// the text is cut and says so.
@@ -55,8 +57,7 @@ fn persisted(a: Allocator, text: []const u8, file: []const u8) Allocator.Error![
     // Prefer whole lines, unless that loses half of the preview.
     const line = std.mem.findScalarLast(u8, raw, '\n') orelse 0;
     const preview = if (util.utf16Len(raw[0..line]) > preview_chars / 2) raw[0..line] else raw;
-    return std.fmt.allocPrint(a,
-        \\<persisted-output>
+    return std.fmt.allocPrint(a, persisted_start ++
         \\Output too large ({s}). Full output saved to: {s}
         \\
         \\Preview (first {s}):

@@ -107,8 +107,9 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     // A page that the agent asked for counts as read, as in QC; one that was
     // cut by the default limit does not.
     const unread = last == null or (!last.?.full and last.?.limit == null);
-    // Only a changed time makes the content worth comparing.
-    if (unread or old.mtime_ms > last.?.mtime_ms) {
+    // Only a changed time makes the content worth comparing. It can also be
+    // older: `mv` and `cp -p` bring their own.
+    if (unread or old.mtime_ms != last.?.mtime_ms) {
         const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(old.content)) else false;
         if (!same and !(last == null and answer == .automatic)) return .{ .problem = if (unread)
             Host.failure(a, "File has not been read yet. Read it first before writing to it.", true)

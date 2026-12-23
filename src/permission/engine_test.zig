@@ -169,6 +169,45 @@ test "shell_permission with rules" {
     }) |s| try w.expectBash(ask_first, s);
 }
 
+test "shell_permission nothing hides a command or a target" {
+    var w: World = undefined;
+    try w.init(.{
+        .allow = &.{ "Bash(echo:*)", "Bash(cat:*)", "Bash(cd:*)" },
+        .deny = &.{ "Bash(rm:*)", "Edit(~/.bashrc)", "Edit(/<T>/outside/**)", "Read(/src/.env)" },
+    });
+    defer w.deinit();
+    const failed = blk: {
+        var n: usize = 0;
+        const Row = struct { [4][]const u8, []const []const u8 };
+        for ([_]Row{
+            .{ refused, &.{
+                "time -p rm a",              "time -- rm a",                  "- rm a",                                       "bash -O extglob -c 'rm a'",
+                "bash --rcfile x -c 'rm a'", "bash -c -o pipefail 'rm a'",    "eval -- rm a",                                 "trap -- 'rm a' EXIT",
+                "cd ~ && echo x > .bashrc",  "cd ~ && { echo x; } > .bashrc", "cd ~ && git reset --hard && echo x > .bashrc", "cd -P ../outside && echo x > f",
+                "env -vS 'rm a'",            "flock /tmp/l rm a",             "git diff --no-index a src/.env",               "git diff -- src/.env",
+            } },
+            .{ never, &.{ "env '-Srm a'", "echo x | bash -s stable", "cat <<EOF\nE\\\nOF\nrm a\nEOF" } },
+            .{ ask_first, &.{
+                "echo x >& $HOME/.bashrc", "echo x >&$F",        "cat <<EOF\n$(id)\nEOF",    "cat <<EOF\n`id`\nEOF",
+                "cd $X && echo x > f",     "cd - && echo x > f", "cd ../home && echo x > f", "git diff --no-index a src/../../outside/secret",
+            } },
+            .{ always, &.{ "cat <<EOF\nx \\\ny\nEOF", "cd src && echo x > f", "cd -- src && echo x > f", "git diff HEAD~1 -- a", "echo x 2>&1" } },
+        }) |row| for (row[1]) |cmd| w.expectBash(row[0], cmd) catch {
+            n += 1;
+        };
+        break :blk n;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "shell_permission removals after a change of directory" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    for ([_][]const u8{ "cd / && rm -rf usr", "cd .. && rm -rf P", "cd ~/.. && rm -rf home", "time -p rm -rf /" }) |s| try w.expectBash(never, s);
+    for ([_][]const u8{ "cd src && rm -rf build", "echo x >& $HOME/.bashrc", "ls >& $F" }) |s| try w.expectBash(ask_first, s);
+}
+
 test "shell_permission approvals are checked again" {
     var w: World = undefined;
     try w.init(.{ .deny = &.{ "Bash(rm:*)", "Edit(/secret)" } });
@@ -265,13 +304,13 @@ test "worktree_paths: Bash and files of a sealed checkout" {
     };
     try std.testing.expectEqualStrings("allow", try w.write(.default, "src/x.ts"));
     for ([_][]const u8{
-        "echo x > <P>/src/x",        "cd <P> && touch a", "cp a <P>/src/",               "mv <P>/a .",               "rm <P>/a",
-        "sed -i s/a/b/ <P>/a",       "tee <P>/a",         "git -C <P> commit -m x",      "bash -c 'echo x > <P>/a'", "echo x > link",
-        "dd if=/dev/zero of=<P>/a",  "cp -t <P>/src a",   "GIT_WORK_TREE=<P> git add x", "ls | tee ../b/x",          "git --git-dir=<P>/.git add x",
-        "cd ../../.. && echo x > a",
+        "echo x > <P>/src/x",        "cd <P> && touch a",         "cp a <P>/src/",               "mv <P>/a .",               "rm <P>/a",
+        "sed -i s/a/b/ <P>/a",       "tee <P>/a",                 "git -C <P> commit -m x",      "bash -c 'echo x > <P>/a'", "echo x > link",
+        "dd if=/dev/zero of=<P>/a",  "cp -t <P>/src a",           "GIT_WORK_TREE=<P> git add x", "ls | tee ../b/x",          "git --git-dir=<P>/.git add x",
+        "cd ../../.. && echo x > a", "cd <P> && git commit -m x", "cd <P> && > a",
     }) |s| try w.expectBash(refused, s);
     // Reading is fine, and a write that cannot be recognized at least asks.
-    for ([_][]const u8{ "cat <P>/a", "git -C <P> log" }) |s| for (all_modes[0..2]) |mode| try std.testing.expect(!std.mem.eql(u8, "deny", try w.bash(mode, s)));
+    for ([_][]const u8{ "cat <P>/a", "git -C <P> log", "cd <P> && git status" }) |s| for (all_modes[0..2]) |mode| try std.testing.expect(!std.mem.eql(u8, "deny", try w.bash(mode, s)));
     try w.engine.applyUpdates(&.{.{ .replace_rules = .{ .rules = &.{}, .behavior = .allow, .destination = .cli } }});
     for ([_][]const u8{ "X=<P>; echo x > $X/a", "python -c \"open('<P>/a','w')\"", "make install" }) |s| try w.expectBash(ask_first, s);
 }

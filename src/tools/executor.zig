@@ -125,6 +125,12 @@ const BatchRun = struct {
         return if (content == .string) util.utf16Len(content.string) else 0;
     }
 
+    /// Already a preview: its file holds the full text and must stay.
+    fn savedBefore(r: ?c.ToolResult) bool {
+        const content = (r orelse return false).content;
+        return content == .string and std.mem.startsWith(u8, content.string, spill.persisted_start);
+    }
+
     /// Saves the largest results to files until the rest fits.
     fn limitJob(_: Allocator, run: *BatchRun) c.Runtime.Result {
         const data = run.e.data orelse return .{};
@@ -132,10 +138,11 @@ const BatchRun = struct {
         var total: usize = 0;
         for (results) |r| total += resultChars(r);
         while (total > max_batch_chars) {
-            var at: usize = 0;
-            for (results, 0..) |r, i| if (resultChars(r) > resultChars(results[at])) {
-                at = i;
+            var largest: ?usize = null;
+            for (results, 0..) |r, i| if (!savedBefore(r) and resultChars(r) > (if (largest) |k| resultChars(results[k]) else 0)) {
+                largest = i;
             };
+            const at = largest orelse break;
             const size = resultChars(results[at]);
             const call = run.batch.calls[at];
             const short = spill.replace(run.batch.arena, run.rt.io, data, call.scope.session_id, call.name, call.id, results[at].?.content.string) orelse break;

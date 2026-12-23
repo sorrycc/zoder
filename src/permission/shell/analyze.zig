@@ -41,6 +41,8 @@ const wrappers = [_][]const u8{
     "env",   "sudo",   "doas",   "nohup",  "nice", "timeout",  "time",       "stdbuf", "command",   "builtin",
     "exec",  "xargs",  "setsid", "ionice", "chrt", "unbuffer", "caffeinate", "noglob", "nocorrect", "chronic",
     "flock", "strace", "pkexec",
+    // zsh: a precommand modifier.
+    "-",
 };
 const shells = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "fish" };
 /// Join their arguments and run them as a script.
@@ -83,15 +85,26 @@ pub fn analyze(a: Allocator, command: []const u8) Allocator.Error!Analysis {
 
 fn expand(out: *parse_mod.Output, execs: *std.ArrayList(Exec), cmd: *const Simple) error{ OutOfMemory, Unsupported }!void {
     const a = out.a;
-    const words = cmd.words[head(cmd.words) orelse return ..];
+    const at = head(cmd.words) orelse cmd.words.len;
+    // Also reached behind `env`, whose own words were skipped. The script can
+    // be a part of the option, as in `-S'rm x'`.
+    var env = false;
+    for (cmd.words[0..at]) |w| {
+        const v = w.value;
+        if (std.mem.eql(u8, baseName(v), "env")) env = true;
+        if (std.mem.eql(u8, v, "-S") or std.mem.startsWith(u8, v, "--split-string") or
+            (env and v.len > 1 and v[0] == '-' and v[1] != '-' and std.mem.findScalar(u8, v, 'S') != null))
+            return out.fail("env -S is not supported");
+    }
+    if (at == cmd.words.len) return;
+    const words = cmd.words[at..];
     if (!words[0].literal() or words[0].value.len == 0) return out.fail("the name of a command is not literal");
+    if (words[0].value[0] == '-') return out.fail("an option is in the place of a command");
     const name = baseName(words[0].value);
     try execs.append(a, .{ .command = cmd, .words = words, .name = name });
-    const rest = words[1..];
-
-    // Also reached behind `env`, whose own words were skipped.
-    for (cmd.words[0 .. cmd.words.len - words.len]) |w| if (std.mem.eql(u8, w.value, "-S") or std.mem.startsWith(u8, w.value, "--split-string"))
-        return out.fail("env -S is not supported");
+    var rest = words[1..];
+    // `eval -- x` and `trap -- x EXIT`
+    if ((std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "trap")) and rest.len > 0 and std.mem.eql(u8, rest[0].value, "--")) rest = rest[1..];
 
     if (oneOf(&script_wrappers, name)) {
         var text: std.ArrayList(u8) = .empty;
@@ -113,6 +126,7 @@ fn expand(out: *parse_mod.Output, execs: *std.ArrayList(Exec), cmd: *const Simpl
     }
     if (std.mem.eql(u8, name, "trap") and rest.len > 1) {
         if (!rest[0].static) return out.fail("a script is only known at run time");
+        if (std.mem.eql(u8, rest[0].value, "-p") or std.mem.eql(u8, rest[0].value, "-l")) return; // only lists
         return out.script(rest[0].value, cmd.depth + 1);
     }
     if (std.mem.eql(u8, name, "find")) {
@@ -135,26 +149,38 @@ fn expand(out: *parse_mod.Output, execs: *std.ArrayList(Exec), cmd: *const Simpl
     if (oneOf(&shells, name)) return shellScript(out, cmd, rest);
 }
 
+/// How many words an option of a shell takes, itself included; null when that
+/// is not certain.
+fn shellOption(v: []const u8) ?usize {
+    if (std.mem.startsWith(u8, v, "--")) return if (oneOf(&.{ "--rcfile", "--init-file" }, v)) 2 else 1;
+    // `-o option` and `-O option`, also as the last of a group.
+    const at = std.mem.findAny(u8, v, "oO") orelse return 1;
+    return if (at == v.len - 1) 2 else null;
+}
+
 /// The script a shell gets from `-c`, a here-document or a pipe.
 fn shellScript(out: *parse_mod.Output, cmd: *const Simple, args: []const Word) error{ OutOfMemory, Unsupported }!void {
     var i: usize = 0;
-    while (i < args.len) : (i += 1) {
+    var from_input = false;
+    while (i < args.len) {
         const v = args[i].value;
         if (!args[i].static) return out.fail("the arguments of a shell are only known at run time");
         if (v.len < 2 or (v[0] != '-' and v[0] != '+')) break;
         const has_c = std.mem.eql(u8, v, "--command") or (v[1] != '-' and std.mem.findScalar(u8, v, 'c') != null);
         if (has_c) {
             // `-c` may be followed by more options.
-            var k = i + 1;
-            while (k < args.len and args[k].value.len > 1 and args[k].value[0] == '-') k += 1;
+            var k = i;
+            while (k < args.len and (k == i or (args[k].value.len > 1 and (args[k].value[0] == '-' or args[k].value[0] == '+'))))
+                k += shellOption(args[k].value) orelse return out.fail("the options of a shell are not supported");
             if (k >= args.len) return;
             if (!args[k].static) return out.fail("a script is only known at run time");
             return out.script(args[k].value, cmd.depth + 1);
         }
-        // `-o option`
-        if (v[1] != '-' and v[v.len - 1] == 'o') i += 1;
+        // With `-s`, what follows are arguments and not a script file.
+        if (v[0] == '-' and v[1] != '-' and std.mem.findScalar(u8, v, 's') != null) from_input = true;
+        i += shellOption(v) orelse return out.fail("the options of a shell are not supported");
     }
-    if (i < args.len and !std.mem.eql(u8, args[i].value, "-")) return; // a script file
+    if (!from_input and i < args.len and !oneOf(&.{ "-", "/dev/stdin" }, args[i].value)) return; // a script file
     for (cmd.redirects) |r| switch (r.op) {
         .heredoc => {
             if (!r.target.quoted and std.mem.findAny(u8, r.body, "$`\\") != null) return out.fail("a script is only known at run time");
@@ -176,9 +202,51 @@ pub fn head(words: []const Word) ?usize {
     var i: usize = 0;
     while (i < words.len) {
         if (!words[i].static or !isWrapper(baseName(words[i].value))) return i;
+        const name = baseName(words[i].value);
         i = skipOptions(words, i + 1);
+        // The lock file comes first.
+        if (std.mem.eql(u8, name, "flock") and i + 1 < words.len and optionValue(words[i])) i += 1;
     }
     return null;
+}
+
+pub const Directory = struct {
+    path: []const u8,
+    /// Otherwise `path` is only the last place that was certain.
+    known: bool = true,
+};
+
+/// Where `cmd` runs when the text starts in `cwd`: after `cd X &&` in X.
+pub fn directory(a: Allocator, x: Analysis, cmd: *const Simple, cwd: []const u8, home: []const u8) Allocator.Error!Directory {
+    var out: Directory = .{ .path = cwd };
+    const position = begin(cmd);
+    for (x.commands) |*other| {
+        if (other.source.ptr != cmd.source.ptr or other.words.len == 0 or begin(other) >= position) continue;
+        const words = other.words[head(other.words) orelse continue ..];
+        const name = words[0].value;
+        if (std.mem.eql(u8, name, "popd")) out.known = false;
+        if (!std.mem.eql(u8, name, "cd") and !std.mem.eql(u8, name, "pushd")) continue;
+        var i: usize = 1;
+        while (i < words.len and oneOf(&.{ "-P", "-L", "-e", "-q", "-s" }, words[i].value)) i += 1;
+        if (i < words.len and std.mem.eql(u8, words[i].value, "--")) i += 1;
+        if (i == words.len and name[0] == 'c') {
+            out = .{ .path = home };
+            continue;
+        }
+        const v = if (i + 1 == words.len and words[i].literal()) words[i].value else "";
+        if (v.len == 0 or v[0] == '-' or v[0] == '+') {
+            out.known = false; // `cd -`, `cd $X` and similar
+        } else if (v[0] == '~' and (v.len == 1 or v[1] == '/')) {
+            out = .{ .path = try std.fs.path.resolve(a, &.{ home, std.mem.trimStart(u8, v[1..], "/") }) };
+        } else out = .{ .path = try std.fs.path.resolve(a, &.{ out.path, v }), .known = out.known or v[0] == '/' };
+    }
+    return out;
+}
+
+/// The offset of `cmd` in its source. The text of a command made from the
+/// words of another one is not part of the source, but its words are.
+fn begin(cmd: *const Simple) usize {
+    return if (cmd.words.len > 0) cmd.words[0].start else @intFromPtr(cmd.text.ptr) - @intFromPtr(cmd.source.ptr);
 }
 
 /// Skips options, their values, assignments and numbers from `start` on.

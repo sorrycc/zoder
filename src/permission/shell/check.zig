@@ -18,6 +18,8 @@ const Word = analyze.Word;
 pub const Input = struct {
     command: []const u8,
     cwd: []const u8,
+    /// False after `cd $X`: then relative paths can be anywhere.
+    cwd_known: bool = true,
     s: *const Snapshot,
     w: c.Workspace,
     /// Directories of this session that may always be read.
@@ -37,11 +39,14 @@ pub fn denied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.D
     if (try sealedTarget(a, in, x)) |message| return deny(.safety_check, message);
     if (in.s.deny.len == 0) return null;
     if (try matching(a, in, x, .deny)) |r| return deny(.rule, try std.fmt.allocPrint(a, "Command denied by {s} rule: {s}", .{ r.source.wireName(), in.command }));
-    for (x.commands) |cmd| for (cmd.redirects) |r| {
-        if (!r.writes() or !r.target.literal()) continue;
-        const facts = try resolve(a, in, r.target.value);
-        if (try paths.writeDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
-    };
+    for (x.commands) |*cmd| {
+        const here = try withDirectory(a, in, x, cmd);
+        for (cmd.redirects) |r| {
+            if (!r.writes() or !r.target.literal()) continue;
+            const facts = try resolve(a, here, r.target.value);
+            if (try paths.writeDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
+        }
+    }
     return null;
 }
 
@@ -101,15 +106,12 @@ fn resolve(a: Allocator, in: Input, path: []const u8) Allocator.Error!paths.Fact
     return paths.resolve(a, in.io, full);
 }
 
-/// Where a relative path of `cmd` starts: after `cd X &&` at X.
+/// `in`, but in the directory where `cmd` runs.
 fn withDirectory(a: Allocator, in: Input, x: analyze.Analysis, cmd: *const analyze.Simple) Allocator.Error!Input {
+    const d = try analyze.directory(a, x, cmd, in.cwd, in.s.home);
     var out = in;
-    for (x.commands) |*other| {
-        if (other.source.ptr != cmd.source.ptr or other.words.len < 2 or cmd.words.len == 0) continue;
-        if (other.words[0].start >= cmd.words[0].start or !std.mem.eql(u8, other.words[0].value, "cd")) continue;
-        const to = other.words[1];
-        if (to.literal()) out.cwd = (try resolve(a, out, to.value)).lexical;
-    }
+    out.cwd = d.path;
+    out.cwd_known = d.known;
     return out;
 }
 
@@ -122,7 +124,9 @@ fn redirections(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c
         for (cmd.redirects) |r| {
             if (!r.writes()) continue;
             if (r.target.static and std.mem.eql(u8, r.target.value, "/dev/null")) continue;
-            const d: c.Decision = if (r.target.literal())
+            const v = r.target.value;
+            const rooted = v.len > 0 and (v[0] == '/' or v[0] == '~');
+            const d: c.Decision = if (r.target.literal() and (here.cwd_known or rooted))
                 try paths.checkWrite(a, in.s, in.w, try resolve(a, here, r.target.value))
             else
                 .{ .ask = .{ .reason = .{ .kind = .safety_check, .message = try std.fmt.allocPrint(a, "The file this command writes to cannot be determined: {s}", .{r.target.raw}) } } };
@@ -197,7 +201,7 @@ fn allowedBy(s: *const Snapshot, x: analyze.Analysis, command: []const u8) Grant
         const pattern = r.content orelse continue;
         if (std.mem.eql(u8, r.tool, "Bash") and rules.kind(pattern) == .exact and std.mem.eql(u8, pattern, trimmed)) return .exact;
     }
-    if (x.incomplete != null or x.base.background or x.base.segments.len == 0) return .none;
+    if (x.incomplete != null or x.base.background or x.base.segments.len == 0 or x.base.hidden()) return .none;
     for (x.base.segments) |seg| {
         const cmd = x.base.commands[seg.command orelse return .none];
         if (!segmentAllowed(s, seg.text, cmd)) return .none;
@@ -331,7 +335,9 @@ fn sealedPath(a: Allocator, in: Input, path: []const u8) Allocator.Error!?[]cons
 fn sealedGit(a: Allocator, in: Input, e: analyze.Exec) Allocator.Error!?[]const u8 {
     const at = danger.gitCommand(e);
     if (at < e.words.len and analyze.oneOf(&.{ "diff", "log", "show", "status", "blame", "ls-files", "rev-parse", "describe", "shortlog", "merge-base", "rev-list", "cat-file" }, e.words[at].value)) return null;
+    var elsewhere = false;
     for (e.words[1..@min(at, e.words.len)], 1..) |w, i| {
+        if (std.mem.eql(u8, w.value, "-C")) elsewhere = true;
         const next: ?Word = if (i + 1 < e.words.len) e.words[i + 1] else null;
         if (analyze.oneOf(&.{ "-C", "--git-dir", "--work-tree" }, w.value)) {
             if (next) |n| if (try sealed(a, in, n)) |m| return m;
@@ -343,7 +349,8 @@ fn sealedGit(a: Allocator, in: Input, e: analyze.Exec) Allocator.Error!?[]const 
     for (e.command.assigns) |w| for ([_][]const u8{ "GIT_DIR=", "GIT_WORK_TREE=" }) |prefix| if (w.static and std.mem.startsWith(u8, w.value, prefix)) {
         if (try sealedPath(a, in, w.value[prefix.len..])) |m| return m;
     };
-    return null;
+    // After `cd` into the main working tree.
+    return if (elsewhere) null else sealedPath(a, in, in.cwd);
 }
 
 // ---- suggestions ------------------------------------------------------------

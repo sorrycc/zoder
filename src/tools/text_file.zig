@@ -164,7 +164,9 @@ pub fn replace(a: Allocator, io: Io, real: []const u8, data: []const u8, expecte
     var failed = true;
     defer if (failed) cwd.deleteFile(io, temporary) catch {};
     {
-        const file = cwd.createFile(io, temporary, .{ .exclusive = true }) catch |e| return writeError(e);
+        // Private until it has the mode of the old file, which others may not read.
+        const permissions: Io.File.Permissions = if (expected != null) .fromMode(0o600) else .default_file;
+        const file = cwd.createFile(io, temporary, .{ .exclusive = true, .permissions = permissions }) catch |e| return writeError(e);
         defer file.close(io);
         file.writeStreamingAll(io, data) catch |e| return writeError(e);
         if (expected) |t| {

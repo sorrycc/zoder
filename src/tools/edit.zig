@@ -125,7 +125,8 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     }
 
     var stale = false;
-    if (s.before) |b| if (old.mtime_ms > b.mtime_ms) {
+    // Also when it is older: `mv` and `cp -p` bring their own time.
+    if (s.before) |b| if (old.mtime_ms != b.mtime_ms) {
         stale = !b.full or !std.mem.eql(u8, &b.hash, &text_file.hash(old.content));
         if (stale and answer != .automatic) return problem(a, false, "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.", .{});
     };

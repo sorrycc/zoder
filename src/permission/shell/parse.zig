@@ -93,7 +93,15 @@ pub const Result = struct {
 
     /// More than one plain command: broad allow rules do not apply.
     pub fn compound(r: Result) bool {
-        return r.segments.len != 1 or r.segments[0].command == null or r.background;
+        return r.segments.len != 1 or r.segments[0].command == null or r.background or r.hidden();
+    }
+
+    /// Whether commands run that no segment shows: those in the body of a
+    /// here-document, which is read after its segment ended.
+    pub fn hidden(r: Result) bool {
+        var shown: usize = 0;
+        for (r.segments) |seg| shown += @intFromBool(seg.command != null);
+        return r.commands.len > shown;
     }
 };
 
@@ -198,6 +206,8 @@ const Parser = struct {
 
     fn body(p: *Parser, h: Heredoc) Error!void {
         const start = p.i;
+        // Without quotes, a backslash at the end joins a line with the next.
+        var joined: std.ArrayList(u8) = .empty;
         while (true) {
             if (p.i >= p.s.len) return p.fail("a here-document is not finished");
             const end = std.mem.findScalarPos(u8, p.s, p.i, '\n') orelse p.s.len;
@@ -205,6 +215,17 @@ const Parser = struct {
             if (h.strip_tabs) line = std.mem.trimStart(u8, line, "\t");
             const line_start = p.i;
             p.i = @min(end + 1, p.s.len);
+            if (!h.quoted) {
+                const slashes = line.len - std.mem.trimEnd(u8, line, "\\").len;
+                const continues = slashes % 2 == 1;
+                if (joined.items.len > 0 or continues) {
+                    try joined.appendSlice(p.o.a, line[0 .. line.len - @intFromBool(continues)]);
+                    // Shells see another end here than the plain lines show.
+                    if (std.mem.eql(u8, line, h.delimiter) or (!continues and std.mem.eql(u8, joined.items, h.delimiter)))
+                        return p.fail("the end of a here-document is ambiguous");
+                    if (!continues) joined.clearRetainingCapacity();
+                }
+            }
             if (std.mem.eql(u8, line, h.delimiter)) {
                 h.redirect.body = p.s[start..line_start];
                 break;
@@ -327,7 +348,14 @@ const Parser = struct {
                     if (!std.mem.eql(u8, want, word_text)) return p.fail("a control structure is malformed");
                     return p.trailer();
                 },
-                .@"!", .time => {},
+                .time => while (true) {
+                    // bash: options of the keyword, not a program.
+                    p.blanks();
+                    const next = p.keyword();
+                    if (!std.mem.eql(u8, next, "-p") and !std.mem.eql(u8, next, "--")) break;
+                    p.i += next.len;
+                },
+                .@"!" => {},
             }
             // The command after the keyword belongs to the same segment.
             p.blanks();
@@ -456,9 +484,10 @@ const Parser = struct {
         const target = try p.word() orelse return p.fail("a redirection has no target");
         const r = try p.o.a.create(Redirect);
         r.* = .{ .op = row[1], .fd = if (digits.len > 0) std.fmt.parseInt(u32, digits, 10) catch null else null, .target = target };
-        if (r.op == .dup and target.static) {
+        if (r.op == .dup) {
             const v = target.value;
-            const is_fd = v.len > 0 and for (v, 0..) |ch, k| {
+            // What is only known at run time can be the name of a file.
+            const is_fd = target.static and v.len > 0 and for (v, 0..) |ch, k| {
                 if (!std.ascii.isDigit(ch) and !(ch == '-' and k + 1 == v.len)) break false;
             } else true;
             // `>& file` writes both streams to the file.

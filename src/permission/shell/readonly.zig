@@ -104,7 +104,7 @@ fn listed(a: Allocator, table: json.Value, words: []const Word, reads: *std.Arra
     var found: std.ArrayList(Argument) = .empty;
     if (!flags(table.object.get(key).?, args, is_git, .{ .a = a, .list = &found })) return false;
     if (!extra(key, args, found.items)) return false;
-    try collect(a, name, is_git, found.items, reads);
+    try collect(a, name, args, found.items, reads);
     return true;
 }
 
@@ -208,9 +208,12 @@ fn extra(key: []const u8, args: []const Word, found: []const Argument) bool {
     }
 }
 
+/// Their values are files.
+const file_options = [_][]const u8{ "-f", "--file", "-X", "--exclude-from", "--from-file", "--to-file", "--ignore-revs-file" };
+
 /// Adds everything that may name a file. Too much only means a question.
-fn collect(a: Allocator, name: []const u8, is_git: bool, found: []const Argument, reads: *std.ArrayList([]const u8)) Allocator.Error!void {
-    var skip_pattern = (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "rg"));
+fn collect(a: Allocator, name: []const u8, args: []const Word, found: []const Argument, reads: *std.ArrayList([]const u8)) Allocator.Error!void {
+    var skip_pattern = (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "rg")) and !any(args, &.{"--files"});
     for (found) |x| if (analyze.oneOf(&.{ "-e", "--regexp", "-f", "--file" }, x.option)) {
         skip_pattern = false;
     };
@@ -219,8 +222,8 @@ fn collect(a: Allocator, name: []const u8, is_git: bool, found: []const Argument
             skip_pattern = false;
             continue;
         }
-        if (is_git or x.option.len > 0) {
-            // Mostly revisions, formats and counts.
+        if (x.option.len > 0 and !analyze.oneOf(&file_options, x.option)) {
+            // Mostly formats and counts.
             const elsewhere = std.mem.startsWith(u8, x.value, "/") or std.mem.startsWith(u8, x.value, "~") or std.mem.startsWith(u8, x.value, "..");
             if (!elsewhere) continue;
         }

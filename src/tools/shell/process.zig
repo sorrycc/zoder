@@ -134,6 +134,9 @@ fn runAll(p: *Process) error{OutOfMemory}!Exit {
     const file = Io.Dir.cwd().createFile(io, p.o.output, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |e|
         return .{ .code = -1, .failed = try std.fmt.allocPrint(p.arena.allocator(), "cannot create the output file: {t}", .{e}) };
     defer file.close(io);
+    // The script empties the file after the login files ran. Without this the
+    // next write would land at the old offset, behind a hole of NUL bytes.
+    _ = std.c.fcntl(file.handle, std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .ACCMODE = .WRONLY, .APPEND = true })));
     const pid = try p.fork(file) orelse return .{ .code = -1, .failed = "cannot start a process" };
     p.pid.store(pid, .release);
     if (p.o.on_started) |cont| p.rt.complete(cont, .{});
@@ -350,6 +353,8 @@ test "bash process: output, exit codes, signals and stdin" {
     try std.testing.expectEqual(3, ok[0].code);
     const killed = try r.end(try r.begin("kill -9 $$", 5000, false));
     try std.testing.expect(killed[0].signal.? == 9 and killed[0].code == 137);
+    const emptied = try r.end(try r.begin("echo login; : >| \"out/$(ls -t out | head -1)\"; echo a", 5000, false));
+    try std.testing.expectEqualStrings("a\n", emptied[1]);
     // There is no terminal to ask on.
     const tty = try r.end(try r.begin("(: </dev/tty) 2>/dev/null && echo tty || echo none", 5000, false));
     try std.testing.expectEqualStrings("none\n", tty[1]);
