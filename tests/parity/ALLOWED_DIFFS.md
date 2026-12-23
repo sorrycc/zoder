@@ -45,7 +45,8 @@ request; anything not listed here is a failure.
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
 | `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
-| `auto-compact`, `overflow-compact`, `manual-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `rules-compact` | Re-injected conditional rules appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 | `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
@@ -75,6 +76,7 @@ request; anything not listed here is a failure.
 | Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
 | Output style files in one directory are read in byte order, so the last of two files with the same name always wins | QC takes them as the file system returns them |
+| Conditional rules in `~/.qoder/rules` and at an ancestor git root above the working directory load on demand while honoring `Read` deny rules | QC discovers them but drops them in its working-directory guard |
 
 ## Hooks
 

@@ -26,6 +26,7 @@ const agent_registry = @import("../agent/registry.zig");
 const InputQueue = @import("../protocol/InputQueue.zig");
 const origin = @import("../agent/origin.zig");
 const instructions = @import("../agent/instructions.zig");
+const jit_instructions = @import("../agent/jit_instructions.zig");
 const git_context = @import("../agent/git_context.zig");
 const Agents = @import("../agent/subagent.zig").Agents;
 const Background = @import("../agent/background.zig");
@@ -68,6 +69,8 @@ pub const Options = struct {
     env: *const std.process.Environ.Map,
     user_root: []const u8,
     home: []const u8 = "",
+    /// Name of the project configuration directory (usually `.qoder`).
+    config_dir_name: []const u8 = ".qoder",
     /// Absolute, with symbolic links resolved.
     cwd: []const u8,
     model_display: []const u8,
@@ -135,6 +138,7 @@ pub const Session = struct {
     silenced: bool = false,
 
     context: Context = .{},
+    jit_rules: jit_instructions.Tracker,
     /// The next user message is the first one of the session.
     first: bool = true,
     /// What the SessionStart hooks say; goes in front of the next message.
@@ -187,6 +191,14 @@ pub const Session = struct {
             .emitter = emitter,
             .scope = scope,
             .o = o,
+            .jit_rules = .init(rt.gpa, rt.io, .{
+                .user_root = o.user_root,
+                .config_dir_name = o.config_dir_name,
+                .user = hasSource(o.args.setting_sources, .user),
+                .project = hasSource(o.args.setting_sources, .project),
+                .engine = o.engine,
+                .scope = scope,
+            }),
             .first = !o.resumed,
             .queue = .init(rt.gpa),
             .result_arena = .init(rt.gpa),
@@ -215,6 +227,7 @@ pub const Session = struct {
         s.o.tasks.main_input = null;
         s.o.agents.used = null;
         s.queue.deinit();
+        s.jit_rules.deinit();
         s.context.deinit();
         s.result_arena.deinit();
         s.agent_arena.deinit();
@@ -420,9 +433,15 @@ pub const Session = struct {
         s.o.agents.registry.forget(null);
         s.o.mcp.forget(null);
         s.o.skills.forget(null);
+        const log = s.o.store.log();
+        const surviving = try log.vtable.messages(log.ptr, a, null);
+        const jit_text = try s.jit_rules.reconcileAfterCompact(a, surviving);
         const list = try s.news(a);
-        const texts = try s.o.skills.invoked(a, null) orelse return list;
-        return std.mem.concat(a, []const u8, &.{ &.{texts}, list });
+        var out: std.ArrayList([]const u8) = .empty;
+        if (try s.o.skills.invoked(a, null)) |texts| try out.append(a, texts);
+        try out.appendSlice(a, list);
+        if (jit_text) |text| try out.append(a, text);
+        return out.items;
     }
 
     // ---- one submission -----------------------------------------------------
@@ -625,6 +644,7 @@ pub const Session = struct {
         if (try s.o.agents.reminder(a, s.scope)) |text| try out.append(a, text);
         if (s.scope.tools.contains("Skill")) if (try s.o.skills.reminder(a, s.o.skill_budget, null)) |text| try out.append(a, text);
         try out.appendSlice(a, try s.o.mcp.reminders(a, null, s.scope.tools));
+        if (try s.jit_rules.drain(a)) |text| try out.append(a, text);
         if (s.o.resumed and !s.caught_up) {
             // Most of it was said before the session was resumed.
             const log = s.o.store.log();
@@ -799,6 +819,12 @@ pub const Session = struct {
         defer arena.deinit();
         const rel = ToolHost.relative(arena.allocator(), s.scope, path) catch return;
         s.o.skills.noteTouched(rel);
+    }
+
+    /// A Read tool call succeeded; load matching conditional rules on demand.
+    pub fn onRead(ptr: *anyopaque, path: []const u8) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        s.jit_rules.noteAccess(path, s.scope.workspace.write_roots) catch {};
     }
 
     // ---- hooks --------------------------------------------------------------
@@ -1194,7 +1220,7 @@ const Context = struct {
     arena: std.heap.ArenaAllocator = undefined,
     warnings: std.ArrayList([]const u8) = .empty,
     is_git: bool = false,
-    instructions: ?[]const u8 = null,
+    collected: instructions.Collected = .{},
     git_status: ?[]const u8 = null,
 
     const Job = struct { s: *Session, x: *Context };
@@ -1218,22 +1244,16 @@ const Context = struct {
         const a = x.arena.allocator(); // thread-safe, and the main thread stays out until `done`
         const io = s.rt.io;
         const sources = s.o.args.setting_sources;
-        const has = struct {
-            fn has(list: anytype, source: anytype) bool {
-                const l = list orelse return true;
-                for (l) |y| if (y == source) return true;
-                return false;
-            }
-        }.has;
         x.is_git = (instructions.gitRoot(a, io, s.o.cwd) catch null) != null;
         var status = io.async(git_context.collect, .{ a, io, s.o.env, s.o.cwd, &s.scope.cancel });
-        x.instructions = instructions.collect(a, io, .{
+        x.collected = instructions.collectDetailed(a, io, .{
             .user_root = s.o.user_root,
             .cwd = s.o.cwd,
-            .user = has(sources, .user),
-            .project = has(sources, .project),
+            .config_dir_name = s.o.config_dir_name,
+            .user = hasSource(sources, .user),
+            .project = hasSource(sources, .project),
             .warnings = &x.warnings,
-        }) catch null;
+        }) catch .{};
         x.git_status = status.await(io);
         return .{};
     }
@@ -1246,20 +1266,28 @@ const Context = struct {
     fn wait(x: *Context, s: *Session, arena: Allocator) Allocator.Error![]const Block {
         s.rt.pumpUntil(&x.done);
         for (x.warnings.items) |w| s.say("{s}", .{w});
-        s.o.agents.shareInstructions(x.instructions);
+        try s.jit_rules.seedStartup(x.collected.loaded_paths, x.collected.rule_bytes_used);
+        s.o.agents.shareInstructions(x.collected.instructions);
         return prompt.context(arena, .{
             .cwd = s.o.cwd,
             .add_dirs = s.scope.workspace.write_roots[1..], // the first is `cwd`
             .is_git = x.is_git,
             .shell = util.getenv(s.o.env, "SHELL"),
             .model = s.o.model_wire,
-            .instructions = x.instructions,
+            .instructions = x.collected.instructions,
+            .model_decision_rules = x.collected.model_decision_rules,
             .git_status = x.git_status,
             .date = try prompt.localDate(arena, s.rt.io),
             .bypass = s.o.engine.effectiveMode(s.scope) == .bypass_permissions and s.scope.tools.contains("Bash"),
         });
     }
 };
+
+fn hasSource(list: anytype, source: anytype) bool {
+    const l = list orelse return true;
+    for (l) |y| if (y == source) return true;
+    return false;
+}
 
 // ---- tests ------------------------------------------------------------------
 

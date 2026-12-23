@@ -21,6 +21,8 @@ config_dir_name: []const u8,
 write_lock: std.Io.Mutex = .init,
 /// Tells skills which files the agent touched.
 touched: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
+/// Tells on-demand instructions which file a successful Read accessed.
+read_ok: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
 
 const definitions_text = @embedFile("definitions.json");
 

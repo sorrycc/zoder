@@ -137,8 +137,10 @@ pub const Context = struct {
     shell: []const u8,
     /// The model id sent to the provider.
     model: []const u8,
-    /// Rendered AGENTS.md block.
+    /// Rendered AGENTS.md and startup rules block.
     instructions: ?[]const u8 = null,
+    /// Rendered `model_decision` rules index block.
+    model_decision_rules: ?[]const u8 = null,
     /// Rendered by `git_context.collect`.
     git_status: ?[]const u8 = null,
     /// YYYY-MM-DD
@@ -185,6 +187,7 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
     })));
     try blocks.append(arena, textBlock(try std.fmt.allocPrint(arena, "<system-reminder>\nYou are powered by the model {s}.\n</system-reminder>\n", .{x.model})));
     if (x.instructions) |s| try blocks.append(arena, textBlock(s));
+    if (x.model_decision_rules) |s| try blocks.append(arena, textBlock(s));
     if (x.git_status) |s| try blocks.append(arena, textBlock(s));
     try blocks.append(arena, textBlock(try std.fmt.allocPrint(arena, "<system-reminder>\nToday's date is {s}.\n</system-reminder>\n", .{x.date})));
     if (x.bypass) try blocks.append(arena, textBlock(bypass_text));

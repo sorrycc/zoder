@@ -1,21 +1,30 @@
-//! AGENTS.md files: discovery, `@path` imports, comment stripping and size
-//! budgets. Follows QC `utils/memoryDiscovery.ts`, `memoryImportProcessor.ts`
-//! and `context/memoryContextManager.ts`. Blocking; run it in a job.
+//! AGENTS.md and `.qoder/rules` files: discovery, frontmatter parsing,
+//! `@path` imports, comment stripping and size budgets. Follows QC
+//! `utils/memoryDiscovery.ts`, `memoryImportProcessor.ts`,
+//! `utils/projectInstructionBudget.ts` and `context/memoryContextManager.ts`.
+//! Blocking; run it in a job.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const json = @import("../base/json.zig");
+const glob = @import("../base/glob.zig");
 const util = @import("../base/util.zig");
+const skills_fm = @import("../skills/frontmatter.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const path = std.fs.path;
 
 const file_name = "AGENTS.md";
 const local_file_name = "AGENTS.local.md";
+pub const rules_dir_name = "rules";
 const max_import_depth = 5;
 const project_file_budget = 24 * 1024;
 const project_total_budget = 32 * 1024;
+pub const rule_file_budget = 8 * 1024;
+pub const rule_total_budget = 16 * 1024;
 /// Larger files are not instructions.
-const max_file_bytes = 4 << 20;
+pub const max_file_bytes = 4 << 20;
+const max_brace_expansions = 256;
 
 const header = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
 
@@ -33,58 +42,189 @@ const Tier = enum {
     }
 };
 
-const File = struct { path: []const u8, tier: Tier, body: []const u8 };
+const File = struct { path: []const u8, tier: Tier, is_rule: bool = false, body: []const u8 };
+
+pub const RuleTrigger = enum { always_on, manual, glob, model_decision };
+
+pub const RuleMeta = struct {
+    trigger: RuleTrigger = .always_on,
+    globs: []const []const u8 = &.{},
+    description: []const u8 = "",
+};
+
+const ModelDecisionEntry = struct { path: []const u8, description: []const u8 };
 
 pub const Options = struct {
     user_root: []const u8,
     /// Absolute.
     cwd: []const u8,
+    /// Name of the project configuration directory (usually `.qoder`).
+    config_dir_name: []const u8 = ".qoder",
     user: bool = true,
     project: bool = true,
     /// Receives one line per skipped file or import.
     warnings: *std.ArrayList([]const u8),
 };
 
+pub const Collected = struct {
+    /// Rendered `<system-reminder>` block for AGENTS.md and startup rules.
+    instructions: ?[]const u8 = null,
+    /// Rendered `<system-reminder>` background block for `model_decision` rules.
+    model_decision_rules: ?[]const u8 = null,
+    /// Canonical paths of all files loaded at startup (including `@import` children).
+    loaded_paths: []const []const u8 = &.{},
+    /// Bytes consumed from the shared `rule_total_budget` at startup.
+    rule_bytes_used: usize = 0,
+};
+
 /// The rendered context block, or null when there are no instructions.
 pub fn collect(arena: Allocator, io: Io, o: Options) Allocator.Error!?[]const u8 {
+    return (try collectDetailed(arena, io, o)).instructions;
+}
+
+/// Collects startup instructions, `model_decision` rule index, loaded paths
+/// and startup rule budget consumption.
+pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Collected {
     var files: std.ArrayList(File) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    const loader: Loader = .{ .arena = arena, .io = io, .warnings = o.warnings };
-    if (o.user) try loader.add(&files, &seen, try path.join(arena, &.{ o.user_root, file_name }), .user);
+    var model_decisions: std.ArrayList(ModelDecisionEntry) = .empty;
+    var loader: Loader = .{ .arena = arena, .io = io, .warnings = o.warnings, .seen = &seen };
+
+    if (o.user) {
+        try loader.add(&files, try path.join(arena, &.{ o.user_root, file_name }), .user, false);
+        const user_rules_dir = try path.join(arena, &.{ o.user_root, rules_dir_name });
+        for (try collectRuleFiles(arena, io, user_rules_dir, o.warnings)) |rule_file| {
+            const meta = try readRuleMeta(arena, io, rule_file, o.warnings) orelse continue;
+            switch (meta.trigger) {
+                .always_on => try loader.add(&files, rule_file, .user, true),
+                .model_decision => if (meta.description.len > 0) try model_decisions.append(arena, .{ .path = rule_file, .description = meta.description }),
+                .manual, .glob => {},
+            }
+        }
+    }
+
     if (o.project) {
         const top = try gitRoot(arena, io, o.cwd) orelse o.cwd;
         var dirs: std.ArrayList([]const u8) = .empty;
         var dir: []const u8 = o.cwd;
+        var reached_top = false;
         while (!std.mem.eql(u8, dir, o.user_root)) {
             try dirs.append(arena, dir);
-            if (std.mem.eql(u8, dir, top)) break;
+            if (std.mem.eql(u8, dir, top)) {
+                reached_top = true;
+                break;
+            }
             dir = path.dirname(dir) orelse break;
         }
         // From the repository root down to the working directory.
         std.mem.reverse([]const u8, dirs.items);
-        for (dirs.items) |d| try loader.add(&files, &seen, try path.join(arena, &.{ d, file_name }), .project);
-        for (dirs.items) |d| try loader.add(&files, &seen, try path.join(arena, &.{ d, local_file_name }), .local);
-    }
-    const omitted = try applyBudget(arena, files.items);
 
+        const Candidate = struct { file: []const u8, is_rule: bool };
+        var project_candidates: std.ArrayList(Candidate) = .empty;
+        for (dirs.items) |d| {
+            const candidate = try path.join(arena, &.{ d, file_name });
+            if (util.exists(io, candidate)) try project_candidates.append(arena, .{ .file = candidate, .is_rule = false });
+        }
+        if (reached_top) {
+            const proj_rules_dir = try path.join(arena, &.{ top, o.config_dir_name, rules_dir_name });
+            for (try collectRuleFiles(arena, io, proj_rules_dir, o.warnings)) |rule_file| {
+                const meta = try readRuleMeta(arena, io, rule_file, o.warnings) orelse continue;
+                switch (meta.trigger) {
+                    .always_on => try project_candidates.append(arena, .{ .file = rule_file, .is_rule = true }),
+                    .model_decision => if (meta.description.len > 0) try model_decisions.append(arena, .{ .path = rule_file, .description = meta.description }),
+                    .manual, .glob => {},
+                }
+            }
+        }
+        // QC sorts all project paths lexicographically so `<root>/.qoder/rules/...` precedes `<root>/AGENTS.md`.
+        std.mem.sort(Candidate, project_candidates.items, {}, struct {
+            fn lt(_: void, x: Candidate, y: Candidate) bool {
+                return std.mem.lessThan(u8, x.file, y.file);
+            }
+        }.lt);
+        for (project_candidates.items) |cand| try loader.add(&files, cand.file, .project, cand.is_rule);
+
+        var local_candidates: std.ArrayList([]const u8) = .empty;
+        for (dirs.items) |d| {
+            const candidate = try path.join(arena, &.{ d, local_file_name });
+            if (util.exists(io, candidate)) try local_candidates.append(arena, candidate);
+        }
+        std.mem.sort([]const u8, local_candidates.items, {}, lessStr);
+        for (local_candidates.items) |cand| try loader.add(&files, cand, .local, false);
+    }
+
+    const budget = try applyBudget(arena, files.items);
+
+    var loaded: std.ArrayList([]const u8) = .empty;
+    var it = seen.keyIterator();
+    while (it.next()) |k| try loaded.append(arena, k.*);
+
+    return .{
+        .instructions = try renderInstructions(arena, files.items, budget),
+        .model_decision_rules = try renderModelDecisionBlock(arena, model_decisions.items),
+        .loaded_paths = loaded.items,
+        .rule_bytes_used = budget.rule_bytes_used,
+    };
+}
+
+fn renderInstructions(arena: Allocator, files: []const File, budget: BudgetResult) Allocator.Error!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "<system-reminder>\n" ++ header);
     var any = false;
-    var hinted = omitted.len == 0;
-    for (files.items) |f| {
-        // Directly after the project files.
-        if (!hinted and f.tier == .local) {
-            hinted = true;
-            try hintOmitted(arena, &out, omitted);
+    var hinted_user = budget.omitted_user.len == 0;
+    var hinted_project = budget.omitted_project.len == 0;
+    for (files) |f| {
+        if (!hinted_user and f.tier != .user) {
+            hinted_user = true;
+            try hintOmitted(arena, &out, budget.omitted_user);
+        }
+        if (!hinted_project and f.tier == .local) {
+            hinted_project = true;
+            try hintOmitted(arena, &out, budget.omitted_project);
         }
         const body = util.trimSpace(f.body);
         if (body.len == 0) continue;
         any = true;
         try out.print(arena, "\n\nContents of {s} ({s}):\n\n{s}", .{ f.path, f.tier.label(), body });
     }
-    if (!hinted) try hintOmitted(arena, &out, omitted);
-    if (!any) return null; // files are only omitted after others used the budget
+    if (!hinted_user) try hintOmitted(arena, &out, budget.omitted_user);
+    if (!hinted_project) try hintOmitted(arena, &out, budget.omitted_project);
+    if (!any and budget.omitted_user.len == 0 and budget.omitted_project.len == 0) return null;
     try out.appendSlice(arena, "\n</system-reminder>\n");
+    return out.items;
+}
+
+fn renderModelDecisionBlock(arena: Allocator, entries: []const ModelDecisionEntry) Allocator.Error!?[]const u8 {
+    if (entries.len == 0) return null;
+    var dedup: std.ArrayList(ModelDecisionEntry) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (entries) |e| {
+        if ((try seen.getOrPut(arena, e.path)).found_existing) continue;
+        try dedup.append(arena, e);
+    }
+    std.mem.sort(ModelDecisionEntry, dedup.items, {}, struct {
+        fn lt(_: void, x: ModelDecisionEntry, y: ModelDecisionEntry) bool {
+            return std.mem.lessThan(u8, x.path, y.path);
+        }
+    }.lt);
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena,
+        \\<system-reminder>
+        \\As you answer the user's questions, you can use the following context:
+        \\# modelDecisionRules
+        \\The following rule files are available but not loaded automatically.
+        \\When a description matches the task, read the listed file before following its instructions.
+    );
+    for (dedup.items) |e| try out.print(arena, "\n- {s}: {s}", .{ e.path, e.description });
+    try out.appendSlice(arena,
+        \\
+        \\
+        \\IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
+        \\</system-reminder>
+        \\
+        \\
+    );
     return out.items;
 }
 
@@ -114,6 +254,393 @@ pub fn gitBranch(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]co
     return if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else "HEAD";
 }
 
+// ---- rule discovery, frontmatter and glob matching --------------------------
+
+fn lessStr(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+/// Recursively collects `.md` and `.mdc` files under `rules_dir`, following
+/// symlinked files and directories with cycle detection. Sorted by path.
+pub fn collectRuleFiles(
+    a: Allocator,
+    io: Io,
+    rules_dir: []const u8,
+    warnings: ?*std.ArrayList([]const u8),
+) Allocator.Error![]const []const u8 {
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList([]const u8) = .empty;
+    try walkRuleDir(a, io, rules_dir, &visited, &out, warnings);
+    std.mem.sort([]const u8, out.items, {}, lessStr);
+    return out.items;
+}
+
+fn walkRuleDir(
+    a: Allocator,
+    io: Io,
+    dir_path: []const u8,
+    visited: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList([]const u8),
+    warnings: ?*std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const real = Io.Dir.cwd().realPathFileAlloc(io, dir_path, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return,
+        else => {
+            try warnOpt(a, warnings, "Skipping rules path {s}: {s}", .{ dir_path, @errorName(e) });
+            return;
+        },
+    };
+    if ((try visited.getOrPut(a, real)).found_existing) return;
+
+    const st = Io.Dir.cwd().statFile(io, real, .{}) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => return,
+        else => {
+            try warnOpt(a, warnings, "Skipping rules path {s}: {s}", .{ dir_path, @errorName(e) });
+            return;
+        },
+    };
+    if (st.kind == .file) {
+        if (isRuleExtension(dir_path)) try out.append(a, dir_path);
+        return;
+    }
+    if (st.kind != .directory) return;
+
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => return,
+        else => {
+            try warnOpt(a, warnings, "Skipping rules directory {s}: {s}", .{ dir_path, @errorName(e) });
+            return;
+        },
+    };
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        const entry_path = try path.join(a, &.{ dir_path, e.name });
+        var kind = e.kind;
+        if (kind == .sym_link or kind == .unknown) {
+            const est = Io.Dir.cwd().statFile(io, entry_path, .{}) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => {
+                    try warnOpt(a, warnings, "Skipping rules path {s}: {s}", .{ entry_path, @errorName(err) });
+                    continue;
+                },
+            };
+            kind = est.kind;
+        }
+        if (kind == .directory) {
+            try walkRuleDir(a, io, entry_path, visited, out, warnings);
+        } else if (kind == .file and isRuleExtension(e.name)) {
+            try out.append(a, entry_path);
+        }
+    }
+}
+
+fn isRuleExtension(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".md") or std.mem.endsWith(u8, name, ".mdc");
+}
+
+fn warnOpt(a: Allocator, warnings: ?*std.ArrayList([]const u8), comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    const w = warnings orelse return;
+    try w.append(a, try std.fmt.allocPrint(a, fmt, args));
+}
+
+pub fn readRuleMeta(
+    a: Allocator,
+    io: Io,
+    file: []const u8,
+    warnings: ?*std.ArrayList([]const u8),
+) Allocator.Error!?RuleMeta {
+    const text = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(max_file_bytes)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return null,
+        else => {
+            try warnOpt(a, warnings, "Skipping rule file {s}: {s}", .{ file, @errorName(e) });
+            return null;
+        },
+    };
+    if (!std.unicode.utf8ValidateSlice(text)) {
+        try warnOpt(a, warnings, "Skipping rule file {s}: not valid UTF-8", .{file});
+        return null;
+    }
+    return try parseRuleMeta(a, text);
+}
+
+const FrontSplit = struct { front: []const u8, body: []const u8 };
+
+/// Splits a leading `---\n...\n---` block, matching QC's `FRONTMATTER_REGEX`.
+fn splitRuleFrontmatter(text: []const u8) ?FrontSplit {
+    const start: usize = if (std.mem.startsWith(u8, text, "---\n"))
+        4
+    else if (std.mem.startsWith(u8, text, "---\r\n"))
+        5
+    else
+        return null;
+    var pos = start;
+    while (pos <= text.len) {
+        const nl = std.mem.findScalarPos(u8, text, pos, '\n') orelse text.len;
+        const line = std.mem.trimEnd(u8, text[pos..nl], "\r");
+        if (pos > start and std.mem.eql(u8, line, "---")) {
+            const front_end = if (pos >= 2 and text[pos - 2] == '\r') pos - 2 else pos - 1;
+            const body_start = if (nl < text.len) nl + 1 else text.len;
+            return .{ .front = text[start..front_end], .body = text[body_start..] };
+        }
+        if (nl == text.len) break;
+        pos = nl + 1;
+    }
+    return null;
+}
+
+/// Removes a leading YAML frontmatter block without trimming the body.
+pub fn stripRuleFrontmatter(text: []const u8) []const u8 {
+    return if (splitRuleFrontmatter(text)) |s| s.body else text;
+}
+
+/// Extracts rule trigger, normalized globs and description, matching QC's
+/// `extractRuleFrontmatterMetadata`.
+pub fn parseRuleMeta(a: Allocator, text: []const u8) Allocator.Error!RuleMeta {
+    const parts = splitRuleFrontmatter(text) orelse return .{ .trigger = .always_on };
+    if (skills_fm.parse(a, parts.front)) |v| {
+        if (v == .object) return metaFromValue(a, v);
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {},
+    }
+    return metaFromFallback(a, parts.front);
+}
+
+fn metaFromValue(a: Allocator, v: json.Value) Allocator.Error!RuleMeta {
+    if (json.get(v, "trigger")) |tv| if (tv == .string) {
+        const trigger = util.trimSpace(tv.string);
+        if (std.mem.eql(u8, trigger, "always_on")) return .{ .trigger = .always_on };
+        if (std.mem.eql(u8, trigger, "manual")) return .{ .trigger = .manual };
+        if (std.mem.eql(u8, trigger, "model_decision")) {
+            const desc = if (json.get(v, "description")) |dv| (if (dv == .string) util.trimSpace(dv.string) else "") else "";
+            return if (desc.len > 0) .{ .trigger = .model_decision, .description = desc } else .{ .trigger = .manual };
+        }
+        if (std.mem.eql(u8, trigger, "glob")) {
+            const g1 = if (json.get(v, "glob")) |gv| try normalizePatternValue(a, gv) else null;
+            const g = g1 orelse if (json.get(v, "globs")) |gv| try normalizePatternValue(a, gv) else null;
+            return if (g) |globs| .{ .trigger = .glob, .globs = globs } else .{ .trigger = .manual };
+        }
+    };
+
+    if (json.get(v, "alwaysApply")) |av| {
+        if (parseBoolValue(av)) |b| return .{ .trigger = if (b) .always_on else .manual };
+    }
+
+    if (json.get(v, "paths")) |pv| {
+        if (try normalizePatternValue(a, pv)) |globs| return .{ .trigger = .glob, .globs = globs };
+    }
+    return .{ .trigger = .always_on };
+}
+
+fn metaFromFallback(a: Allocator, front: []const u8) Allocator.Error!RuleMeta {
+    if (fallbackScalar(front, "trigger")) |trigger| {
+        if (std.mem.eql(u8, trigger, "always_on")) return .{ .trigger = .always_on };
+        if (std.mem.eql(u8, trigger, "manual")) return .{ .trigger = .manual };
+        if (std.mem.eql(u8, trigger, "model_decision")) {
+            const desc = fallbackScalar(front, "description") orelse "";
+            return if (desc.len > 0) .{ .trigger = .model_decision, .description = desc } else .{ .trigger = .manual };
+        }
+        if (std.mem.eql(u8, trigger, "glob")) {
+            const g = (try fallbackPatterns(a, front, "glob")) orelse try fallbackPatterns(a, front, "globs");
+            return if (g) |globs| .{ .trigger = .glob, .globs = globs } else .{ .trigger = .manual };
+        }
+    }
+    if (fallbackScalar(front, "alwaysApply")) |raw| {
+        if (std.ascii.eqlIgnoreCase(raw, "true")) return .{ .trigger = .always_on };
+        if (std.ascii.eqlIgnoreCase(raw, "false")) return .{ .trigger = .manual };
+    }
+    if (try fallbackPatterns(a, front, "paths")) |globs| return .{ .trigger = .glob, .globs = globs };
+    return .{ .trigger = .always_on };
+}
+
+fn parseBoolValue(v: json.Value) ?bool {
+    return switch (v) {
+        .bool => |b| b,
+        .string => |s| blk: {
+            const t = util.trimSpace(s);
+            if (std.ascii.eqlIgnoreCase(t, "true")) break :blk true;
+            if (std.ascii.eqlIgnoreCase(t, "false")) break :blk false;
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn unquote(s: []const u8) []const u8 {
+    if (s.len >= 2 and ((s[0] == '"' and s[s.len - 1] == '"') or (s[0] == '\'' and s[s.len - 1] == '\''))) {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
+
+fn fallbackScalar(front: []const u8, field: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, front, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (!std.mem.startsWith(u8, line, field)) continue;
+        if (line.len <= field.len or line[field.len] != ':') continue;
+        const val = unquote(util.trimSpace(line[field.len + 1 ..]));
+        return if (val.len > 0) val else null;
+    }
+    return null;
+}
+
+fn fallbackPatterns(a: Allocator, front: []const u8, field: []const u8) Allocator.Error!?[]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, front, '\n');
+    while (it.next()) |raw| try lines.append(a, std.mem.trimEnd(u8, raw, "\r"));
+
+    for (lines.items, 0..) |line, i| {
+        if (!std.mem.startsWith(u8, line, field)) continue;
+        if (line.len <= field.len or line[field.len] != ':') continue;
+        var inline_val = util.trimSpace(line[field.len + 1 ..]);
+        const bracketed = inline_val.len >= 2 and inline_val[0] == '[' and inline_val[inline_val.len - 1] == ']';
+        if (bracketed) {
+            inline_val = util.trimSpace(inline_val[1 .. inline_val.len - 1]);
+        } else {
+            inline_val = unquote(inline_val);
+        }
+        if (inline_val.len > 0) {
+            return normalizePatternList(a, &.{inline_val});
+        }
+        var items: std.ArrayList([]const u8) = .empty;
+        for (lines.items[i + 1 ..]) |next| {
+            const trimmed = util.trimSpace(next);
+            if (trimmed.len == 0) continue;
+            if (next[0] != ' ' and next[0] != '\t') break;
+            var item = trimmed;
+            if (std.mem.startsWith(u8, item, "-")) item = util.trimSpace(item[1..]);
+            item = unquote(item);
+            if (item.len > 0) try items.append(a, item);
+        }
+        return normalizePatternList(a, items.items);
+    }
+    return null;
+}
+
+fn normalizePatternValue(a: Allocator, v: json.Value) Allocator.Error!?[]const []const u8 {
+    return switch (v) {
+        .string => |s| normalizePatternList(a, &.{s}),
+        .array => |arr| blk: {
+            var items: std.ArrayList([]const u8) = .empty;
+            for (arr.items) |x| if (x == .string) try items.append(a, x.string);
+            break :blk try normalizePatternList(a, items.items);
+        },
+        else => null,
+    };
+}
+
+fn normalizePatternList(a: Allocator, raw_list: []const []const u8) Allocator.Error!?[]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (raw_list) |raw| {
+        for (try splitPatternString(a, raw)) |part| {
+            var expanded: std.ArrayList([]const u8) = .empty;
+            try expandBraces(a, unquote(part), &expanded);
+            for (expanded.items) |p0| {
+                var p = util.trimSpace(p0);
+                if (std.mem.endsWith(u8, p, "/**")) p = p[0 .. p.len - 3];
+                if (p.len == 0 or std.mem.eql(u8, p, "**")) continue;
+                try out.append(a, p);
+            }
+        }
+    }
+    return if (out.items.len > 0) out.items else null;
+}
+
+/// Splits on `,` and `\n` outside `{...}` braces.
+fn splitPatternString(a: Allocator, input: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var depth: usize = 0;
+    var start: usize = 0;
+    for (input, 0..) |ch, i| {
+        switch (ch) {
+            '{' => depth += 1,
+            '}' => depth -|= 1,
+            ',', '\n' => if (depth == 0) {
+                const part = util.trimSpace(input[start..i]);
+                if (part.len > 0) try out.append(a, part);
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    const last = util.trimSpace(input[start..]);
+    if (last.len > 0) try out.append(a, last);
+    return out.items;
+}
+
+fn expandBraces(a: Allocator, pattern: []const u8, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (out.items.len >= max_brace_expansions) return;
+    const open = std.mem.findScalar(u8, pattern, '{') orelse {
+        try out.append(a, pattern);
+        return;
+    };
+    const close = std.mem.findScalarPos(u8, pattern, open + 1, '}') orelse {
+        try out.append(a, pattern);
+        return;
+    };
+    const prefix = pattern[0..open];
+    const body = pattern[open + 1 .. close];
+    const suffix = pattern[close + 1 ..];
+    var it = std.mem.splitScalar(u8, body, ',');
+    var any = false;
+    while (it.next()) |alt0| {
+        const alt = util.trimSpace(alt0);
+        if (alt.len == 0) continue;
+        any = true;
+        const next = try std.mem.concat(a, u8, &.{ prefix, alt, suffix });
+        try expandBraces(a, next, out);
+        if (out.items.len >= max_brace_expansions) return;
+    }
+    if (!any) try out.append(a, pattern);
+}
+
+/// Evaluates normalized rule globs against `target_path` relative to `base_dir`,
+/// following QC's `ruleGlobsMatchTarget` (gitignore semantics via `IgnoreFile`).
+pub fn globsMatchTarget(a: Allocator, globs: []const []const u8, base_dir: []const u8, target_path: []const u8) Allocator.Error!bool {
+    if (globs.len == 0) return false;
+    const rel = try relativeForMatch(a, base_dir, target_path) orelse return false;
+    const joined = try std.mem.join(a, "\n", globs);
+    if (builtin.os.tag.isDarwin()) {
+        // Case-insensitive gitignore matching on macOS preserves `!` negation and directory prefixes.
+        const lower_rules = try std.ascii.allocLowerString(a, joined);
+        const lower_rel = try std.ascii.allocLowerString(a, rel);
+        var ig = try glob.IgnoreFile.parse(a, "", lower_rules);
+        defer ig.deinit();
+        return glob.isIgnored(&.{ig}, lower_rel, false);
+    }
+    var ig = try glob.IgnoreFile.parse(a, "", joined);
+    defer ig.deinit();
+    return glob.isIgnored(&.{ig}, rel, false);
+}
+
+fn relativeForMatch(a: Allocator, base_dir: []const u8, target_path: []const u8) Allocator.Error!?[]const u8 {
+    if (!path.isAbsolute(target_path)) {
+        var trimmed = target_path;
+        while (std.mem.startsWith(u8, trimmed, "./")) trimmed = trimmed[2..];
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "..") or std.mem.startsWith(u8, trimmed, "../")) return null;
+        return trimmed;
+    }
+    const rel = path.relative(a, "/", null, base_dir, target_path) catch return null;
+    if (rel.len > 0 and !std.mem.eql(u8, rel, "..") and !std.mem.startsWith(u8, rel, "../") and !path.isAbsolute(rel)) {
+        return rel;
+    }
+    if (builtin.os.tag.isDarwin()) {
+        const base = std.mem.trimEnd(u8, base_dir, "/");
+        if (target_path.len > base.len and std.ascii.startsWithIgnoreCase(target_path, base) and target_path[base.len] == '/') {
+            const sub = target_path[base.len + 1 ..];
+            if (sub.len > 0) return sub;
+        }
+    }
+    return null;
+}
+
+// ---- budgets and hints ------------------------------------------------------
+
 /// Names the files that did not fit, at most five of them and 1 KiB.
 fn hintOmitted(arena: Allocator, out: *std.ArrayList(u8), omitted: []const []const u8) Allocator.Error!void {
     try out.appendSlice(arena, "\n\nThe automatic instruction limit omitted files. Use Read if you need their contents.");
@@ -130,48 +657,118 @@ fn hintOmitted(arena: Allocator, out: *std.ArrayList(u8), omitted: []const []con
     if (shown < omitted.len) try out.print(arena, "\nAdditional omitted files: {d}.", .{omitted.len - shown});
 }
 
-/// Files closer to the root get their share first. Returns the paths of those
-/// that got nothing.
-fn applyBudget(arena: Allocator, files: []File) Allocator.Error![]const []const u8 {
-    var omitted: std.ArrayList([]const u8) = .empty;
-    var remaining: usize = project_total_budget;
-    for (files) |*f| {
-        if (f.tier != .project) continue;
-        const body = util.trimSpace(f.body);
-        const limit = @min(project_file_budget, remaining);
-        if (body.len <= limit) {
-            remaining -= body.len;
-            continue;
-        }
-        const kept = std.mem.trimEnd(u8, util.cutUtf8(body, limit), " \t\r\n");
-        remaining -= kept.len;
-        if (kept.len == 0) {
-            try omitted.append(arena, f.path);
-            f.body = "";
-        } else f.body = try std.fmt.allocPrint(
-            arena,
-            "{s}\n\nThe instruction file {s} was truncated by the automatic instruction budget. Use Read with offset and limit if you need more.",
-            .{ kept, try json.quote(arena, f.path) },
-        );
-    }
-    return omitted.items;
+const BudgetResult = struct {
+    omitted_user: []const []const u8 = &.{},
+    omitted_project: []const []const u8 = &.{},
+    rule_bytes_used: usize = 0,
+};
+
+fn pathDepth(p: []const u8) usize {
+    return std.mem.count(u8, p, "/");
 }
+
+/// Applies QC's two separate budgets:
+/// - `AGENTS.md` (project tier): 24 KiB/file, 32 KiB total, shallowest path first.
+/// - rules (user + project): 8 KiB/file, 16 KiB total, user rules then project rules.
+fn applyBudget(arena: Allocator, files: []File) Allocator.Error!BudgetResult {
+    const omitted = try arena.alloc(bool, files.len);
+    @memset(omitted, false);
+
+    // 1. Project AGENTS.md files ordered by ascending depth (stable).
+    var doc_indices: std.ArrayList(usize) = .empty;
+    for (files, 0..) |f, i| {
+        if (f.tier == .project and !f.is_rule) try doc_indices.append(arena, i);
+    }
+    // Insertion sort preserves original order among equal depths.
+    var i: usize = 1;
+    while (i < doc_indices.items.len) : (i += 1) {
+        const key = doc_indices.items[i];
+        const key_depth = pathDepth(files[key].path);
+        var j = i;
+        while (j > 0 and pathDepth(files[doc_indices.items[j - 1]].path) > key_depth) : (j -= 1) {
+            doc_indices.items[j] = doc_indices.items[j - 1];
+        }
+        doc_indices.items[j] = key;
+    }
+
+    var remaining_docs: usize = project_total_budget;
+    for (doc_indices.items) |idx| {
+        if (try applyFileLimit(arena, &files[idx], project_file_budget, &remaining_docs)) omitted[idx] = true;
+    }
+
+    // 2. Rules (user rules first, then project rules).
+    var remaining_rules: usize = rule_total_budget;
+    for (files, 0..) |*f, idx| {
+        if (!f.is_rule) continue;
+        if (try applyFileLimit(arena, f, rule_file_budget, &remaining_rules)) omitted[idx] = true;
+    }
+
+    // Collect omitted paths in `files` order to match QC's per-tier listing.
+    var omitted_user: std.ArrayList([]const u8) = .empty;
+    var omitted_project: std.ArrayList([]const u8) = .empty;
+    for (files, omitted) |f, was_omitted| {
+        if (!was_omitted) continue;
+        if (f.tier == .user) try omitted_user.append(arena, f.path) else try omitted_project.append(arena, f.path);
+    }
+
+    return .{
+        .omitted_user = omitted_user.items,
+        .omitted_project = omitted_project.items,
+        .rule_bytes_used = rule_total_budget - remaining_rules,
+    };
+}
+
+/// Truncates `f.body` against `file_budget` and `remaining`. Returns true when
+/// the file was completely omitted.
+fn applyFileLimit(arena: Allocator, f: *File, file_budget: usize, remaining: *usize) Allocator.Error!bool {
+    const body = util.trimSpace(f.body);
+    const limit = @min(file_budget, remaining.*);
+    if (body.len <= limit) {
+        remaining.* -= body.len;
+        return false;
+    }
+    const kept = std.mem.trimEnd(u8, util.cutUtf8(body, limit), " \t\r\n");
+    remaining.* -= kept.len;
+    if (kept.len == 0) {
+        f.body = "";
+        return true;
+    }
+    f.body = try std.fmt.allocPrint(
+        arena,
+        "{s}\n\n{s}",
+        .{ kept, try formatReadHint(arena, f.path, true) },
+    );
+    return false;
+}
+
+pub fn formatReadHint(arena: Allocator, file_path: []const u8, truncated: bool) Allocator.Error![]const u8 {
+    const status = if (truncated) "was truncated" else "was omitted";
+    return std.fmt.allocPrint(
+        arena,
+        "The instruction file {s} {s} by the automatic instruction budget. Use Read with offset and limit if you need more.",
+        .{ try json.quote(arena, file_path), status },
+    );
+}
+
+// ---- file loading & @imports ------------------------------------------------
 
 const Loader = struct {
     arena: Allocator,
     io: Io,
     warnings: *std.ArrayList([]const u8),
+    seen: *std.StringHashMapUnmanaged(void),
 
     fn warn(l: Loader, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         try l.warnings.append(l.arena, try std.fmt.allocPrint(l.arena, fmt, args));
     }
 
     /// Loads one file unless it is missing or was loaded under another name.
-    fn add(l: Loader, files: *std.ArrayList(File), seen: *std.StringHashMapUnmanaged(void), file: []const u8, tier: Tier) Allocator.Error!void {
+    fn add(l: *Loader, files: *std.ArrayList(File), file: []const u8, tier: Tier, is_rule: bool) Allocator.Error!void {
         if (!util.exists(l.io, file)) return;
         const real = Io.Dir.cwd().realPathFileAlloc(l.io, file, l.arena) catch file;
-        if ((try seen.getOrPut(l.arena, real)).found_existing) return;
-        const text = try l.read(file) orelse return;
+        if ((try l.seen.getOrPut(l.arena, real)).found_existing) return;
+        const raw = try l.read(file) orelse return;
+        const text = if (is_rule) stripRuleFrontmatter(raw) else raw;
         const dir = path.dirname(file) orelse "/";
         const root = try gitRoot(l.arena, l.io, dir) orelse dir;
         const expanded = try l.expandImports(text, .{
@@ -180,7 +777,7 @@ const Loader = struct {
             .root = if (tier == .user) null else root,
             .stack = &.{file},
         });
-        try files.append(l.arena, .{ .path = file, .tier = tier, .body = try stripComments(l.arena, expanded) });
+        try files.append(l.arena, .{ .path = file, .tier = tier, .is_rule = is_rule, .body = try stripComments(l.arena, expanded) });
     }
 
     fn read(l: Loader, file: []const u8) Allocator.Error!?[]const u8 {
@@ -204,7 +801,7 @@ const Loader = struct {
 
     /// Replaces each `@path` with the file's text, wrapped in comments that
     /// `stripComments` removes again.
-    fn expandImports(l: Loader, text: []const u8, from: From) Allocator.Error![]const u8 {
+    fn expandImports(l: *Loader, text: []const u8, from: From) Allocator.Error![]const u8 {
         if (from.stack.len > max_import_depth) return text;
         const a = l.arena;
         const code = try codeRegions(a, text);
@@ -243,6 +840,8 @@ const Loader = struct {
                 try out.print(a, "<!-- Import failed: {s} -->", .{target});
                 continue;
             };
+            const real_imp = Io.Dir.cwd().realPathFileAlloc(l.io, full, a) catch full;
+            try l.seen.put(a, real_imp, {});
             const inner = try l.expandImports(imported, .{
                 .file = full,
                 .root = from.root,
@@ -392,6 +991,17 @@ const Fixture = struct {
         }) orelse return "";
         return std.mem.replaceOwned(u8, a, text, f.root, "$");
     }
+    fn collectAll(f: *Fixture, cwd: []const u8, user: bool, project: bool) !Collected {
+        const a = f.arena.allocator();
+        f.warnings = .empty;
+        return collectDetailed(a, std.testing.io, .{
+            .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+            .cwd = try path.join(a, &.{ f.root, cwd }),
+            .user = user,
+            .project = project,
+            .warnings = &f.warnings,
+        });
+    }
 };
 
 test "instructions: order, labels and sources" {
@@ -429,6 +1039,125 @@ test "instructions: order, labels and sources" {
     try std.testing.expectEqualStrings("", try f.collectText("repo", false, false));
     // Without a repository only the working directory counts.
     try std.testing.expect(std.mem.find(u8, try f.collectText("home", false, true), "outside") == null);
+}
+
+test "instructions: rules discovery, order, triggers and frontmatter stripping" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("home/.qoder/AGENTS.md", "u-agents");
+    try f.write("home/.qoder/rules/u-always.md", "u-rule");
+    try f.write("home/.qoder/rules/u-cond.md", "---\npaths: [\"src/**\"]\n---\nu-cond-body");
+    try f.write("repo/.git/HEAD", "");
+    try f.write("repo/AGENTS.md", "p-agents");
+    try f.write("repo/.qoder/rules/a.md", "RULE-55");
+    try f.write("repo/.qoder/rules/nested/c.mdc", "---\nalwaysApply: true\n---\nNESTED-MDC");
+    try f.write("repo/.qoder/rules/b.md", "---\npaths: [\"src/**\"]\n---\nPATH-66");
+    try f.write("repo/.qoder/rules/manual.md", "---\ntrigger: manual\n---\nMANUAL");
+    try f.write("repo/.qoder/rules/no-apply.md", "---\nalwaysApply: false\n---\nNO-APPLY");
+    try f.write("repo/.qoder/rules/model.md", "---\ntrigger: model_decision\ndescription: API conventions\n---\nMODEL-BODY");
+    try f.write("repo/.qoder/rules/ignored.txt", "NOT-A-RULE");
+    // Rules under nested subdirectories outside repo root are ignored.
+    try f.write("repo/sub/.qoder/rules/sub.md", "SUB-RULE-IGNORED");
+
+    const text = try f.collectText("repo/sub", true, true);
+    try std.testing.expectEqualStrings("<system-reminder>\n" ++ header ++
+        \\
+        \\
+        \\Contents of $/home/.qoder/AGENTS.md (user's private global instructions for all projects):
+        \\
+        \\u-agents
+        \\
+        \\Contents of $/home/.qoder/rules/u-always.md (user's private global instructions for all projects):
+        \\
+        \\u-rule
+        \\
+        \\Contents of $/repo/.qoder/rules/a.md (project instructions, checked into the codebase):
+        \\
+        \\RULE-55
+        \\
+        \\Contents of $/repo/.qoder/rules/nested/c.mdc (project instructions, checked into the codebase):
+        \\
+        \\NESTED-MDC
+        \\
+        \\Contents of $/repo/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\p-agents
+        \\</system-reminder>
+        \\
+    , text);
+    for ([_][]const u8{ "PATH-66", "u-cond-body", "MANUAL", "NO-APPLY", "MODEL-BODY", "NOT-A-RULE", "SUB-RULE-IGNORED", "alwaysApply" }) |s| {
+        try std.testing.expect(std.mem.find(u8, text, s) == null);
+    }
+
+    const detailed = try f.collectAll("repo/sub", true, true);
+    const md = try std.mem.replaceOwned(u8, f.arena.allocator(), detailed.model_decision_rules.?, f.root, "$");
+    try std.testing.expect(std.mem.find(u8, md, "# modelDecisionRules\n") != null);
+    try std.testing.expect(std.mem.find(u8, md, "- $/repo/.qoder/rules/model.md: API conventions") != null);
+    try std.testing.expect(detailed.rule_bytes_used == "u-rule".len + "RULE-55".len + "NESTED-MDC".len);
+}
+
+test "instructions: rule frontmatter and glob matching" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const m1 = try parseRuleMeta(a, "---\npaths: [\"src/**\", \"lib/{a,b}.ts\"]\n---\nbody");
+    try std.testing.expectEqual(RuleTrigger.glob, m1.trigger);
+    try std.testing.expectEqual(@as(usize, 3), m1.globs.len);
+    try std.testing.expectEqualStrings("src", m1.globs[0]);
+    try std.testing.expectEqualStrings("lib/a.ts", m1.globs[1]);
+    try std.testing.expectEqualStrings("lib/b.ts", m1.globs[2]);
+    try std.testing.expect(try globsMatchTarget(a, m1.globs, "/repo", "/repo/src/sum.js"));
+    try std.testing.expect(try globsMatchTarget(a, m1.globs, "/repo", "/repo/lib/b.ts"));
+    try std.testing.expect(!try globsMatchTarget(a, m1.globs, "/repo", "/repo/docs/a.md"));
+
+    // Unquoted glob starting with `*` falls back to line parser cleanly.
+    const m2 = try parseRuleMeta(a, "---\npaths:\n  - *.ts\n---\nbody");
+    try std.testing.expectEqual(RuleTrigger.glob, m2.trigger);
+    try std.testing.expect(try globsMatchTarget(a, m2.globs, "/repo", "/repo/a/b/c.ts"));
+    try std.testing.expect(!try globsMatchTarget(a, m2.globs, "/repo", "/repo/a/b/c.js"));
+
+    // Fallback parser preserves multiple quoted items inside `[...]`.
+    const m3 = try parseRuleMeta(a, "---\nbad: a: b\npaths: [\"src/**\", \"lib/**\"]\n---\nbody");
+    try std.testing.expectEqual(RuleTrigger.glob, m3.trigger);
+    try std.testing.expectEqual(@as(usize, 2), m3.globs.len);
+    try std.testing.expectEqualStrings("src", m3.globs[0]);
+    try std.testing.expectEqualStrings("lib", m3.globs[1]);
+
+    // Negation rules and relative dotfile / traversal paths.
+    const m4 = try parseRuleMeta(a, "---\npaths: [\"*.js\", \"!generated.js\"]\n---\nbody");
+    try std.testing.expect(try globsMatchTarget(a, m4.globs, "/repo", "/repo/app.js"));
+    try std.testing.expect(!try globsMatchTarget(a, m4.globs, "/repo", "/repo/generated.js"));
+    try std.testing.expect(!try globsMatchTarget(a, &.{"secret.txt"}, "/repo", "../secret.txt"));
+    try std.testing.expect(try globsMatchTarget(a, &.{".env"}, "/repo", ".env"));
+    try std.testing.expect(try globsMatchTarget(a, &.{".env"}, "/repo", "./.env"));
+
+    // `paths: ["**"]` normalizes to always_on; `trigger: glob` with `**` becomes manual.
+    try std.testing.expectEqual(RuleTrigger.always_on, (try parseRuleMeta(a, "---\npaths: [\"**\"]\n---\nbody")).trigger);
+    try std.testing.expectEqual(RuleTrigger.manual, (try parseRuleMeta(a, "---\ntrigger: glob\nglob: \"**\"\n---\nbody")).trigger);
+    try std.testing.expectEqual(RuleTrigger.manual, (try parseRuleMeta(a, "---\ntrigger: model_decision\n---\nbody")).trigger);
+
+    // Strip preserves body verbatim.
+    try std.testing.expectEqualStrings("# Rule\nBody\n", stripRuleFrontmatter("---\npaths:\n  - src/**\n---\n# Rule\nBody\n"));
+    try std.testing.expectEqualStrings("plain\n", stripRuleFrontmatter("plain\n"));
+}
+
+test "instructions: separate rule budget" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const big = try a.alloc(u8, 10 * 1024);
+    @memset(big, 'r');
+    try f.write("repo/.git/HEAD", "");
+    try f.write("repo/AGENTS.md", "agents-still-fits");
+    try f.write("repo/.qoder/rules/1.md", big);
+    try f.write("repo/.qoder/rules/2.md", big);
+    try f.write("repo/.qoder/rules/3.md", "omitted-rule");
+    const text = try f.collectText("repo", false, true);
+    try std.testing.expect(std.mem.find(u8, text, "agents-still-fits") != null);
+    try std.testing.expect(std.mem.find(u8, text, "omitted-rule") == null);
+    try std.testing.expect(std.mem.find(u8, text, "The instruction file \"$/repo/.qoder/rules/1.md\" was truncated") != null);
+    try std.testing.expect(std.mem.find(u8, text, "- \"$/repo/.qoder/rules/3.md\"") != null);
 }
 
 test "instructions: imports, cycles and boundaries" {

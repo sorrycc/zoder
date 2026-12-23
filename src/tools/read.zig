@@ -105,6 +105,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 }
 
 fn remember(s: *State, _: *c.ToolResult) void {
+    if (s.call.scope.agent_id == null) if (s.host.read_ok) |cb| cb.func(cb.ctx, s.path);
     const state = s.seen orelse return;
     s.call.scope.read_state.put(s.path, state) catch {}; // an unknown file only costs another Read
 }

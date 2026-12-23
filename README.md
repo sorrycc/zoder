@@ -61,7 +61,8 @@ Sessions, long tool output and saved rules are in `~/.qodercli-zig`
 
 They are configured as for qodercli, and the same files are read: `mcpServers`
 and `hooks` in the settings, `.mcp.json`, `--mcp-config`, `SKILL.md` files in
-`.qoder/skills`, and output style Markdown files in `~/.qoder/output-styles` and
+`.qoder/skills`, instruction rules in `~/.qoder/rules` and `.qoder/rules`, and
+output style Markdown files in `~/.qoder/output-styles` and
 `.qoder/output-styles` (selected with `--output-style`, `outputStyle`, or
 `general.outputStyle`, plus the built-in `default`, `Explanatory` and `Learning`
 styles).

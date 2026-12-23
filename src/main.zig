@@ -662,6 +662,7 @@ const App = struct {
             .env = app.env,
             .user_root = plan.paths.user_root,
             .home = plan.paths.home,
+            .config_dir_name = plan.paths.dir_name,
             .cwd = plan.cwd,
             .model_display = display,
             .model_wire = wire_model,
@@ -686,6 +687,8 @@ const App = struct {
             .hooks_incomplete = plan.settings.warnings.len > 0,
         });
         host.touched = .{ .ctx = &session, .func = q.headless.Session.touched };
+        host.read_ok = .{ .ctx = &session, .func = q.headless.Session.onRead };
+        try session.jit_rules.restoreFromEntries(loaded.entries);
         // Only then can another Turn follow.
         if (lines) hooks.rewake = .{ .ptr = &session, .func = q.headless.Session.rewake };
         var fake_manager: q.fake_manager.FakeManager = .{ .rt = rt };
