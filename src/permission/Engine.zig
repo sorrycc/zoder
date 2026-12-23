@@ -16,6 +16,7 @@ const Snapshot = @import("Snapshot.zig");
 const rules = @import("rules.zig");
 const paths = @import("paths.zig");
 const updates_mod = @import("updates.zig");
+const web_fetch = @import("web_fetch.zig");
 const bash = @import("shell/check.zig");
 const analyze = @import("shell/analyze.zig");
 const Allocator = std.mem.Allocator;
@@ -422,6 +423,7 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
         .read_path => |p| return paths.checkRead(a, s, w, try internalDirs(a, x.e, x.scope), try paths.resolve(a, io, p)),
         .write_path => |p| return paths.checkWrite(a, s, w, try paths.resolve(a, io, p)),
         .shell => |sh| return bash.check(a, try bashInput(a, x, s, sh.command, sh.cwd)),
+        .web_fetch => |url| return web_fetch.check(a, s, url),
         .none, .content => {
             const content: ?[]const u8 = if (x.target.kind == .content) x.target.kind.content else null;
             if (content) |text| {
@@ -457,6 +459,7 @@ fn stillDenied(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.De
             return try bash.denied(a, in, try analyze.analyze(a, sh.command)) orelse .{ .allow = .{} };
         },
         .none => null,
+        .web_fetch => |url| try web_fetch.denied(a, s, url),
         .content => {
             const d = try toolDecision(a, x, s);
             return if (d == .deny) d else .{ .allow = .{} };

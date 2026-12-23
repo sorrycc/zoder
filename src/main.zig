@@ -442,6 +442,13 @@ const App = struct {
         agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
         agents.messages = agents.sessions and q.send_message.enabled(app.env);
         var background: q.background = undefined;
+        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1");
+        var web_fetch: q.web_fetch_tool = .{
+            .host = &host,
+            .client = &net,
+            .allow_loopback = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_WEBFETCH_ALLOW_LOOPBACK"), "1"),
+        };
+        defer if (!app.leave_now) web_fetch.deinit(app.gpa);
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
         if (agents.messages) try builtin.append(a, try q.send_message.tool(a, &background));
         try builtin.appendSlice(a, &.{
@@ -453,9 +460,9 @@ const App = struct {
             try q.grep_tool.tool(a, &host),
             try q.read_tool.tool(a, &host),
             try q.task_stop.tool(a, &tasks),
+            try web_fetch.tool(a),
             try q.write_tool.tool(a, &host),
         });
-        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1");
         if (test_tools) try builtin.append(a, try q.stub.tool(a));
         registry.setOwned(.builtin, builtin.items) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,

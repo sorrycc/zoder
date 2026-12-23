@@ -9,6 +9,7 @@ const c = @import("../runtime/contracts.zig");
 const Control = @import("Control.zig");
 const Pending = @import("Pending.zig");
 const wire = @import("permission_wire.zig");
+const url_mod = @import("../mcp/url.zig");
 
 const too_large_text = "Permission request is too large to send to the SDK host.";
 
@@ -69,6 +70,11 @@ fn send(s: *StdioAsker, call: *c.ToolCall, decision: *const c.Decision, cont: c.
 fn title(s: *StdioAsker, call: *c.ToolCall) error{OutOfMemory}!?[]const u8 {
     if (s.registry.find(call.name)) |t| if (t.title) |own| return own;
     if (std.mem.eql(u8, call.name, "Bash")) return json.str(call.input, "command");
+    if (std.mem.eql(u8, call.name, "WebFetch")) {
+        const raw = json.str(call.input, "url");
+        const host = if (try url_mod.parse(call.arena, raw)) |p| p.host else raw;
+        return try std.fmt.allocPrint(call.arena, "Fetching {s}", .{host});
+    }
     const path = json.str(call.input, "file_path");
     if (path.len == 0) return null;
     if (std.mem.eql(u8, call.name, "Read")) return try std.fmt.allocPrint(call.arena, "Read {s}", .{path});

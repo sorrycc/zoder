@@ -306,6 +306,7 @@ pub const PermissionTarget = struct {
         write_path: []const u8,
         shell: struct { command: []const u8, cwd: []const u8 },
         content: []const u8,
+        web_fetch: []const u8,
     },
     /// Applies when no rule matches and `kind` has no policy of its own.
     default: enum { allow, ask } = .ask,

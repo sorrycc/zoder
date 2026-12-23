@@ -25,6 +25,8 @@ pub const Request = struct {
     /// Connect here instead of where the name of the host points; the
     /// certificate must still be the one of the host.
     address: ?[]const u8 = null,
+    /// Return immediately after reading the head for non-2xx responses.
+    skip_non_2xx_body: bool = false,
     sink: ?Sink = null,
 };
 
@@ -39,6 +41,7 @@ pub const Sink = struct {
 
 pub const Head = struct {
     status: u16,
+    reason: []const u8 = "",
     headers: []const Header,
 
     pub fn get(h: *const Head, name: []const u8) ?[]const u8 {
@@ -146,8 +149,14 @@ fn exchange(hc: *HttpClient, arena: Allocator, r: Request) !Outcome {
     var headers: std.ArrayList(Header) = .empty;
     var it = response.head.iterateHeaders();
     while (it.next()) |h| try headers.append(arena, .{ .name = try arena.dupe(u8, h.name), .value = try arena.dupe(u8, h.value) });
-    const head: Head = .{ .status = @backingInt(response.head.status), .headers = headers.items };
-    if (r.method == .HEAD) return .{ .ok = .{ .head = head, .body = "" } };
+    const head: Head = .{
+        .status = @backingInt(response.head.status),
+        .reason = try arena.dupe(u8, response.head.reason),
+        .headers = headers.items,
+    };
+    if (r.method == .HEAD or (r.skip_non_2xx_body and !head.ok())) return .{ .ok = .{ .head = head, .body = "" } };
+    const sink = if (r.sink) |s| (if (s.head(s.ctx, &head)) s else null) else null;
+    if (sink == null) if (response.head.content_length) |cl| if (cl > r.max_body) return error.ResponseTooLarge;
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
@@ -159,7 +168,6 @@ fn exchange(hc: *HttpClient, arena: Allocator, r: Request) !Outcome {
     var transfer_buf: [16 * 1024]u8 = undefined;
     var decompress: http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
-    const sink = if (r.sink) |s| (if (s.head(s.ctx, &head)) s else null) else null;
     var body: std.ArrayList(u8) = .empty;
     while (true) {
         if (reader.bufferedLen() == 0) reader.fillMore() catch |e| switch (e) {

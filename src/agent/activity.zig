@@ -7,6 +7,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const schema = @import("../tools/schema.zig");
+const url_mod = @import("../mcp/url.zig");
 const Catalog = @import("../skills/Catalog.zig");
 const Allocator = std.mem.Allocator;
 
@@ -24,7 +25,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
     var in = try json.clone(a, given);
     if (try schema.validate(a, tool.spec.input_schema, &in) != null) return null;
     if (tool.vtable.hook_context != null) return if (std.mem.startsWith(u8, tool.spec.name, "mcp__")) try json.stringifyOpts(a, in, .{ .sort_keys = false }) else null;
-    const Known = enum { Read, Write, Edit, Bash, Glob, Grep, Skill, TaskStop, Agent, SendMessage };
+    const Known = enum { Read, Write, Edit, Bash, Glob, Grep, Skill, TaskStop, Agent, SendMessage, WebFetch };
     const root = scope.workspace.root;
     switch (std.meta.stringToEnum(Known, tool.spec.name) orelse return null) {
         .Read, .Write => return try shorten(a, try relative(a, root, try absolute(a, o, scope, json.str(in, "file_path")))),
@@ -59,6 +60,10 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
         .TaskStop => return "",
         .SendMessage => return try std.fmt.allocPrint(a, "Send message to {s}", .{json.str(in, "to")}),
         .Agent => return util.truncateUtf16(json.str(in, "description"), max_description_chars),
+        .WebFetch => {
+            if (try url_mod.parse(a, json.str(in, "url"))) |p| return try std.fmt.allocPrint(a, "Fetching content from {s}", .{p.host});
+            return "Fetching content from URL";
+        },
     }
 }
 

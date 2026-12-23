@@ -79,6 +79,10 @@ request; anything not listed here is a failure.
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
 | Output style files in one directory are read in byte order, so the last of two files with the same name always wins | QC takes them as the file system returns them |
 | Conditional rules in `~/.qoder/rules` and at an ancestor git root above the working directory load on demand while honoring `Read` deny rules | QC discovers them but drops them in its working-directory guard |
+| `WebFetch` refuses loopback, link-local, private, and reserved IP addresses on the actual connected address (including after DNS lookup and on redirect hops) | QC does not check target IPs in `WebFetch` |
+| `WebFetch` refuses binary and other non-text content types instead of decoding them as UTF-8 | Raw binary bytes are not readable page text |
+| `WebFetch` converts HTML with a built-in converter instead of Turndown, and always returns direct readable content without a secondary model request | No Turndown dependency, and no remote QCS `webfetch_model_policy` gate (matches headless QC without a Qoder login) |
+| `WebFetch` permission rules also accept `WebFetch(domain:<host>)` in addition to QC's `WebFetch(<host>)` and `WebFetch(<host><path>)` | Matches common `domain:` rule syntax for allow, ask, and deny rules |
 
 ## Hooks
 

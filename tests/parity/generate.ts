@@ -89,7 +89,7 @@ async function tools() {
   const about = team.find((t) => t.name === 'Agent').description.replace("with the agent's ID or name;", "with the agent's ID;");
   sent.push({ name: 'Agent with messages', description: about, parameters: plain.parameters });
   sent.push(sendMessage(team.find((t) => t.name === 'SendMessage')));
-  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'SendMessage', 'Skill', 'TaskStop', 'Write'];
+  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'SendMessage', 'Skill', 'TaskStop', 'WebFetch', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

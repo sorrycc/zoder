@@ -573,4 +573,26 @@ export const scenarios: Scenario[] = [
   { name: 'at-skill-mention', args: ['-p', '/inspect @docs/secret.md'],
     files: { '.qoder/skills/inspect/SKILL.md': 'Inspect $ARGUMENTS', 'docs/secret.md': 'SKILL-SECRET\n' },
     replies: [hello], exit: 0 },
+  // ---- WebFetch
+  { name: 'webfetch-validation', args: ['-p', 'hi'], replies: [
+    use(['WebFetch', { url: '', prompt: 'x' }], ['WebFetch', { url: 'https://example.com', prompt: ' ' }], ['WebFetch', { url: 'ftp://example.com/a', prompt: 'x' }], ['WebFetch', { url: 'not-a-url', prompt: 'x' }], ['WebFetch', { url: 'https://example.com' }]),
+    hello,
+  ], exit: 0, requests: 2 },
+  { name: 'webfetch-permissions', args: ['-p', 'hi'], settings: { permissions: { allow: ['WebFetch(intranet/docs)'], deny: ['WebFetch(docs.python.org)'] } }, replies: [
+    use(['WebFetch', { url: 'https://example.com/a', prompt: 'read' }]),
+    use(['WebFetch', { url: 'https://intranet/docs', prompt: 'read' }]),
+    use(['WebFetch', { url: 'https://intranet/other', prompt: 'read' }]),
+    use(['WebFetch', { url: 'https://docs.python.org/3/', prompt: 'read' }]),
+    use(['WebFetch', { url: `https://go.dev/${'a'.repeat(2005)}`, prompt: 'read' }]),
+    hello,
+  ], exit: 0, requests: 6 },
+  { name: 'webfetch-hooks', args: hooked, unordered: true, differs: ['stderr'], settings: {
+    permissions: { allow: ['WebFetch'] },
+    ...hooks({
+      PreToolUse: [out('PreToolUse', { permissionDecision: 'deny', permissionDecisionReason: 'blocked by hook' })],
+      PostToolUseFailure: [sh('echo post-fail')],
+    }),
+  }, replies: [use(['WebFetch', { url: 'https://example.com', prompt: 'read' }]), hello], exit: 0, requests: 2 },
+  { name: 'webfetch-disallowed', args: ['-p', 'hi', '--disallowed-tools', 'WebFetch'], replies: [use(['WebFetch', { url: 'https://example.com', prompt: 'read' }]), hello], exit: 0, requests: 2 },
+  { name: 'webfetch-tools-flag', args: ['-p', 'hi', '--tools', 'Read'], omitted: [' - Prefer dedicated tools over Bash'], replies: [use(['WebFetch', { url: 'https://example.com', prompt: 'read' }]), hello], exit: 0, requests: 2 },
 ];
