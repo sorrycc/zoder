@@ -245,6 +245,8 @@ pub const Tool = struct {
     deferred: bool = false,
     /// Belongs to one agent's MCP server; the main view skips it.
     private: bool = false,
+    /// Heads permission questions; null derives one from the input.
+    title: ?[]const u8 = null,
     /// Longer results go to a file. In UTF-16 units.
     max_result_chars: u32 = 50_000,
 
@@ -358,6 +360,25 @@ pub const PermissionUpdate = union(enum) {
 
     pub const Rules = struct { rules: []const []const u8, behavior: RuleBehavior, destination: RuleSource };
     pub const Directories = struct { directories: []const []const u8, destination: RuleSource };
+
+    pub fn cloneAll(a: Allocator, list: []const PermissionUpdate) Allocator.Error![]const PermissionUpdate {
+        const out = try a.alloc(PermissionUpdate, list.len);
+        for (out, list) |*x, u| {
+            x.* = u;
+            switch (x.*) {
+                .set_mode => {},
+                inline .add_rules, .replace_rules, .remove_rules => |*r| r.rules = try cloneStrings(a, r.rules),
+                inline .add_directories, .remove_directories => |*d| d.directories = try cloneStrings(a, d.directories),
+            }
+        }
+        return out;
+    }
+
+    fn cloneStrings(a: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
+        const out = try a.alloc([]const u8, list.len);
+        for (out, list) |*x, s| x.* = try a.dupe(u8, s);
+        return out;
+    }
 };
 
 pub const Reason = struct {

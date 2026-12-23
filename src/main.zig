@@ -265,6 +265,19 @@ const App = struct {
             .ok => |x| x,
             .fail => |message| return app.fail(exit_code.input, "{s}\n", .{message}),
         };
+        const stdio_prompts = if (args.deferred.permission_prompt_tool) |t| std.ascii.eqlIgnoreCase(t, "stdio") else false;
+        const sdk = q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT").len > 0;
+        const lines = args.input_format == .@"stream-json";
+        // Scripts that only write user messages keep the plain session.
+        const controlled = stdio_prompts or (sdk and lines);
+        if (controlled and plan.format != .@"stream-json")
+            return app.fail(exit_code.failure, "Error: --permission-prompt-tool=stdio requires --output-format=stream-json.\n", .{});
+        const declared_servers = switch (try q.mcp_config.load(a, app.io, plan.cwd, args.deferred.mcp_config)) {
+            .ok => |names| names,
+            .fail => |message| return app.fail(exit_code.failure, "{s}\n", .{message}),
+        };
+        if (declared_servers.len > 0 and !(sdk and lines))
+            return app.fail(exit_code.failure, "Error: MCP servers of type \"sdk\" need an SDK that runs them.\n", .{});
         const loaded = choice.loaded orelse q.resume_session.Loaded{};
         if (loaded.bad_lines > 0) app.warn("Warning: {d} damaged lines of the session were skipped.", .{loaded.bad_lines});
         if (loaded.broken_chain) app.warn("Warning: the start of the session is missing.", .{});
@@ -274,6 +287,7 @@ const App = struct {
 
         var fake: ?q.fake.FakeProvider = if (args.fake_responses) |file| try app.loadFake(file, args.model) else null;
         var custom: q.custom.CustomProvider = undefined;
+        var catalog: q.providers.Catalog = .{};
         var model_key: []const u8 = undefined;
         var display: []const u8 = undefined;
         var wire_model: []const u8 = undefined;
@@ -285,13 +299,18 @@ const App = struct {
             wire_model = f.model.id;
         } else {
             var warnings: std.ArrayList([]const u8) = .empty;
-            const catalog = try q.providers.load(a, app.env, plan.settings, &warnings);
+            catalog = try q.providers.load(a, app.env, plan.settings, &warnings);
             for (warnings.items) |w| app.warn("{s}", .{w});
             model_key = args.model orelse loaded.model orelse plan.settings.string(&.{ "model", "name" }) orelse "";
-            const ref = catalog.find(model_key) orelse
-                return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
-            display = ref.model.display_name;
-            wire_model = ref.model.id;
+            if (catalog.find(model_key)) |ref| {
+                display = ref.model.display_name;
+                wire_model = ref.model.id;
+            } else {
+                // The host can still choose a model, for every request or for all.
+                if (!controlled) return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
+                display = model_key;
+                wire_model = model_key;
+            }
             custom.init(rt, app.env, .{ .catalog = catalog, .settings = plan.settings, .overrides = args.overrides });
             provider = custom.provider();
         }
@@ -325,7 +344,8 @@ const App = struct {
             try q.task_stop.tool(a, &tasks),
             try q.write_tool.tool(a, &host),
         });
-        if (std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1")) try builtin.append(a, try q.stub.tool(a));
+        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1");
+        if (test_tools) try builtin.append(a, try q.stub.tool(a));
         registry.setOwned(.builtin, builtin.items) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Conflict => unreachable, // the registry is empty
@@ -344,12 +364,18 @@ const App = struct {
         });
         defer if (!app.leave_now) engine.deinit();
         host.engine = engine;
+        if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_RECHECK_MS"), 10) catch 0;
         const names = try a.alloc([]const u8, builtin.items.len);
         for (names, builtin.items) |*n, t| n.* = t.spec.name;
         for (try engine.warnings(a, names)) |w| app.warn("{s}", .{w});
-        const view = try q.contracts.ToolView.mainView(a, &registry, .{ .deny = try engine.hiddenTools(a, names) });
+        const prompt_tool = if (stdio_prompts) null else args.deferred.permission_prompt_tool;
+        const hidden = try std.mem.concat(a, []const u8, &.{ try engine.hiddenTools(a, names), if (prompt_tool) |t| try a.dupe([]const u8, &.{t}) else &.{} });
+        const view = try q.contracts.ToolView.mainView(a, &registry, .{ .deny = hidden });
 
         var hooks: q.HookEngine = .{ .rt = rt };
+        defer if (!app.leave_now) hooks.deinit();
+        hooks.session.engine_mode = .{ .ptr = engine, .get = modeOf };
+        if (!args.no_session_persistence) hooks.session.transcript_path = try plan.data.transcript(a, choice.id);
         var executor: q.executor.Executor = .{
             .registry = &registry,
             .hooks = hooks.hooks(),
@@ -373,6 +399,8 @@ const App = struct {
             .output = emitter.output(),
         };
         executor.output = emitter.output();
+        var named: q.named_asker.NamedAsker = .{ .rt = rt, .registry = &registry, .name = prompt_tool orelse "" };
+        if (prompt_tool != null) executor.asker = named.asker();
         tasks.output = emitter.output();
         const scope = try q.Scope.create(rt, .{
             .session_id = choice.id,
@@ -402,6 +430,7 @@ const App = struct {
         try app.restore(&store, choice.source, loaded.entries);
         try q.resume_session.restoreFiles(&scope.read_state, loaded.entries);
 
+        const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root };
         var session: q.headless.Session = undefined;
         session.init(rt, &services, &emitter, scope, .{
             .args = args,
@@ -410,24 +439,49 @@ const App = struct {
             .cwd = plan.cwd,
             .model_display = display,
             .model_wire = wire_model,
-            .system = try q.prompt.system(a, .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root }),
+            .system = try q.prompt.system(a, system),
             .stderr = app.stderr,
             .engine = engine,
             .store = &store,
             .tasks = &tasks,
             .resumed = loaded.entries.len > 0,
         });
+        var fake_manager: q.fake_manager.FakeManager = .{ .rt = rt };
+        const with_manager = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_MCP_MANAGER"), "1");
+        var control: q.control_session.ControlSession = undefined;
+        if (controlled) control.init(&session, &executor, .{
+            .sdk = sdk and lines,
+            .stdio_prompts = stdio_prompts,
+            .home = plan.paths.home,
+            .text_prompt = if (lines) null else args.prompt orelse "",
+            .catalog = catalog,
+            .hooks = &hooks,
+            .custom = if (fake == null) &custom else null,
+            .registry = &registry,
+            .manager = if (with_manager) fake_manager.manager() else null,
+            .oauth_limit_ms = (if (test_tools) std.fmt.parseInt(u64, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_OAUTH_LIMIT_MS"), 10) catch null else null) orelse q.OAuth.default_limit_ms,
+            .python = std.mem.eql(u8, q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT"), "sdk-py"),
+            .declared_servers = declared_servers,
+            .prompt_tool = prompt_tool,
+            .prompt = system,
+        });
         const code = try session.run();
         q.process.killLingering(app.io);
-        if (session.abandoned_reader) {
+        if (session.abandoned_reader or (controlled and !control.finishInput())) {
             app.leave_now = true;
             return code;
         }
         // Finished Turns free themselves in the next round.
         rt.root_cancel.set();
         while (rt.busy()) rt.pumpOnce();
+        if (controlled) control.deinit();
         session.deinit();
         return code;
+    }
+
+    fn modeOf(ptr: *const anyopaque, scope: *const q.contracts.Scope) q.contracts.PermissionMode {
+        const engine: *const q.permission = @ptrCast(@alignCast(ptr));
+        return engine.effectiveMode(scope);
     }
 
     /// Puts an earlier conversation into the log; one from another session

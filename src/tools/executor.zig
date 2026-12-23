@@ -26,6 +26,10 @@ const no_surface_text = "Tool use was denied: this call requires approval, but t
 const repeated_text = "Repeated tool call requires confirmation, but no interactive prompt is available.";
 pub const repeated_stop_text = "Repeated tool execution was stopped. Change your prompt and continue.";
 const default_repeat_limit = 5;
+const withdrawn_text = "Permission request was cancelled";
+const unstable_text = "Permissions kept changing while this call was checked, so it was not run.";
+/// Rules can change while an approved call is checked again.
+const max_rechecks = 3;
 
 pub const Executor = struct {
     registry: *c.Registry,
@@ -41,6 +45,17 @@ pub const Executor = struct {
     /// Of the main agent. Hash of the last call and how often it came in a row.
     last_call: u64 = 0,
     repeats: u32 = 0,
+    /// Calls whose question is open.
+    asking: ?*CallRun = null,
+
+    /// The rules or the mode changed: open questions may have an answer now.
+    pub fn reconsider(e: *Executor) void {
+        var next = e.asking;
+        while (next) |x| {
+            next = x.next_asking;
+            x.review();
+        }
+    }
 
     pub fn runner(e: *Executor) c.ToolRunner {
         return .{ .ptr = e, .runBatch = runBatch };
@@ -167,6 +182,16 @@ const CallRun = struct {
     pending: c.Decision = undefined,
     /// A person or a hook approved; only deny rules can still stop the call.
     approved: bool = false,
+    /// The approval came through the asker, which must still be there.
+    by_asker: bool = false,
+    /// The question is open; an answer after that is ignored.
+    asked: bool = false,
+    next_asking: ?*CallRun = null,
+    reviewing: bool = false,
+    review_again: bool = false,
+    /// `Engine.changes` when the last check began.
+    changes: u64 = 0,
+    rechecks: u8 = 0,
     /// Changes the mode after this call, not during it.
     late_updates: []const c.PermissionUpdate = &.{},
 
@@ -177,7 +202,16 @@ const CallRun = struct {
         x.tool = x.run.findTool(call.name) orelse return x.notFound();
         if (x.problem()) |p| return x.failError(p);
         const h = x.run.e.hooks;
-        h.fire(h.ptr, call.scope, .PreToolUse, call.input, .{ .ctx = x, .func = afterPreHook });
+        h.fire(h.ptr, call.scope, .PreToolUse, x.hookInput(.{}), .{ .ctx = x, .func = afterPreHook });
+    }
+
+    /// The part of a hook's input that describes the call.
+    fn hookInput(x: *CallRun, more: anytype) json.Value {
+        const a = x.call.arena;
+        var v = json.object(a, .{ .tool_name = x.call.name, .tool_input = x.call.input, .tool_use_id = x.call.id }) catch return .null;
+        const extra = json.object(a, more) catch return v;
+        for (extra.object.keys(), extra.object.values()) |key, value| json.put(a, &v, key, value) catch return v;
+        return v;
     }
 
     /// What is wrong with the input, ready to show.
@@ -220,8 +254,12 @@ const CallRun = struct {
 
     fn afterPreHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
-        if (o.decision == .deny) {
-            const reason = x.call.arena.dupe(u8, o.reason) catch return x.fail("Out of memory");
+        if (x.call.cancel.requested()) return x.fail(canceled_text);
+        if (o.decision == .deny or o.stop) {
+            const reason = (if (o.stop)
+                std.fmt.allocPrint(x.call.arena, "Agent execution stopped by hook: {s}", .{if (o.stop_reason.len > 0) o.stop_reason else o.reason})
+            else
+                x.call.arena.dupe(u8, if (o.reason.len > 0) o.reason else "Blocked by a hook")) catch return x.fail("Out of memory");
             return x.denied(reason, "hook", reason, "permission-rule", null);
         }
         x.verdict = switch (o.decision) {
@@ -261,6 +299,7 @@ const CallRun = struct {
             return x.denied(no_surface_text, "other", no_surface_text, null, null);
         };
         const target = tool.vtable.permission_target(tool.ptr, call);
+        x.changes = engine.changes;
         if (x.approved) return engine.recheck(call, target, .{ .ctx = x, .func = afterRecheck });
         engine.check(call, target, x.verdict, x.run.batch.overlay, .{ .ctx = x, .func = afterCheck });
     }
@@ -276,15 +315,16 @@ const CallRun = struct {
                 x.pending = .{ .ask = q };
                 x.pending.ask.reason.message = x.call.arena.dupe(u8, q.reason.message) catch return x.fail("Out of memory");
                 x.pending.ask.blocked_path = if (q.blocked_path) |p| x.call.arena.dupe(u8, p) catch return x.fail("Out of memory") else null;
-                x.pending.ask.suggestions = &.{};
+                x.pending.ask.suggestions = c.PermissionUpdate.cloneAll(x.call.arena, q.suggestions) catch return x.fail("Out of memory");
                 const h = x.run.e.hooks;
-                h.fire(h.ptr, x.call.scope, .PermissionRequest, x.call.input, .{ .ctx = x, .func = afterRequestHook });
+                h.fire(h.ptr, x.call.scope, .PermissionRequest, x.hookInput(.{}), .{ .ctx = x, .func = afterRequestHook });
             },
         }
     }
 
     fn afterRequestHook(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx.?));
+        if (x.call.cancel.requested()) return x.fail(canceled_text);
         switch (o.decision) {
             .allow => return x.approve(o.updated_input, true),
             .deny => {
@@ -294,20 +334,80 @@ const CallRun = struct {
             .none, .ask => {},
         }
         const asker = x.run.e.asker orelse return x.denied(no_surface_text, x.pending.ask.reason.wireName(), no_surface_text, null, null);
+        const e = x.run.e;
+        x.asked = true;
+        x.next_asking = e.asking;
+        e.asking = x;
         asker.ask(asker.ptr, x.call, &x.pending, .{ .ctx = x, .func = afterAnswer });
+    }
+
+    /// Closes the question; whatever is still said about it does not count.
+    fn settleQuestion(x: *CallRun) void {
+        x.asked = false;
+        var at = &x.run.e.asking;
+        while (at.*) |y| : (at = &y.next_asking) if (y == x) {
+            at.* = x.next_asking;
+            return;
+        };
+    }
+
+    /// Decides again while the question is open. Counts as a running call, so
+    /// that the batch waits for the check even when the answer comes first.
+    fn review(x: *CallRun) void {
+        if (x.reviewing) {
+            x.review_again = true;
+            return;
+        }
+        const engine = x.run.e.engine orelse return;
+        const tool = x.tool.?;
+        x.reviewing = true;
+        x.review_again = false;
+        x.run.active += 1;
+        engine.check(x.call, tool.vtable.permission_target(tool.ptr, x.call), x.verdict, x.run.batch.overlay, .{ .ctx = x, .func = afterReview });
+    }
+
+    fn afterReview(ctx: *anyopaque, _: *c.Runtime, d: *const c.Decision) void {
+        const x: *CallRun = @ptrCast(@alignCast(ctx));
+        const run = x.run;
+        x.reviewing = false;
+        if (x.asked) {
+            if (x.review_again) x.review() else if (d.* != .ask) {
+                x.settleQuestion();
+                if (run.e.asker) |asker| asker.withdraw(asker.ptr, x.call.scope, x.call.id);
+                if (x.call.cancel.requested()) x.fail(canceled_text) else switch (d.*) {
+                    .allow => x.execute(),
+                    .deny => |r| x.denyFor(r),
+                    .ask => unreachable, // excluded above
+                }
+            }
+        }
+        run.settled();
     }
 
     fn afterAnswer(ctx: *anyopaque, _: *c.Runtime, o: *const c.AskOutcome) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx));
+        if (!x.asked) return; // decided by a rule in the meantime
+        x.settleQuestion();
+        if (x.call.cancel.requested()) return x.fail(canceled_text);
+        const e = x.run.e;
         switch (o.*) {
-            .withdrawn => x.fail(canceled_text),
+            .withdrawn => x.failError(withdrawn_text),
             .deny => |d| {
                 const message = x.call.arena.dupe(u8, d.message) catch return x.fail("Out of memory");
-                if (d.interrupt) x.call.scope.cancel.set();
+                if (d.interrupt) {
+                    x.call.scope.cancel.set();
+                    if (e.asker) |asker| asker.withdrawScope(asker.ptr, x.call.scope);
+                }
                 x.denied(message, x.pending.ask.reason.wireName(), message, "user-rejected", null);
             },
             .allow => |a| {
-                if (x.run.e.engine) |engine| x.late_updates = engine.applyNow(x.call.arena, a.updates);
+                const updates = c.PermissionUpdate.cloneAll(x.call.arena, a.updates) catch return x.fail("Out of memory");
+                if (e.engine) |engine| {
+                    const before = engine.changes;
+                    if (updates.len > 0) x.late_updates = engine.applyNow(x.call.arena, updates);
+                    if (engine.changes != before) e.reconsider();
+                }
+                x.by_asker = true;
                 x.approve(a.updated_input, false);
             },
         }
@@ -326,7 +426,14 @@ const CallRun = struct {
     fn afterRecheck(ctx: *anyopaque, _: *c.Runtime, d: *const c.Decision) void {
         const x: *CallRun = @ptrCast(@alignCast(ctx));
         if (x.call.cancel.requested()) return x.fail(canceled_text);
+        // Without the channel nobody stands behind the approval any more.
+        if (x.by_asker and x.run.e.asker == null) return x.failError(withdrawn_text);
         if (d.* == .deny) return x.denyFor(d.deny);
+        if (x.run.e.engine) |engine| if (engine.changes != x.changes) {
+            x.rechecks += 1;
+            if (x.rechecks >= max_rechecks) return x.denied(unstable_text, "other", unstable_text, null, null);
+            return x.authorize();
+        };
         x.execute();
     }
 
@@ -382,7 +489,11 @@ const CallRun = struct {
         if (x.call.cancel.requested()) return if (x.result.is_error) x.fail(canceled_text) else x.shorten();
         const h = x.run.e.hooks;
         const event: c.HookEvent = if (x.result.is_error) .PostToolUseFailure else .PostToolUse;
-        h.fire(h.ptr, x.call.scope, event, x.call.input, .{ .ctx = x, .func = afterPostHook });
+        const payload = if (x.result.is_error)
+            x.hookInput(.{ .@"error" = types.resultText(x.call.arena, x.result.content, "\n") catch "" })
+        else
+            x.hookInput(.{ .tool_response = x.result.structured orelse x.result.content });
+        h.fire(h.ptr, x.call.scope, event, payload, .{ .ctx = x, .func = afterPostHook });
     }
 
     /// The tool's own result is gone when its continuation returns.
@@ -463,7 +574,11 @@ const CallRun = struct {
     }
 
     fn finish(x: *CallRun, result: c.ToolResult) void {
-        if (x.late_updates.len > 0) if (x.run.e.engine) |engine| engine.applyUpdates(x.late_updates) catch {};
+        // A mode change belongs to a call that went through.
+        if (x.late_updates.len > 0 and !x.call.cancel.requested()) if (x.run.e.engine) |engine| {
+            engine.applyUpdates(x.late_updates) catch {};
+            x.run.e.reconsider();
+        };
         x.run.batch.results[x.index] = result;
         x.run.settled();
     }

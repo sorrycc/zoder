@@ -18,6 +18,17 @@ home: []const u8,
 data_root: []const u8,
 /// Usually `.qoder`.
 config_dir_name: []const u8,
+/// Added while the session runs; they count like `--add-dir`.
+directories: []const []const u8 = &.{},
+
+/// `w` with the added directories.
+pub fn workspace(s: *const Snapshot, a: Allocator, w: c.Workspace) Allocator.Error!c.Workspace {
+    if (s.directories.len == 0) return w;
+    var out = w;
+    out.read_roots = try std.mem.concat(a, []const u8, &.{ w.read_roots, s.directories });
+    out.write_roots = try std.mem.concat(a, []const u8, &.{ w.write_roots, s.directories });
+    return out;
+}
 
 pub fn create(gpa: Allocator, base: struct { home: []const u8, data_root: []const u8, config_dir_name: []const u8 }) error{OutOfMemory}!*Snapshot {
     const s = try gpa.create(Snapshot);

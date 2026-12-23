@@ -52,3 +52,22 @@ request; anything not listed here is a failure.
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
 | Images, PDF files and notebooks cannot be read | Out of scope |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
+
+## Control protocol
+
+QC removed its one-process-per-session protocol after 1.1.80, so that version is
+the reference here. The cases are in `tests/sdk`.
+
+| Difference | Reason |
+|---|---|
+| A refused `initialize` gets a control error before the `result` | Otherwise the SDK only reports that the process failed |
+| A control request without a usable body gets an error | QC drops it, and the SDK waits for a minute |
+| An interrupt, and a denial with `interrupt`, stop one agent and its foreground children | A background agent would lose its question to a conversation it is not part of (D6) |
+| More requests are answered while a turn runs | They only read state, and the SDK would time out |
+| `allow_session`, `allowed` and `permissionScope` count as malformed answers | No SDK sends them |
+| An answer with another `toolUseID` is refused | It belongs to another call |
+| `can_use_tool` has no `details` | The contract of QC forbids them, and they are large |
+| `set_model` refuses a model that is not configured | It would fail later, with the next message |
+| `resolve_model` with a `custom_model` needs `url` | There is no platform that knows the address |
+| Only `--permission-prompt-tool stdio` or an SDK opens the protocol | Scripts that write user messages keep running line by line, as with QC today |
+| Images in a message end that message with an error | Out of scope |

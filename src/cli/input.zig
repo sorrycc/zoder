@@ -41,6 +41,38 @@ pub const Line = union(enum) {
 pub const image_text = "Image input is not supported by qodercli-zig.";
 const block_text = "Invalid stream-json user content block";
 
+pub const Content = union(enum) {
+    /// Empty or not a message.
+    skip,
+    user: []const types.Block,
+    /// The type of a block that cannot be processed.
+    unsupported: []const u8,
+};
+
+/// The content of one user message from an SDK.
+pub fn parseContent(arena: Allocator, content: json.Value) Allocator.Error!Content {
+    var blocks: std.ArrayList(types.Block) = .empty;
+    var spoke = false;
+    switch (content) {
+        .string => |s| {
+            spoke = s.len > 0;
+            try blocks.append(arena, .{ .text = .{ .text = s } });
+        },
+        .array => |xs| for (xs.items) |x| {
+            const text = json.asStr(x) orelse blk: {
+                const text = json.get(x, "text") orelse .null;
+                const kind = json.strOr(x, "type", "unknown");
+                if (!std.mem.eql(u8, kind, "text") or text != .string) return .{ .unsupported = kind };
+                break :blk text.string;
+            };
+            spoke = spoke or text.len > 0;
+            try blocks.append(arena, .{ .text = .{ .text = text } });
+        },
+        else => {},
+    }
+    return if (spoke) .{ .user = blocks.items } else .skip;
+}
+
 /// Total: any input yields one of the cases.
 pub fn parseLine(arena: Allocator, raw: []const u8) Allocator.Error!Line {
     const line = util.trimSpace(raw);

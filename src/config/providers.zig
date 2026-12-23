@@ -602,7 +602,7 @@ fn unresolved(key: []const u8) bool {
 }
 
 /// null unless `s` is an http(s) URL without credentials, query or fragment.
-fn normalizeBaseUrl(s: []const u8) ?[]const u8 {
+pub fn normalizeBaseUrl(s: []const u8) ?[]const u8 {
     const uri = std.Uri.parse(s) catch return null;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return null;
     if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return null;

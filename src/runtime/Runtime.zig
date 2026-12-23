@@ -19,6 +19,9 @@ io: Io,
 env: *const std.process.Environ.Map,
 /// Parent of every scope's token.
 root_cancel: Cancel = .{},
+/// Runs once, on the main thread, after `root_cancel` was set. For waits that
+/// no job watches, such as questions to the host.
+on_cancel: ?Cont = null,
 
 mutex: Io.Mutex = .init,
 head: ?*Node = null,
@@ -176,6 +179,10 @@ pub fn pumpUntil(rt: *Runtime, done: *const bool) void {
 /// having run a continuation.
 pub fn pumpOnce(rt: *Runtime) void {
     const seq = rt.wake_seq.load(.acquire);
+    if (rt.on_cancel) |cont| if (rt.root_cancel.requested()) {
+        rt.on_cancel = null;
+        cont.func.?(cont.ctx, rt, .{});
+    };
     var ran = rt.runDueTimers();
     rt.mutex.lockUncancelable(rt.io);
     var node = rt.head;

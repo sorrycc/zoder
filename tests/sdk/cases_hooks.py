@@ -1,0 +1,174 @@
+"""Hooks that call back into the host."""
+
+import os
+
+from harness import Session, check, equal, text, tools
+
+
+def bash(command):
+    return tools(("Bash", {"command": command}))
+
+
+def begin(model, hooks, *script, args=("--yolo",)):
+    s = Session(model, list(script), args=args)
+    s.init(hooks=hooks)
+    s.user("go")
+    return s
+
+
+def on(event, *ids, **more):
+    return {event: [{"matcher": None, "hookCallbackIds": list(ids), **more}]}
+
+
+def specific(event, **fields):
+    return {"hookSpecificOutput": {"hookEventName": event, **fields}}
+
+
+def test_input(model):
+    with begin(model, on("PreToolUse", "hook_0"), bash("touch a"), text("done")) as s:
+        q = s.incoming_request("hook_callback")["request"]
+        equal((q["callback_id"], q["tool_use_id"]), ("hook_0", "call_1_0"))
+        v = q["input"]
+        equal((v["hook_event_name"], v["tool_name"], v["tool_input"], v["tool_use_id"]), ("PreToolUse", "Bash", {"command": "touch a"}, "call_1_0"))
+        equal((v["cwd"], v["permission_mode"], v["model"]), (s.cwd, "bypassPermissions", "m1"))
+        equal(v["session_id"], s.frames[0]["session_id"])
+        check(v["transcript_path"].endswith(v["session_id"] + ".jsonl"), v["transcript_path"])
+        check(not os.path.exists(s.path("a")), "ran before the hook")
+        s.reply(s.frames[-1])
+        s.result()
+        check(os.path.exists(s.path("a")), "did not run")
+
+
+def test_deny(model):
+    with begin(model, on("PreToolUse", "h"), bash("touch a"), text("done")) as s:
+        s.reply(s.incoming_request("hook_callback"), specific("PreToolUse", permissionDecision="deny", permissionDecisionReason="no way"))
+        equal(s.tool_result()["content"], "Error: no way")
+        s.result()
+        check(not os.path.exists(s.path("a")), "ran")
+
+
+def test_several_hooks(model):
+    """All run at once; one refusal is enough."""
+    hooks = {"PreToolUse": [{"matcher": "Bash", "hookCallbackIds": ["a", "b"]}, {"matcher": "Read", "hookCallbackIds": ["c"]}]}
+    with begin(model, hooks, bash("touch a"), text("done")) as s:
+        first = s.incoming_request("hook_callback")
+        second = s.incoming_request("hook_callback")
+        equal([first["request"]["callback_id"], second["request"]["callback_id"]], ["a", "b"])
+        s.reply(second, {"decision": "approve"})
+        s.reply(first, {"decision": "block", "reason": "stop"})
+        equal(s.tool_result()["content"], "Error: stop")
+        s.result()
+
+
+def test_last_changed_input_wins(model):
+    with begin(model, on("PreToolUse", "a", "b"), bash("touch one"), text("done")) as s:
+        first = s.incoming_request("hook_callback")
+        second = s.incoming_request("hook_callback")
+        s.reply(second, specific("PreToolUse", updatedInput={"command": "touch three"}))
+        s.reply(first, specific("PreToolUse", updatedInput={"command": "touch two"}))
+        s.result()
+        equal(os.listdir(s.cwd), ["three"])
+
+
+def test_failures_do_not_block_or_allow(model):
+    """The permission rules still decide, here without anybody to ask."""
+    for answer in ("error", "invalid"):
+        with begin(model, on("PreToolUse", "h"), bash("touch a"), text("done"), args=()) as s:
+            q = s.incoming_request("hook_callback")
+            if answer == "error":
+                s.refuse(q, "callback crashed")
+            else:
+                s.reply(q, {"decision": "approve", "continue": "yes"})
+            check("no approval surface" in s.tool_result()["content"], "refusal")
+            s.result()
+            check(not os.path.exists(s.path("a")), "ran")
+            equal("is not valid" in s.stderr(), answer == "invalid", "warning")
+
+
+def test_timeout(model):
+    with begin(model, on("PreToolUse", "h", timeout=0.3), bash("touch a"), text("done")) as s:
+        q = s.incoming_request("hook_callback")
+        s.cancel_of(q, 2)
+        s.result()
+        check(os.path.exists(s.path("a")), "a timeout blocked the tool")
+        s.reply(q, {"decision": "block"})  # too late
+
+
+def test_permission_request(model):
+    with begin(model, on("PermissionRequest", "h"), bash("touch a"), text("done"), args=()) as s:
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["input"]["hook_event_name"], "PermissionRequest")
+        s.reply(q, specific("PermissionRequest", decision={"behavior": "allow", "updatedInput": {"command": "touch b"}}))
+        s.result()
+        equal(os.listdir(s.cwd), ["b"])
+
+
+def test_permission_request_deny(model):
+    with begin(model, on("PermissionRequest", "h"), bash("touch a"), text("done"), args=()) as s:
+        s.reply(s.incoming_request("hook_callback"), specific("PermissionRequest", decision={"behavior": "deny", "message": "never"}))
+        equal(s.tool_result()["content"], "Error: never")
+
+
+def test_after_the_tool(model):
+    hooks = {**on("PostToolUse", "ok"), **on("PostToolUseFailure", "bad")}
+    with begin(model, hooks, bash("echo out"), bash("exit 3"), text("done")) as s:
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["callback_id"], "ok")
+        check("out" in str(q["request"]["input"]["tool_response"]), "no response")
+        s.reply(q)
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["callback_id"], "bad")
+        check("3" in q["request"]["input"]["error"], q["request"]["input"]["error"])
+        s.reply(q)
+        s.result()
+
+
+def test_large_result(model):
+    with begin(model, on("PostToolUse", "h"), tools(("StubEcho", {"text": "é" * 700_000})), text("done")) as s:
+        # Both the input and the response are that large, so nothing helps.
+        s.result()
+        check("too large" in s.stderr(), "no warning")
+    with Session(model, args=["--yolo"]) as s:
+        with open(s.path("big"), "w") as f:
+            f.write(("a" + "x" * 100 + "\n") * 8000)
+        edit = ("Edit", {"file_path": s.path("big"), "old_string": "a", "new_string": "b", "replace_all": True})
+        model.scripts[s.key] = [tools(("Read", {"file_path": s.path("big"), "limit": 5})), tools(edit), text("done")]
+        s.init(hooks={"PostToolUse": [{"matcher": "Edit", "hookCallbackIds": ["h"]}]})
+        s.user("go")
+        q = s.incoming_request("hook_callback")
+        response = q["request"]["input"]["tool_response"]
+        check(response["truncated"] and response["original_bytes"] > 1_000_000, str(response)[:200])
+        check(0 < len(response["preview"].encode()) <= 32768, "preview")
+        s.reply(q)
+        s.result()
+
+
+def test_session_start(model):
+    with Session(model, [text("done")]) as s:
+        s.init(hooks={**on("SessionStart", "h"), "Nonsense": [{"hookCallbackIds": ["x"]}], "Stop": [{}]})
+        s.user("go")
+        q = s.incoming_request("hook_callback")
+        equal(q["request"]["input"]["source"], "startup")
+        check("tool_use_id" not in q["request"], "a tool id")
+        equal(len(s.requests()), 0)
+        s.reply(q)
+        s.result()
+
+
+def test_interrupt_during_a_hook(model):
+    with begin(model, on("PreToolUse", "h"), bash("touch a"), text("two")) as s:
+        q = s.incoming_request("hook_callback")
+        s.ask("interrupt")
+        s.cancel_of(q)
+        s.result()
+        check(not os.path.exists(s.path("a")), "ran")
+        s.user("again")
+        equal(s.result()["result"], "two")
+
+
+def test_input_ends_during_a_hook(model):
+    with begin(model, on("PreToolUse", "h"), bash("touch a"), text("done"), args=()) as s:
+        s.incoming_request("hook_callback")
+        s.end()
+        s.exit(0)
+        check(not os.path.exists(s.path("a")), "ran")

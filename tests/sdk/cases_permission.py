@@ -1,0 +1,328 @@
+"""Questions to the host: answers, updates, races, and other ways to answer."""
+
+import json
+import os
+import signal
+import time
+
+from harness import Session, check, equal, text, tools
+
+STDIO = ["--permission-prompt-tool", "stdio"]
+
+
+def bash(command, **more):
+    return ("Bash", {"command": command, **more})
+
+
+def write(s_path, content="x"):
+    return ("Write", {"file_path": s_path, "content": content})
+
+
+def is_question(f):
+    return f["type"] == "control_request" and f["request"]["subtype"] == "can_use_tool"
+
+
+def begin(model, *script, args=(), **more):
+    s = Session(model, list(script), args=STDIO + list(args), **more)
+    s.init()
+    s.user("go")
+    return s
+
+
+def denied(s, message):
+    r = s.tool_result()
+    equal((r.get("is_error"), r["content"]), (True, message))
+
+
+def test_question_and_approval(model):
+    with begin(model, tools(bash("touch made", description="Create a file")), text("done")) as s:
+        q = s.incoming_request("can_use_tool")
+        body = q["request"]
+        equal(body["tool_name"], "Bash")
+        equal(body["input"], {"command": "touch made", "description": "Create a file"})
+        equal(body["tool_use_id"], "call_1_0")
+        equal((body["display_name"], body["title"]), ("Bash", "touch made"))
+        equal(body["description"], "Create a file")
+        equal(body["permission_suggestions"], [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch made:*"}],
+                                                "behavior": "allow", "destination": "localSettings"}])
+        check("details" not in body and "agent_id" not in body, "extra fields")
+        check(not os.path.exists(s.path("made")), "ran before the answer")
+        s.reply(q, {"behavior": "allow", "updatedInput": body["input"], "toolUseID": "call_1_0"})
+        equal(s.result()["result"], "done")
+        check(os.path.exists(s.path("made")), "did not run")
+        s.reply(q, {"behavior": "allow"})  # a second answer is dropped
+        s.end()
+        s.exit(0)
+
+
+def test_changed_input(model):
+    with begin(model, tools(bash("touch one")), text("done")) as s:
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedInput": {"command": "touch two"}})
+        s.result()
+        equal((os.path.exists(s.path("one")), os.path.exists(s.path("two"))), (False, True))
+
+
+def test_changed_input_is_checked_again(model):
+    for value, message in (({"other": 5}, "required property"), ({"command": "touch secret"}, "denied")):
+        with begin(model, tools(bash("touch one")), text("done"), args=["--disallowed-tools", "Bash(touch secret)"]) as s:
+            s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedInput": value})
+            r = s.tool_result()
+            check(r["is_error"] and message in r["content"], r["content"])
+            check(not os.path.exists(s.path("secret")), "ran")
+
+
+def test_refusals(model):
+    answers = [
+        ({"behavior": "deny", "message": "not allowed"}, "Error: not allowed"),
+        ({"behavior": "deny"}, "Error: Permission denied by SDK"),
+        ({"behavior": "allow", "toolUseID": "other"}, "Error: Malformed permission response"),
+        ({"behavior": "allow_session"}, "Error: Malformed permission response"),
+        ({"allowed": True}, "Error: Malformed permission response"),
+        ({}, "Error: Malformed permission response"),
+        ({"behavior": "allow", "updatedInput": [1]}, "Error: Malformed permission response"),
+    ]
+    script = [tools(bash("touch made%d" % n)) for n in range(len(answers) + 1)] + [text("done")]
+    with begin(model, *script) as s:
+        for answer, message in answers:
+            s.reply(s.incoming_request("can_use_tool"), answer)
+            denied(s, message)
+        s.refuse(s.incoming_request("can_use_tool"), "callback failed")
+        denied(s, "Error: Permission request failed: callback failed")
+        r = s.result()
+        equal(len(r["permission_denials"]), len(answers) + 1)
+        equal(os.listdir(s.cwd), [])
+
+
+def test_deny_and_interrupt(model):
+    with begin(model, tools(bash("touch made")), text("two")) as s:
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "deny", "message": "stop", "interrupt": True})
+        equal(s.result()["terminal_reason"], "aborted_tools")
+        s.user("again")
+        equal(s.result()["result"], "two")
+
+
+def test_interrupt_takes_the_question_back(model):
+    with begin(model, tools(bash("touch made")), text("two")) as s:
+        q = s.incoming_request("can_use_tool")
+        s.ask("interrupt")
+        s.cancel_of(q)
+        s.result()
+        s.reply(q, {"behavior": "allow"})  # too late
+        s.user("again")
+        equal(s.result()["result"], "two")
+        check(not os.path.exists(s.path("made")), "ran")
+
+
+def test_host_takes_the_question_back(model):
+    with begin(model, tools(bash("touch made")), text("two")) as s:
+        q = s.incoming_request("can_use_tool")
+        s.send({"type": "control_cancel_request", "request_id": q["request_id"]})
+        denied(s, "Error: Permission request was cancelled")
+        equal(s.result()["result"], "two")
+        check(not any(f["type"] == "control_cancel_request" for f in s.frames), "echoed the cancel")
+
+
+def test_input_ends_during_a_question(model):
+    with begin(model, tools(bash("touch made")), text("done")) as s:
+        s.incoming_request("can_use_tool")
+        s.end()
+        denied(s, "Error: Permission request was cancelled")
+        s.result()
+        s.exit(0)
+        check(not os.path.exists(s.path("made")), "ran")
+
+
+def test_input_ended_before_the_question(model):
+    with begin(model, tools(bash("touch made"), delay=0.4), text("done")) as s:
+        s.end()
+        r = s.tool_result()
+        check("no approval surface" in r["content"], r["content"])
+        s.exit(0)
+
+
+def recheck_race(model, act, code=None, ran=False):
+    """`act` happens after the approval and before the call is checked again."""
+    with begin(model, tools(bash("touch made")), text("done"), env={"QODERCLI_ZIG_TEST_RECHECK_MS": "600"}) as s:
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow"})
+        time.sleep(0.15)
+        act(s)
+        if code is None:
+            s.result()
+        else:
+            s.exit(code, 6)
+        time.sleep(0.1)
+        equal(os.path.exists(s.path("made")), ran, "tool ran")
+
+
+def test_no_race(model):
+    recheck_race(model, lambda s: None, ran=True)
+
+
+def test_interrupt_during_the_recheck(model):
+    recheck_race(model, lambda s: s.ask("interrupt"))
+
+
+def test_signal_during_the_recheck(model):
+    recheck_race(model, lambda s: os.kill(s.process.pid, signal.SIGTERM), 143)
+
+
+def test_end_of_input_during_the_recheck(model):
+    recheck_race(model, lambda s: s.end(), 0)
+
+
+def test_end_session_during_the_recheck(model):
+    recheck_race(model, lambda s: s.ask("end_session"), 1)
+
+
+def test_cancel_during_the_recheck_has_no_effect(model):
+    recheck_race(model, lambda s: s.send({"type": "control_cancel_request", "request_id": "unknown"}), ran=True)
+
+
+def test_mode_change_during_the_recheck(model):
+    recheck_race(model, lambda s: s.ok("set_permission_mode", mode="dontAsk"), ran=True)
+
+
+def test_rule_that_denies_during_the_recheck(model):
+    """The approval itself brings a rule against the call."""
+    rule = {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch made"}], "behavior": "deny", "destination": "session"}
+    with begin(model, tools(bash("touch made")), text("done"), env={"QODERCLI_ZIG_TEST_RECHECK_MS": "300"}) as s:
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [rule]})
+        r = s.tool_result()
+        check(r["is_error"] and "denied" in r["content"], r["content"])
+        check(not os.path.exists(s.path("made")), "ran")
+
+
+def test_new_rule_applies_to_later_calls(model):
+    rule = {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}], "behavior": "allow", "destination": "session"}
+    with begin(model, tools(bash("touch a")), tools(bash("touch b")), text("done")) as s:
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [rule]})
+        s.result()
+        equal(sorted(os.listdir(s.cwd)), ["a", "b"])
+        equal(len([f for f in s.frames if is_question(f)]), 1)
+        saved = [f for _, _, files in os.walk(os.path.join(s.base, "state", "permissions")) for f in files]
+        equal(saved, [], "a session rule was saved")
+
+
+def test_saved_rule_stays_out_of_the_settings(model):
+    rule = {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}], "behavior": "allow", "destination": "userSettings"}
+    with begin(model, tools(bash("touch a")), text("done")) as s:
+        with open(os.path.join(s.base, "config/settings.json")) as f:
+            before = f.read()
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [rule]})
+        s.result()
+        with open(os.path.join(s.base, "config/settings.json")) as f:
+            equal(f.read(), before)
+        saved = os.popen("grep -rl 'touch:' '%s/state/permissions'" % s.base).read()
+        check(saved, "the rule was not saved")
+
+
+def test_added_directory(model):
+    with Session(model, args=STDIO) as s:
+        outside = os.path.join(s.base, "outside")
+        os.mkdir(outside)
+        model.scripts[s.key] = [tools(write(outside + "/a")), tools(write(outside + "/b")), text("done")]
+        update = [{"type": "addDirectories", "directories": [outside], "destination": "session"}, {"type": "setMode", "mode": "acceptEdits", "destination": "session"}]
+        s.init()
+        s.user("go")
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": update})
+        s.result()
+        equal(sorted(os.listdir(outside)), ["a", "b"])
+        equal(len([f for f in s.frames if is_question(f)]), 1)
+
+
+def test_mode_update_starts_after_the_call(model):
+    update = [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]
+    with Session(model, args=STDIO) as s:
+        model.scripts[s.key] = [tools(write(s.path("a"))), tools(write(s.path("b"))), text("done")]
+        s.init()
+        s.user("go")
+        q = s.incoming_request("can_use_tool")
+        equal(q["request"]["permission_suggestions"], update)
+        s.reply(q, {"behavior": "allow", "updatedPermissions": update})
+        s.result()
+        equal(sorted(os.listdir(s.cwd)), ["a", "b"])
+        s.user("more")
+        equal(s.until(lambda f: f["type"] == "system" and f["subtype"] == "init", "init")["permissionMode"], "acceptEdits")
+
+
+def test_bad_updates_do_not_spoil_the_approval(model):
+    with begin(model, tools(bash("touch a")), text("done")) as s:
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [{"type": "nope"}]})
+        s.result()
+        check(os.path.exists(s.path("a")), "did not run")
+        check("updatedPermissions" in s.stderr(), "no warning")
+
+
+def test_mode_change_answers_an_open_question(model):
+    with begin(model, tools(bash("touch a")), text("done")) as s:
+        q = s.incoming_request("can_use_tool")
+        s.ok("set_permission_mode", mode="bypassPermissions")
+        s.cancel_of(q)
+        equal(s.result()["result"], "done")
+        check(os.path.exists(s.path("a")), "did not run")
+
+
+def test_strict_mode_refuses_an_open_question(model):
+    with begin(model, tools(bash("touch a")), text("done")) as s:
+        q = s.incoming_request("can_use_tool")
+        s.ok("set_permission_mode", mode="dontAsk")
+        s.cancel_of(q)
+        r = s.tool_result()
+        check(r["is_error"], r["content"])
+        s.result()
+        check(not os.path.exists(s.path("a")), "ran")
+
+
+def test_question_that_is_too_large(model):
+    with begin(model, tools(write("big.txt", "x" * 1_100_000)), text("done")) as s:
+        denied(s, "Error: Permission request is too large to send to the SDK host.")
+        s.result()
+        check(not any(is_question(f) for f in s.frames), "asked")
+
+
+def test_sdk_without_a_callback(model):
+    with Session(model, [tools(bash("touch a")), text("done")]) as s:
+        s.init()
+        s.user("go")
+        r = s.tool_result()
+        check("no approval surface" in r["content"], r["content"])
+        s.result()
+
+
+def test_text_prompt_with_questions(model):
+    with Session(model, [tools(bash("touch a")), text("done")], args=STDIO, sdk=False, text_prompt="go") as s:
+        s.raw("this is not JSON\n")
+        s.user("ignored")
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow"})
+        equal(s.result()["result"], "done")
+        s.exit(0)
+        check(os.path.exists(s.path("a")), "did not run")
+        equal(len(s.requests()), 2)
+
+
+def test_scripts_can_ask_for_questions(model):
+    with Session(model, [tools(bash("touch a")), text("done")], args=STDIO, sdk=False) as s:
+        s.user("go")
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow"})
+        equal(s.result()["result"], "done")
+
+
+def test_stdio_needs_json_lines(model):
+    with Session(model, args=STDIO + ["--output-format", "json"], text_prompt="go") as s:
+        s.exit(1)
+        equal(s.stderr(), "Error: --permission-prompt-tool=stdio requires --output-format=stream-json.\n")
+
+
+def test_named_tool(model):
+    with Session(model, [tools(bash("touch a")), text("done")], args=["--permission-prompt-tool", "mcp__x__y"]) as s:
+        s.init()
+        s.user("go")
+        denied(s, 'Error: Permission prompt tool "mcp__x__y" was not found.')
+    with Session(model, [tools(bash("touch a")), text("done")], args=["--permission-prompt-tool", "Read"]) as s:
+        r = s.init()
+        check("Read" not in s.frames[0]["tools"], "the tool is listed")
+        s.user("go")
+        r = s.tool_result()
+        check(r["content"].startswith('Error: Permission prompt tool "Read" failed'), r["content"])
+        check("Read" not in [t["function"]["name"] for t in s.requests()[0]["body"]["tools"]], "the model sees the tool")
+        check(json.dumps(s.frames).count("can_use_tool") == 0, "asked the host")

@@ -17,6 +17,10 @@ format: Format,
 expose_usage: bool,
 /// The reader went away; nothing more is written.
 broken: bool = false,
+/// Set together with `broken` when a line was too long to send.
+oversized: bool = false,
+
+pub const max_frame_bytes = 16 << 20;
 
 pub fn output(e: *Emitter) c.Output {
     return .{ .ptr = e, .emit = emitErased };
@@ -39,6 +43,26 @@ pub fn emit(e: *Emitter, scope: *const c.Scope, f: c.Frame) void {
     };
 }
 
+/// Writes a control envelope. Only with stream-json, where every line is JSON.
+pub fn control(e: *Emitter, v: json.Value) void {
+    if (e.broken) return;
+    std.debug.assert(e.format == .@"stream-json");
+    e.writeLine(v) catch {
+        e.broken = true;
+        e.rt.root_cancel.set();
+    };
+}
+
+fn writeLine(e: *Emitter, v: json.Value) !void {
+    if (json.encodedLen(v) > max_frame_bytes) {
+        e.oversized = true;
+        return error.FrameTooLarge;
+    }
+    try json.write(e.writer, v, .{ .sort_keys = false });
+    try e.writer.writeByte('\n');
+    try e.writer.flush();
+}
+
 fn write(e: *Emitter, arena: Allocator, scope: *const c.Scope, f: c.Frame) !void {
     if (e.format == .text) {
         const r = f.result;
@@ -51,11 +75,7 @@ fn write(e: *Emitter, arena: Allocator, scope: *const c.Scope, f: c.Frame) !void
     const encoder: frames.Encoder = .{ .arena = arena, .io = e.rt.io, .scope = scope, .expose_usage = e.expose_usage };
     var list: std.ArrayList(json.Value) = .empty;
     try encoder.encode(f, &list);
-    for (list.items) |v| {
-        try json.write(e.writer, v, .{ .sort_keys = false });
-        try e.writer.writeByte('\n');
-        try e.writer.flush();
-    }
+    for (list.items) |v| try e.writeLine(v);
 }
 
 /// `QODER_EXPOSE_TOKEN_USAGE`
@@ -98,4 +118,21 @@ test "frames emitter: formats and broken output" {
     w = .fixed(&small);
     e.emit(&scope, .{ .result = &ok });
     try std.testing.expect(e.broken and t.rt.root_cancel.requested());
+}
+
+test "frames emitter: control lines, and one that is too long" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var e: Emitter = .{ .rt = t.rt, .writer = &w, .format = .@"stream-json", .expose_usage = false };
+    e.control(.{ .string = "a" });
+    try std.testing.expectEqualStrings("\"a\"\n", w.buffered());
+    const long = try std.testing.allocator.alloc(u8, max_frame_bytes);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'x');
+    e.control(.{ .string = long });
+    // Not even a part of it is written.
+    try std.testing.expectEqualStrings("\"a\"\n", w.buffered());
+    try std.testing.expect(e.oversized and e.broken and t.rt.root_cancel.requested());
 }

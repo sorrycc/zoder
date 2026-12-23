@@ -1,0 +1,32 @@
+{
+  "must_pass": [
+    "tests/session_control/test_interrupt_current_turn.py",
+    "tests/permissions/test_can_use_tool.py",
+    "tests/tools/test_permission_canUseTool_allow_passthrough.py",
+    "tests/tools/test_permission_canUseTool_conditional_on_input.py",
+    "tests/tools/test_permission_canUseTool_deny_with_interrupt.py",
+    "tests/tools/test_permission_canUseTool_deny.py",
+    "tests/tools/test_permission_canUseTool_receives_mcp_toolName_format.py",
+    "tests/tools/test_permission_canUseTool_updatedInput.py",
+    "tests/tools/test_permission_canUseTool_updatedPermissions.py",
+    "tests/tools/test_boundary_canUseTool_throws_error.py",
+    "tests/query_mcp/functional/test_mcp_status_empty_when_no_servers.py",
+    "tests/query_mcp/functional/test_sdk_mcp_server_connected_status.py",
+    "tests/query_mcp/functional/test_sdk_mcp_tool_description_passthrough.py",
+    "tests/query_mcp/functional/test_sdk_mcp_annotations_not_echoed_in_status.py",
+    "tests/query_mcp/functional/test_sdk_mcp_close_tears_down_transport.py",
+    "tests/query_mcp/functional/test_server_name_special_chars_prefix.py",
+    "tests/query_mcp/functional/test_sdk_mcp_multiple_servers_isolated.py",
+    "tests/query_mcp/functional/test_sdk_mcp_multi_turn_reuse.py",
+    "tests/query_mcp/functional/test_control_request_timeout_does_not_poison_runner.py"
+  ],
+  "either": {
+    "tests/query_mcp/functional/test_control_request_timeout_does_not_poison_runner.py::test_under_budget_timeout_surfaces_and_runner_closes_cleanly": "skips itself when the program answers within the 1 ms that should have been too short"
+  },
+  "not_run": {
+    "tests/query_model_policy/functional/test_model_policy_e2e.py": "these tests leave out the required `auth` option and look for a field that results do not have; pysdk_cases.py covers the feature",
+    "tests/hooks/functional, tests/query_mcp/functional/test_stdio_*, test_http_*, test_oauth_*": "phase 4",
+    "tests/agents, tests/hooks/functional/test_subagent.py": "phase 5",
+    "tests/rewind_api, tests/plugins_loading_control, tests/session_stores, tests/cloud_agent, tests/test_usage_info.py, tests/auth": "out of scope: rewinding, plugins, session stores, Qoder accounts"
+  }
+}

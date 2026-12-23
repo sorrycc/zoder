@@ -18,6 +18,10 @@ pub const DeferredArgs = struct {
     headless_fast_hooks: bool = false,
     disable_builtin_skills: bool = false,
     strict_mcp_config: bool = false,
+    /// "stdio" or the name of a tool that answers permission questions.
+    permission_prompt_tool: ?[]const u8 = null,
+    /// JSON or files, one per flag.
+    mcp_config: []const []const u8 = &.{},
 };
 
 pub const Args = struct {
@@ -83,6 +87,7 @@ const Id = enum {
     context_window, session_id, include_partial_messages, replay_user_messages, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
     add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, strict_mcp_config,
+    permission_prompt_tool, mcp_config, allowed_mcp_server_names,
     no_session_persistence, continue_latest, resume_session, fork_session, list_sessions,
     ignored, later, unsupported,
     // zig fmt: on
@@ -137,15 +142,16 @@ const options = [_]Option{
     .{ .long = "headless-fast-hooks", .id = .headless_fast_hooks },
     .{ .long = "disable-builtin-skills", .id = .disable_builtin_skills },
     .{ .long = "strict-mcp-config", .id = .strict_mcp_config },
+    // The SDK control protocol.
+    .{ .long = "permission-prompt-tool", .arity = .value, .id = .permission_prompt_tool },
+    .{ .long = "mcp-config", .arity = .value, .id = .mcp_config },
+    // It never limits the servers inside the SDK, the only ones there are yet.
+    .{ .long = "allowed-mcp-server-names", .arity = .value, .id = .allowed_mcp_server_names },
     // Planned for later phases.
     .{ .long = "resume-session-at", .arity = .value, .id = .later },
     .{ .long = "resume-drops-turn", .arity = .value, .id = .later },
     .{ .long = "name", .short = 'n', .arity = .value, .id = .later },
     .{ .long = "delete-session", .arity = .value, .id = .later },
-    .{ .long = "permission-prompt-tool", .arity = .value, .id = .later },
-    .{ .long = "session-mirror", .id = .later },
-    .{ .long = "mcp-config", .arity = .value, .id = .later },
-    .{ .long = "allowed-mcp-server-names", .arity = .value, .id = .later },
     .{ .long = "enable-builtin-skills", .arity = .value, .id = .later },
     .{ .long = "agent", .arity = .value, .id = .later },
     .{ .long = "agents", .arity = .value, .id = .later },
@@ -166,6 +172,7 @@ const options = [_]Option{
     .{ .long = "worktree", .arity = .optional, .id = .unsupported },
     .{ .long = "attachment", .arity = .value, .id = .unsupported },
     .{ .long = "plugin-dir", .arity = .value, .id = .unsupported },
+    .{ .long = "session-mirror", .id = .unsupported },
     .{ .long = "extensions", .short = 'e', .arity = .value, .id = .unsupported },
     .{ .long = "list-extensions", .short = 'l', .id = .unsupported },
     .{ .long = "output-style", .arity = .value, .id = .unsupported },
@@ -226,6 +233,7 @@ const Parser = struct {
     allowed: std.ArrayList([]const u8) = .empty,
     disallowed: std.ArrayList([]const u8) = .empty,
     add_dirs: std.ArrayList([]const u8) = .empty,
+    mcp_config: std.ArrayList([]const u8) = .empty,
     ignored: std.ArrayList([]const u8) = .empty,
     max_output_tokens: ?[]const u8 = null,
     effort: ?[]const u8 = null,
@@ -368,6 +376,9 @@ const Parser = struct {
             .headless_fast_hooks => o.deferred.headless_fast_hooks = true,
             .disable_builtin_skills => o.deferred.disable_builtin_skills = true,
             .strict_mcp_config => o.deferred.strict_mcp_config = true,
+            .permission_prompt_tool => o.deferred.permission_prompt_tool = if (v.len > 0) v else null,
+            .mcp_config => try p.mcp_config.append(p.arena, v),
+            .allowed_mcp_server_names => {},
             .no_session_persistence => o.no_session_persistence = true,
             .continue_latest => o.continue_latest = true,
             .resume_session => o.resume_id = v,
@@ -437,6 +448,7 @@ const Parser = struct {
             }
             o.setting_sources = sources.items;
         }
+        o.deferred.mcp_config = p.mcp_config.items;
         if (o.tools != null) o.tools = p.tools.items;
         o.allowed_tools = p.allowed.items;
         o.disallowed_tools = p.disallowed.items;
@@ -571,6 +583,9 @@ pub const usage =
     \\      --allowed-tools <rules>       Rules that allow calls, such as "Bash(git *)"
     \\      --disallowed-tools <rules>    Rules that deny calls
     \\      --add-dir <dirs>              More directories the agent may use
+    \\      --permission-prompt-tool <t>  Who answers permission questions: stdio, or a
+    \\                                    tool of an SDK program
+    \\      --mcp-config <json|file>      MCP servers inside the SDK program
     \\  -c, --continue                    Continue the latest session here
     \\  -r, --resume <id>                 Continue a session by id or list number
     \\      --fork-session                Continue in a copy of the session
@@ -650,7 +665,7 @@ test "args: messages" {
     try t.fails(&.{ "-p", "x", "-f", "xml" }, "Invalid values:\n  Argument: output-format, Given: \"xml\", Choices: \"text\", \"json\", \"stream-json\"");
     try t.fails(&.{ "-p", "--max-turns", "-1" }, "error: option '--max-turns <count>' argument '-1' is invalid. --max-turns must be a non-negative integer (0 disables the limit)");
     try t.fails(&.{ "-p", "-c", "-r" }, "Cannot combine --continue, --resume, --remote, and --remote-session.");
-    try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported yet by qodercli-zig.");
+    try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported by qodercli-zig.");
     try t.fails(&.{ "-p", "--permission-mode", "plan" }, "Permission mode \"plan\" is not supported by qodercli-zig");
     try t.fails(&.{ "-p", "hi", "--prompt", "yo" }, "Cannot use both a positional prompt and the --prompt flag together");
     try t.fails(&.{ "-p", "--acp" }, "Error: --acp is not supported by qodercli-zig.");

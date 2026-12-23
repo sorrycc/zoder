@@ -1,0 +1,862 @@
+//! The session behind the SDK control protocol. The host drives it with
+//! control requests and user messages; Turns run through `headless.Session`.
+//!
+//! Turns are started only from `run`, at the bottom of the stack. Lines from
+//! the host arrive as continuations, also while a Turn runs, and only change
+//! state or answer at once.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const ids = @import("../base/ids.zig");
+const util = @import("../base/util.zig");
+const c = @import("../runtime/contracts.zig");
+const types = @import("../model/types.zig");
+const providers = @import("../config/providers.zig");
+const Engine = @import("../permission/Engine.zig");
+const Executor = @import("../tools/executor.zig").Executor;
+const Control = @import("../protocol/Control.zig");
+const InputQueue = @import("../protocol/InputQueue.zig");
+const Pending = @import("../protocol/Pending.zig");
+const StdioAsker = @import("../protocol/StdioAsker.zig");
+const envelope = @import("../protocol/envelope.zig");
+const HookEngine = @import("../hooks/Engine.zig");
+const McpClient = @import("../mcp/Client.zig");
+const sdk_mcp = @import("../protocol/sdk_mcp.zig");
+const auth = @import("../mcp/auth.zig");
+const OAuth = @import("../protocol/OAuth.zig");
+const Policy = @import("../protocol/policy.zig").Policy;
+const CustomProvider = @import("../model/custom.zig").CustomProvider;
+const headless = @import("headless.zig");
+const input = @import("input.zig");
+const prompt = @import("../agent/prompt.zig");
+const exit_code = @import("exit_code.zig");
+const Allocator = std.mem.Allocator;
+
+/// What this program really does; also in `init` frames.
+pub const capabilities = [_][]const u8{ "interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1" };
+
+/// Of a tool result that is too large for a hook request.
+const hook_preview_bytes = 32_768;
+const closing_text = "Session is closing";
+const init_required_text = "initialize_required: user message received before successful initialize";
+
+pub const Options = struct {
+    /// The host announced itself as an SDK, which must initialize first.
+    sdk: bool,
+    /// The prompt comes from the arguments; stdin carries only replies.
+    text_prompt: ?[]const u8 = null,
+    /// The host answers permission questions.
+    stdio_prompts: bool,
+    home: []const u8,
+    catalog: providers.Catalog,
+    hooks: *HookEngine,
+    /// null when the model is a recording.
+    custom: ?*CustomProvider,
+    registry: *c.Registry,
+    /// Servers outside the SDK. null until phase 4; their requests are then
+    /// answered as unsupported.
+    manager: ?auth.Manager = null,
+    oauth_limit_ms: u64 = OAuth.default_limit_ms,
+    /// The Python SDK, which knows `mcp_oauth_required`.
+    python: bool = false,
+    /// Servers that `--mcp-config` places inside the SDK.
+    declared_servers: []const []const u8 = &.{},
+    /// Answers permission questions, so the model must not see it.
+    prompt_tool: ?[]const u8 = null,
+    prompt: prompt.SystemOptions,
+};
+
+pub const ControlSession = struct {
+    session: *headless.Session,
+    rt: *c.Runtime,
+    executor: *Executor,
+    o: Options,
+    /// Lives as long as the session.
+    arena: std.heap.ArenaAllocator,
+    control: Control = undefined,
+    asker: StdioAsker = undefined,
+    policy: ?Policy = null,
+    servers: std.ArrayList(*McpClient) = .empty,
+    oauth: ?OAuth = null,
+    queue: InputQueue,
+    phase: enum { awaiting_init, initializing, ready, closing } = .awaiting_init,
+    /// Requests that wait for initialization or for the end of the Turn.
+    waiting: std.ArrayList(*Request) = .empty,
+    init_request: ?*Request = null,
+    input_ended: bool = false,
+    running: bool = false,
+    /// Ids of messages that joined the running Turn.
+    joined: std.ArrayList(ids.Uuid) = .empty,
+    /// Set when the input broke; the session ends with this error.
+    broken: ?[]const u8 = null,
+
+    const Request = struct {
+        arena: std.heap.ArenaAllocator,
+        id: []const u8,
+        name: []const u8,
+        body: json.Value,
+
+        fn create(gpa: Allocator, r: envelope.Request) Allocator.Error!*Request {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const x = try a.create(Request);
+            const id = try a.dupe(u8, r.id);
+            const name = try a.dupe(u8, r.name);
+            const body = try json.clone(a, r.body);
+            x.* = .{ .arena = arena, .id = id, .name = name, .body = body };
+            return x;
+        }
+        fn destroy(x: *Request) void {
+            var arena = x.arena; // holds `x` itself
+            arena.deinit();
+        }
+    };
+
+    pub fn init(s: *ControlSession, session: *headless.Session, executor: *Executor, o: Options) void {
+        s.* = .{
+            .session = session,
+            .rt = session.rt,
+            .executor = executor,
+            .o = o,
+            .arena = .init(session.rt.gpa),
+            .queue = .init(session.rt.gpa),
+        };
+        s.control.init(s.rt, session.emitter, .{ .ptr = s, .func = onEvent });
+        s.control.replies_only = o.text_prompt != null;
+        s.asker = .{ .control = &s.control, .registry = executor.registry, .home = o.home, .warn = .{ .ptr = s, .func = warn } };
+        o.hooks.caller = .{ .ptr = s, .call = callHook };
+        o.hooks.warn = .{ .ptr = s, .func = warn };
+        o.hooks.session.model = .{ .ptr = s, .get = modelName };
+        if (o.stdio_prompts) executor.asker = s.asker.asker();
+        session.o.tasks.main_input = s.queue.mainInput();
+        session.o.capabilities = &capabilities;
+        session.driver = .{ .ptr = s, .run = run, .waiting = hasInput, .next = next, .drain = drain, .announced = announced, .finishing = finishing };
+        s.rt.on_cancel = .{ .ctx = s, .func = onCancel };
+        if (o.manager) |m| {
+            s.oauth = .{ .control = &s.control, .manager = m, .limit_ms = o.oauth_limit_ms, .may_push = o.python };
+            s.oauth.?.start();
+        }
+    }
+
+    /// Only after `session.run` returned and the runtime is idle.
+    pub fn deinit(s: *ControlSession) void {
+        s.rt.on_cancel = null;
+        if (s.o.custom) |p| p.policy = null;
+        if (s.policy) |*p| p.deinit();
+        if (s.oauth) |*x| x.deinit();
+        for (s.servers.items) |x| x.destroy();
+        s.servers.deinit(s.rt.gpa);
+        for (s.waiting.items) |r| r.destroy();
+        s.waiting.deinit(s.rt.gpa);
+        if (s.init_request) |r| r.destroy();
+        s.joined.deinit(s.rt.gpa);
+        s.queue.deinit();
+        s.control.deinit();
+        s.arena.deinit();
+    }
+
+    fn warn(ptr: *anyopaque, text: []const u8) void {
+        from(ptr).session.say("{s}", .{text});
+    }
+
+    fn from(ptr: *anyopaque) *ControlSession {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    // ---- main loop ----------------------------------------------------------
+
+    fn run(ptr: *anyopaque) error{OutOfMemory}!void {
+        const s = from(ptr);
+        defer s.shutDown();
+        s.control.start(.stdin()) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoThread => {
+                s.session.say("Error: cannot start the input thread.", .{});
+                s.session.fatal = exit_code.failure;
+                return;
+            },
+        };
+        try s.session.prepare();
+        if (s.o.text_prompt) |text| {
+            s.phase = .ready;
+            const blocks = [_]types.Block{.{ .text = .{ .text = text } }};
+            _ = try s.queue.push(.{ .blocks = &blocks });
+        }
+        while (!s.rt.root_cancel.requested() and s.phase != .closing) {
+            if (s.init_request) |r| {
+                s.init_request = null;
+                defer r.destroy();
+                try s.initialize(r);
+            } else if (s.phase == .ready and s.waiting.items.len > 0) {
+                const r = s.waiting.orderedRemove(0);
+                defer r.destroy();
+                s.handle(r.id, r.name, r.body);
+            } else if (s.phase == .ready and s.queue.items.items.len > 0) {
+                try next(s);
+            } else if (s.input_ended or s.o.text_prompt != null) {
+                break;
+            } else s.rt.pumpOnce();
+        }
+        if (s.broken) |text| {
+            s.session.silenced = false;
+            s.session.reject(text, null);
+            s.session.fatal = exit_code.failure;
+        }
+    }
+
+    fn shutDown(s: *ControlSession) void {
+        const ends_now = s.phase == .closing or s.rt.root_cancel.requested();
+        for (s.waiting.items) |r| {
+            s.control.fail(r.id, closing_text, null);
+            r.destroy();
+        }
+        s.waiting.clearRetainingCapacity();
+        if (s.oauth) |*x| x.stop();
+        // After the end of the input, background tasks may still report.
+        s.phase = if (ends_now) .closing else .ready;
+        if (ends_now) s.dropQueue();
+        if (s.o.text_prompt == null or ends_now) s.closeChannel(if (s.input_ended) .channel_closed else .session_end);
+        if (ends_now) s.rt.root_cancel.set(); // background tasks end as well
+    }
+
+    fn dropQueue(s: *ControlSession) void {
+        while (s.queue.pop()) |item| {
+            defer item.destroy(s.rt.gpa);
+            if (item.input.uuid) |id| s.lifecycle(id, .discarded);
+        }
+    }
+
+    /// Frees the reader, or reports that the process must leave without that.
+    pub fn finishInput(s: *ControlSession) bool {
+        return s.control.finish();
+    }
+
+    /// Nobody can answer questions any more.
+    fn closeChannel(s: *ControlSession, cause: Pending.CancelCause) void {
+        s.executor.asker = null;
+        s.control.close(cause);
+    }
+
+    /// A signal, or the host does not read any more.
+    fn onCancel(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+        from(ctx.?).closeChannel(.session_end);
+    }
+
+    // ---- input --------------------------------------------------------------
+
+    fn onEvent(ptr: *anyopaque, e: Control.Event) void {
+        const s = from(ptr);
+        switch (e) {
+            .end => {
+                s.input_ended = true;
+                s.closeChannel(.channel_closed);
+            },
+            .broken => |text| {
+                s.broken = std.fmt.allocPrint(s.arena.allocator(), "API Error: {s}", .{text}) catch "API Error: invalid_stream_json";
+                s.session.silenced = true;
+                s.stop();
+            },
+            .cancelled => |id| {
+                s.dropRequest(id);
+                if (s.oauth) |*x| x.cancelRequest(id);
+            },
+            .user => |v| s.receive(v) catch s.outOfMemory(),
+            .request => |r| s.request(r) catch s.outOfMemory(),
+        }
+    }
+
+    fn outOfMemory(s: *ControlSession) void {
+        s.session.say("Error: out of memory", .{});
+        s.session.fatal = exit_code.failure;
+        s.stop();
+    }
+
+    /// Ends the session: cancels the Turn and takes no more input.
+    fn stop(s: *ControlSession) void {
+        s.phase = .closing;
+        s.closeChannel(.session_end);
+        if (s.running) s.session.scope.cancel.set();
+    }
+
+    /// The host gave up on a request that has not started; it wants no reply.
+    fn dropRequest(s: *ControlSession, id: []const u8) void {
+        for (s.waiting.items, 0..) |r, i| if (std.mem.eql(u8, r.id, id)) {
+            s.waiting.orderedRemove(i).destroy();
+            return;
+        };
+    }
+
+    fn receive(s: *ControlSession, v: json.Value) Allocator.Error!void {
+        if (s.phase == .closing) return;
+        if (s.phase == .awaiting_init) {
+            if (s.o.sdk) {
+                s.session.finish(.{ .outcome = .err, .not_started = true, .terminal = "initialize_required", .err = .{ .kind = .invalid_request, .message = init_required_text } });
+                s.session.fatal = exit_code.failure;
+                return s.stop();
+            }
+            s.phase = .ready;
+        }
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const content = json.get(json.get(v, "message") orelse return, "content") orelse return;
+        var m: InputQueue.UserInput = .{ .blocks = &.{} };
+        switch (try input.parseContent(a, content)) {
+            .skip => return,
+            .user => |blocks| m.blocks = blocks,
+            .unsupported => |kind| m.problem = try std.fmt.allocPrint(a, "Unsupported content block type: {s}", .{util.cutUtf8(kind, 64)}),
+        }
+        const id = json.str(v, "uuid");
+        if (ids.isUuid(id)) m.uuid = id;
+        m.priority = std.meta.stringToEnum(InputQueue.Priority, json.str(v, "priority")) orelse .next;
+        m.should_query = json.boolOr(v, "shouldQuery", true);
+        if (m.blocks.len > 0) m.command = std.mem.startsWith(u8, util.trimSpace(m.blocks[0].text.text), "/");
+        switch (try s.queue.push(m)) {
+            .accepted => if (m.uuid) |uuid| s.lifecycle(uuid, .queued),
+            .duplicate => if (s.session.o.args.replay_user_messages) s.replay(a, m) catch {},
+            .full => s.session.say("Warning: too many messages are waiting; one was dropped.", .{}),
+        }
+        if (s.running and m.priority == .now) s.interruptTurn();
+    }
+
+    fn replay(s: *ControlSession, a: Allocator, m: InputQueue.UserInput) Allocator.Error!void {
+        var content = json.emptyArray(a);
+        for (m.blocks) |b| try json.push(&content, try json.object(a, .{ .type = "text", .text = b.text.text }));
+        s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = m.uuid.?[0..36].* } });
+    }
+
+    // ---- turns --------------------------------------------------------------
+
+    fn hasInput(ptr: *anyopaque) bool {
+        return from(ptr).queue.items.items.len > 0;
+    }
+
+    /// Runs one message to its result.
+    fn next(ptr: *anyopaque) error{OutOfMemory}!void {
+        const s = from(ptr);
+        const item = s.queue.pop() orelse return;
+        defer item.destroy(s.rt.gpa);
+        const m = &item.input;
+        s.joined.clearRetainingCapacity();
+        s.running = true;
+        defer {
+            s.running = false;
+            // Every job of the Turn has ended by now.
+            s.session.scope.cancel.reset();
+            s.session.message_uuid = null;
+        }
+        // The exit code follows the last result.
+        s.session.failed = false;
+        if (m.source != .host) return s.session.answerTask(m.blocks[0].text.text);
+        if (m.uuid) |id| s.session.message_uuid = id[0..36].*;
+        if (m.problem) |text| {
+            if (m.uuid) |id| s.lifecycle(id, .started);
+            s.session.reject(text, null);
+        } else if (!m.should_query) {
+            if (m.uuid) |id| s.lifecycle(id, .started);
+            try s.keep(m);
+            if (m.uuid) |id| s.lifecycle(id, .completed);
+            return;
+        } else try s.session.submit(m.blocks);
+        if (m.uuid) |id| s.lifecycle(id, endState(&s.session.result.?));
+    }
+
+    /// Adds a message to the history without asking the model.
+    fn keep(s: *ControlSession, m: *const InputQueue.UserInput) error{OutOfMemory}!void {
+        const log = s.session.o.store.log();
+        try log.vtable.append(log.ptr, .{
+            .uuid = ids.newUuid(s.rt.io),
+            .parent = log.vtable.tip(log.ptr),
+            .timestamp_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
+            .message = .{ .role = .user, .blocks = m.blocks },
+        });
+    }
+
+    fn endState(r: *const c.TurnResult) InputQueue.State {
+        return switch (r.outcome) {
+            .end_turn, .max_turns => .completed,
+            .aborted, .refusal, .err => .cancelled,
+        };
+    }
+
+    fn announced(ptr: *anyopaque) void {
+        const s = from(ptr);
+        if (s.session.message_uuid) |id| s.lifecycle(&id, .started);
+    }
+
+    fn finishing(ptr: *anyopaque, r: *const c.TurnResult) void {
+        const s = from(ptr);
+        for (s.joined.items) |id| s.lifecycle(&id, endState(r));
+        s.joined.clearRetainingCapacity();
+    }
+
+    fn drain(ptr: *anyopaque, a: Allocator) Allocator.Error![]const c.PendingInput {
+        const s = from(ptr);
+        const items = try s.queue.drainForStep(a);
+        defer for (items) |i| i.destroy(s.rt.gpa);
+        var out: std.ArrayList(c.PendingInput) = .empty;
+        for (items) |i| {
+            const m = &i.input;
+            if (m.source != .host) {
+                try out.appendSlice(a, try s.session.joinTask(a, m.blocks[0].text.text));
+                continue;
+            }
+            const uuid: ids.Uuid = if (m.uuid) |id| id[0..36].* else ids.newUuid(s.rt.io);
+            const message = try (types.Message{ .role = .user, .blocks = m.blocks }).clone(a);
+            try out.append(a, .{ .message = message, .source_uuid = uuid });
+            var content = json.emptyArray(a);
+            for (message.blocks) |b| try json.push(&content, try json.object(a, .{ .type = "text", .text = b.text.text }));
+            s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = uuid } });
+            if (m.uuid != null) {
+                s.lifecycle(&uuid, .started);
+                try s.joined.append(s.rt.gpa, uuid);
+            }
+        }
+        return out.items;
+    }
+
+    fn lifecycle(s: *ControlSession, uuid: []const u8, state: InputQueue.State) void {
+        if (!s.queue.mark(uuid, state)) return;
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const own = ids.newUuid(s.rt.io);
+        const frame = json.object(arena.allocator(), .{
+            .type = "command_lifecycle",
+            .command_uuid = uuid,
+            .state = @as([]const u8, @tagName(state)),
+            .uuid = @as([]const u8, &own),
+            .session_id = s.session.scope.session_id,
+        }) catch return;
+        s.session.emitter.emit(s.session.scope, .{ .raw = frame });
+    }
+
+    /// Cancels the main agent, its foreground children and what they asked.
+    fn interruptTurn(s: *ControlSession) void {
+        s.control.pending.cancelOwned(s.session.scope, .interrupted);
+        if (s.running) s.session.scope.cancel.set();
+    }
+
+    // ---- requests -----------------------------------------------------------
+
+    const Known = enum {
+        initialize,
+        end_session,
+        interrupt,
+        cancel_async_message,
+        set_model,
+        set_permission_mode,
+        mcp_status,
+        mcp_set_servers,
+        stop_task,
+        get_models,
+    };
+
+    fn request(s: *ControlSession, r: envelope.Request) Allocator.Error!void {
+        if (s.phase == .closing) return s.control.fail(r.id, closing_text, null);
+        if (s.oauth != null and std.meta.stringToEnum(OAuth.Name, r.name) != null) {
+            if (s.phase != .ready) return s.postpone(r);
+            return s.handle(r.id, r.name, r.body);
+        }
+        const known = std.meta.stringToEnum(Known, r.name) orelse return s.control.unsupported(r.id, r.name);
+        switch (known) {
+            .initialize => {
+                // Without an SDK, a message has already started the session.
+                if (s.phase != .awaiting_init or s.init_request != null) return s.control.fail(r.id, "Already initialized", null);
+                s.phase = .initializing;
+                s.init_request = try .create(s.rt.gpa, r);
+                return;
+            },
+            .end_session, .interrupt => {},
+            // The tools must not change under a running request.
+            .mcp_set_servers => if (s.running or s.phase != .ready) return s.postpone(r),
+            else => if (s.phase != .ready) return s.postpone(r),
+        }
+        s.handle(r.id, r.name, r.body);
+    }
+
+    fn postpone(s: *ControlSession, r: envelope.Request) Allocator.Error!void {
+        const x: *Request = try .create(s.rt.gpa, r);
+        errdefer x.destroy();
+        try s.waiting.append(s.rt.gpa, x);
+    }
+
+    /// Answers a request that may run now.
+    fn handle(s: *ControlSession, id: []const u8, name: []const u8, body: json.Value) void {
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (std.meta.stringToEnum(OAuth.Name, name)) |x|
+            return s.oauth.?.handle(id, x, body) catch s.control.fail(id, "Out of memory", null);
+        s.answer(a, id, std.meta.stringToEnum(Known, name).?, body) catch s.control.fail(id, "Out of memory", null);
+    }
+
+    fn answer(s: *ControlSession, a: Allocator, id: []const u8, known: Known, body: json.Value) Allocator.Error!void {
+        const k = &s.control;
+        switch (known) {
+            .initialize => unreachable, // `request` keeps it for the main loop
+            .end_session => {
+                k.reply(id, null);
+                s.stop();
+            },
+            .interrupt => {
+                s.interruptTurn();
+                const waiting = try s.queue.uuids(a);
+                if (!json.boolean(body, "cancel_queued")) return k.reply(id, try json.object(a, .{ .still_queued = waiting }));
+                s.queue.clearHost();
+                for (waiting) |uuid| s.takenBack(uuid);
+                k.reply(id, try json.object(a, .{ .still_queued = json.emptyArray(a), .cancelled = waiting }));
+            },
+            .cancel_async_message => {
+                const uuid = json.str(body, "message_uuid");
+                if (uuid.len == 0) return k.fail(id, "missing message_uuid", null);
+                const removed = s.queue.removeByUuid(uuid);
+                if (removed) s.takenBack(uuid);
+                k.reply(id, try json.object(a, .{ .cancelled = removed }));
+            },
+            .set_model => {
+                const key = json.str(body, "model");
+                if (key.len == 0) return k.fail(id, "missing model", null);
+                if (!s.setModel(key)) return k.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
+                k.reply(id, null);
+            },
+            .set_permission_mode => {
+                const raw = json.str(body, "mode");
+                if (raw.len == 0) return k.fail(id, "missing mode", null);
+                if (try s.setMode(a, raw)) |problem| return k.fail(id, problem, null);
+                k.reply(id, null);
+            },
+            .mcp_status => k.reply(id, try json.object(a, .{ .servers = try s.serverStatus(a) })),
+            .mcp_set_servers => try s.setServers(a, id, body),
+            .stop_task => {
+                const task = json.str(body, "task_id");
+                if (task.len == 0) return k.fail(id, "missing task_id", null);
+                // A task that is gone or finished counts as stopped.
+                _ = s.session.o.tasks.stop(task, null, .sdk_stop) catch {};
+                k.reply(id, null);
+            },
+            .get_models => k.reply(id, try json.object(a, .{ .models = try s.models(a) })),
+        }
+    }
+
+    /// A message left the queue before anything was kept of it, so the host
+    /// may send it again.
+    fn takenBack(s: *ControlSession, uuid: []const u8) void {
+        s.lifecycle(uuid, .cancelled);
+        s.queue.forget(uuid);
+    }
+
+    /// The running request keeps its model; the next one uses the new one.
+    fn setModel(s: *ControlSession, key: []const u8) bool {
+        const ref = s.o.catalog.find(key) orelse return false;
+        s.session.scope.model_key = ref.model.key;
+        s.session.o.model_display = ref.model.display_name;
+        s.session.o.model_wire = ref.model.id;
+        return true;
+    }
+
+    /// Returns what is wrong with the mode, or null.
+    fn setMode(s: *ControlSession, a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+        const mode = for (std.enums.values(c.PermissionMode)) |m| {
+            if (std.mem.eql(u8, m.wireName(), raw)) break m;
+        } else return try std.fmt.allocPrint(a, "unknown permission_mode: {s}", .{raw});
+        s.session.o.engine.setMode(mode) catch |e| return switch (e) {
+            error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by qodercli-zig", .{raw}),
+            error.Disabled => Engine.disabled_text,
+        };
+        s.executor.reconsider();
+        return null;
+    }
+
+    fn setServers(s: *ControlSession, a: Allocator, id: []const u8, body: json.Value) Allocator.Error!void {
+        const servers = json.get(body, "servers") orelse .null;
+        if (servers != .object) return s.control.fail(id, "`servers` must be an object keyed by server name", null);
+        var errors = json.emptyObject();
+        for (servers.object.keys(), servers.object.values()) |name, config| {
+            if (config != .object) {
+                try json.put(a, &errors, name, .{ .string = "Config must be an object" });
+            } else if (!std.mem.eql(u8, json.str(config, "type"), "sdk")) {
+                try json.put(a, &errors, name, .{ .string = "MCP servers are not supported yet" });
+            }
+        }
+        s.control.reply(id, try json.object(a, .{ .added = json.emptyArray(a), .removed = json.emptyArray(a), .errors = errors }));
+    }
+
+    fn listModels(ptr: *anyopaque, a: Allocator) Allocator.Error!json.Value {
+        return from(ptr).models(a);
+    }
+
+    /// Never contains keys, headers or addresses.
+    fn models(s: *ControlSession, a: Allocator) Allocator.Error!json.Value {
+        var out = json.emptyArray(a);
+        for (s.o.catalog.providers) |p| for (p.models) |m| try json.push(&out, try json.object(a, .{
+            .value = m.key,
+            .displayName = m.display_name,
+            .description = "",
+            .isEnabled = true,
+            .isDefault = std.mem.eql(u8, m.key, s.session.scope.model_key),
+            .source = "custom",
+            .maxInputTokens = m.context_window,
+        }));
+        return out;
+    }
+
+    // ---- MCP servers in the host ----------------------------------------------
+
+    /// Connects the servers of an `initialize` request side by side. One that
+    /// fails is only reported.
+    fn connectServers(s: *ControlSession, a: Allocator, body: json.Value) error{OutOfMemory}!void {
+        const overrides = json.get(body, "sdkMcpToolOverrides") orelse .null;
+        for (json.arr(body, "sdkMcpServers")) |v| {
+            const name = json.asStr(v) orelse continue;
+            if (name.len == 0 or s.server(name) != null) continue;
+            const x: *McpClient = try .create(s.rt, name, sdk_mcp.bridge(&s.control));
+            errdefer x.destroy();
+            x.overrides = try json.clone(x.arena.allocator(), json.get(overrides, name) orelse .null);
+            try s.servers.append(s.rt.gpa, x);
+        }
+        const Wait = struct {
+            open: usize,
+            done: bool = false,
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx.?));
+                w.open -= 1;
+                w.done = w.open == 0;
+            }
+        };
+        if (s.servers.items.len == 0) return;
+        var wait: Wait = .{ .open = s.servers.items.len };
+        for (s.servers.items) |x| x.connect(.{ .ctx = &wait, .func = Wait.on });
+        s.rt.pumpUntil(&wait.done);
+
+        for (s.servers.items) |x| {
+            if (x.status != .connected) continue;
+            s.o.registry.setOwned(.{ .mcp = x.name }, try x.registryTools(a)) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Conflict => {
+                    x.status = .disconnected;
+                    x.problem = "Another tool already has the name of one of its tools";
+                },
+            };
+        }
+        var names: std.ArrayList([]const u8) = .empty;
+        for (s.o.registry.entries.items) |e| try names.append(a, e.tool.spec.name);
+        var hidden: std.ArrayList([]const u8) = .empty;
+        try hidden.appendSlice(a, try s.session.o.engine.hiddenTools(a, names.items));
+        if (s.o.prompt_tool) |t| try hidden.append(a, t);
+        s.session.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items });
+    }
+
+    fn server(s: *ControlSession, name: []const u8) ?*McpClient {
+        for (s.servers.items) |x| if (std.mem.eql(u8, x.name, name)) return x;
+        return null;
+    }
+
+    fn wireStatus(x: McpClient.Status) []const u8 {
+        return switch (x) {
+            .connected => "connected",
+            .pending, .connecting => "pending",
+            .auth_required => "needs-auth",
+            .disabled => "disabled",
+            .disconnected, .blocked => "failed",
+        };
+    }
+
+    const undeclared_text = "The SDK host did not offer this server";
+
+    fn serverStatus(s: *ControlSession, a: Allocator) Allocator.Error!json.Value {
+        var out = json.emptyArray(a);
+        for (s.servers.items) |x| {
+            var list = json.emptyArray(a);
+            for (x.tools) |*t| try json.push(&list, try json.object(a, .{ .name = t.name, .description = t.description, .annotations = try McpClient.statusAnnotations(a, t) }));
+            try json.push(&out, try json.object(a, .{
+                .name = x.name,
+                .status = wireStatus(x.status),
+                .config = .{ .type = "sdk", .name = x.name },
+                .tools = list,
+                .@"error" = @as(?[]const u8, if (x.problem.len > 0) x.problem else null),
+            }));
+        }
+        for (s.o.declared_servers) |name| if (s.server(name) == null) try json.push(&out, try json.object(a, .{
+            .name = name,
+            .status = "failed",
+            .config = .{ .type = "sdk", .name = name },
+            .tools = json.emptyArray(a),
+            .@"error" = undeclared_text,
+        }));
+        if (s.o.manager) |m| for (try m.vtable.statuses(m.ptr, a)) |x| try json.push(&out, try json.object(a, .{
+            .name = x.name,
+            .status = wireStatus(x.status),
+            .config = .{ .type = x.kind, .name = x.name },
+            .tools = json.emptyArray(a),
+            .@"error" = @as(?[]const u8, if (x.problem.len > 0) x.problem else null),
+        }));
+        return out;
+    }
+
+    /// For `init` frames.
+    fn describeServers(s: *ControlSession, a: Allocator) Allocator.Error!void {
+        var out: std.ArrayList(c.InitInfo.McpServer) = .empty;
+        for (s.servers.items) |x| try out.append(a, .{ .name = x.name, .status = wireStatus(x.status) });
+        for (s.o.declared_servers) |name| if (s.server(name) == null) try out.append(a, .{ .name = name, .status = "failed" });
+        s.session.o.mcp_servers = out.items;
+    }
+
+    // ---- hooks --------------------------------------------------------------
+
+    fn modelName(ptr: *const anyopaque) []const u8 {
+        const s: *const ControlSession = @ptrCast(@alignCast(ptr));
+        return s.session.o.model_display;
+    }
+
+    fn callHook(ptr: *anyopaque, r: HookEngine.Request, cont: HookEngine.ReplyCont) bool {
+        const s = from(ptr);
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const relay = s.rt.gpa.create(HookRelay) catch return false;
+        relay.* = .{ .cont = cont };
+        s.sendHook(arena.allocator(), r, relay) catch |e| {
+            s.rt.gpa.destroy(relay);
+            if (e == error.TooLarge) s.session.say("Warning: the input of a hook is too large to send to the SDK host; the hook was skipped.", .{});
+            return false;
+        };
+        return true;
+    }
+
+    fn sendHook(s: *ControlSession, a: Allocator, r: HookEngine.Request, relay: *HookRelay) Pending.SendError!void {
+        const opts: Pending.Options = .{ .kind = .hook_callback, .timeout_ms = r.timeout_ms, .owner = r.scope };
+        const cont: Pending.ReplyCont = .{ .ctx = relay, .func = HookRelay.onReply };
+        var body = try json.object(a, .{ .subtype = "hook_callback", .callback_id = r.id, .input = r.input, .tool_use_id = r.tool_use_id });
+        if (s.control.pending.send(body, opts, cont)) |_| return else |e| if (e != error.TooLarge) return e;
+        // The result of the tool is what makes it large.
+        const response = json.get(r.input, "tool_response") orelse return error.TooLarge;
+        const text = try json.stringifyOpts(a, response, .{ .sort_keys = false });
+        var short = try json.shallowCopy(a, r.input);
+        try json.put(a, &short, "tool_response", try json.object(a, .{
+            .truncated = true,
+            .original_bytes = text.len,
+            .preview = util.cutUtf8(text, hook_preview_bytes),
+        }));
+        body = try json.object(a, .{ .subtype = "hook_callback", .callback_id = r.id, .input = short, .tool_use_id = r.tool_use_id });
+        _ = try s.control.pending.send(body, opts, cont);
+    }
+
+    /// Turns the reply to a control request into the reply of a hook.
+    const HookRelay = struct {
+        cont: HookEngine.ReplyCont,
+
+        fn onReply(ctx: *anyopaque, rt: *c.Runtime, o: Pending.Outcome) void {
+            const relay: *HookRelay = @ptrCast(@alignCast(ctx));
+            const cont = relay.cont;
+            rt.gpa.destroy(relay);
+            cont.func(cont.ctx, rt, switch (o) {
+                .success => |v| .{ .output = v },
+                .failure, .cancelled => .failed,
+            });
+        }
+    };
+
+    /// Tells the hooks that the session begins; the first Turn waits for them.
+    fn startHooks(s: *ControlSession) error{OutOfMemory}!void {
+        const Wait = struct {
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {
+                @as(*bool, @ptrCast(ctx.?)).* = true;
+            }
+        };
+        var done = false;
+        const h = s.o.hooks.hooks();
+        const input_value = try json.object(s.arena.allocator(), .{ .source = @as([]const u8, if (s.session.o.resumed) "resume" else "startup") });
+        h.fire(h.ptr, s.session.scope, .SessionStart, input_value, .{ .ctx = &done, .func = Wait.on });
+        s.rt.pumpUntil(&done);
+    }
+
+    // ---- initialize ---------------------------------------------------------
+
+    fn initialize(s: *ControlSession, r: *Request) error{OutOfMemory}!void {
+        const a = s.arena.allocator();
+        if (try s.setUp(a, r.body)) |problem| {
+            s.control.fail(r.id, problem, null);
+            s.session.reject(problem, null);
+            s.session.fatal = exit_code.failure;
+            return s.stop();
+        }
+        if (s.phase == .closing) return s.control.fail(r.id, closing_text, null);
+        s.session.announce();
+        s.control.reply(r.id, try json.object(a, .{
+            .commands = json.emptyArray(a),
+            .agents = json.emptyArray(a),
+            .skills = json.emptyArray(a),
+            .output_style = "default",
+            .available_output_styles = .{"default"},
+            .models = try s.models(a),
+            .account = json.emptyObject(),
+            .capabilities = @as([]const []const u8, &capabilities),
+            .permissionMode = s.session.o.engine.effectiveMode(s.session.scope).wireName(),
+            .pid = std.c.getpid(),
+        }));
+        try s.startHooks();
+        if (s.phase == .initializing) s.phase = .ready;
+        if (s.oauth) |*x| {
+            x.ready = s.phase == .ready;
+            x.advance();
+        }
+    }
+
+    /// Applies the request, or returns what is wrong with it. Checks
+    /// everything before it changes anything.
+    fn setUp(s: *ControlSession, a: Allocator, body: json.Value) error{OutOfMemory}!?[]const u8 {
+        if (try problemWith(a, body)) |text| return text;
+        const model = json.str(body, "model");
+        if (model.len > 0 and !s.setModel(model)) return try std.fmt.allocPrint(a, "Unknown model: {s}", .{model});
+        const mode = json.str(body, "permissionMode");
+        if (mode.len > 0) if (try s.setMode(a, mode)) |text| return text;
+        if (json.get(body, "includePartialMessages")) |v| if (v == .bool) {
+            s.session.o.args.include_partial_messages = v.bool;
+        };
+        if (json.get(body, "systemPrompt")) |v| if (v == .string) {
+            s.o.prompt.override = v.string;
+        };
+        if (json.get(body, "appendSystemPrompt")) |v| if (v == .string) {
+            s.o.prompt.append = v.string;
+        };
+        // The request is freed after this call.
+        const own = try json.object(a, .{ .o = s.o.prompt.override, .a = s.o.prompt.append });
+        const kept = try json.clone(a, own);
+        s.o.prompt.override = if (json.get(kept, "o")) |v| v.string else null;
+        s.o.prompt.append = if (json.get(kept, "a")) |v| v.string else null;
+        if (json.boolean(body, "modelPolicyProvider")) if (s.o.custom) |p| {
+            s.policy = .{ .control = &s.control, .selector = &p.selector, .scope = s.session.scope, .models = .{ .ptr = s, .list = listModels } };
+            p.policy = s.policy.?.modelPolicy();
+        };
+        if (json.get(body, "hooks")) |v| try s.o.hooks.registerCallbacks(v);
+        try s.connectServers(a, body);
+        try s.describeServers(a);
+        s.o.prompt.tools = s.session.scope.tools;
+        s.session.setSystem(try prompt.system(a, s.o.prompt));
+        return null;
+    }
+
+    fn problemWith(a: Allocator, body: json.Value) Allocator.Error!?[]const u8 {
+        if (json.get(body, "agents")) |v| if (filled(v)) return "SDK agents are not supported yet";
+        if (json.get(body, "skills")) |v| if (v != .null) {
+            if (v != .array) return "invalid skills allowlist";
+            for (v.array.items) |x| if (x != .string) return "invalid skills allowlist";
+        };
+        if (json.boolean(body, "enableFileCheckpointing")) return "File checkpointing is not supported by qodercli-zig";
+        for ([_][]const u8{ "memory", "evolution", "hostActions", "goalMaxTurns", "resolveSessionArtifacts", "asyncUserInteraction", "modelRequestPatches" }) |name| {
+            if (json.get(body, name)) |v| if (filled(v)) return try std.fmt.allocPrint(a, "Unsupported initialize option: {s}", .{name});
+        }
+        return null;
+    }
+
+    fn filled(v: json.Value) bool {
+        return switch (v) {
+            .null => false,
+            .bool => |b| b,
+            .array => |x| x.items.len > 0,
+            .object => |x| x.count() > 0,
+            .string => |x| x.len > 0,
+            else => true,
+        };
+    }
+};

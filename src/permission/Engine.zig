@@ -33,6 +33,12 @@ data: DataPaths,
 readable: []const []const u8,
 mode: c.PermissionMode,
 bypass_disabled: bool,
+/// Added by permission updates, for this session only.
+directories: []const []const u8 = &.{},
+/// Grows with every change of the rules or the mode.
+changes: u64 = 0,
+/// Slows down `recheck`, so that tests can act before it ends.
+test_recheck_ms: u64 = 0,
 
 const Lists = std.EnumArray(c.RuleBehavior, []const []const u8);
 
@@ -135,7 +141,9 @@ fn rebuild(e: *Engine) error{OutOfMemory}!void {
         };
         @field(s, @tagName(b)) = out.items;
     }
+    s.directories = try dupe(a, e.directories);
     e.snapshot = s;
+    e.changes += 1;
     old.release();
 }
 
@@ -180,6 +188,7 @@ pub fn setMode(e: *Engine, m: c.PermissionMode) error{ UnsupportedMode, Disabled
     if (m == .auto or m == .plan) return error.UnsupportedMode;
     if (m == .bypass_permissions and e.bypass_disabled) return error.Disabled;
     e.mode = m;
+    e.changes += 1;
 }
 
 // ---- updates ----------------------------------------------------------------
@@ -201,10 +210,13 @@ pub fn applyUpdates(e: *Engine, list: []const c.PermissionUpdate) error{ OutOfMe
         if (m == .auto or m == .plan or (m == .bypass_permissions and e.bypass_disabled)) return error.UnsupportedMode;
     };
     var next = e.sources;
+    var directories = e.directories;
     const a = e.arena.allocator();
     var saved: std.EnumSet(c.RuleSource) = .empty;
     for (list) |u| switch (u) {
-        .set_mode, .add_directories, .remove_directories => {},
+        .set_mode => {},
+        .add_directories => |x| directories = try e.withDirectories(directories, x.directories, true),
+        .remove_directories => |x| directories = try e.withDirectories(directories, x.directories, false),
         inline .add_rules, .replace_rules, .remove_rules => |x, tag| {
             const slot = next.getPtr(x.destination).getPtr(x.behavior);
             var out: std.ArrayList([]const u8) = .empty;
@@ -218,9 +230,12 @@ pub fn applyUpdates(e: *Engine, list: []const c.PermissionUpdate) error{ OutOfMe
         },
     };
     const before = e.sources;
+    const old_directories = e.directories;
     e.sources = next;
+    e.directories = directories;
     e.rebuild() catch |err| {
         e.sources = before;
+        e.directories = old_directories;
         return err;
     };
     for (list) |u| if (u == .set_mode) {
@@ -230,6 +245,23 @@ pub fn applyUpdates(e: *Engine, list: []const c.PermissionUpdate) error{ OutOfMe
         updates_mod.save(a, e.rt.io, e.data, list) catch return error.Persist;
         break;
     };
+}
+
+/// Each directory counts as given and as its real path.
+fn withDirectories(e: *Engine, old: []const []const u8, given: []const []const u8, add: bool) error{OutOfMemory}![]const []const u8 {
+    const a = e.arena.allocator();
+    var named: std.ArrayList([]const u8) = .empty;
+    for (given) |raw| {
+        if (!std.fs.path.isAbsolute(raw)) continue;
+        const path = try std.fs.path.resolve(a, &.{raw});
+        try named.append(a, path);
+        const real = std.Io.Dir.cwd().realPathFileAlloc(e.rt.io, path, a) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else continue;
+        if (!std.mem.eql(u8, real, path)) try named.append(a, real);
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (old) |d| if (!analyze.oneOf(named.items, d)) try out.append(a, d);
+    if (add) try out.appendSlice(a, named.items);
+    return out.items;
 }
 
 // ---- checks -----------------------------------------------------------------
@@ -256,7 +288,7 @@ pub const Access = struct {
     pub fn read(x: Access, a: Allocator, facts: paths.Facts) Allocator.Error!Answer {
         const s = x.s orelse return .automatic;
         if (s.toolRule(.deny, "Read") != null) return .denied;
-        const own = try paths.checkRead(a, s, x.scope.workspace, try internalDirs(a, x.e.?, x.scope), facts);
+        const own = try paths.checkRead(a, s, try s.workspace(a, x.scope.workspace), try internalDirs(a, x.e.?, x.scope), facts);
         return switch (try combine(a, s, "Read", .none, x.mode, own)) {
             .allow => .automatic,
             .ask => .asks,
@@ -272,7 +304,7 @@ pub const Access = struct {
     /// For files found below a directory without following links.
     pub fn hides(x: Access, a: Allocator, path: []const u8) Allocator.Error!bool {
         const s = x.s orelse return false;
-        return try paths.readDeny(a, s, x.scope.workspace, .{ .lexical = path, .real = null }) != null;
+        return try paths.readDeny(a, s, try s.workspace(a, x.scope.workspace), .{ .lexical = path, .real = null }) != null;
     }
 };
 
@@ -322,6 +354,7 @@ fn start(e: *Engine, call: *c.ToolCall, target: c.PermissionTarget, hook: c.Hook
 }
 
 fn work(arena: Allocator, x: *Check) c.Runtime.Result {
+    if (x.again and x.e.test_recheck_ms > 0) std.Io.sleep(x.e.rt.io, .fromMilliseconds(@intCast(x.e.test_recheck_ms)), .awake) catch {};
     x.decision = decide(arena, x) catch
         // Undecided is not allowed.
         .{ .deny = .{ .kind = .other, .message = "Out of memory while checking permissions." } };
@@ -359,7 +392,7 @@ fn decide(a: Allocator, x: *Check) Allocator.Error!c.Decision {
 /// What the kind of tool says, before tool-level rules and the mode.
 fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.Decision {
     const io = x.e.rt.io;
-    const w = x.scope.workspace;
+    const w = try s.workspace(a, x.scope.workspace);
     switch (x.target.kind) {
         .read_path => |p| return paths.checkRead(a, s, w, try internalDirs(a, x.e, x.scope), try paths.resolve(a, io, p)),
         .write_path => |p| return paths.checkWrite(a, s, w, try paths.resolve(a, io, p)),
@@ -379,14 +412,16 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
                 };
             }
             if (x.target.default == .allow) return .{ .allow = .{} };
-            return .{ .ask = .{ .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow {s}?", .{x.target.tool}) }, .fillable = true } };
+            const suggestions = try a.alloc(c.PermissionUpdate, 1);
+            suggestions[0] = .{ .add_rules = .{ .rules = try a.dupe([]const u8, &.{x.target.tool}), .behavior = .allow, .destination = .local } };
+            return .{ .ask = .{ .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow {s}?", .{x.target.tool}) }, .fillable = true, .suggestions = suggestions } };
         },
     }
 }
 
 fn stillDenied(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.Decision {
     const io = x.e.rt.io;
-    const w = x.scope.workspace;
+    const w = try s.workspace(a, x.scope.workspace);
     const reason: ?c.Reason = switch (x.target.kind) {
         .read_path => |p| try paths.readDeny(a, s, w, try paths.resolve(a, io, p)),
         .write_path => |p| try paths.writeDeny(a, s, w, try paths.resolve(a, io, p)),
@@ -417,7 +452,7 @@ fn bashInput(a: Allocator, x: *Check, s: *const Snapshot, command: []const u8, c
         .command = command,
         .cwd = cwd,
         .s = s,
-        .w = x.scope.workspace,
+        .w = try s.workspace(a, x.scope.workspace),
         .internal = try internalDirs(a, x.e, x.scope),
         .io = x.e.rt.io,
         .env = x.e.rt.env,

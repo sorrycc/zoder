@@ -55,6 +55,25 @@ pub const Options = struct {
     store: *Store,
     tasks: *Tasks,
     resumed: bool = false,
+    /// For `init` frames.
+    capabilities: []const []const u8 = &.{},
+    mcp_servers: []const c.InitInfo.McpServer = &.{},
+};
+
+/// Takes over where the input comes from: the SDK control session.
+pub const Driver = struct {
+    ptr: *anyopaque,
+    /// Runs until there is no more input. Called instead of reading stdin.
+    run: *const fn (*anyopaque) error{OutOfMemory}!void,
+    /// Input that waits, and running it. Used while background tasks end.
+    waiting: *const fn (*anyopaque) bool,
+    next: *const fn (*anyopaque) error{OutOfMemory}!void,
+    /// Joins a running Turn after its tool results.
+    drain: *const fn (*anyopaque, Allocator) Allocator.Error![]const c.PendingInput,
+    /// After the `init` frame of a submission.
+    announced: *const fn (*anyopaque) void,
+    /// Before a result is written.
+    finishing: *const fn (*anyopaque, *const c.TurnResult) void,
 };
 
 pub const Session = struct {
@@ -66,6 +85,11 @@ pub const Session = struct {
     o: Options,
     compactor: Compactor,
     before_request: [1]c.BeforeRequest,
+    driver: ?Driver = null,
+    /// The id the host gave the message that is being submitted.
+    message_uuid: ?c.Uuid = null,
+    /// Results are not written any more; a protocol error is reported instead.
+    silenced: bool = false,
 
     context: Context = .{},
     /// The next user message is the first one of the session.
@@ -137,15 +161,22 @@ pub const Session = struct {
     /// Runs the whole session and returns the exit code.
     pub fn run(s: *Session) error{OutOfMemory}!u8 {
         defer signals.remove();
-        if (s.o.args.input_format == .@"stream-json") try s.runLines() else try s.runText();
+        if (s.driver) |d| {
+            signals.install(s.rt);
+            try d.run(d.ptr);
+        } else if (s.o.args.input_format == .@"stream-json") try s.runLines() else try s.runText();
         try s.windDown();
         if (s.emitter.format == .json) if (s.result) |*r| s.emitter.emit(s.scope, .{ .result = r });
+        if (s.emitter.oversized) {
+            s.say("Error: an output line is larger than {d} MiB.", .{Emitter.max_frame_bytes >> 20});
+            return exit_code.failure;
+        }
         if (s.emitter.broken) return exit_code.success; // the reader left; nothing went wrong here
         if (signals.received()) |code| return code;
         return s.fatal orelse if (s.failed) exit_code.failure else exit_code.success;
     }
 
-    fn say(s: *Session, comptime fmt: []const u8, args: anytype) void {
+    pub fn say(s: *Session, comptime fmt: []const u8, args: anytype) void {
         s.o.stderr.print(fmt ++ "\n", args) catch {};
         s.o.stderr.flush() catch {};
     }
@@ -247,13 +278,26 @@ pub const Session = struct {
 
     // ---- one submission -----------------------------------------------------
 
-    fn announce(s: *Session) void {
+    pub fn announce(s: *Session) void {
         s.emitter.emit(s.scope, .{ .init = .{
             .cwd = s.scope.cwd,
             .model_display = s.o.model_display,
             .permission_mode = s.o.engine.effectiveMode(s.scope),
             .tools = s.scope.tools.names,
+            .mcp_servers = s.o.mcp_servers,
+            .capabilities = s.o.capabilities,
         } });
+    }
+
+    /// Starts collecting the context of the first message.
+    pub fn prepare(s: *Session) error{OutOfMemory}!void {
+        if (s.first) try s.context.start(s);
+    }
+
+    /// Between Turns only: what the model sees from the next request on.
+    pub fn setSystem(s: *Session, system: []const Block) void {
+        s.o.system = system;
+        s.compactor.system = system;
     }
 
     /// Writes the records that belong to a new run and a new prompt.
@@ -277,8 +321,9 @@ pub const Session = struct {
     }
 
     /// Runs one prompt to its result.
-    fn submit(s: *Session, user: []const Block) error{OutOfMemory}!void {
+    pub fn submit(s: *Session, user: []const Block) error{OutOfMemory}!void {
         s.announce();
+        if (s.driver) |d| d.announced(d.ptr);
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -292,7 +337,7 @@ pub const Session = struct {
         if (s.o.args.replay_user_messages) {
             var content = json.emptyArray(a);
             for (user) |b| try json.push(&content, try json.object(a, .{ .type = "text", .text = b.text.text }));
-            s.emitter.emit(s.scope, .{ .user_replay = .{ .content = content, .uuid = ids.newUuid(s.rt.io) } });
+            s.emitter.emit(s.scope, .{ .user_replay = .{ .content = content, .uuid = s.message_uuid orelse ids.newUuid(s.rt.io) } });
         }
 
         var blocks: std.ArrayList(Block) = .empty;
@@ -373,17 +418,19 @@ pub const Session = struct {
     }
 
     fn report(s: *Session) void {
+        if (s.silenced) return;
+        if (s.driver) |d| d.finishing(d.ptr, &s.result.?);
         if (s.emitter.format != .json) s.emitter.emit(s.scope, .{ .result = &s.result.? });
     }
 
     /// Reports a failure of input that never reaches the model.
-    fn reject(s: *Session, message: []const u8, code: ?u32) void {
+    pub fn reject(s: *Session, message: []const u8, code: ?u32) void {
         s.finish(.{ .outcome = .err, .not_started = true, .numeric_code = code, .err = .{ .kind = .invalid_request, .message = message } });
         s.failed = true;
     }
 
     /// Reports something other than a Turn.
-    fn finish(s: *Session, r: c.TurnResult) void {
+    pub fn finish(s: *Session, r: c.TurnResult) void {
         s.keep(&r) catch {
             s.result = .{ .outcome = .err, .err = .{ .kind = .unknown, .message = "Out of memory." } };
         };
@@ -460,7 +507,20 @@ pub const Session = struct {
     /// Joins the running Turn after its tool results.
     fn drain(ptr: *anyopaque, _: *c.Scope, a: Allocator) Allocator.Error![]const c.PendingInput {
         const s: *Session = @ptrCast(@alignCast(ptr));
+        if (s.driver) |d| return d.drain(d.ptr, a);
         return s.takeQueue(a, "{s}");
+    }
+
+    /// One notification that joins the running Turn, with its frame.
+    pub fn joinTask(s: *Session, a: Allocator, text: []const u8) Allocator.Error![]const c.PendingInput {
+        try s.queue.append(s.rt.gpa, try s.rt.gpa.dupe(u8, text));
+        return s.takeQueue(a, "{s}");
+    }
+
+    /// One notification that gets a Turn of its own.
+    pub fn answerTask(s: *Session, text: []const u8) error{OutOfMemory}!void {
+        try s.queue.append(s.rt.gpa, try s.rt.gpa.dupe(u8, text));
+        try s.answerTasks();
     }
 
     /// Nothing is running: the queue gets a Turn of its own.
@@ -480,8 +540,9 @@ pub const Session = struct {
         const ceiling = waitCeiling(s.o.env);
         var idle_since = util.monoMs(s.rt.io);
         while (!s.rt.root_cancel.requested() and !s.hopeless and s.fatal == null) {
-            if (s.queue.items.len > 0) {
-                try s.answerTasks();
+            const more = if (s.driver) |d| d.waiting(d.ptr) else s.queue.items.len > 0;
+            if (more) {
+                if (s.driver) |d| try d.next(d.ptr) else try s.answerTasks();
                 idle_since = util.monoMs(s.rt.io);
                 continue;
             }
@@ -495,7 +556,8 @@ pub const Session = struct {
         }
         tasks.closing = true;
         tasks.stopAll(.shutdown);
-        const limit = util.monoMs(s.rt.io) + stop_limit_ms;
+        // The SDK kills the process five seconds after SIGTERM.
+        const limit = util.monoMs(s.rt.io) + @as(i64, if (s.driver != null) driven_stop_limit_ms else stop_limit_ms);
         while (tasks.running() > 0 and util.monoMs(s.rt.io) < limit) try s.pumpFor(100);
     }
 
@@ -510,6 +572,7 @@ pub const Session = struct {
 const max_queue = 1000;
 const deadline_slack_ms = 5_000;
 const stop_limit_ms = 10_000;
+const driven_stop_limit_ms = 2_000;
 
 const notification_text =
     \\<system-reminder>

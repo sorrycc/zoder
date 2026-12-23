@@ -2,3 +2,4 @@
 zig-out/
 zig-pkg/
 .claude/worktrees/
+__pycache__/

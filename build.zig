@@ -73,6 +73,13 @@ pub fn build(b: *std.Build) void {
         step.has_side_effects = true;
         b.step(x[0], "Compare with ripgrep or tree-sitter-bash").dependOn(&step.step);
     }
+    // Talks to the program like an SDK does.
+    const control = b.addSystemCommand(&.{ "python3", "tests/sdk/control_test.py" });
+    control.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
+    control.addPrefixedArtifactArg("--binary=", exe);
+    control.has_side_effects = true;
+    b.step("control", "Test the control protocol of the Agent SDKs").dependOn(&control.step);
+
     // The transcript must survive a kill at any moment.
     const crash = b.addSystemCommand(&.{ "bun", "tests/crash/kill9.ts" });
     crash.addArtifactArg(exe);

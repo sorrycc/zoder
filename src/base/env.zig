@@ -28,6 +28,9 @@ const always_allowed = [_][]const u8{
     "DESCRIPTION", "EVENT_NAME",          "GITHUB_ENV", "IS_PULL_REQUEST", "ISSUES_TO_TRIAGE",   "ISSUE_BODY",       "ISSUE_NUMBER",
     "ISSUE_TITLE", "PULL_REQUEST_NUMBER", "REPOSITORY", "TITLE",           "TRIGGERING_ACTOR",
 };
+/// Credentials of a Qoder account, which an SDK passes on. Nothing here uses
+/// them, and no command has any business with them.
+const account_secrets = [_][]const u8{ "QODER_SDK_AUTH_PAYLOAD_FILE", "QODER_PERSONAL_ACCESS_TOKEN", "QODER_SERVICE_ACCOUNT_KEY" };
 const never_allowed = [_][]const u8{
     "CLIENT_ID",          "DB_URI",       "CONNECTION_STRING",    "AWS_DEFAULT_REGION",   "AZURE_CLIENT_ID",     "AZURE_TENANT_ID", "SLACK_WEBHOOK_URL",
     "TWILIO_ACCOUNT_SID", "DATABASE_URL", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_ACCOUNT", "FIREBASE_PROJECT_ID",
@@ -65,7 +68,7 @@ pub fn filter(arena: Allocator, env: *const Environ.Map, o: Options) Allocator.E
         local = try compile(arena, local_url);
     }
     for (env.keys(), env.values()) |key, value| {
-        if (listed(o.hidden, key)) continue;
+        if (listed(o.hidden, key) or listed(&account_secrets, key)) continue;
         if (o.clean_git and listed(git.selector_vars, key)) continue;
         if (redact and !std.ascii.startsWithIgnoreCase(key, "QODER_CLI_")) {
             if (patterns.?.isMatch(value)) continue;

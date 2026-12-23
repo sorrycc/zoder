@@ -25,6 +25,12 @@ pub fn set(c: *Cancel) void {
     c.flag.store(true, .release);
 }
 
+/// Makes the token usable for the next turn of the same agent. Only while no
+/// job looks at it. A canceled parent still counts.
+pub fn reset(c: *Cancel) void {
+    c.flag.store(false, .release);
+}
+
 /// Worker threads only. Returns `error.Canceled` as soon as the token is set.
 pub fn sleep(c: *const Cancel, io: Io, ms: u64) error{Canceled}!void {
     var left = ms;

@@ -3,11 +3,11 @@
 A headless qodercli in Zig: one small binary for scripts, CI, evaluations and
 the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
-**Status: phase 2 of 5.** The agent loop, configuration, four model protocols,
+**Status: phase 3 of 5.** The agent loop, configuration, four model protocols,
 all output formats, the tools Read, Write, Edit, Glob, Grep, Bash and TaskStop,
-permissions, saved sessions and compaction work. There is no SDK control
-protocol, MCP, hooks, skills or subagents yet; flags that need them fail with a
-message.
+permissions, saved sessions, compaction and the control protocol of the Agent
+SDKs work. MCP servers and hooks exist only inside an SDK program; there are no
+skills or subagents yet. Flags that need what is missing fail with a message.
 
 ## Use
 
@@ -55,6 +55,26 @@ Sessions, long tool output and saved rules are in `~/.qodercli-zig`
 | 42 | No input, no usable model, or no such session |
 | 130, 143 | Stopped by SIGINT, SIGTERM |
 
+## Agent SDKs
+
+An SDK starts one process per session and talks to it over stdin and stdout.
+Turns, interrupts, permission callbacks, hooks, MCP servers inside the SDK
+program and `resolve_model` work. Models come from the settings above or from
+`resolve_model`; the Qoder account that the SDKs ask for is not used, so
+`qodercli_auth()` is enough.
+
+| SDK | How |
+|---|---|
+| Python, up to v1.0.17 | `QoderAgentOptions(cli_path=".../qodercli-zig")` |
+| Python, v1.0.18 and later | [`adapters/python`](adapters/python/qodercli_zig_transport.py), a transport of a few lines |
+| TypeScript | [`adapters/typescript`](adapters/typescript/qodercli-zig-transport.ts), a transport |
+
+Requests and options that are not supported fail at once with a message.
+
+Without an SDK, `--permission-prompt-tool stdio` opens the same channel for
+permission questions. Plain `--input-format stream-json` stays as it was: one
+line after the other, and nobody to ask.
+
 ## Build
 
 Needs Zig 0.17.1 on macOS or Linux.
@@ -69,13 +89,18 @@ Needs Zig 0.17.1 on macOS or Linux.
 | `zig build rg-diff` | Comparison of Grep and Glob with ripgrep |
 | `zig build shell-diff` | Comparison of the command parser with the one in qodercli |
 | `zig build crash` | Kills sessions at random moments and resumes them |
+| `zig build control` | Tests of the control protocol; needs python3 |
+| `tests/sdk/run-pysdk.sh v1.0.17` | Tests of the Python SDK; needs `PYSDK_DIR` (default `~/Projects/qoder-agent-sdk-python`) |
+| `tests/sdk/run-pysdk.sh v1.0.20 --transport zig` | The same through the adapter |
+| `node tests/sdk/ts-smoke.mjs` | The TypeScript SDK; needs `TSSDK_DIR` (default `~/Projects/qoder-agent-sdk-typescript`) |
 | `bun tests/parity/generate.ts` | Regenerates tool definitions and tables from qodercli |
 
 The parity suite runs both programs against the same mock provider and compares
 exit codes, output and requests. Intended differences are in
 [`tests/parity/ALLOWED_DIFFS.md`](tests/parity/ALLOWED_DIFFS.md).
 
-`QODERCLI_ZIG_TEST_TOOLS=1` registers `StubEcho`, a tool for testing the loop.
+`QODERCLI_ZIG_TEST_TOOLS=1` registers `StubEcho`, a tool for testing the loop,
+and enables the other `QODERCLI_ZIG_TEST_*` variables that the protocol tests use.
 
 ## Size and speed
 
@@ -98,10 +123,12 @@ Release build on an Apple silicon Mac, next to the figures for qodercli 1.2.2:
 | `src/tools` | The executor and the tools; `search/` walks and searches, `shell/` runs processes |
 | `src/permission` | Rules, paths and modes; `shell/` analyzes commands |
 | `src/session` | Transcripts, resuming, choosing a session |
-| `src/hooks` | An engine without hooks, for phase 4 to fill in |
+| `src/hooks` | Runs the callbacks of an SDK program; phase 4 adds the other kinds |
+| `src/mcp` | A client for MCP servers inside an SDK program |
 | `src/agent` | System prompt, AGENTS.md, git context, compaction |
-| `src/protocol` | Output frames |
-| `src/cli` | Arguments and the headless session |
+| `src/protocol` | Output frames and the control protocol |
+| `src/cli` | Arguments, the headless session and the one behind an SDK |
+| `adapters` | Transports for the SDKs |
 
 Code taken from other projects is listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
