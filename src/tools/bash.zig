@@ -37,6 +37,8 @@ pub const Bash = struct {
     env: env_mod.Options = .{},
     /// How long a command may run in the background by default.
     background_timeout_ms: u64 = 600_000,
+    /// Terminate a command whose output file exceeds this size.
+    max_output_bytes: u64 = Process.default_max_output_bytes,
     /// What hooks want each command to have in its environment, as a script.
     session_env: ?struct { ctx: *anyopaque, script: *const fn (*anyopaque, session_id: []const u8) ?[]const u8 } = null,
 
@@ -352,6 +354,7 @@ fn launch(r: *Run) Allocator.Error!void {
         .cwd = r.cwd,
         .output = r.output,
         .timeout_ms = r.timeout_ms,
+        .max_output_bytes = r.b.max_output_bytes,
         // A background command belongs to the session, not to the call.
         .cancel = if (r.background) &r.rt.root_cancel else r.call.?.cancel,
         .on_deadline = if (r.detachable) .{ .ctx = r, .func = onDeadline } else null,
@@ -370,13 +373,15 @@ fn onStarted(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
         return r.answer(Host.failure(a, "Out of memory", false));
     };
     const id: []const u8 = a.dupe(u8, &r.id) catch "";
+    const output_file = a.dupe(u8, r.output) catch "";
+    const command = a.dupe(u8, r.command) catch "";
     r.answer(.{
-        .content = .{ .string = std.fmt.allocPrint(a, "Command running in background with ID: {s}. Output is being written to: {s}.{s} To check interim output, use Read on that file path.", .{ id, r.output, whenDone(r) }) catch "" },
+        .content = .{ .string = std.fmt.allocPrint(a, "Command running in background with ID: {s}. Output is being written to: {s}.{s} To check interim output, use Read on that file path.", .{ id, output_file, whenDone(r) }) catch "" },
         .structured = json.object(a, .{
             .kind = "backgrounded",
             .taskId = id,
-            .outputFile = r.output,
-            .command = r.command,
+            .outputFile = output_file,
+            .command = command,
             .stdout = std.fmt.allocPrint(a, "Background process started with ID {s}.", .{id}) catch "",
             .initialOutput = "",
             .pid = r.process.?.pid.load(.acquire),
@@ -454,13 +459,15 @@ fn afterTail(ctx: ?*anyopaque, _: *c.Runtime, res: c.Runtime.Result) void {
     const r: *Run = @ptrCast(@alignCast(ctx.?));
     const a = r.call.?.arena;
     const id: []const u8 = a.dupe(u8, &r.id) catch "";
+    const output_file = a.dupe(u8, r.output) catch "";
+    const command = a.dupe(u8, r.command) catch "";
     const line = std.fmt.allocPrint(a, "Command did not complete within its {d}s timeout and was moved to the background (ID: {s}).", .{ @max(1, (r.timeout_ms + 500) / 1000), id }) catch "";
     r.answer(.{
         .content = .{ .string = std.fmt.allocPrint(a, "{s}{s}{s} Output is being written to: {s}.{s} If it is still running after {s} in the background, it will be stopped and you will be notified. It is running now: do not start a second copy while it runs. If it is no longer needed, stop it with TaskStop.{s} To check interim output, use Read on that file path.", .{
             res.text,
             if (res.text.len > 0) "\n" else "",
             line,
-            r.output,
+            output_file,
             whenDone(r),
             duration(a, r.b.background_timeout_ms) catch "",
             if (res.text.len > 0) "" else " No output had been read from it when it was moved. A program that buffers its output, or a pipe into one such as tail, can keep the output file empty until the command finishes.",
@@ -469,8 +476,8 @@ fn afterTail(ctx: ?*anyopaque, _: *c.Runtime, res: c.Runtime.Result) void {
             .kind = "backgrounded",
             .pid = r.process.?.pid.load(.acquire),
             .taskId = id,
-            .outputFile = r.output,
-            .command = r.command,
+            .outputFile = output_file,
+            .command = command,
             .stdout = line,
             .initialOutput = res.text,
             .backgroundReason = "timeout",
@@ -511,6 +518,7 @@ fn finishTask(r: *Run) void {
     const e = r.process.?.exit;
     // A command that moved to the background still wrote it; nobody reads it.
     if (!r.background) Io.Dir.cwd().deleteFile(r.rt.io, r.cwd_file) catch {};
+    appendExitMarker(r.rt.io, r.output, e);
     const expected = e.code == 1 and e.signal == null and r.exit_one.len > 0;
     if (e.why == .timeout) if (r.b.tasks.find(&r.id)) |t| {
         t.stop_reason = .time_limit;
@@ -521,6 +529,39 @@ fn finishTask(r: *Run) void {
         .exit_note = if (expected) r.exit_one else "",
     });
     r.destroy();
+}
+
+/// Matches QC `TaskOutput.appendExitMarker`: tells readers of a background
+/// output file how the command ended. Refuses symlinks and ignores I/O errors.
+fn appendExitMarker(io: Io, path: []const u8, exit: Process.Exit) void {
+    if (exit.failed != null) return;
+    if (path.len > std.fs.max_path_bytes) return;
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+
+    var line_buf: [64]u8 = undefined;
+    const killed = exit.why != .none or exit.signal != null;
+    const text = if (killed) "\n[killed]\n" else std.fmt.bufPrint(&line_buf, "\n[exited with code {d}]\n", .{exit.code}) catch return;
+
+    spill.createPrivateDir(io, util.dirname(path)) catch {};
+    const fd = std.c.open(
+        path_buf[0..path.len :0].ptr,
+        .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true },
+        @as(c_uint, 0o600),
+    );
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var written: usize = 0;
+    while (written < text.len) {
+        const n = std.c.write(fd, text.ptr + written, text.len - written);
+        if (n > 0) {
+            written += @intCast(n);
+            continue;
+        }
+        if (n < 0 and std.c.errno(@as(c_int, -1)) == .INTR) continue;
+        return;
+    }
 }
 
 const Collected = struct {
@@ -738,4 +779,244 @@ test "bash: exit code 1 and trimming" {
     try std.testing.expectEqualStrings("", trimOutput(" \n\n"));
     try std.testing.expectEqualStrings("1m 30s", try duration(a, 90_000));
     try std.testing.expectEqualStrings("10m", try duration(a, 600_000));
+}
+
+test "bash: appendExitMarker formats outcomes and refuses symlinks" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const Case = struct { name: []const u8, before: []const u8, exit: Process.Exit, want: []const u8 };
+    for ([_]Case{
+        .{ .name = "ok_nl", .before = "LATE-5\n", .exit = .{ .code = 0 }, .want = "LATE-5\n\n[exited with code 0]\n" },
+        .{ .name = "ok_no_nl", .before = "NO_NL", .exit = .{ .code = 0 }, .want = "NO_NL\n[exited with code 0]\n" },
+        .{ .name = "empty", .before = "", .exit = .{ .code = 0 }, .want = "\n[exited with code 0]\n" },
+        .{ .name = "exit_3", .before = "err\n", .exit = .{ .code = 3 }, .want = "err\n\n[exited with code 3]\n" },
+        .{ .name = "exit_1", .before = "", .exit = .{ .code = 1 }, .want = "\n[exited with code 1]\n" },
+        .{ .name = "exit_137", .before = "", .exit = .{ .code = 137 }, .want = "\n[exited with code 137]\n" },
+        .{ .name = "signal", .before = "hi\n", .exit = .{ .code = 137, .signal = 9 }, .want = "hi\n\n[killed]\n" },
+        .{ .name = "stopped", .before = "hi\n", .exit = .{ .code = 143, .signal = 15, .why = .stopped }, .want = "hi\n\n[killed]\n" },
+        .{ .name = "timeout", .before = "hi\n", .exit = .{ .code = 143, .signal = 15, .why = .timeout }, .want = "hi\n\n[killed]\n" },
+        .{ .name = "canceled", .before = "hi\n", .exit = .{ .code = 143, .signal = 15, .why = .canceled }, .want = "hi\n\n[killed]\n" },
+        .{ .name = "output_limit", .before = "hi\n", .exit = .{ .code = 143, .signal = 15, .why = .output_limit }, .want = "hi\n\n[killed]\n" },
+        .{ .name = "failed_spawn", .before = "keep", .exit = .{ .code = -1, .failed = "nope" }, .want = "keep" },
+    }) |tc| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.output", .{ root, tc.name });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = tc.before });
+        appendExitMarker(io, path, tc.exit);
+        const got = util.readFile(a, io, path, 4096).?;
+        try std.testing.expectEqualStrings(tc.want, got);
+    }
+
+    // O_NOFOLLOW: a symlink at the output path must not be written through.
+    const target = try std.fmt.allocPrint(a, "{s}/real.txt", .{root});
+    const link = try std.fmt.allocPrint(a, "{s}/link.output", .{root});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = target, .data = "untouched" });
+    try Io.Dir.cwd().symLink(io, target, link, .{});
+    appendExitMarker(io, link, .{ .code = 0 });
+    try std.testing.expectEqualStrings("untouched", util.readFile(a, io, target, 4096).?);
+}
+
+test "bash: background output file endings and notification ordering" {
+    const Inbox = @import("../runtime/inbox.zig");
+    const Scope = @import("../runtime/Scope.zig");
+    const task_stop = @import("task_stop.zig");
+
+    const Harness = struct {
+        env: c.Runtime.Testing,
+        arena: std.heap.ArenaAllocator,
+        tmp: std.testing.TmpDir,
+        root: []const u8,
+        inbox: Inbox,
+        view: c.ToolView = .{},
+        scope: *c.Scope,
+        tasks: Tasks,
+        host: Host,
+        bash: Bash,
+        bash_tool: c.Tool,
+        stop_tool: c.Tool,
+        done: bool = false,
+        last_result: c.ToolResult = .{ .content = .{ .string = "" } },
+        /// Snapshot of the output file taken at the exact moment a notification arrives.
+        notified_text: ?[]const u8 = null,
+        notified_file: ?[]const u8 = null,
+        notified_content: ?[]const u8 = null,
+
+        fn init(h: *@This()) !void {
+            h.* = .{
+                .env = try .init(),
+                .arena = .init(std.testing.allocator),
+                .tmp = std.testing.tmpDir(.{}),
+                .root = "",
+                .inbox = .init(std.testing.allocator),
+                .scope = undefined,
+                .tasks = undefined,
+                .host = undefined,
+                .bash = undefined,
+                .bash_tool = undefined,
+                .stop_tool = undefined,
+            };
+            const a = h.arena.allocator();
+            h.root = try h.tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+            h.scope = try Scope.create(h.env.rt, .{ .session_id = "s1", .cwd = h.root, .tools = &h.view });
+            h.tasks = .{
+                .rt = h.env.rt,
+                .output = .{ .ptr = h, .emit = ignoreFrame },
+                .inbox = &h.inbox,
+                .main_input = .{ .ptr = h, .push = onNotify },
+            };
+            h.host = .{
+                .rt = h.env.rt,
+                .data = .{ .root = h.root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{h.root}) },
+                .home = h.root,
+                .config_dir_name = ".qoder",
+            };
+            h.bash = .{ .host = &h.host, .tasks = &h.tasks };
+            h.bash_tool = try h.bash.tool(a);
+            h.stop_tool = try task_stop.tool(a, &h.tasks);
+        }
+
+        fn deinit(h: *@This()) void {
+            h.tasks.deinit();
+            h.scope.release();
+            h.inbox.deinit();
+            h.tmp.cleanup();
+            h.arena.deinit();
+            h.env.deinit();
+        }
+
+        fn ignoreFrame(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+
+        fn onNotify(ctx: *anyopaque, item: c.Item) error{ OutOfMemory, Full }!void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            const a = h.arena.allocator();
+            h.notified_text = try a.dupe(u8, item.text);
+            const open_tag = "<output-file>";
+            const close_tag = "</output-file>";
+            if (std.mem.find(u8, item.text, open_tag)) |start| {
+                const rest = item.text[start + open_tag.len ..];
+                if (std.mem.find(u8, rest, close_tag)) |end| {
+                    const path = try a.dupe(u8, rest[0..end]);
+                    h.notified_file = path;
+                    h.notified_content = util.readFile(a, std.testing.io, path, 1 << 20);
+                }
+            }
+        }
+
+        fn onResult(ctx: *anyopaque, _: *c.Runtime, res: ?*const c.ToolResult) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            h.last_result = res.?.*;
+            h.done = true;
+        }
+
+        fn callTool(h: *@This(), t: c.Tool, input: json.Value) c.ToolResult {
+            var cancel: c.Cancel = .{};
+            var call: c.ToolCall = .{
+                .id = "call_1",
+                .name = t.spec.name,
+                .input = input,
+                .message_uuid = @splat('0'),
+                .scope = h.scope,
+                .arena = h.arena.allocator(),
+                .cancel = &cancel,
+            };
+            h.done = false;
+            t.vtable.run(t.ptr, &call, .{ .ctx = h, .func = onResult });
+            h.env.rt.pumpUntil(&h.done);
+            return h.last_result;
+        }
+
+        fn waitNotification(h: *@This()) void {
+            while (h.notified_text == null) h.env.rt.pumpOnce();
+        }
+
+        fn clearNotification(h: *@This()) void {
+            h.notified_text = null;
+            h.notified_file = null;
+            h.notified_content = null;
+        }
+    };
+
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+
+    // 1. Exit 0 with trailing newline: marker is in file before notification arrives,
+    //    and does not appear in the notification itself.
+    h.clearNotification();
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo LATE-5", .run_in_background = true }));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("LATE-5\n\n[exited with code 0]\n", h.notified_content.?);
+    try std.testing.expect(std.mem.find(u8, h.notified_text.?, "[exited with code") == null);
+
+    // 2. Output without a final newline.
+    h.clearNotification();
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "printf NO_NL", .run_in_background = true }));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("NO_NL\n[exited with code 0]\n", h.notified_content.?);
+
+    // 3. Non-zero exit code.
+    h.clearNotification();
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo bad; exit 3", .run_in_background = true }));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("bad\n\n[exited with code 3]\n", h.notified_content.?);
+
+    // 4. Expected exit code 1 still records [exited with code 1].
+    h.clearNotification();
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo a | grep z", .run_in_background = true }));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("\n[exited with code 1]\n", h.notified_content.?);
+
+    // 5. Killed by signal.
+    h.clearNotification();
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "kill -9 $$", .run_in_background = true }));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("\n[killed]\n", h.notified_content.?);
+
+    // 6. Stopped with TaskStop: [killed] is already on disk when TaskStop returns.
+    h.clearNotification();
+    const bg = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo before; sleep 10", .run_in_background = true }));
+    const task_id = json.str(bg.structured.?, "taskId");
+    const out_file = json.str(bg.structured.?, "outputFile");
+    Io.sleep(std.testing.io, .fromMilliseconds(200), .awake) catch {};
+    const stopped = h.callTool(h.stop_tool, try json.object(a, .{ .task_id = task_id }));
+    try std.testing.expect(!stopped.is_error);
+    try std.testing.expectEqualStrings("before\n\n[killed]\n", util.readFile(a, std.testing.io, out_file, 4096).?);
+
+    // 7. Background time limit.
+    h.clearNotification();
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo timed; sleep 10", .run_in_background = true, .timeout = 200 }));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("timed\n\n[killed]\n", h.notified_content.?);
+
+    // 8. Command moved to background on foreground timeout: initialOutput has no marker,
+    //    final output file ends with [exited with code 0].
+    h.clearNotification();
+    const moved = h.callTool(h.bash_tool, try json.object(a, .{ .command = "echo start; sleep 0.5; echo end", .timeout = 200 }));
+    try std.testing.expectEqualStrings("backgrounded", json.str(moved.structured.?, "kind"));
+    try std.testing.expectEqualStrings("start", json.str(moved.structured.?, "initialOutput"));
+    h.waitNotification();
+    try std.testing.expectEqualStrings("start\nend\n\n[exited with code 0]\n", h.notified_content.?);
+
+    // 9. Background command cut at the output size limit ends with [killed].
+    h.clearNotification();
+    h.bash.max_output_bytes = 512;
+    _ = h.callTool(h.bash_tool, try json.object(a, .{ .command = "head -c 2048 /dev/zero | tr '\\0' 'a'; sleep 5", .run_in_background = true }));
+    h.waitNotification();
+    try std.testing.expect(std.mem.endsWith(u8, h.notified_content.?, "\n[killed]\n"));
+    h.bash.max_output_bytes = Process.default_max_output_bytes;
+
+    // 10. Foreground spill file does NOT get an exit marker.
+    const fg = h.callTool(h.bash_tool, try json.object(a, .{ .command = "seq 1 10000" }));
+    const persisted = json.get(fg.structured.?, "persistedOutput").?;
+    const spill_path = json.str(persisted, "path");
+    const spill_body = util.readFile(a, std.testing.io, spill_path, 1 << 20).?;
+    try std.testing.expect(std.mem.find(u8, spill_body, "[exited with code") == null);
+    try std.testing.expect(std.mem.find(u8, spill_body, "[killed]") == null);
+    try std.testing.expect(std.mem.find(u8, json.str(persisted, "tailPreview"), "[exited with code") == null);
 }

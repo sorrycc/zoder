@@ -610,7 +610,7 @@ fn emitNotification(t: *Tasks, x: *const Task) void {
     defer arena.deinit();
     const a = arena.allocator();
     // These have shorter texts.
-    const plain = if (x.kind == .local_agent) x.status == .killed or !x.backgrounded else x.status == .killed and x.stop_reason == .owner_exit;
+    const plain = if (x.kind == .local_agent) x.status == .killed or !x.backgrounded else x.status == .killed and (x.stop_reason == .owner_exit or x.stop_reason == .task_stop or x.stop_reason == .sdk_stop);
     const limit = if (x.agent) |g| g.max_turns else null;
     const text = if (!plain) summary(a, x) else if (limit) |n| std.fmt.allocPrint(a, "{s}: " ++ limit_text, .{ x.description, n }) else x.description;
     t.emit(x.scope, .{

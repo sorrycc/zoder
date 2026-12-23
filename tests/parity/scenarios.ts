@@ -305,6 +305,28 @@ export const scenarios: Scenario[] = [
   { name: 'bash-background-json-failed', args: ['-p', 'hi', '--yolo', '--max-turns', '1'], format: 'json', replies: [use(['Bash', { command: 'sleep 1; exit 3', run_in_background: true }]), say('seen')], exit: 1, requests: 2 },
   { name: 'bash-background-text', args: ['-p', 'hi', '--yolo'], format: 'text', replies: [use(['Bash', { command: 'sleep 1; exit 3', run_in_background: true }]), hello, say('seen')], exit: 0, requests: 3 },
   { name: 'bash-timeout', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'echo start; for i in 1 2 3 4 5; do sleep 0.4; done; echo end', timeout: 700, description: 'slow' }]), hello, say('seen')], exit: 0, requests: 3 },
+  { name: 'bash-background-output-exit', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [
+    use(['Bash', { command: 'sleep 0.5; echo LATE-5', run_in_background: true, description: 'Exit zero' }]), hello,
+    use(['Read', { file_path: '<last_output_file>' }]),
+    use(['Bash', { command: 'sleep 0.5; printf NO_NL', run_in_background: true, description: 'No newline' }]), say('wait2'),
+    use(['Read', { file_path: '<last_output_file>' }]),
+    use(['Bash', { command: 'sleep 0.5; echo fail; exit 3', run_in_background: true, description: 'Exit three' }]), say('wait3'),
+    use(['Read', { file_path: '<last_output_file>' }]), say('done'),
+  ], exit: 0, requests: 10 },
+  { name: 'bash-background-output-killed', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [
+    use(['Bash', { command: 'echo before; sleep 10', run_in_background: true, description: 'To stop' }]),
+    use(['Bash', { command: 'sleep 0.6', description: 'Wait' }]),
+    use(['TaskStop', { task_id: '<last_task_id>' }]),
+    use(['Read', { file_path: '<last_output_file>' }]),
+    use(['Bash', { command: 'sleep 0.5; kill -9 $$', run_in_background: true, description: 'Signaled' }]), say('wait-sig'),
+    use(['Read', { file_path: '<last_output_file>' }]),
+    use(['Bash', { command: 'echo timed; sleep 10', run_in_background: true, timeout: 700, description: 'Time limit' }]), say('wait-limit'),
+    use(['Read', { file_path: '<last_output_file>' }]), say('done'),
+  ], exit: 0, requests: 11 },
+  { name: 'bash-timeout-output', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [
+    use(['Bash', { command: 'echo start; sleep 1.5; echo end', timeout: 700, description: 'Auto bg' }]), hello,
+    use(['Read', { file_path: '<last_output_file>' }]), say('done'),
+  ], exit: 0, requests: 4 },
   { name: 'task-stop', unordered: true, args: ['-p', 'hi', '--yolo'], replies: [use(['TaskStop', { task_id: 'nope' }]), use(['TaskStop', {}]), hello], exit: 0 },
   // ---- permissions
   { name: 'deny-headless', args: ['-p', 'hi'], replies: [use(['Bash', { command: 'npm publish' }]), use(['Write', { file_path: '<ws>/x', content: 'x' }]), use(['Bash', { command: 'ls' }]), hello], exit: 0 },

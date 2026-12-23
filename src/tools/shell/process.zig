@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const grace_ms = 1500;
-const max_output_bytes: u64 = 5 << 30;
+pub const default_max_output_bytes: u64 = 5 << 30;
 const max_poll_ms = 50;
 
 pub const Why = enum(u8) { none, canceled, timeout, stopped, output_limit };
@@ -35,6 +35,8 @@ pub const Options = struct {
     output: []const u8,
     /// Milliseconds from now.
     timeout_ms: u64,
+    /// Terminate the process group if the output file grows past this size.
+    max_output_bytes: u64 = default_max_output_bytes,
     cancel: *const c.Cancel,
     /// Called on the main thread at the deadline, instead of ending the
     /// process. The receiver calls `extend` or `stop`.
@@ -153,7 +155,7 @@ fn runAll(p: *Process) error{OutOfMemory}!Exit {
             p.rt.complete(cont.?, .{});
         }
         looks += 1;
-        if (looks % 32 == 0) if (file.stat(io)) |st| if (st.size > max_output_bytes) {
+        if (looks % 32 == 0) if (file.stat(io)) |st| if (st.size > p.o.max_output_bytes) {
             why = .output_limit;
             break;
         } else {} else |_| {};

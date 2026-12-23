@@ -24,6 +24,25 @@ function routeOf(body: any, routes: Record<string, Reply[]>): string {
   return Object.keys(routes).find((k) => k && texts.some((t) => t.trim() === k || t.includes(`agent:${k}`))) ?? '';
 }
 
+function lastMatch(text: string, re: RegExp): string | undefined {
+  let out: string | undefined;
+  for (const m of text.matchAll(re)) out = m[1];
+  return out;
+}
+
+function expandReply(body: string, reqText: string): string {
+  let out = body;
+  if (out.includes('<last_task_id>')) {
+    const id = lastMatch(reqText, /(?:<task-id>|ID: )(b[0-9a-z]{8})\b/g);
+    if (id) out = out.replaceAll('<last_task_id>', id);
+  }
+  if (out.includes('<last_output_file>')) {
+    const file = lastMatch(reqText, /(?:<output-file>|Output is being written to: )([^\s<"\\]+\.output)/g);
+    if (file) out = out.replaceAll('<last_output_file>', file);
+  }
+  return out;
+}
+
 export function startMock() {
   const scripts = new Map<string, Record<string, Reply[]>>();
   const requests = new Map<string, Recorded[]>();
@@ -58,7 +77,7 @@ export function startMock() {
         start(controller) {
           // Every response has an id of its own; QC joins answers with the same one.
           const id = route ? `${Object.keys(routes).indexOf(route)}-${n}` : `${n}`;
-          const body = reply.body.replaceAll(/"(chatcmpl|msg|resp)[-_]1"/g, `"$1-${id}"`);
+          const body = expandReply(reply.body, text).replaceAll(/"(chatcmpl|msg|resp)[-_]1"/g, `"$1-${id}"`);
           controller.enqueue(new TextEncoder().encode(body));
           if (!reply.hang) controller.close();
         },

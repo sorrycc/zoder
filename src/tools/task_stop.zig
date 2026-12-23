@@ -37,15 +37,15 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const tasks: *Tasks = @ptrCast(@alignCast(ptr));
     var stopped: ?*Tasks.Task = null;
     const result = stop(tasks, call, &stopped) catch Host.failure(call.arena, "Out of memory", false);
-    if (stopped) |x| if (x.kind == .local_agent) if (Waiting.create(tasks, call, x, result, cont) catch null) |w| return w.look();
+    if (stopped) |x| if (Waiting.create(tasks, call, x, result, cont) catch null) |w| return w.look();
     cont.func(cont.ctx, call.scope.rt, &result);
 }
 
-const agent_limit_ms = 10_000;
+const stop_wait_limit_ms = 10_000;
 const poll_ms = 20;
 
-/// An agent can still change files while it winds down, so the answer comes
-/// after that, or after a while.
+/// Agents can still change files while winding down, and shells need to finish
+/// exiting and writing `[killed]` before the tool answers.
 const Waiting = struct {
     tasks: *Tasks,
     call: *c.ToolCall,
@@ -57,7 +57,7 @@ const Waiting = struct {
 
     fn create(tasks: *Tasks, call: *c.ToolCall, x: *const Tasks.Task, result: c.ToolResult, cont: c.ToolCont) Allocator.Error!*Waiting {
         const w = try call.arena.create(Waiting);
-        w.* = .{ .tasks = tasks, .call = call, .key = try call.arena.dupe(u8, x.key), .run = x.run, .result = result, .cont = cont, .until = util.monoMs(call.scope.rt.io) + agent_limit_ms };
+        w.* = .{ .tasks = tasks, .call = call, .key = try call.arena.dupe(u8, x.key), .run = x.run, .result = result, .cont = cont, .until = util.monoMs(call.scope.rt.io) + stop_wait_limit_ms };
         return w;
     }
 

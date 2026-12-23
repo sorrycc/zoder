@@ -26,8 +26,9 @@ export interface Paths {
 const OWN_FILES: [RegExp, string][] = [
   [/\/tmp\/(?:qwen-code-mcp-blobs|qwen-mcp-outputs)\/[^.\s]+/g, '<blob>'],
   [/<home>\/\.qodercli-zig\/projects\/[^/\s]+\/<uuid>\/tool-results\/mcp__[^.\s]+/g, '<blob>'],
+  [/(?:\.\.\/)*\.\.(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
   [/(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
-  [/<home>\/\.qodercli-zig\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
+  [/(?:<home>|(?:\.\.\/)+home)\/\.qodercli-zig\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
   [/<home>\/\.qoder\/tmp\/[^/\s]+\/tool-outputs\/session-<uuid>\//g, '<results>/'],
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
@@ -36,7 +37,7 @@ const OWN_FILES: [RegExp, string][] = [
   [/To wait for a condition, use Monitor with [^)]*\)\. /g, ''],
 ];
 /** Ids of background commands. */
-const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)|$)/g;
+const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)| \(|$)/g;
 /** Ids of agents and of their runs. */
 const AGENT = /\ba[0-9a-f]{16}\b/g;
 
