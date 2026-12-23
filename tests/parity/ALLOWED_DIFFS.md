@@ -47,7 +47,7 @@ request; anything not listed here is a failure.
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
 | `resume-unknown`, `session-name-resume` | "Searched current project:" | Other worktrees of the repository are not searched |
-| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `image-resume-and-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
@@ -74,8 +74,9 @@ request; anything not listed here is a failure.
 | `--max-model-request-retries` and `general.maxAttempts` limit retries for all custom-provider model requests (including compaction) | QC's `customModelInference.ts` hardcodes 5 attempts and applies `maxAttempts` only to its Qoder provider |
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
 | In a small context window, automatic compaction reserves at most half of it for the summary, and a quarter of the rest as a buffer | QC's fixed reserves can leave nothing, so that it compacts before every request |
-| Images, PDF files and notebooks cannot be read | Out of scope; `@` references to them attach an unsupported notice instead of file content |
-| `@` references apply the full `Read` permission check (allowed directories, symlinks, tool-wide `Read` deny, and `Read` ask rules) and hide denied entries inside `@dir` listings | QC's `isFileReadDenied` only checks lexical `Read(...)` content deny rules, letting `@` bypass directory boundaries, symlinks, `Read` tool denies, and `ask` rules |
+| PDF files and notebooks cannot be read | Out of scope; `@` references to them attach an unsupported notice instead of file content |
+| Images are not scaled down; files or stream-json image blocks larger than 5 MiB are refused | There is no image library |
+| `@` references and `--attachment` apply the full `Read` permission check (allowed directories, symlinks, tool-wide `Read` deny, and `Read` ask rules) and hide denied entries inside `@dir` listings | QC's `isFileReadDenied` only checks lexical `Read(...)` content deny rules, letting `@` and `--attachment` bypass directory boundaries, symlinks, `Read` tool denies, and `ask` rules |
 | An error inside a Gemini stream is reported with its text, and repeated only when it is transient | QC ignores the event and repeats every request until the attempts run out |
 | An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
 | Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |
@@ -216,4 +217,3 @@ the reference here. The cases are in `tests/sdk`.
 | `set_model` refuses a model that is not configured | It would fail later, with the next message |
 | `resolve_model` with a `custom_model` needs `url` | There is no platform that knows the address |
 | Only `--permission-prompt-tool stdio` or an SDK opens the protocol | Scripts that write user messages keep running line by line, as with QC today |
-| Images in a message end that message with an error | Out of scope |

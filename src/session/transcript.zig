@@ -114,6 +114,7 @@ pub fn record(a: Allocator, v: Value, out: *std.ArrayList(u8)) Allocator.Error!v
 fn encodeBlock(a: Allocator, b: types.Block) Allocator.Error!Value {
     return switch (b) {
         .text => |t| json.object(a, .{ .type = "text", .text = t.text }),
+        .image => |img| img.toJson(a),
         .thinking => |t| json.object(a, .{ .type = "thinking", .thinking = t.text, .signature = t.signature, ._qz_replay = t.replay }),
         .redacted_thinking => |t| json.object(a, .{ .type = "redacted_thinking", .data = t.data, ._qz_replay = t.replay }),
         .tool_use => |t| json.object(a, .{ .type = "tool_use", .id = t.id, .name = t.name, .input = t.input, ._qz_raw_input = t.raw_input, ._qz_replay = t.replay }),
@@ -125,12 +126,28 @@ fn optional(v: Value, key: []const u8) ?[]const u8 {
     return json.asStr(json.get(v, key) orelse return null);
 }
 
-/// null for blocks this program does not know, such as images.
+/// null for blocks this program does not know.
 fn decodeBlock(v: Value) ?types.Block {
-    const Kind = enum { text, thinking, redacted_thinking, tool_use, tool_result };
+    const Kind = enum { text, image, thinking, redacted_thinking, tool_use, tool_result };
     const replay = json.get(v, "_qz_replay");
     return switch (std.meta.stringToEnum(Kind, json.str(v, "type")) orelse return null) {
         .text => .{ .text = .{ .text = json.str(v, "text") } },
+        .image => blk: {
+            const source = json.get(v, "source") orelse return null;
+            const kind = json.str(source, "type");
+            if (std.mem.eql(u8, kind, "base64")) {
+                const media = optional(source, "media_type") orelse optional(source, "mediaType") orelse return null;
+                const data = optional(source, "data") orelse return null;
+                if (media.len == 0 or data.len == 0) return null;
+                break :blk .{ .image = .{ .base64 = .{ .media_type = media, .data = data } } };
+            }
+            if (std.mem.eql(u8, kind, "url")) {
+                const url = optional(source, "url") orelse return null;
+                if (url.len == 0) return null;
+                break :blk .{ .image = .{ .url = url } };
+            }
+            return null;
+        },
         .thinking => .{ .thinking = .{ .text = json.str(v, "thinking"), .signature = optional(v, "signature"), .replay = replay } },
         .redacted_thinking => .{ .redacted_thinking = .{ .data = json.str(v, "data"), .replay = replay } },
         .tool_use => blk: {
@@ -267,6 +284,19 @@ test "transcript: a round trip keeps everything a provider needs" {
     try std.testing.expectEqual(2, std.mem.count(u8, out.items, "\n"));
     try std.testing.expectEqual(2, std.mem.count(u8, out.items, "sourceToolAssistantUUID"));
     try std.testing.expectEqual(1, std.mem.count(u8, out.items, "\"toolUseResult\":{\"encrypted_content\""));
+
+    // User image blocks survive a transcript round trip.
+    out = .empty;
+    try encode(a, h, .{ .uuid = uuid, .parent = parent, .timestamp_ms = 1, .message = .{ .role = .user, .blocks = &.{
+        .{ .text = .{ .text = "see" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } } },
+        .{ .image = .{ .url = "https://example.com/a.png" } },
+    } } }, null, &out);
+    const img_rec = (try decode(a, try json.parse(a, std.mem.trimEnd(u8, out.items, "\n")))).?;
+    try std.testing.expectEqual(3, img_rec.entry.message.blocks.len);
+    try std.testing.expectEqualStrings("image/png", img_rec.entry.message.blocks[1].image.base64.media_type);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", img_rec.entry.message.blocks[1].image.base64.data);
+    try std.testing.expectEqualStrings("https://example.com/a.png", img_rec.entry.message.blocks[2].image.url);
 }
 
 test "fuzz transcript" {

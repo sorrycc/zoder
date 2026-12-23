@@ -88,6 +88,10 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
 fn encodeBlock(arena: Allocator, sel: types.Selection, b: types.Block, preserve: bool) Allocator.Error!?Value {
     switch (b) {
         .text => |t| return if (t.text.len == 0) null else try json.object(arena, .{ .type = "text", .text = t.text }),
+        .image => |img| return if (sel.model.vision)
+            try img.toJson(arena)
+        else
+            try json.object(arena, .{ .type = "text", .text = common.no_vision_text }),
         .thinking => |t| {
             const signature = t.signature orelse "";
             if (!preserve or (t.text.len == 0 and signature.len == 0)) return null;
@@ -361,6 +365,22 @@ test "wire messages: request body" {
     try std.testing.expectEqualStrings("disabled", json.str(json.get(body, "thinking").?, "type"));
     try std.testing.expectEqual(3, json.arr(json.arr(body, "messages")[1], "content").len);
     try std.testing.expect(json.get(json.arr(body, "system")[1], "cache_control") == null);
+
+    // User image blocks follow model vision capability.
+    const msgs = [_]types.Message{.{ .role = .user, .blocks = &.{
+        .{ .text = .{ .text = "see" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA=" } } },
+    } }};
+    t.model.vision = true;
+    const vis = try json.parse(a, try encode(a, t.selection(), t.request(&msgs)));
+    const vis_img = json.arr(json.arr(vis, "messages")[0], "content")[1];
+    try std.testing.expectEqualStrings("image", json.str(vis_img, "type"));
+    try std.testing.expectEqualStrings("image/png", json.str(json.get(vis_img, "source").?, "media_type"));
+    t.model.vision = false;
+    const novis = try json.parse(a, try encode(a, t.selection(), t.request(&msgs)));
+    const novis_img = json.arr(json.arr(novis, "messages")[0], "content")[1];
+    try std.testing.expectEqualStrings("text", json.str(novis_img, "type"));
+    try std.testing.expectEqualStrings(common.no_vision_text, json.str(novis_img, "text"));
 }
 
 test "fuzz wire messages" {

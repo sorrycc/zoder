@@ -81,6 +81,11 @@ fn encodeMessages(arena: Allocator, sel: types.Selection, req: types.Request) Al
             const mark = last_user == mi and bi + 1 == m.blocks.len;
             switch (b) {
                 .text => |t| try json.push(&parts, try textPart(arena, t.text, mark)),
+                .image => |img| if (sel.model.vision) {
+                    var part = try json.object(arena, .{ .type = "image_url", .image_url = .{ .url = try img.dataUrl(arena) } });
+                    if (mark) try json.put(arena, &part, "cache_control", try common.cacheControl(arena, .@"5m"));
+                    try json.push(&parts, part);
+                } else try json.push(&parts, try textPart(arena, common.no_vision_text, mark)),
                 .tool_result => |r| {
                     if (r.tool_use_id.len == 0) continue;
                     const seen = try common.visible(arena, sel, r.content);
@@ -132,7 +137,7 @@ fn encodeAssistant(arena: Allocator, m: types.Message, preserve: bool) Allocator
             .type = "function",
             .function = .{ .name = t.name, .arguments = try common.compact(arena, t.input) },
         })),
-        .redacted_thinking, .tool_result => {},
+        .redacted_thinking, .tool_result, .image => {},
     };
     const text = try std.mem.join(arena, "\n", texts.items);
     const has_calls = calls.array.items.len > 0;
@@ -411,6 +416,21 @@ test "wire chat: request body" {
     try std.testing.expect(json.get(json.arr(body, "messages")[2], "reasoning_content") == null);
     for ([_][]const u8{ "https://api.openai.com", "HTTPS://API.OpenAI.com:443/v1" }) |u| try std.testing.expect(isOpenAi(u));
     for ([_][]const u8{ "http://api.openai.com/v1", "https://api.openai.com:8443", "https://api.openai.com.example/v1" }) |u| try std.testing.expect(!isOpenAi(u));
+
+    const msgs = [_]types.Message{.{ .role = .user, .blocks = &.{
+        .{ .text = .{ .text = "see" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA=" } } },
+    } }};
+    t.model.vision = true;
+    const vis = try json.parse(a, try encode(a, t.selection(), t.request(&msgs)));
+    const vis_img = json.arr(json.arr(vis, "messages")[1], "content")[1];
+    try std.testing.expectEqualStrings("image_url", json.str(vis_img, "type"));
+    try std.testing.expectEqualStrings("data:image/png;base64,AAA=", json.str(json.get(vis_img, "image_url").?, "url"));
+    t.model.vision = false;
+    const novis = try json.parse(a, try encode(a, t.selection(), t.request(&msgs)));
+    const novis_img = json.arr(json.arr(novis, "messages")[1], "content")[1];
+    try std.testing.expectEqualStrings("text", json.str(novis_img, "type"));
+    try std.testing.expectEqualStrings(common.no_vision_text, json.str(novis_img, "text"));
 }
 
 test "fuzz wire chat" {

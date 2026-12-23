@@ -1,6 +1,7 @@
 //! Reads user input: all of stdin as text, or stream-json lines one by one.
 
 const std = @import("std");
+const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
@@ -40,15 +41,16 @@ pub fn readText(arena: Allocator, io: Io, file: Io.File, patience: ?u31) error{ 
 pub const Line = union(enum) {
     /// Nothing to submit.
     skip,
-    /// Text blocks of a user message, at least one of them not empty.
+    /// Blocks of a user message, at least one of them non-empty text or image.
     user: []const types.Block,
     /// Not JSON.
     malformed,
+    /// An image block could not be validated (e.g. corrupt or > 5 MiB).
+    image_error: []const u8,
     /// A message this program cannot process.
     rejected: []const u8,
 };
 
-pub const image_text = "Image input is not supported by qodercli-zig.";
 const block_text = "Invalid stream-json user content block";
 
 pub const Content = union(enum) {
@@ -57,7 +59,46 @@ pub const Content = union(enum) {
     user: []const types.Block,
     /// The type of a block that cannot be processed.
     unsupported: []const u8,
+    /// A known block whose payload could not be accepted.
+    problem: []const u8,
 };
+
+const ParsedImage = union(enum) {
+    ok: types.ImageSource,
+    problem: []const u8,
+};
+
+fn parseImageBlock(arena: Allocator, x: json.Value) Allocator.Error!ParsedImage {
+    const source = json.get(x, "source") orelse return .{ .problem = "Invalid image block: missing source" };
+    if (source != .object) return .{ .problem = "Invalid image block: source must be an object" };
+    const stype = json.str(source, "type");
+    if (std.mem.eql(u8, stype, "base64")) {
+        const data = json.asStr(json.get(source, "data") orelse .null) orelse return .{ .problem = "Invalid image block: missing base64 data" };
+        const img = image_mod.fromBase64(arena, data) catch |e| return .{ .problem = switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidBase64 => "Unable to attach image: invalid base64 image data.",
+            error.NotAnImage => "Unable to attach image: unsupported or corrupt image (expected PNG, JPEG, GIF, or WebP).",
+            error.TooLarge => "Unable to attach image: image exceeds the 5 MiB size limit and cannot be scaled.",
+        } };
+        return .{ .ok = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } };
+    }
+    if (std.mem.eql(u8, stype, "url")) {
+        const raw = util.trimSpace(json.asStr(json.get(source, "url") orelse .null) orelse "");
+        if (raw.len == 0) return .{ .problem = "Invalid image block: missing url" };
+        if (std.ascii.startsWithIgnoreCase(raw, "data:")) {
+            const sep = std.mem.find(u8, raw, ";base64,") orelse return .{ .problem = "Unable to attach image: unsupported data URL." };
+            const img = image_mod.fromBase64(arena, raw[sep + ";base64,".len ..]) catch |e| return .{ .problem = switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidBase64 => "Unable to attach image: invalid base64 image data.",
+                error.NotAnImage => "Unable to attach image: unsupported or corrupt image (expected PNG, JPEG, GIF, or WebP).",
+                error.TooLarge => "Unable to attach image: image exceeds the 5 MiB size limit and cannot be scaled.",
+            } };
+            return .{ .ok = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } };
+        }
+        return .{ .ok = .{ .url = raw } };
+    }
+    return .{ .problem = "Invalid image block: source.type must be \"base64\" or \"url\"" };
+}
 
 /// The content of one user message from an SDK.
 pub fn parseContent(arena: Allocator, content: json.Value) Allocator.Error!Content {
@@ -69,14 +110,26 @@ pub fn parseContent(arena: Allocator, content: json.Value) Allocator.Error!Conte
             try blocks.append(arena, .{ .text = .{ .text = s } });
         },
         .array => |xs| for (xs.items) |x| {
-            const text = json.asStr(x) orelse blk: {
+            if (json.asStr(x)) |text| {
+                spoke = spoke or text.len > 0;
+                try blocks.append(arena, .{ .text = .{ .text = text } });
+                continue;
+            }
+            const kind = json.strOr(x, "type", "unknown");
+            if (std.mem.eql(u8, kind, "text")) {
                 const text = json.get(x, "text") orelse .null;
-                const kind = json.strOr(x, "type", "unknown");
-                if (!std.mem.eql(u8, kind, "text") or text != .string) return .{ .unsupported = kind };
-                break :blk text.string;
-            };
-            spoke = spoke or text.len > 0;
-            try blocks.append(arena, .{ .text = .{ .text = text } });
+                if (text != .string) return .{ .unsupported = kind };
+                spoke = spoke or text.string.len > 0;
+                try blocks.append(arena, .{ .text = .{ .text = text.string } });
+            } else if (std.mem.eql(u8, kind, "image")) {
+                switch (try parseImageBlock(arena, x)) {
+                    .ok => |img| {
+                        spoke = true;
+                        try blocks.append(arena, .{ .image = img });
+                    },
+                    .problem => |why| return .{ .problem = why },
+                }
+            } else return .{ .unsupported = kind };
         },
         else => {},
     }
@@ -98,15 +151,26 @@ pub fn parseLine(arena: Allocator, raw: []const u8) Allocator.Error!Line {
             try blocks.append(arena, .{ .text = .{ .text = s } });
         },
         .array => |xs| for (xs.items) |x| {
-            const text = json.asStr(x) orelse blk: {
-                const kind = json.str(x, "type");
-                if (std.mem.eql(u8, kind, "image")) return .{ .rejected = image_text };
+            if (json.asStr(x)) |text| {
+                spoke = spoke or text.len > 0;
+                try blocks.append(arena, .{ .text = .{ .text = text } });
+                continue;
+            }
+            const kind = json.str(x, "type");
+            if (std.mem.eql(u8, kind, "image")) {
+                switch (try parseImageBlock(arena, x)) {
+                    .ok => |img| {
+                        spoke = true;
+                        try blocks.append(arena, .{ .image = img });
+                    },
+                    .problem => |why| return .{ .image_error = why },
+                }
+            } else if (std.mem.eql(u8, kind, "text")) {
                 const text = json.get(x, "text") orelse .null;
-                if (!std.mem.eql(u8, kind, "text") or text != .string) return .{ .rejected = block_text };
-                break :blk text.string;
-            };
-            spoke = spoke or text.len > 0;
-            try blocks.append(arena, .{ .text = .{ .text = text } });
+                if (text != .string) return .{ .rejected = block_text };
+                spoke = spoke or text.string.len > 0;
+                try blocks.append(arena, .{ .text = .{ .text = text.string } });
+            } else return .{ .rejected = block_text };
         },
         else => return .skip,
     }
@@ -203,8 +267,14 @@ test "headless input: lines" {
     for ([_][]const u8{ "{", "x", "{}}", "\xff" }) |s| try std.testing.expect(try parseLine(a, s) == .malformed);
     const two = (try parseLine(a, " {\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"a\"},\"b\"]}} ")).user;
     try std.testing.expectEqualStrings("b", two[1].text.text);
-    try std.testing.expectEqualStrings(image_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\"}]}}")).rejected);
+    const png_line = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"iVBORw0KGgo=\"}}]}}";
+    const img_blocks = (try parseLine(a, png_line)).user;
+    try std.testing.expectEqualStrings("image/png", img_blocks[0].image.base64.media_type);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", img_blocks[0].image.base64.data);
+    try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\"}]}}")) == .image_error);
+    try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}]}}")) == .image_error);
     try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\"}]}}")).rejected);
+    try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"audio\"}]}}")).rejected);
 }
 
 test "headless input: a silent stdin" {

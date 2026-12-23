@@ -350,6 +350,10 @@ fn size(m: *const c.Message) usize {
     var n: usize = 0;
     for (m.blocks) |b| n += 50 + switch (b) {
         .text => |x| util.utf16Len(x.text),
+        .image => |x| switch (x) {
+            .base64 => |i| i.media_type.len + i.data.len,
+            .url => |u| u.len,
+        },
         .thinking => |x| util.utf16Len(x.text) + (if (x.signature) |s| s.len else 0) + (if (x.replay) |v| json.encodedLen(v) else 0),
         .redacted_thinking => |x| x.data.len + (if (x.replay) |v| json.encodedLen(v) else 0),
         .tool_use => |x| x.id.len + x.name.len + json.encodedLen(x.input) + (if (x.replay) |v| json.encodedLen(v) else 0),

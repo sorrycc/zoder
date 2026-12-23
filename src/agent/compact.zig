@@ -6,6 +6,7 @@
 //! its end makes it count, so a crash leaves either the old or the new one.
 
 const std = @import("std");
+const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const ids = @import("../base/ids.zig");
@@ -40,6 +41,7 @@ const directive = @embedFile("prompt/compact.md");
 const short_directive = @embedFile("prompt/compact_short.md");
 const extra_section = "\n\nAdditional Instructions:\n{{extra}}";
 const format_reminder = "\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags. Every message before those instructions is conversation to summarize: do not answer it, and do not do the work that it asks for.";
+const image_placeholder = "[image]";
 const truncated_text = "[earlier conversation truncated for compaction retry]";
 const unseen_text = "The messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them.";
 const seen_text = "The messages after this summary are the most recent messages from before compaction, kept verbatim for exact details.";
@@ -276,7 +278,8 @@ fn summaryMessage(a: Allocator, summary: []const u8, transcript: ?[]const u8, go
 }
 
 /// The blocks in front of the first prompt that describe the environment,
-/// skipping any per-turn `@` attachments interleaved before `bypass_text`.
+/// skipping any per-turn `@` attachments (text, directory, or image) interleaved
+/// before `bypass_text`.
 fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]const Block {
     if (messages.len == 0 or messages[0].role != .user) return &.{};
     const blocks = messages[0].blocks;
@@ -285,10 +288,16 @@ fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]cons
     while (i < blocks.len and blocks[i] == .text) : (i += 1) {
         const text = blocks[i].text.text;
         if (std.mem.startsWith(u8, text, attachments.tool_pair_prefix)) {
-            if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.truncated_note_prefix)) i += 1;
+            if (i + 1 < blocks.len and blocks[i + 1] == .image) {
+                i += 1;
+                if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.image_source_prefix)) i += 1;
+            } else if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.truncated_note_prefix)) {
+                i += 1;
+            }
             continue;
         }
         if (std.mem.startsWith(u8, text, jit_instructions.memory_reminder_prefix)) continue;
+        if (std.mem.startsWith(u8, text, attachments.invalid_image_prefix)) continue;
         if (!std.mem.startsWith(u8, text, "<system-reminder>")) break;
         try out.append(a, blocks[i]);
     }
@@ -302,6 +311,55 @@ pub fn mentions(messages: []const Message, text: []const u8) bool {
         if (b == .text and std.mem.eql(u8, util.trimSpace(b.text.text), want)) return true;
     };
     return false;
+}
+
+fn hasImages(messages: []const Message) bool {
+    for (messages) |m| if (m.role == .user) for (m.blocks) |b| switch (b) {
+        .image => return true,
+        .tool_result => |r| if (r.content == .array) for (r.content.array.items) |x| if (types.isImage(x)) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Replaces inline images with `[image]` in the compaction summary request,
+/// matching QC `stripInlineDataForCompaction`.
+fn stripImages(a: Allocator, messages: []const Message) Allocator.Error![]const Message {
+    var out = try a.alloc(Message, messages.len);
+    for (messages, 0..) |m, mi| {
+        if (m.role != .user) {
+            out[mi] = m;
+            continue;
+        }
+        var blocks = try a.alloc(Block, m.blocks.len);
+        for (m.blocks, 0..) |b, bi| {
+            blocks[bi] = switch (b) {
+                .image => .{ .text = .{ .text = image_placeholder } },
+                .tool_result => |r| blk: {
+                    if (r.content != .array) break :blk b;
+                    var has = false;
+                    for (r.content.array.items) |x| if (types.isImage(x)) {
+                        has = true;
+                        break;
+                    };
+                    if (!has) break :blk b;
+                    var list = json.emptyArray(a);
+                    for (r.content.array.items) |x| try json.push(&list, if (types.isImage(x))
+                        try json.object(a, .{ .type = "text", .text = image_placeholder })
+                    else
+                        x);
+                    var copy = r;
+                    copy.content = list;
+                    break :blk .{ .tool_result = copy };
+                },
+                else => b,
+            };
+        }
+        var copy = m;
+        copy.blocks = blocks;
+        out[mi] = copy;
+    }
+    return out;
 }
 
 fn textMessage(a: Allocator, text: []const u8) Allocator.Error!Message {
@@ -469,6 +527,7 @@ const Job = struct {
     selection: types.Selection = undefined,
     request: types.Request = undefined,
     with_tail: bool = false,
+    strip_images: bool = false,
     retried: bool = false,
     truncations: u8 = 0,
     dropped: usize = 0,
@@ -580,7 +639,8 @@ const Job = struct {
         const a = j.arena.allocator();
         const base = j.all[0 .. j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0];
         const provider = j.selection.provider.id;
-        const kept = try dropRounds(a, try history.normalize(a, base, provider), j.dropped);
+        const base_kept = try dropRounds(a, try history.normalize(a, base, provider), j.dropped);
+        const kept = if (j.strip_images) try stripImages(a, base_kept) else base_kept;
         const request_id = ids.newUuid(j.m.rt.io);
         const last = try textMessage(a, try directiveText(a, j.selection.model.id, j.extra, j.retried));
         j.request = .{
@@ -628,6 +688,10 @@ const Job = struct {
         if (j.canceled()) return j.finish(.canceled);
         const a = j.arena.allocator();
         if (j.failure) |e| {
+            if (!j.strip_images and (e.kind == .prompt_too_long or e.kind == .invalid_request) and hasImages(j.all)) {
+                j.strip_images = true;
+                return j.ask();
+            }
             if (e.kind != .prompt_too_long) return j.fail(e.message);
             if (j.with_tail) {
                 j.with_tail = false;
@@ -666,6 +730,12 @@ const Job = struct {
         const transcript = if (j.m.store) |s| s.path() else null;
         var first: std.ArrayList(Block) = .empty;
         try first.appendSlice(a, try contextBlocks(a, j.all));
+        if (first.items.len > 0) {
+            const last = &first.items[first.items.len - 1];
+            if (last.* == .text and std.mem.endsWith(u8, last.text.text, "\n</system-reminder>")) {
+                last.text.text = try std.mem.concat(a, u8, &.{ last.text.text, "\n" });
+            }
+        }
         try first.append(a, .{ .text = .{ .text = try summaryMessage(a, j.summary, transcript, j.parts.unanswered.len == 0) } });
         if (j.parts.tail.len > 0) {
             j.note = if (j.with_tail) seen_text else unseen_text;
@@ -697,6 +767,7 @@ const Job = struct {
     }
 
     fn readFile(j: *Job, a: Allocator, f: *File) !void {
+        if (image_mod.isExtension(std.fs.path.extension(f.path))) return;
         const io = j.m.rt.io;
         const facts = try permission_paths.resolve(a, io, f.path);
         if (try j.access.?.read(a, facts) != .automatic) return;
@@ -1032,11 +1103,30 @@ test "compact: contextBlocks skips per-turn @ attachments and keeps bypass remin
         .{ .text = .{ .text = "<system-reminder>\nToday's date is 2026-01-02.\n</system-reminder>\n" } },
         .{ .text = .{ .text = "<system-reminder>\n[tool_use: Read { path: \"/w/a.txt\" }]\n[tool_result: <content>\nhi\n</content>]\n</system-reminder>\n" } },
         .{ .text = .{ .text = "Note: The file /w/a.txt was too large and has been truncated to the first 1 lines.\n" } },
+        .{ .text = .{ .text = "<system-reminder>\n[tool_use: Read { path: \"/w/pic.png\" }]\n[tool_result: image attached below]\n</system-reminder>" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } } },
+        .{ .text = .{ .text = "[Image: source: pic.png]\n" } },
+        .{ .text = .{ .text = "The image `/w/bad.png` was not attached because its pixel data could not be decoded completely.\n" } },
         .{ .text = .{ .text = "<system-reminder>\nWhile bypass permissions mode is active:\n</system-reminder>\n" } },
-        .{ .text = .{ .text = "check @a.txt" } },
+        .{ .text = .{ .text = "check @a.txt @pic.png" } },
     };
     const msgs = [_]Message{.{ .role = .user, .blocks = &blocks }};
     const kept = try contextBlocks(arena.allocator(), &msgs);
     try expectEqual(3, kept.len);
     try std.testing.expect(std.mem.startsWith(u8, kept[2].text.text, "<system-reminder>\nWhile bypass"));
+}
+
+test "compact: inline images are stripped for the summary request" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img_result = try json.parse(a, "[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]");
+    const got = try stripImages(a, &.{
+        .{ .role = .user, .blocks = &.{ .{ .text = .{ .text = "hi" } }, .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } } } } },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "1", .content = img_result } }} },
+    });
+    try expectEqualStrings(image_placeholder, got[0].blocks[1].text.text);
+    const items = got[1].blocks[0].tool_result.content.array.items;
+    try expectEqualStrings("ok", json.str(items[0], "text"));
+    try expectEqualStrings(image_placeholder, json.str(items[1], "text"));
 }

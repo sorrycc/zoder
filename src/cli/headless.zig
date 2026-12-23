@@ -10,6 +10,7 @@ const time = @import("../base/time.zig");
 const util = @import("../base/util.zig");
 const errors = @import("../model/errors.zig");
 const args_mod = @import("args.zig");
+const attachment = @import("attachment.zig");
 const exit_code = @import("exit_code.zig");
 const input = @import("input.zig");
 const signals = @import("signals.zig");
@@ -112,6 +113,8 @@ pub const Options = struct {
     hook_diagnostics: []const hook_types.Diagnostic = &.{},
     /// A settings file could not be read, so hooks may be missing.
     hooks_incomplete: bool = false,
+    /// Prepared `--attachment` paths and `@path` prefix for the initial prompt.
+    attachments: attachment.Prepared = .{},
 };
 
 /// Takes over where the input comes from: the SDK control session.
@@ -298,7 +301,7 @@ pub const Session = struct {
 
     fn runText(s: *Session) error{OutOfMemory}!void {
         const a = s.arena.allocator();
-        var text = s.o.args.prompt orelse "";
+        var text = try attachment.prependPrefix(a, s.o.args.prompt orelse "", s.o.attachments.prefix);
         const stdin: Io.File = .stdin();
         if (!(stdin.isTty(s.rt.io) catch false)) {
             const patience: ?u31 = if (text.len > 0) input.silence_ms else null;
@@ -388,6 +391,17 @@ pub const Session = struct {
                 const chars = std.unicode.calcUtf16LeLen(line) catch line.len;
                 s.reject(try std.fmt.allocPrint(a, "API Error: invalid_stream_json: stream-json input line {d} ({d} chars)", .{ s.line_number, chars }), null);
                 return false;
+            },
+            .image_error => |why| {
+                s.announce();
+                s.finish(.{
+                    .outcome = .err,
+                    .not_started = true,
+                    .terminal = "image_processing_failed",
+                    .err = .{ .kind = .invalid_request, .code = "IMAGE_PROCESSING_FAILED", .message = why },
+                });
+                s.failed = true;
+                return !s.rt.root_cancel.requested();
             },
             .rejected => |why| {
                 s.say("{s}", .{why});
@@ -580,10 +594,14 @@ pub const Session = struct {
         }
         const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
         if (said.stop or said.decision == .deny) return s.refuse(a, &said);
-        try s.record(user[0].text.text);
+        try s.record(firstText(user));
         if (s.o.args.replay_user_messages) {
             var content = json.emptyArray(a);
-            for (user) |b| try json.push(&content, try json.object(a, .{ .type = "text", .text = b.text.text }));
+            for (user) |b| try json.push(&content, switch (b) {
+                .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),
+                .image => |img| try img.toJson(a),
+                else => continue,
+            });
             s.emitter.emit(s.scope, .{ .user_replay = .{ .content = content, .uuid = s.message_uuid orelse ids.newUuid(s.rt.io) } });
         }
 
@@ -603,7 +621,7 @@ pub const Session = struct {
         try blocks.appendSlice(a, about[cut..before_bypass]);
         const mention_input = if (started) |x| x.text else if (started_mcp != null) "" else if (user.len > 0 and user[user.len - 1] == .text) user[user.len - 1].text.text else "";
         const attached = try s.collectAttachments(a, mention_input);
-        for (attached.blocks) |text| try blocks.append(a, .{ .text = .{ .text = text } });
+        try blocks.appendSlice(a, attached.blocks);
         if (!s.scope.cancel.requested()) {
             for (attached.reads) |r| s.scope.read_state.put(r.path, r.state) catch {};
             if (attached.mentioned_paths.len > 0) {
@@ -617,8 +635,13 @@ pub const Session = struct {
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
         else if (started_mcp) |x|
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
-        else
+        else {
+            if (blocks.items.len > 0 and user.len > 0 and user[0] != .text) {
+                const last = &blocks.items[blocks.items.len - 1];
+                if (last.* == .text) last.text.text = std.mem.trimEnd(u8, last.text.text, "\n");
+            }
             try blocks.appendSlice(a, user);
+        }
         var messages: std.ArrayList(c.PendingInput) = .empty;
         try messages.append(a, .{ .message = .{ .role = .user, .blocks = blocks.items } });
         if (started_mcp) |x| {
@@ -676,6 +699,7 @@ pub const Session = struct {
                 .already_read = already,
                 .access = access,
                 .cancel = &s.scope.cancel,
+                .cwd = s.scope.cwd,
             },
         };
         try s.rt.spawn(.{ .ctx = &job, .func = Job.onDone }, Job.work, &job);
@@ -1022,13 +1046,19 @@ pub const Session = struct {
         s.failed = true;
     }
 
+    fn firstText(user: []const Block) []const u8 {
+        for (user) |b| if (b == .text and b.text.text.len > 0) return b.text.text;
+        return "";
+    }
+
     fn joinText(a: Allocator, user: []const Block) Allocator.Error![]const u8 {
-        if (user.len == 1) return user[0].text.text;
         var out: std.ArrayList(u8) = .empty;
-        for (user, 0..) |b, i| {
-            if (i > 0) try out.append(a, '\n');
+        var n: usize = 0;
+        for (user) |b| if (b == .text) {
+            if (n > 0) try out.append(a, '\n');
+            n += 1;
             try out.appendSlice(a, b.text.text);
-        }
+        };
         return out.items;
     }
 
@@ -1310,7 +1340,10 @@ const LineSource = struct {
 /// Of a message with several blocks, only `/plan` is recognized.
 fn commandOf(arena: Allocator, io: Io, skills: *const Catalog, user: []const Block) Allocator.Error!slash.Command {
     var all: std.ArrayList(u8) = .empty;
-    for (user) |b| try all.appendSlice(arena, b.text.text);
+    for (user) |b| {
+        if (b != .text) return .none;
+        try all.appendSlice(arena, b.text.text);
+    }
     const command = try slash.parse(arena, io, skills, all.items);
     const text = util.trimSpace(all.items);
     return if (user.len == 1 or (command == .rejected and std.mem.startsWith(u8, text, "/plan"))) command else .none;

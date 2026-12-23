@@ -9,8 +9,35 @@ const Allocator = std.mem.Allocator;
 
 pub const Role = enum { user, assistant };
 
+pub const ImageSource = union(enum) {
+    base64: struct { media_type: []const u8, data: []const u8 },
+    url: []const u8,
+
+    pub fn clone(s: ImageSource, a: Allocator) Allocator.Error!ImageSource {
+        return switch (s) {
+            .base64 => |b| .{ .base64 = .{ .media_type = try a.dupe(u8, b.media_type), .data = try a.dupe(u8, b.data) } },
+            .url => |u| .{ .url = try a.dupe(u8, u) },
+        };
+    }
+
+    pub fn toJson(s: ImageSource, a: Allocator) Allocator.Error!json.Value {
+        return switch (s) {
+            .base64 => |b| json.object(a, .{ .type = "image", .source = .{ .type = "base64", .media_type = b.media_type, .data = b.data } }),
+            .url => |u| json.object(a, .{ .type = "image", .source = .{ .type = "url", .url = u } }),
+        };
+    }
+
+    pub fn dataUrl(s: ImageSource, a: Allocator) Allocator.Error![]const u8 {
+        return switch (s) {
+            .base64 => |b| std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ b.media_type, b.data }),
+            .url => |u| a.dupe(u8, u),
+        };
+    }
+};
+
 pub const Block = union(enum) {
     text: struct { text: []const u8, cache: bool = false },
+    image: ImageSource,
     /// `replay` is the Responses reasoning item this block came from.
     thinking: struct { text: []const u8, signature: ?[]const u8 = null, replay: ?json.Value = null },
     redacted_thinking: struct { data: []const u8, replay: ?json.Value = null },
@@ -23,6 +50,7 @@ pub const Block = union(enum) {
     pub fn clone(b: Block, a: Allocator) Allocator.Error!Block {
         return switch (b) {
             .text => |t| .{ .text = .{ .text = try a.dupe(u8, t.text), .cache = t.cache } },
+            .image => |img| .{ .image = try img.clone(a) },
             .thinking => |t| .{ .thinking = .{
                 .text = try a.dupe(u8, t.text),
                 .signature = if (t.signature) |s| try a.dupe(u8, s) else null,

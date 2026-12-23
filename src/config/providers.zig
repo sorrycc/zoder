@@ -247,13 +247,9 @@ pub fn load(arena: Allocator, env: *const Environ.Map, trusted: *const Environ.M
         var it = block.object.iterator();
         while (it.next()) |e| try project.object.put(arena, e.key_ptr.*, e.value_ptr.*);
     }
-    const user = json.get(s.layers.get(.user), "providers") orelse .null;
-    const flag = json.get(s.layers.get(.flag), "providers") orelse .null;
-    const blocks = [_]Value{
-        try expandProviders(arena, env, trusted, user),
-        project,
-        try expandProviders(arena, env, trusted, flag),
-    };
+    const user = try expandProviders(arena, env, trusted, json.get(s.layers.get(.user), "providers") orelse .null);
+    const flag = try mergeFlagProviders(arena, user, try expandProviders(arena, env, trusted, json.get(s.layers.get(.flag), "providers") orelse .null));
+    const blocks = [_]Value{ user, project, flag };
     var out: std.ArrayList(ProviderConfig) = .empty;
     for (blocks) |block| {
         for (try parse(arena, block, warnings)) |p| {
@@ -266,6 +262,25 @@ pub fn load(arena: Allocator, env: *const Environ.Map, trusted: *const Environ.M
         }
     }
     return .{ .providers = out.items };
+}
+
+/// Merges `--settings` provider overrides onto matching user providers so
+/// flags can toggle fields like `models[].capabilities.vision` without copying
+/// `baseUrl` or `apiKey`.
+fn mergeFlagProviders(arena: Allocator, user: Value, flag: Value) Allocator.Error!Value {
+    if (user != .object or flag != .object) return flag;
+    var out = json.emptyObject();
+    var it = flag.object.iterator();
+    while (it.next()) |e| {
+        const base = json.get(user, e.key_ptr.*) orelse .null;
+        if (base == .object and e.value_ptr.* == .object) {
+            var merged = try json.shallowCopy(arena, base);
+            var fit = e.value_ptr.object.iterator();
+            while (fit.next()) |f| try json.put(arena, &merged, f.key_ptr.*, f.value_ptr.*);
+            try json.put(arena, &out, e.key_ptr.*, merged);
+        } else try json.put(arena, &out, e.key_ptr.*, e.value_ptr.*);
+    }
+    return out;
 }
 
 fn expandProviders(arena: Allocator, env: *const Environ.Map, trusted: *const Environ.Map, v: Value) Allocator.Error!Value {
@@ -766,6 +781,13 @@ test "providers: project layers do not expand variables" {
     try std.testing.expectEqual(1, warnings.items.len);
     try std.testing.expectEqualStrings("http://user", c.find("u/m").?.provider.base_url);
     try std.testing.expectEqualStrings("secret", c.find("f/m").?.provider.api_key);
+
+    // Partial provider override in --settings inherits baseUrl and apiKey from user layer.
+    layers.set(.flag, try json.parse(a, "{\"providers\":{\"u\":{\"models\":[{\"model\":\"m\",\"capabilities\":{\"vision\":true}}]}}}"));
+    warnings = .empty;
+    const merged = try load(a, &env, &env, .{ .merged = .null, .layers = layers, .warnings = &.{} }, &warnings);
+    try std.testing.expect(merged.find("u/m").?.model.vision);
+    try std.testing.expectEqualStrings("http://user", merged.find("u/m").?.provider.base_url);
 }
 
 test "providers: the .env of a project cannot redirect keys" {

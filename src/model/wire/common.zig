@@ -82,7 +82,7 @@ pub fn cacheControl(arena: Allocator, ttl: providers.CacheTtl) Allocator.Error!V
     });
 }
 
-const no_vision_text = "[Image omitted: the current model does not support image input. Ask the user to switch to a vision-capable model if the image content is needed.]";
+pub const no_vision_text = "[Image omitted: the current model does not support image input. Ask the user to switch to a vision-capable model if the image content is needed.]";
 
 /// The content of a tool result with a note in place of every picture that
 /// the model cannot see.
@@ -98,9 +98,10 @@ pub fn hasImage(content: Value) bool {
     return false;
 }
 
-/// `data:` URL of an image block.
+/// `data:` URL (or direct URL) of a JSON image block.
 pub fn imageUrl(arena: Allocator, block: Value) Allocator.Error![]const u8 {
     const source = json.get(block, "source") orelse .null;
+    if (std.mem.eql(u8, json.str(source, "type"), "url")) return arena.dupe(u8, json.str(source, "url"));
     return std.fmt.allocPrint(arena, "data:{s};base64,{s}", .{ json.str(source, "media_type"), json.str(source, "data") });
 }
 

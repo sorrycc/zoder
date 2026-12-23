@@ -296,7 +296,7 @@ fn emptiness(r: types.Response, sel: c.Selection) ?errors.EmptyCompletion {
             out.text_chars += t.text.len;
         },
         .thinking, .redacted_thinking => out.reasoning_blocks += 1,
-        .tool_result => {},
+        .tool_result, .image => {},
     };
     return out;
 }

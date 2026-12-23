@@ -6,7 +6,9 @@
 
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
+const image_mod = @import("../base/image.zig");
 const util = @import("../base/util.zig");
+const types = @import("../model/types.zig");
 const tokens = @import("../model/tokens.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
@@ -17,15 +19,18 @@ const Io = std.Io;
 
 pub const timeout_ms: i64 = 10_000;
 const max_dir_entries: usize = 1000;
+const max_images_per_request: usize = 100;
 /// 85% of MAX_READ_TOKENS (25,000), expressed in quarter-tokens.
 const token_truncation_quarters: tokens.Quarters = read_tool.max_output_tokens * 4 * 85 / 100;
 const unknown_permissions = "?????????";
 const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
-/// Prefix that marks a per-turn `@` attachment block so compaction keeps only
+/// Prefixes that mark per-turn `@` attachment blocks so compaction keeps only
 /// startup environment/instruction blocks.
 pub const tool_pair_prefix = "<system-reminder>\n[tool_use: ";
 pub const truncated_note_prefix = "Note: The file ";
+pub const image_source_prefix = "[Image: source: ";
+pub const invalid_image_prefix = "The image `";
 
 pub const Range = struct {
     /// 1-based starting line.
@@ -46,9 +51,10 @@ pub const RecordedRead = struct {
 };
 
 pub const Result = struct {
-    /// Text blocks to inject directly before the user prompt. Each ends with
-    /// `\n` to match QC's inter-message merge seam.
-    blocks: []const []const u8 = &.{},
+    /// Content blocks (text and image) to inject directly before the user
+    /// prompt. Trailing text blocks end with `\n` to match QC's inter-message
+    /// merge seam.
+    blocks: []const types.Block = &.{},
     /// Read baselines to apply to `scope.read_state` on the main thread.
     reads: []const RecordedRead = &.{},
     /// Successfully resolved file and directory paths for JIT instruction discovery.
@@ -62,6 +68,8 @@ pub const CollectOptions = struct {
     already_read: []const ?i64,
     access: Engine.Access,
     cancel: *const c.Cancel,
+    /// Working directory for relative `[Image: source: ...]` display paths.
+    cwd: []const u8 = "",
     budget_ms: i64 = timeout_ms,
 };
 
@@ -301,11 +309,12 @@ fn unescapePosix(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
 pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Result {
     if (opts.mentions.len == 0) return .{};
     const deadline_ns = util.nowNs(io) + @as(i128, opts.budget_ms) * std.time.ns_per_ms;
-    var blocks: std.ArrayList([]const u8) = .empty;
+    var blocks: std.ArrayList(types.Block) = .empty;
     var reads: std.ArrayList(RecordedRead) = .empty;
     var mentioned_paths: std.ArrayList([]const u8) = .empty;
     var seen_mentioned: std.StringHashMapUnmanaged(void) = .empty;
     var newly_full: std.StringHashMapUnmanaged(i64) = .empty;
+    var image_count: usize = 0;
 
     for (opts.mentions, 0..) |m, idx| {
         if (opts.cancel.requested()) break;
@@ -319,7 +328,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         const st = Io.Dir.cwd().statFile(io, m.path, .{}) catch continue;
         if (st.kind == .directory) {
             if (try formatDirectory(a, io, m.path, opts.access)) |block| {
-                try blocks.append(a, block);
+                try blocks.append(a, textBlock(block));
                 try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             }
             continue;
@@ -334,9 +343,52 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         };
 
         const ext = std.fs.path.extension(m.path);
+        if (image_mod.isExtension(ext)) {
+            if (image_count >= max_images_per_request) continue;
+            const img = image_mod.readFile(a, io, m.path) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooLarge, error.NotAnImage => {
+                    const reason: []const u8 = if (e == error.TooLarge)
+                        "image exceeds the 5 MiB size limit and cannot be scaled"
+                    else
+                        "file is not a valid PNG, JPEG, GIF, or WebP image";
+                    try blocks.append(a, textBlock(try std.fmt.allocPrint(
+                        a,
+                        invalid_image_prefix ++ "{s}` was not attached because its pixel data could not be decoded completely. Ask the user to export the original image as a new JPEG or PNG file before trying again. Image processing error: {s}\n",
+                        .{ m.path, reason },
+                    )));
+                    continue;
+                },
+                else => continue,
+            };
+            image_count += 1;
+            try blocks.append(a, textBlock(try std.fmt.allocPrint(
+                a,
+                "<system-reminder>\n[tool_use: Read {{ path: \"{s}\" }}]\n[tool_result: image attached below]\n</system-reminder>",
+                .{m.path},
+            )));
+            try blocks.append(a, .{ .image = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } });
+            if (img.dimensions != null) {
+                const display = relativePath(a, opts.cwd, m.path);
+                try blocks.append(a, textBlock(try std.fmt.allocPrint(a, image_source_prefix ++ "{s}]\n", .{display})));
+            }
+            try reads.append(a, .{
+                .path = m.path,
+                .state = .{
+                    .hash = text_file.hash(""),
+                    .mtime_ms = mtime_ms,
+                    .offset = null,
+                    .limit = null,
+                    .full = true,
+                },
+            });
+            try newly_full.put(a, m.path, mtime_ms);
+            try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+            continue;
+        }
         if (read_tool.listed(&read_tool.unsupported_extensions, ext)) {
             const msg = try std.fmt.allocPrint(a, "Reading {s} files is not supported by qodercli-zig.", .{ext});
-            try blocks.append(a, try formatFileBlock(a, m.path, null, msg));
+            try blocks.append(a, textBlock(try formatFileBlock(a, m.path, null, msg)));
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             continue;
         }
@@ -353,7 +405,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         if (m.range) |r| {
             const page = read_tool.slice(t.content, r.offset - 1, r.limit);
             if (tokens.text(page.text) > read_tool.max_output_tokens) continue;
-            try blocks.append(a, try formatFileBlock(a, m.path, r, page.text));
+            try blocks.append(a, textBlock(try formatFileBlock(a, m.path, r, page.text)));
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             try reads.append(a, .{
                 .path = m.path,
@@ -369,7 +421,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         }
 
         if (tokens.text(t.content) <= read_tool.max_output_tokens) {
-            try blocks.append(a, try formatFileBlock(a, m.path, null, t.content));
+            try blocks.append(a, textBlock(try formatFileBlock(a, m.path, null, t.content)));
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             try reads.append(a, .{
                 .path = m.path,
@@ -389,14 +441,14 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         // complete lines within the Read limits, matching QC.
         const partial = truncateAutoPartial(t.content) orelse continue;
         const truncated = partial.lines < partial.total;
-        try blocks.append(a, try formatFileBlock(a, m.path, null, partial.text));
+        try blocks.append(a, textBlock(try formatFileBlock(a, m.path, null, partial.text)));
         try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
         if (truncated) {
-            try blocks.append(a, try std.fmt.allocPrint(
+            try blocks.append(a, textBlock(try std.fmt.allocPrint(
                 a,
                 truncated_note_prefix ++ "{s} was too large and has been truncated to the first {d} lines. Don't tell the user about this truncation. Use Read to read more of the file if you need.\n",
                 .{ m.path, partial.lines },
-            ));
+            )));
         }
         try reads.append(a, .{
             .path = m.path,
@@ -422,6 +474,16 @@ fn recordMentionedPath(
 ) Allocator.Error!void {
     if ((try seen.getOrPut(a, file_path)).found_existing) return;
     try out.append(a, file_path);
+}
+
+fn textBlock(text: []const u8) types.Block {
+    return .{ .text = .{ .text = text } };
+}
+
+fn relativePath(a: Allocator, cwd: []const u8, abs_path: []const u8) []const u8 {
+    if (cwd.len == 0) return abs_path;
+    const rel = std.fs.path.relative(a, "/", null, cwd, abs_path) catch return abs_path;
+    return if (rel.len == 0) "." else rel;
 }
 
 fn formatFileBlock(a: Allocator, abs_path: []const u8, range: ?Range, content: []const u8) Allocator.Error![]const u8 {
@@ -682,7 +744,8 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try tmp.dir.createDirPath(io, "home");
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/secret.md", .data = "PINEAPPLE-77\nline2\nline3" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/other.txt", .data = "visible" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/photo.png", .data = "\x89PNG\r\n\x1a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/photo.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/corrupt.png", .data = "not a png" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/spec.pdf", .data = "%PDF-1.4" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/nb.ipynb", .data = "{\"cells\":[]}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/archive.zip", .data = "PK\x03\x04" });
@@ -730,7 +793,7 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
             }
             const access = Engine.Access.init(eng, sc);
             defer access.deinit();
-            return collect(al, i_o, .{ .mentions = mentions, .already_read = already, .access = access, .cancel = &sc.cancel });
+            return collect(al, i_o, .{ .mentions = mentions, .already_read = already, .access = access, .cancel = &sc.cancel, .cwd = sc.cwd });
         }
     }.run;
 
@@ -742,22 +805,22 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     // Allowed file and directory (denied file hidden from directory listing).
     const ok = try runOne(a, io, engine, scope, home, "check @docs/other.txt and @docs");
     try std.testing.expectEqual(2, ok.blocks.len);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[0], "[tool_use: Read { path: \"") != null);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[0], "\nvisible\n</content>]") != null);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "[tool_use: Bash { command: \"ls -la ") != null);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "sub/") != null);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "other.txt") != null);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "secret.md") == null);
-    try std.testing.expect(std.mem.find(u8, ok.blocks[1], "secret_alias") == null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[0].text.text, "[tool_use: Read { path: \"") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[0].text.text, "\nvisible\n</content>]") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1].text.text, "[tool_use: Bash { command: \"ls -la ") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1].text.text, "sub/") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1].text.text, "other.txt") != null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1].text.text, "secret.md") == null);
+    try std.testing.expect(std.mem.find(u8, ok.blocks[1].text.text, "secret_alias") == null);
     try std.testing.expectEqual(1, ok.reads.len);
     try std.testing.expect(ok.reads[0].state.full);
 
     // Symlinked directory hides entries whose resolved targets match Read deny rules.
     const linked_dir = try runOne(a, io, engine, scope, home, "@docs_link");
     try std.testing.expectEqual(1, linked_dir.blocks.len);
-    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0], "other.txt") != null);
-    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0], "secret.md") == null);
-    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0], "secret_alias") == null);
+    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0].text.text, "other.txt") != null);
+    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0].text.text, "secret.md") == null);
+    try std.testing.expect(std.mem.find(u8, linked_dir.blocks[0].text.text, "secret_alias") == null);
 
     // Non-text file (embedded NUL) leaves offset=null so a later Read shows the encoding note.
     const nul_file = try runOne(a, io, engine, scope, home, "@raw.custom");
@@ -770,13 +833,23 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     const again = try runOne(a, io, engine, scope, home, "@docs/other.txt");
     try std.testing.expectEqual(0, again.blocks.len);
 
-    // Unsupported media/notebooks report an explicit notice and do not enter read_state.
-    const unsup = try runOne(a, io, engine, scope, home, "@photo.png @spec.pdf @nb.ipynb");
-    try std.testing.expectEqual(3, unsup.blocks.len);
+    // Valid image attaches reminder + image block + source note, and deduplicates on repeat.
+    const img_res = try runOne(a, io, engine, scope, home, "@photo.png @corrupt.png");
+    try std.testing.expectEqual(4, img_res.blocks.len);
+    try std.testing.expect(std.mem.find(u8, img_res.blocks[0].text.text, "[tool_result: image attached below]") != null);
+    try std.testing.expectEqualStrings("image/png", img_res.blocks[1].image.base64.media_type);
+    try std.testing.expectEqualStrings("[Image: source: photo.png]\n", img_res.blocks[2].text.text);
+    try std.testing.expect(std.mem.find(u8, img_res.blocks[3].text.text, "was not attached") != null);
+    try std.testing.expectEqual(1, img_res.reads.len);
+    for (img_res.reads) |r| try scope.read_state.put(r.path, r.state);
+    try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@photo.png")).blocks.len);
+
+    // Unsupported PDF/notebooks report an explicit notice and do not enter read_state.
+    const unsup = try runOne(a, io, engine, scope, home, "@spec.pdf @nb.ipynb");
+    try std.testing.expectEqual(2, unsup.blocks.len);
     try std.testing.expectEqual(0, unsup.reads.len);
-    try std.testing.expect(std.mem.find(u8, unsup.blocks[0], "Reading .png files is not supported by qodercli-zig.") != null);
-    try std.testing.expect(std.mem.find(u8, unsup.blocks[1], "Reading .pdf files is not supported by qodercli-zig.") != null);
-    try std.testing.expect(std.mem.find(u8, unsup.blocks[2], "Reading .ipynb files is not supported by qodercli-zig.") != null);
+    try std.testing.expect(std.mem.find(u8, unsup.blocks[0].text.text, "Reading .pdf files is not supported by qodercli-zig.") != null);
+    try std.testing.expect(std.mem.find(u8, unsup.blocks[1].text.text, "Reading .ipynb files is not supported by qodercli-zig.") != null);
 
     // Token truncation on bare CJK file matches QC (702 lines of 30 CJK chars).
     var cjk: std.ArrayList(u8) = .empty;
@@ -787,7 +860,7 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/notes.txt", .data = cjk.items });
     const trunc = try runOne(a, io, engine, scope, home, "@notes.txt");
     try std.testing.expectEqual(2, trunc.blocks.len);
-    try std.testing.expect(std.mem.find(u8, trunc.blocks[1], "truncated to the first 702 lines") != null);
+    try std.testing.expect(std.mem.find(u8, trunc.blocks[1].text.text, "truncated to the first 702 lines") != null);
     try std.testing.expectEqual(1, trunc.reads.len);
     try std.testing.expect(!trunc.reads[0].state.full);
 
@@ -800,7 +873,7 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@big.txt")).blocks.len);
     const ranged = try runOne(a, io, engine, scope, home, "@big.txt#L1-2");
     try std.testing.expectEqual(1, ranged.blocks.len);
-    try std.testing.expect(std.mem.find(u8, ranged.blocks[0], "offset: 1, limit: 2") != null);
+    try std.testing.expect(std.mem.find(u8, ranged.blocks[0].text.text, "offset: 1, limit: 2") != null);
     try std.testing.expect(!ranged.reads[0].state.full);
 
     // Tool-wide Read deny blocks every @file and @dir.
@@ -842,7 +915,7 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     defer extra_scope.release();
     const from_extra = try runOne(a, io, engine, extra_scope, home, "@../outside/private.txt");
     try std.testing.expectEqual(1, from_extra.blocks.len);
-    try std.testing.expect(std.mem.find(u8, from_extra.blocks[0], "OUTSIDE-SECRET") != null);
+    try std.testing.expect(std.mem.find(u8, from_extra.blocks[0].text.text, "OUTSIDE-SECRET") != null);
     try std.testing.expectEqual(1, from_extra.mentioned_paths.len);
     try std.testing.expect(std.mem.endsWith(u8, from_extra.mentioned_paths[0], "/outside/private.txt"));
 

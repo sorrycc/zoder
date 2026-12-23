@@ -4,6 +4,7 @@
 //! Blocking; run it in a job.
 
 const std = @import("std");
+const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
@@ -14,7 +15,7 @@ const default_max_tokens = 25_000;
 const chars_per_token = 3;
 const preview_chars = 2000;
 const reflow_max = 4 << 20;
-const max_image_bytes = 5 << 20;
+const max_image_bytes = image_mod.max_bytes;
 const saved_mark = "[OUTPUT TRUNCATED - MCP tool";
 
 pub const Options = struct {
@@ -117,51 +118,24 @@ fn addBlock(a: Allocator, io: Io, o: Options, out: *Blocks, b: json.Value, index
 
 /// Pictures go to the model as they are; nothing here can scale them.
 fn image(a: Allocator, o: Options, data: []const u8, mime: []const u8, label: []const u8) Allocator.Error!json.Value {
-    const known = for ([_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/webp" }) |m| {
-        if (std.mem.eql(u8, m, mime)) break true;
-    } else false;
-    const bytes = try decode(a, data) orelse "";
-    // A model API refuses the whole conversation, now and later, when the
-    // data is not what the type says.
-    const kind = imageKind(bytes);
-    const problem: ?[]const u8 = if (bytes.len == 0) (if (known) "invalid base64 data" else "unsupported image type") else if (kind == null) (if (known) "the data is not an image" else "unsupported image type") else if (bytes.len > max_image_bytes) "the image is larger than 5 MiB" else null;
-    if (problem) |why| return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, why }));
-    const encoder = std.base64.standard.Encoder;
-    const plain = encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
-    return json.object(a, .{ .type = "image", .source = .{ .type = "base64", .media_type = kind.?, .data = plain } });
-}
-
-/// What the first bytes say.
-fn imageKind(bytes: []const u8) ?[]const u8 {
-    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
-    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
-    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
-    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
-    return null;
-}
-
-/// Base64 as servers write it: also with line breaks, without padding or in
-/// the alphabet for URLs. null when it is something else.
-fn decode(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
-    var text: std.ArrayList(u8) = try .initCapacity(a, data.len);
-    for (data) |ch| switch (ch) {
-        ' ', '\t', '\r', '\n' => {},
-        '-' => text.appendAssumeCapacity('+'),
-        '_' => text.appendAssumeCapacity('/'),
-        else => text.appendAssumeCapacity(ch),
+    const known = image_mod.isKnownMediaType(mime);
+    const img = image_mod.fromBase64(a, data) catch |e| {
+        const why: []const u8 = switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidBase64 => if (known) "invalid base64 data" else "unsupported image type",
+            error.NotAnImage => if (known) "the data is not an image" else "unsupported image type",
+            error.TooLarge => "the image is larger than 5 MiB",
+        };
+        return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, why }));
     };
-    const bare = std.mem.trimEnd(u8, text.items, "=");
-    const decoder = std.base64.standard_no_pad.Decoder;
-    const out = try a.alloc(u8, decoder.calcSizeForSlice(bare) catch return null);
-    decoder.decode(out, bare) catch return null;
-    return out;
+    return image_mod.toJsonBlock(a, img);
 }
 
 const Saved = union(enum) { path: struct { path: []const u8, size: usize }, problem: []const u8 };
 
 fn save(a: Allocator, io: Io, o: Options, data: []const u8, mime: []const u8, index: usize) Allocator.Error!Saved {
     const file = o.file orelse return .{ .problem = "there is no place for files" };
-    const bytes = try decode(a, data) orelse return .{ .problem = "invalid base64 data" };
+    const bytes = try image_mod.decodeBase64(a, data) orelse return .{ .problem = "invalid base64 data" };
     const path = try std.fmt.allocPrint(a, "{s}-{d}{s}", .{ file, index, ending(mime) });
     write(io, path, bytes) catch |e| return .{ .problem = @errorName(e) };
     return .{ .path = .{ .path = path, .size = bytes.len } };

@@ -67,6 +67,11 @@ const streamIn = ['-p', '--input-format', 'stream-json'];
 const git = (rest: string) => `git init -q -b main . && git config user.name 'Repo User' && git config user.email r@example.com && ${rest}`;
 const helloClaude: Reply = { body: messages.start() + messages.text(0, 'hello') + messages.end() };
 const helloGoogle: Reply = { body: gemini.parts([{ text: 'hello' }], 'STOP') };
+const helloResponses: Reply = { body: responses.start() + responses.text(0, 'hello') + responses.end() };
+const png16 = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR42mP4z8CAFeEQ/s8wqmFUw/DVAACR6v8BNLV1nQAAAABJRU5ErkJggg==';
+const writePng = (name: string) => `python3 -c "import base64; open('${name}','wb').write(base64.b64decode('${png16}'))"`;
+const visionModel = { models: [{ model: 'm1', capabilities: { vision: true } }] };
+const imgBlock = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png16 } };
 const event = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
 const piece = (index: number, id: string | undefined, name: string | undefined, args: string) => chat.delta({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
 /** Goes on with another provider after an answer with reasoning. */
@@ -651,4 +656,21 @@ export const scenarios: Scenario[] = [
     then: [['--delete-session', '99']], exit: 0, requests: 1 },
   { name: 'delete-session-empty-arg', args: ['--delete-session', ''], model: null, format: 'text', replies: [], exit: 42, requests: 0 },
   { name: 'delete-session-no-sessions', args: ['--delete-session', '1'], model: null, format: 'text', replies: [], exit: 0, requests: 0 },
+  // ---- images (T3)
+  { name: 'read-image-vision', provider: visionModel, setup: writePng('pic.png'), args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/pic.png' }]), hello], exit: 0 },
+  { name: 'read-image-no-vision', setup: writePng('pic.png'), args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/pic.png' }]), hello], exit: 0 },
+  { name: 'at-image-vision', provider: visionModel, setup: writePng('pic.png'), args: ['-p', 'describe @pic.png'], replies: [hello], exit: 0 },
+  { name: 'at-image-no-vision', setup: writePng('pic.png'), args: ['-p', 'describe @pic.png'], replies: [hello], exit: 0 },
+  { name: 'attachment-image-and-text', provider: visionModel, setup: writePng('pic.png'), files: { 'note.txt': 'hello note\n' }, args: ['-p', 'describe', '--attachment', 'pic.png', '--attachment', 'note.txt'], replies: [hello], exit: 0 },
+  { name: 'attachment-image-no-vision', setup: writePng('pic.png'), args: ['-p', 'describe', '--attachment', 'pic.png'], replies: [hello], exit: 0 },
+  { name: 'attachment-denied', provider: visionModel, setup: writePng('secret.png'), args: ['-p', 'hi', '--attachment', 'secret.png', '--disallowed-tools', 'Read(secret.png)'], replies: [hello], exit: 0 },
+  { name: 'stream-input-image-chat', provider: visionModel, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [hello], exit: 0 },
+  { name: 'stream-input-image-anthropic', provider: { ...claude, ...visionModel }, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [helloClaude], exit: 0 },
+  { name: 'stream-input-image-responses', provider: { ...gpt, ...visionModel }, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [helloResponses], exit: 0 },
+  { name: 'stream-input-image-gemini', provider: { ...google, ...visionModel }, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [helloGoogle], exit: 0 },
+  { name: 'stream-input-image-no-vision', args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [hello], exit: 0 },
+  { name: 'image-resume-and-compact', provider: visionModel, setup: writePng('pic.png'), args: ['-p', 'first', '--attachment', 'pic.png', '--session-id', sessionId],
+    differs: [...counts(9), 'stdout[13].usage.input_tokens', 'stdout[13].usage.output_tokens'],
+    then: [['-p', 'second', '--resume', sessionId], ['-p', '/compact', '--resume', sessionId], ['-p', 'third', '--resume', sessionId]],
+    replies: [hello, say('two'), say('<summary>saw pic</summary>'), say('three')], exit: 0, requests: 4 },
 ];

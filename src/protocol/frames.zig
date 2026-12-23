@@ -172,6 +172,7 @@ pub const Encoder = struct {
     fn block(e: Encoder, b: types.Block) Allocator.Error!Value {
         return switch (b) {
             .text => |t| json.object(e.arena, .{ .type = "text", .text = t.text, .citations = null }),
+            .image => |img| img.toJson(e.arena),
             .thinking => |t| json.object(e.arena, .{ .type = "thinking", .thinking = t.text, .signature = t.signature orelse "", .reasoning_item = t.replay }),
             .redacted_thinking => |t| json.object(e.arena, .{ .type = "redacted_thinking", .data = t.data, .reasoning_item = t.replay }),
             .tool_use => |t| json.object(e.arena, .{ .type = "tool_use", .id = t.id, .name = t.name, .input = t.input, .thoughtSignature = t.replay }),

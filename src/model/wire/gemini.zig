@@ -48,7 +48,7 @@ fn endsInVersion(base_url: []const u8) bool {
 pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common.EncodeError![]const u8 {
     const p = sel.params;
     var o: Object = .{ .arena = arena };
-    try o.put("contents", try encodeContents(arena, req.messages));
+    try o.put("contents", try encodeContents(arena, sel, req.messages));
     if (req.system.len > 0) try o.put("systemInstruction", .{
         .role = "user",
         .parts = .{.{ .text = try common.systemText(arena, req.system) }},
@@ -88,13 +88,17 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
     return o.text();
 }
 
-fn encodeContents(arena: Allocator, messages: []const types.Message) Allocator.Error!Value {
+fn encodeContents(arena: Allocator, sel: types.Selection, messages: []const types.Message) Allocator.Error!Value {
     var out = json.emptyArray(arena);
     var names: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (messages) |m| {
         var parts = json.emptyArray(arena);
         for (m.blocks) |b| switch (b) {
             .text => |t| try json.push(&parts, try json.object(arena, .{ .text = t.text })),
+            .image => |img| if (sel.model.vision) switch (img) {
+                .base64 => |x| try json.push(&parts, try json.object(arena, .{ .inlineData = .{ .mimeType = x.media_type, .data = x.data } })),
+                .url => |u| try json.push(&parts, try json.object(arena, .{ .fileData = .{ .fileUri = u } })),
+            } else try json.push(&parts, try json.object(arena, .{ .text = common.no_vision_text })),
             .thinking => |t| try json.push(&parts, try json.object(arena, .{ .text = t.text, .thought = true, .thoughtSignature = t.signature })),
             .redacted_thinking => {},
             .tool_use => |t| {
@@ -107,7 +111,8 @@ fn encodeContents(arena: Allocator, messages: []const types.Message) Allocator.E
             .tool_result => |r| {
                 // The API matches results by name, not by id.
                 const name = names.get(r.tool_use_id) orelse continue;
-                const text = try types.resultText(arena, r.content, "\n");
+                const seen = try common.visible(arena, sel, r.content);
+                const text = try types.resultText(arena, seen, "\n");
                 const response = if (r.is_error) try json.object(arena, .{ .@"error" = text }) else try json.object(arena, .{ .result = text });
                 try json.push(&out, try json.object(arena, .{
                     .role = "user",
@@ -331,6 +336,19 @@ test "wire gemini: request body and URL" {
     try std.testing.expectEqualStrings(
         \\{"contents":[{"role":"user","parts":[{"text":"c1"},{"text":"hi"}]},{"role":"model","parts":[{"text":"hmm","thought":true,"thoughtSignature":"sig"},{"text":"t1"},{"text":"t2"},{"functionCall":{"name":"Echo","args":{"b":1,"a":[2.5]}},"thoughtSignature":"ts"}]},{"role":"user","parts":[{"functionResponse":{"name":"Echo","response":{"error":"r1\nr2"}}}]},{"role":"user","parts":[{"text":"next"}]}],"systemInstruction":{"role":"user","parts":[{"text":"S1\n\nS2"}]},"tools":[{"functionDeclarations":[{"name":"Echo","description":"d","parameters":{"properties":{"examples":{"type":"string"}}}}]}],"generationConfig":{"topP":0.9,"maxOutputTokens":32000,"thinkingConfig":{"thinkingBudget":24576,"includeThoughts":true}}}
     , try encode(a, t.selection(), req));
+
+    const imgs = [_]types.Message{.{ .role = .user, .blocks = &.{
+        .{ .text = .{ .text = "see" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA=" } } },
+    } }};
+    t.model.vision = true;
+    const vis = try json.parse(a, try encode(a, t.selection(), t.request(&imgs)));
+    const vis_inline = json.get(json.arr(json.arr(vis, "contents")[0], "parts")[1], "inlineData").?;
+    try std.testing.expectEqualStrings("image/png", json.str(vis_inline, "mimeType"));
+    try std.testing.expectEqualStrings("AAA=", json.str(vis_inline, "data"));
+    t.model.vision = false;
+    const novis = try json.parse(a, try encode(a, t.selection(), t.request(&imgs)));
+    try std.testing.expectEqualStrings(common.no_vision_text, json.str(json.arr(json.arr(novis, "contents")[0], "parts")[1], "text"));
 }
 
 test "fuzz wire gemini" {

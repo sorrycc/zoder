@@ -57,6 +57,7 @@ pub const Args = struct {
     allowed_tools: []const []const u8 = &.{},
     disallowed_tools: []const []const u8 = &.{},
     add_dirs: []const []const u8 = &.{},
+    attachments: []const []const u8 = &.{},
     session_id: ?[]const u8 = null,
     continue_latest: bool = false,
     /// "" when the flag had no value.
@@ -104,7 +105,7 @@ const Id = enum {
     setting_sources, max_turns, max_model_request_retries, max_output_tokens, reasoning_effort, thinking, thinking_budget,
     context_window, list_models, session_id, include_partial_messages, replay_user_messages, forward_subagent_text, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
-    add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
+    add_dir, attachment, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
     permission_prompt_tool, mcp_config, allowed_mcp_server_names,
     no_session_persistence, continue_latest, resume_session, fork_session, list_sessions, name, delete_session, agent, agents,
     ignored, later, unsupported,
@@ -190,7 +191,7 @@ const options = [_]Option{
     .{ .long = "sdk", .id = .unsupported },
     .{ .long = "bare", .id = .unsupported },
     .{ .long = "worktree", .arity = .optional, .id = .unsupported },
-    .{ .long = "attachment", .arity = .value, .id = .unsupported },
+    .{ .long = "attachment", .arity = .value, .id = .attachment },
     .{ .long = "plugin-dir", .arity = .value, .id = .unsupported },
     .{ .long = "session-mirror", .id = .unsupported },
     .{ .long = "extensions", .short = 'e', .arity = .value, .id = .unsupported },
@@ -250,6 +251,7 @@ const Parser = struct {
     allowed: std.ArrayList([]const u8) = .empty,
     disallowed: std.ArrayList([]const u8) = .empty,
     add_dirs: std.ArrayList([]const u8) = .empty,
+    attachments: std.ArrayList([]const u8) = .empty,
     mcp_names: std.ArrayList([]const u8) = .empty,
     builtin_skills: std.ArrayList([]const u8) = .empty,
     mcp_config: std.ArrayList([]const u8) = .empty,
@@ -399,6 +401,7 @@ const Parser = struct {
             .allowed_tools => try splitTools(p.arena, &p.allowed, v),
             .disallowed_tools => try splitTools(p.arena, &p.disallowed, v),
             .add_dir => try p.commaSeparated(&p.add_dirs, v),
+            .attachment => try p.attachments.append(p.arena, v),
             .include_hook_events => o.deferred.include_hook_events = true,
             .headless_fast_hooks => o.deferred.headless_fast_hooks = true,
             .disable_builtin_skills => o.deferred.disable_builtin_skills = true,
@@ -494,6 +497,7 @@ const Parser = struct {
         o.allowed_tools = p.allowed.items;
         o.disallowed_tools = p.disallowed.items;
         o.add_dirs = p.add_dirs.items;
+        o.attachments = p.attachments.items;
         o.ignored = p.ignored.items;
         return .{ .ok = o.* };
     }
@@ -632,6 +636,7 @@ pub const usage =
     \\      --agents <json>               More types of agents: {"name": {"description": "…",
     \\                                    "prompt": "…"}}
     \\      --add-dir <dirs>              More directories the agent may use
+    \\      --attachment <file>           Attach files or images to the prompt
     \\      --permission-prompt-tool <t>  Who answers permission questions: stdio, or a
     \\                                    tool of an SDK program
     \\      --mcp-config <json|file>      More MCP servers
@@ -695,9 +700,12 @@ test "args: value forms, clusters and positionals" {
 test "args: lists and sources" {
     var t: TestArgs = .{};
     defer t.arena.deinit();
-    const a = try t.ok(&.{ "-p", "--setting-sources", "user,local", "--setting-sources=bad, project", "--add-dir", "a,b", "--add-dir", "c", "--tools", "Read", "Edit", "-q", "x" });
+    const a = try t.ok(&.{ "-p", "--setting-sources", "user,local", "--setting-sources=bad, project", "--add-dir", "a,b", "--add-dir", "c", "--attachment", "pic.png", "--attachment", "notes.txt", "--tools", "Read", "Edit", "-q", "x" });
     try std.testing.expectEqualSlices(settings.Source, &.{ .user, .local, .project }, a.setting_sources.?);
     try std.testing.expectEqual(3, a.add_dirs.len);
+    try std.testing.expectEqual(2, a.attachments.len);
+    try std.testing.expectEqualStrings("pic.png", a.attachments[0]);
+    try std.testing.expectEqualStrings("notes.txt", a.attachments[1]);
     try std.testing.expectEqual(2, a.tools.?.len);
     try std.testing.expectEqualStrings("--quiet", a.ignored[0]);
 }

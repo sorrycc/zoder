@@ -175,8 +175,10 @@ def test_message_without_a_turn(model):
 def test_unsupported_content(model):
     with Session(model, [text("one")]) as s:
         s.init()
+        s.user([{"type": "audio", "source": {}}])
+        equal(s.result()["errors"], ["Unsupported content block type: audio"])
         s.user([{"type": "image", "source": {}}])
-        equal(s.result()["errors"], ["Unsupported content block type: image"])
+        check("Invalid image block" in s.result()["errors"][0], "invalid image rejected")
         s.user("")
         s.user("a")
         equal(s.result()["result"], "one")

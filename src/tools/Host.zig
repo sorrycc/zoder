@@ -111,6 +111,6 @@ test "tools: every definition is complete" {
         const s = try spec(a, name);
         try std.testing.expect(s.description.len > 50 and json.get(s.input_schema, "properties") != null);
         // These features do not exist here.
-        for ([_][]const u8{ "Monitor", "screenshot", "agent-team" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
+        for ([_][]const u8{ "Monitor", "agent-team" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
     }
 }

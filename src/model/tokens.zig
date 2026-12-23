@@ -47,6 +47,7 @@ fn value(v: json.Value) Quarters {
 fn block(b: types.Block) Quarters {
     return switch (b) {
         .text => |t| quarters(t.text),
+        .image => image_tokens * 4,
         .thinking => |t| quarters(t.text),
         .redacted_thinking => |t| quarters(t.data),
         .tool_use => |t| quarters(t.name) + value(t.input),

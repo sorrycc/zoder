@@ -318,12 +318,13 @@ pub const ControlSession = struct {
             .skip => return,
             .user => |blocks| m.blocks = blocks,
             .unsupported => |kind| m.problem = try std.fmt.allocPrint(a, "Unsupported content block type: {s}", .{util.cutUtf8(kind, 64)}),
+            .problem => |why| m.problem = why,
         }
         const id = json.str(v, "uuid");
         if (ids.isUuid(id)) m.uuid = id;
         m.priority = std.meta.stringToEnum(InputQueue.Priority, json.str(v, "priority")) orelse .next;
         m.should_query = json.boolOr(v, "shouldQuery", true);
-        if (m.blocks.len > 0) m.command = std.mem.startsWith(u8, util.trimSpace(m.blocks[0].text.text), "/");
+        if (m.blocks.len > 0 and m.blocks[0] == .text) m.command = std.mem.startsWith(u8, util.trimSpace(m.blocks[0].text.text), "/");
         s.session.hopeless = false; // reports that wait may be answered again
         switch (try s.queue.push(m)) {
             .accepted => if (m.uuid) |uuid| s.lifecycle(uuid, .queued),
@@ -335,7 +336,11 @@ pub const ControlSession = struct {
 
     fn replay(s: *ControlSession, a: Allocator, m: InputQueue.UserInput) Allocator.Error!void {
         var content = json.emptyArray(a);
-        for (m.blocks) |b| try json.push(&content, try json.object(a, .{ .type = "text", .text = b.text.text }));
+        for (m.blocks) |b| try json.push(&content, switch (b) {
+            .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),
+            .image => |img| try img.toJson(a),
+            else => continue,
+        });
         s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = m.uuid.?[0..36].* } });
     }
 
@@ -429,7 +434,11 @@ pub const ControlSession = struct {
             const message = try (types.Message{ .role = .user, .blocks = m.blocks }).clone(a);
             try out.append(a, .{ .message = message, .source_uuid = uuid });
             var content = json.emptyArray(a);
-            for (message.blocks) |b| try json.push(&content, try json.object(a, .{ .type = "text", .text = b.text.text }));
+            for (message.blocks) |b| try json.push(&content, switch (b) {
+                .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),
+                .image => |img| try img.toJson(a),
+                else => continue,
+            });
             s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = uuid } });
             if (m.uuid != null) {
                 s.lifecycle(&uuid, .started);

@@ -1,6 +1,7 @@
-//! The Read tool, for text files. Follows QC `tools/read-file.ts`.
+//! The Read tool, for text and image files. Follows QC `tools/read-file.ts`.
 
 const std = @import("std");
+const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
@@ -45,7 +46,7 @@ pub const binary_extensions = [_][]const u8{
     ".7z",  ".a",   ".bin", ".bmp", ".bz2", ".class", ".dat", ".dll", ".doc", ".docx", ".dylib", ".exe", ".gz",   ".jar", ".lib",  ".o",
     ".obj", ".odp", ".ods", ".odt", ".ppt", ".pptx",  ".pyc", ".pyo", ".rar", ".so",   ".tar",   ".war", ".wasm", ".xls", ".xlsx", ".zip",
 };
-pub const unsupported_extensions = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ipynb" };
+pub const unsupported_extensions = [_][]const u8{ ".pdf", ".ipynb" };
 
 pub fn listed(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
@@ -86,6 +87,7 @@ const State = struct {
     /// 1-based
     offset: u32,
     limit: ?u32,
+    vision: bool,
     before: ?c.FileState.State,
     seen: ?c.FileState.State = null,
 };
@@ -100,6 +102,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         .path = path,
         .offset = std.math.lossyCast(u32, @max(json.intOr(call.input, "offset", 1), 1)),
         .limit = if (json.get(call.input, "limit") != null) std.math.lossyCast(u32, json.int(call.input, "limit")) else null,
+        .vision = if (call.scope.selection) |sel| sel.model.vision else false,
         .before = call.scope.read_state.get(path),
     }, work, remember);
 }
@@ -110,7 +113,46 @@ fn remember(s: *State, _: *c.ToolResult) void {
     s.call.scope.read_state.put(s.path, state) catch {}; // an unknown file only costs another Read
 }
 
+fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolResult {
+    if (!s.vision) {
+        const bare = try std.ascii.allocLowerString(a, ext[1..]);
+        return .{
+            .content = .{ .string = try std.fmt.allocPrint(a, "This file is an image ({s}). The current model does not support reading image files. You can describe what you need from this image, and the user can switch to a vision-capable model, or you can suggest an alternative approach.", .{bare}) },
+            .is_error = false,
+        };
+    }
+    const io = s.host.rt.io;
+    const img = image_mod.readFile(a, io, s.path) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound, error.NotDirectory => .{
+            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
+            .is_error = true,
+            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
+        },
+        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        error.TooLarge => try Host.failed(a, false, "Image file '{s}' exceeds the 5 MiB size limit and cannot be scaled.", .{s.path}),
+        error.NotAnImage => try Host.failed(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
+        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+    };
+    var blocks = json.emptyArray(a);
+    try json.push(&blocks, try image_mod.toJsonBlock(a, img));
+    var file = try json.object(a, .{
+        .base64 = img.base64,
+        .type = img.media_type,
+        .originalSize = img.bytes,
+    });
+    if (img.dimensions) |d| try json.put(a, &file, "dimensions", try image_mod.dimensionsJson(a, d));
+    return .{
+        .content = blocks,
+        .structured = try json.object(a, .{ .type = "image", .file = file }),
+    };
+}
+
 fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
+    const ext = std.fs.path.extension(s.path);
+    if (image_mod.isExtension(ext)) return try readImage(s, a, ext);
     const io = s.host.rt.io;
     if (s.before) |b| if (b.offset == s.offset and (b.limit orelse default_lines) == (s.limit orelse default_lines) and !b.not_in_context) {
         if (std.Io.Dir.cwd().statFile(io, s.path, .{})) |st| {
@@ -232,4 +274,45 @@ test "read: pages" {
         try std.testing.expectEqual(x[4], p.lines);
         try std.testing.expectEqual(x[5], p.total);
     }
+}
+
+test "read: images with and without vision" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00";
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.png", .data = png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.png", .data = "not a png" });
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // Non-vision returns an informational note, not an error.
+    var s: State = .{ .host = &host, .call = &call, .path = try std.fs.path.join(a, &.{ root, "a.png" }), .offset = 1, .limit = null, .vision = false, .before = null };
+    const no_vis = (try work(&s, a)).?;
+    try std.testing.expect(!no_vis.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, no_vis.content.string, "This file is an image (png). The current model does not support reading image files."));
+
+    // Vision returns the image block and structured metadata.
+    s.vision = true;
+    const vis = (try work(&s, a)).?;
+    try std.testing.expect(!vis.is_error);
+    const blk = vis.content.array.items[0];
+    try std.testing.expectEqualStrings("image", json.str(blk, "type"));
+    try std.testing.expectEqualStrings("image/png", json.str(json.get(blk, "source").?, "media_type"));
+    try std.testing.expectEqualStrings("image", json.str(vis.structured.?, "type"));
+    try std.testing.expectEqual(@as(i64, 2), json.int(json.get(json.get(vis.structured.?, "file").?, "dimensions").?, "originalWidth"));
+
+    // Corrupt bytes are refused even with a .png name.
+    s.path = try std.fs.path.join(a, &.{ root, "bad.png" });
+    const bad = (try work(&s, a)).?;
+    try std.testing.expect(bad.is_error);
+    try std.testing.expect(std.mem.find(u8, bad.content.string, "not a valid PNG") != null);
 }

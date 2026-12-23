@@ -347,6 +347,10 @@ pub fn dump(a: Allocator, events: []const Event) ![]const u8 {
 fn dumpBlock(a: Allocator, out: *std.ArrayList(u8), b: types.Block) !void {
     switch (b) {
         .text => |t| try out.print(a, "text({s})", .{t.text}),
+        .image => |img| switch (img) {
+            .base64 => |x| try out.print(a, "image({s})", .{x.media_type}),
+            .url => |u| try out.print(a, "image({s})", .{u}),
+        },
         .thinking => |t| try out.print(a, "thinking({s},{s})", .{ t.text, t.signature orelse "-" }),
         .redacted_thinking => |t| try out.print(a, "redacted({s})", .{t.data}),
         .tool_use => |t| try out.print(a, "tool({s},{s},{s})", .{ t.id, t.name, try json.stringify(a, t.input) }),

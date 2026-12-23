@@ -346,6 +346,10 @@ const App = struct {
     fn runSession(app: *App, plan: Plan) Error!u8 {
         const a = app.arena;
         const args = plan.args;
+        const attachments = switch (try q.attachment.prepareCli(a, args.attachments, plan.cwd, plan.paths.home)) {
+            .ok => |p| p,
+            .too_many => return app.fail(exit_code.failure, "Error: too many attachments, only {d} allowed\n", .{q.attachment.max_cli_attachments}),
+        };
         const mode = try app.permissionMode(plan);
         const add_dirs = try app.addedDirs(plan);
         const override = try app.textOrFile(args.system_prompt, args.system_prompt_file, plan.cwd);
@@ -368,7 +372,7 @@ const App = struct {
         const controlled = stdio_prompts or (sdk and lines);
         if (controlled and plan.format != .@"stream-json")
             return app.fail(exit_code.failure, "Error: --permission-prompt-tool=stdio requires --output-format=stream-json.\n", .{});
-        if (controlled and !lines and (args.prompt == null or args.prompt.?.len == 0))
+        if (controlled and !lines and (args.prompt == null or args.prompt.?.len == 0) and attachments.prefix.len == 0)
             return app.fail(exit_code.input, "Error: --permission-prompt-tool=stdio needs the prompt as an argument, because stdin carries the answers.\n", .{});
         const servers = try app.mcpServers(plan);
         var declared: std.ArrayList([]const u8) = .empty;
@@ -722,7 +726,7 @@ const App = struct {
         var session: q.headless.Session = undefined;
         // As in QC, only a prompt from the command line gets it.
         const initial = if (main_agent) |d| d.initial_prompt orelse "" else "";
-        const asked = args.prompt orelse "";
+        const asked = try q.attachment.prependPrefix(a, args.prompt orelse "", attachments.prefix);
         session.init(rt, &services, &emitter, scope, .{
             .args = args,
             .initial_prompt = initial,
@@ -753,6 +757,7 @@ const App = struct {
             .hooks = &hooks,
             .hook_diagnostics = hook_problems,
             .hooks_incomplete = plan.settings.warnings.len > 0,
+            .attachments = attachments,
         });
         if (main_agent) |d| {
             try session.becomeAgent(d);

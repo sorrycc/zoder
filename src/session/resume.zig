@@ -374,6 +374,7 @@ const Builder = struct {
         var out: std.ArrayList(u8) = .empty;
         for (l.entries) |e| for (e.message.blocks) |x| try out.print(b.a, "{s} ", .{switch (x) {
             .text => |t| t.text,
+            .image => "[img]",
             .tool_use => |t| t.id,
             .tool_result => |t| t.tool_use_id,
             else => "?",

@@ -4,6 +4,7 @@
 pub const version = @import("build_options").version;
 
 pub const json = @import("base/json.zig");
+pub const image = @import("base/image.zig");
 pub const util = @import("base/util.zig");
 pub const platform = @import("base/platform.zig");
 pub const regex = @import("base/regex.zig");
@@ -124,6 +125,7 @@ pub const instructions = @import("agent/instructions.zig");
 pub const jit_instructions = @import("agent/jit_instructions.zig");
 pub const git_context = @import("agent/git_context.zig");
 pub const input = @import("cli/input.zig");
+pub const attachment = @import("cli/attachment.zig");
 pub const headless = @import("cli/headless.zig");
 pub const args = @import("cli/args.zig");
 pub const control_session = @import("cli/control_session.zig");

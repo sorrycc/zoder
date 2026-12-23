@@ -90,6 +90,10 @@ fn encodeUser(arena: Allocator, sel: types.Selection, input: *Value, m: types.Me
     var parts = json.emptyArray(arena);
     for (m.blocks) |b| switch (b) {
         .text => |t| try json.push(&parts, try json.object(arena, .{ .type = "input_text", .text = t.text })),
+        .image => |img| try json.push(&parts, if (sel.model.vision)
+            try json.object(arena, .{ .type = "input_image", .image_url = try img.dataUrl(arena), .detail = "auto" })
+        else
+            try json.object(arena, .{ .type = "input_text", .text = common.no_vision_text })),
         .tool_result => |r| if (r.tool_use_id.len > 0) try json.push(input, try json.object(arena, .{
             .type = "function_call_output",
             .call_id = r.tool_use_id,
@@ -99,7 +103,8 @@ fn encodeUser(arena: Allocator, sel: types.Selection, input: *Value, m: types.Me
     };
     const list = parts.array.items;
     if (list.len == 0) return;
-    try json.push(input, try message(arena, "user", if (list.len == 1) json.get(list[0], "text").? else parts));
+    const single_text = list.len == 1 and eql(u8, json.str(list[0], "type"), "input_text");
+    try json.push(input, try message(arena, "user", if (single_text) json.get(list[0], "text").? else parts));
 }
 
 const Draft = struct { id: []const u8, thinking: std.ArrayList(u8) = .empty, record: Value = .null, encrypted: ?[]const u8 = null };
@@ -458,6 +463,18 @@ test "wire responses: request body and URL" {
     try std.testing.expect(json.get(json.get(off, "reasoning").?, "summary") == null);
     t.params = .{ .stop = &.{"x"} };
     try std.testing.expectError(error.Unsupported, encode(a, t.selection(), t.request(&.{})));
+
+    t.params = .{};
+    const img_only = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA=" } } }} }};
+    t.model.vision = true;
+    const vis = try json.parse(a, try encode(a, t.selection(), t.request(&img_only)));
+    const vis_part = json.arr(json.arr(vis, "input")[1], "content")[0];
+    try std.testing.expectEqualStrings("input_image", json.str(vis_part, "type"));
+    try std.testing.expectEqualStrings("data:image/png;base64,AAA=", json.str(vis_part, "image_url"));
+    try std.testing.expectEqualStrings("auto", json.str(vis_part, "detail"));
+    t.model.vision = false;
+    const novis = try json.parse(a, try encode(a, t.selection(), t.request(&img_only)));
+    try std.testing.expectEqualStrings(common.no_vision_text, json.str(json.arr(novis, "input")[1], "content"));
 }
 
 test "fuzz wire responses" {
