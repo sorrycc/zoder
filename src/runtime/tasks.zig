@@ -39,7 +39,7 @@ pub const Task = struct {
     /// null for the main conversation.
     owner_agent_id: ?[]const u8,
     tool_use_id: ?[]const u8,
-    /// Of an agent, never empty: its type stands in for a missing one.
+    /// Of an agent, as it was given; can be empty.
     description: []const u8,
     /// Of a shell task.
     command: []const u8 = "",
@@ -204,7 +204,6 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     if (x.agent) |*g| {
         inline for (.{ "agent_id", "name", "agent_type", "model_key", "prompt" }) |name| @field(g, name) = try a.dupe(u8, @field(g, name));
         inline for (.{ "result", "worktree_path", "worktree_branch" }) |name| @field(g, name) = try dupeOptional(a, @field(g, name));
-        if (util.trimSpace(x.description).len == 0) x.description = g.agent_type;
     }
     for (t.list.items) |old| if (std.mem.eql(u8, old.task.key, x.key)) {
         x.run = @max(x.run, old.task.run + 1);
@@ -229,6 +228,21 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     });
     if (x.kind == .local_agent and x.backgrounded) t.emitList(x.scope);
     return x;
+}
+
+/// A running agent called a tool. `what` tells about the call; null when nothing
+/// is known.
+pub fn progress(t: *Tasks, x: *const Task, tool: []const u8, what: ?[]const u8) void {
+    if (x.silent or x.status != .running) return;
+    t.emit(x.scope, .{
+        .type = "system",
+        .subtype = "task_progress",
+        .task_id = x.public_id,
+        .tool_use_id = x.tool_use_id,
+        .description = what orelse x.description,
+        .last_tool_name = tool,
+        .subagent_type = if (x.agent) |g| @as(?[]const u8, g.agent_type) else null,
+    });
 }
 
 fn dupeOptional(a: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
@@ -512,7 +526,7 @@ fn summary(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
 }
 
 fn agentSummary(a: Allocator, x: *const Task, g: AgentPart) Allocator.Error![]const u8 {
-    const label = util.cutUtf8(x.description, max_summary_part);
+    const label = util.cutUtf8(if (util.trimSpace(x.description).len > 0) x.description else g.agent_type, max_summary_part);
     if (g.max_turns) |n| return std.fmt.allocPrint(a, "Agent \"{s}\": " ++ limit_text, .{ label, n });
     switch (x.status) {
         .running => return "",

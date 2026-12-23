@@ -256,7 +256,9 @@ pub const Encoder = struct {
         const a = e.arena;
         const ok = r.outcome == .end_turn;
         var by_model = json.emptyObject();
-        for (r.usage.entries.items) |m| {
+        var used: types.UsageByModel = .{};
+        for ([_]types.UsageByModel{ r.usage, r.agent_usage }) |list| for (list.entries.items) |m| try used.add(a, m.model, m.usage);
+        for (used.entries.items) |m| {
             const u: types.Usage = if (e.expose_usage) m.usage else .{};
             try json.put(a, &by_model, m.model, try json.object(a, .{
                 .inputTokens = u.input,

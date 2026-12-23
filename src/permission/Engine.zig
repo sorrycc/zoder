@@ -422,7 +422,9 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
             if (content) |text| {
                 for ([_]c.RuleBehavior{ .deny, .ask, .allow }) |b| for (s.list(b)) |r| {
                     const pattern = r.content orelse continue;
-                    if (!rules.toolMatches(r.tool, x.target.tool) or !rules.matchContent(pattern, text, .{})) continue;
+                    // Types of agents are written in any case, without patterns.
+                    const fits = if (std.mem.eql(u8, x.target.tool, "Agent")) std.ascii.eqlIgnoreCase(pattern, text) else rules.matchContent(pattern, text, .{});
+                    if (!rules.toolMatches(r.tool, x.target.tool) or !fits) continue;
                     const message = try std.fmt.allocPrint(a, "{s} is covered by a {s} rule: {s}", .{ x.target.tool, r.source.wireName(), r.text });
                     return switch (b) {
                         .deny => .{ .deny = .{ .kind = .rule, .message = message } },

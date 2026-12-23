@@ -106,7 +106,11 @@ const BatchRun = struct {
         const first = run.next;
         run.next += 1;
         if (run.concurrent(first)) {
-            while (run.next < run.calls.len and run.next - first < max_parallel and run.concurrent(run.next)) run.next += 1;
+            var counted: usize = @intFromBool(!run.unlimited(first));
+            while (run.next < run.calls.len and run.concurrent(run.next)) : (run.next += 1) if (!run.unlimited(run.next)) {
+                if (counted == max_parallel) break;
+                counted += 1;
+            };
         }
         // Count the group before starting it: a call may finish at once.
         run.active = run.next - first;
@@ -166,6 +170,14 @@ const BatchRun = struct {
         x.tool = run.findTool(x.call.name) orelse return true; // fails immediately
         if (x.problem() != null) return true; // so does this
         return x.tool.?.vtable.traits(x.tool.?.ptr, x.call).concurrency_safe;
+    }
+
+    /// After `concurrent`. QC has no limit at all; for agents that shows,
+    /// because they take long.
+    fn unlimited(run: *BatchRun, i: usize) bool {
+        const x = &run.calls[i];
+        const tool = x.tool orelse return false;
+        return tool.vtable.traits(tool.ptr, x.call).unlimited;
     }
 
     fn findTool(run: *BatchRun, name: []const u8) ?*const c.Tool {
@@ -242,7 +254,7 @@ const CallRun = struct {
         if (Aggregator.toolInputProblem(call.input)) |p| return p;
         if (tool.vtable.normalize) |f| f(tool.ptr, call);
         const text = (schema.validate(call.arena, tool.spec.input_schema, &call.input) catch return "Out of memory") orelse
-            tool.vtable.validate(tool.ptr, call) orelse return null;
+            tool.vtable.validate(tool.ptr, call) orelse return if (tool.vtable.refuse) |f| f(tool.ptr, call) else null;
         // QC shows these tools under other names.
         const name = if (std.mem.eql(u8, tool.spec.name, "TaskStop")) "Stop Task" else if (std.mem.eql(u8, tool.spec.name, "Skill")) "Activate Skill" else if (std.mem.startsWith(u8, tool.spec.name, "mcp_") or tool.vtable.hook_context != null) tool.title orelse tool.spec.name else tool.spec.name;
         return std.fmt.allocPrint(call.arena, "{s} tool parameter validation failed: {s}", .{ name, text }) catch text;
@@ -511,7 +523,8 @@ const CallRun = struct {
             .decision_reason = reason,
             .tool_denial_kind = kind,
         }) catch return x.fail(message);
-        if (e.output) |out| if (json.object(a, .{
+        // As in QC, only the agent itself hears about its calls.
+        if (x.call.scope.agent_id == null) if (e.output) |out| if (json.object(a, .{
             .type = "system",
             .subtype = "permission_denied",
             .tool_name = x.call.name,

@@ -78,6 +78,9 @@ pub const agent_model = @import("agent/model.zig");
 pub const agent_registry = @import("agent/registry.zig");
 pub const agent_toolset = @import("agent/toolset.zig");
 pub const agent_task_record = @import("agent/task_record.zig");
+pub const worktree = @import("agent/worktree.zig");
+pub const subagent = @import("agent/subagent.zig");
+pub const activity = @import("agent/activity.zig");
 pub const walk = @import("tools/search/walk.zig");
 pub const search_lines = @import("tools/search/lines.zig");
 pub const tokens = @import("model/tokens.zig");
@@ -156,6 +159,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("imports_test.zig");
     _ = @import("turn_test.zig");
+    _ = @import("agent/subagent_test.zig");
     _ = @import("mcp/manager_test.zig");
     _ = @import("permission/engine_test.zig");
 }

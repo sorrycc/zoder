@@ -13,8 +13,8 @@ const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
 /** What QC adds to the input of hooks for its own server. */
 const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
-/** Context blocks added by later phases. */
-const SKIPPED_BLOCKS = ['<system-reminder>\nAvailable agent types for the Agent tool:'];
+/** Tools that both sides have; the list of agents names those one must not use. */
+const SHARED_TOOLS = new Set(['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Skill', 'TaskStop', 'Write']);
 
 export interface Paths {
   cwd: string;
@@ -31,11 +31,22 @@ const OWN_FILES: [RegExp, string][] = [
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
   [/<home>\/\.qoder\/tmp\/[^/\s]+\/tool-outputs\/session-<uuid>\//g, '<results>/'],
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
+  [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/subagents\//g, '<subagents>/'],
   // The Monitor tool does not exist here.
   [/To wait for a condition, use Monitor with [^)]*\)\. /g, ''],
 ];
 /** Ids of background commands. */
 const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)|$)/g;
+/** Ids of agents and of their runs. */
+const AGENT = /\ba[0-9a-f]{16}\b/g;
+
+/** Lists of agents without the one, and the tools, that only QC has. */
+function agents(s: string): string {
+  return s
+    .replace(/^- statusline-setup: .*\n/gm, '')
+    .replace(/(\(Tools: All tools except )([^)]*)\)/g, (_, head, list) => `${head}${list.split(', ').filter((n: string) => SHARED_TOOLS.has(n)).join(', ')})`)
+    .replace(/(Available types: .*?)statusline-setup, /g, '$1');
+}
 
 /** Lists of skills without those of QC alone. QC's order is that of the file system. */
 function skills(s: string): string {
@@ -48,12 +59,13 @@ function skills(s: string): string {
 }
 
 function text(raw0: string, p: Paths): string {
-  const raw = raw0.includes('ession') || raw0.includes('kill') ? skills(raw0) : raw0;
+  const raw = agents(raw0.includes('ession') || raw0.includes('kill') ? skills(raw0) : raw0);
   // The build of QC puts the product name in.
   let s = raw.replaceAll('Qwen Code', 'Qoder CLI').replaceAll(p.cwd, '<ws>').replaceAll(p.home, '<home>').replace(UUID, '<uuid>');
   for (const [pattern, name] of OWN_FILES) s = s.replace(pattern, name);
   return s
     .replace(TASK, '<task>')
+    .replace(AGENT, '<agent>')
     .replaceAll(p.cwd, '<ws>')
     .replaceAll(p.home, '<home>')
     .replaceAll(`127.0.0.1:${p.port}`, '<mock>')
@@ -76,17 +88,24 @@ function walk(v: any, p: Paths, key = ''): any {
   return v;
 }
 
-const TASK_FRAMES = new Set(['background_tasks_changed', 'task_started', 'task_updated', 'task_notification']);
+const TASK_FRAMES = new Set(['background_tasks_changed', 'task_started', 'task_progress', 'task_updated', 'task_notification']);
 
 /**
  * `unordered`: frames about background tasks and compaction overtake the
- * messages in QC, so they are sorted and compared after the rest.
+ * messages in QC, so they are sorted and compared after the rest. Those of
+ * agents that run at the same time are compared agent by agent.
  */
 export function frames(stdout: string, p: Paths, unordered = false): any[] {
   const all = parse(stdout, p);
   if (!unordered) return all;
   const late = (f: any) => f.type === 'system' && (TASK_FRAMES.has(f.subtype) || HOOK_FRAMES.has(f.subtype) || f.subtype === 'status');
-  return [...all.filter((f) => !late(f)), ...all.filter(late).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))];
+  const agent = (f: any) => f.parent_tool_use_id ?? '';
+  const names = [...new Set(all.map(agent))].filter(Boolean).sort();
+  return [
+    ...all.filter((f) => !late(f) && !agent(f)),
+    ...names.flatMap((n) => all.filter((f) => !late(f) && agent(f) === n)),
+    ...all.filter(late).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)),
+  ];
 }
 
 function parse(stdout: string, p: Paths): any[] {
@@ -146,18 +165,21 @@ function hookInput(raw: string, p: Paths): any {
 
 export const plain = (s: string, p: Paths) => text(s, p);
 
-/** The request without its tools, with the system prompt split off. */
-export function request(r: Recorded, p: Paths): { path: string; headers: any; body: any; system: string[] } {
+/** The request with only the names of its tools, and the system prompt split off. */
+export function request(r: Recorded, p: Paths): { route: string; path: string; headers: any; body: any; system: string[] } {
+  const { route } = r;
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.headers)) {
     if (!SKIPPED_HEADERS.has(k)) headers[k] = k === 'session-id' ? '<sid>' : v;
   }
   const body = structuredClone(r.body);
-  if (!body || typeof body !== 'object') return { path: r.path, headers, body, system: [] };
+  if (!body || typeof body !== 'object') return { route, path: r.path, headers, body, system: [] };
   // Those of MCP servers are the same on both sides; QC has more of the others.
   const mcp = (body.tools ?? []).filter((t: any) => t.function?.name.startsWith('mcp__'));
+  const names = (body.tools ?? []).map((t: any) => t.function?.name).filter((n: string) => SHARED_TOOLS.has(n));
   delete body.tools;
   if (mcp.length > 0) body.mcp_tools = mcp;
+  if (names.length > 0) body.shared_tools = names;
   const system: string[] = [];
   const textOf = (c: any): string[] =>
     typeof c === 'string' ? [c] : (c ?? []).filter((b: any) => typeof b.text === 'string').map((b: any) => b.text);
@@ -171,11 +193,6 @@ export function request(r: Recorded, p: Paths): { path: string; headers: any; bo
   if (body.systemInstruction) take(body.systemInstruction, 'parts');
   for (const m of [...(body.messages ?? []), ...(Array.isArray(body.input) ? body.input : []), ...(body.contents ?? [])]) {
     if (m.role === 'system' || m.role === 'developer') take(m, 'content');
-    for (const k of ['content', 'parts']) {
-      if (Array.isArray(m[k])) {
-        m[k] = m[k].filter((b: any) => !SKIPPED_BLOCKS.some((s) => typeof b.text === 'string' && b.text.startsWith(s)));
-      }
-    }
   }
-  return { path: r.path, headers: walk(headers, p), body: walk(body, p), system: system.map((s) => text(s, p)) };
+  return { route, path: r.path, headers: walk(headers, p), body: walk(body, p), system: system.map((s) => text(s, p)) };
 }

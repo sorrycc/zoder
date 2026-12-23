@@ -341,7 +341,8 @@ fn stream(t: *Turn, e: types.Event) error{OutOfMemory}!void {
             t.start_model = m.model;
             t.streamed = .empty;
         },
-        .block_complete => |b| {
+        // Blocks of an agent appear with its whole message only.
+        .block_complete => |b| if (t.scope.agent_id == null) {
             const r: types.Response = .{
                 .id = t.start_id,
                 .model = t.start_model,

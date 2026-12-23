@@ -92,6 +92,17 @@ pub fn build(b: *std.Build) void {
     crash.addArtifactArg(exe);
     crash.has_side_effects = true;
     b.step("crash", "Kill sessions at random moments and resume them").dependOn(&crash.step);
+
+    // Worktrees of agents, with a program that calls the module.
+    const worktree_mod = b.createModule(.{
+        .root_source_file = b.path("tests/worktree/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    worktree_mod.addImport("qodercli", lib);
+    const worktree_probe = b.addExecutable(.{ .name = "worktree-probe", .root_module = worktree_mod });
+    b.step("worktree-probe", "Build what tests/worktree/run.sh calls").dependOn(&b.addInstallArtifact(worktree_probe, .{}).step);
 }
 
 fn checkVersion(version: []const u8) void {

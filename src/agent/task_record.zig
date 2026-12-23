@@ -93,8 +93,9 @@ fn metaPath(a: Allocator, data: DataPaths, session_id: []const u8, agent_id: []c
     return std.fmt.allocPrint(a, "{s}/agent-{s}.meta.json", .{ try data.subagents(a, session_id), agent_id });
 }
 
-/// Readers see the old file or the new one, never a part.
-fn replace(a: Allocator, io: Io, path: []const u8, text: []const u8) !void {
+/// Readers see the old file or the new one, never a part. `path` must be
+/// absolute; missing directories are created.
+pub fn replace(a: Allocator, io: Io, path: []const u8, text: []const u8) !void {
     const cwd = Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, util.dirname(path), .fromMode(0o700));
     const id = ids.newUuid(io);

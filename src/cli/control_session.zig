@@ -826,9 +826,11 @@ pub const ControlSession = struct {
         if (model.len > 0 and !s.setModel(model)) return try std.fmt.allocPrint(a, "Unknown model: {s}", .{model});
         const mode = json.str(body, "permissionMode");
         if (mode.len > 0) if (try s.setMode(a, mode)) |text| return text;
-        if (json.get(body, "includePartialMessages")) |v| if (v == .bool) {
-            s.session.o.args.include_partial_messages = v.bool;
-        };
+        const shown = &s.session.o.args;
+        s.session.showAgents(
+            json.boolOr(body, "includePartialMessages", shown.include_partial_messages),
+            json.boolOr(body, "forwardSubagentText", shown.forward_subagent_text),
+        );
         if (json.get(body, "systemPrompt")) |v| if (v == .string) {
             s.o.prompt.override = v.string;
         };

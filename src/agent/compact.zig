@@ -667,10 +667,11 @@ const Job = struct {
         j.shown = try shownFiles(a, j.parts.tail, j.scope.cwd);
         var buf: [restore_files * 4][]const u8 = undefined;
         var files: std.ArrayList(File) = .empty;
-        for (j.scope.read_state.recent(&buf)) |path| {
+        // As in QC, only for the main conversation.
+        if (j.scope.agent_id == null) for (j.scope.read_state.recent(&buf)) |path| {
             if (files.items.len == restore_files) break;
             if (!listed(j.shown, path)) try files.append(a, .{ .path = try a.dupe(u8, path) });
-        }
+        };
         j.files = files.items;
         j.access = .init(j.m.engine, j.scope);
         try j.m.rt.spawn(j.cont(commit), readFiles, j);
@@ -798,9 +799,9 @@ const Job = struct {
                 .usage = .{ .context_usage_ratio = r.context_usage_ratio },
                 .modelRequestIds = .{r.request_id},
             }) });
-            const first = j.messages.items[0].blocks;
-            for (first[contextBlocks(j.all).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
         }
+        const first = j.messages.items[0].blocks;
+        for (first[contextBlocks(j.all).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
         log.vtable.barrier(log.ptr, j.cont(written));
     }
 

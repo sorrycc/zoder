@@ -25,6 +25,7 @@ const InputQueue = @import("../protocol/InputQueue.zig");
 const origin = @import("../agent/origin.zig");
 const instructions = @import("../agent/instructions.zig");
 const git_context = @import("../agent/git_context.zig");
+const Agents = @import("../agent/subagent.zig").Agents;
 const HookEngine = @import("../hooks/Engine.zig");
 const hook_types = @import("../hooks/types.zig");
 const McpManager = @import("../mcp/Manager.zig");
@@ -48,6 +49,8 @@ pub fn incompatibility(a: args_mod.Args, format: args_mod.OutputFormat) ?[]const
         return "Error: --input-format=stream-json requires output-format=stream-json.";
     if (a.include_partial_messages and !stream)
         return "Error: --include-partial-messages requires --print and --output-format=stream-json.";
+    if (a.forward_subagent_text and !stream)
+        return "Error: --forward-subagent-text requires --print and --output-format=stream-json.";
     if (a.replay_user_messages and !(stream and a.input_format == .@"stream-json"))
         return "Error: --replay-user-messages requires both --input-format=stream-json and --output-format=stream-json.";
     return null;
@@ -79,6 +82,7 @@ pub const Options = struct {
     skills: *Catalog,
     skill_tool: *SkillTool,
     skill_budget: listing.Budget = .{},
+    agents: *Agents,
     /// Tools that exist but must not be shown to the model.
     hidden_tools: []const []const u8 = &.{},
     hooks: *HookEngine,
@@ -149,6 +153,9 @@ pub const Session = struct {
     /// that failed, which also decides the exit code, or else the last.
     result_arena: std.heap.ArenaAllocator,
     result: ?c.TurnResult = null,
+    /// What agents used since the last result.
+    agent_arena: std.heap.ArenaAllocator,
+    agent_usage: types.UsageByModel = .{},
     compacted: ?compact.Outcome = null,
     /// Set for input that ends the process with this code.
     fatal: ?u8 = null,
@@ -171,6 +178,7 @@ pub const Session = struct {
             .first = !o.resumed,
             .queue = .init(rt.gpa),
             .result_arena = .init(rt.gpa),
+            .agent_arena = .init(rt.gpa),
             .compactor = .{
                 .rt = rt,
                 .svc = svc,
@@ -185,16 +193,33 @@ pub const Session = struct {
         s.before_request = .{s.compactor.beforeRequest()};
         s.compactor.retell = .{ .ptr = s, .func = retell };
         o.tasks.main_input = s.queue.mainInput();
+        o.agents.used = .{ .ptr = s, .func = agentUsed };
+        s.showAgents(o.args.include_partial_messages, o.args.forward_subagent_text);
         o.store.onBroken(s, onBroken);
         emitter.before_messages = .{ .ptr = s, .func = diagnose };
     }
 
     pub fn deinit(s: *Session) void {
         s.o.tasks.main_input = null;
+        s.o.agents.used = null;
         s.queue.deinit();
         s.context.deinit();
         s.result_arena.deinit();
+        s.agent_arena.deinit();
         s.arena.deinit();
+    }
+
+    /// How much of agents the output has. The SDK can still change it.
+    pub fn showAgents(s: *Session, partial: bool, text: bool) void {
+        s.o.args.include_partial_messages = partial;
+        s.o.args.forward_subagent_text = text;
+        s.o.agents.include_partial = partial;
+        s.o.agents.forward_text = text;
+    }
+
+    fn agentUsed(ptr: *anyopaque, u: *const types.UsageByModel) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        for (u.entries.items) |e| s.agent_usage.add(s.agent_arena.allocator(), e.model, e.usage) catch return; // only a statistic
     }
 
     fn onBroken(ctx: *anyopaque, reason: []const u8) void {
@@ -380,6 +405,7 @@ pub const Session = struct {
     /// After compaction.
     fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
         const s: *Session = @ptrCast(@alignCast(ptr));
+        s.o.agents.registry.forget(null);
         s.o.mcp.forget(null);
         s.o.skills.forget(null);
         const list = try s.news(a);
@@ -406,6 +432,7 @@ pub const Session = struct {
             .permission_mode = s.o.engine.effectiveMode(s.scope),
             .tools = declared.items,
             .mcp_servers = servers,
+            .agents = s.o.agents.registry.active.keys(),
             .capabilities = s.o.capabilities,
         } });
     }
@@ -507,9 +534,10 @@ pub const Session = struct {
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
     }
 
-    /// What the model has to hear about skills and MCP servers now.
+    /// What the model has to hear about agents, skills and MCP servers now.
     fn news(s: *Session, a: Allocator) Allocator.Error![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
+        if (try s.o.agents.reminder(a, s.scope)) |text| try out.append(a, text);
         if (s.scope.tools.contains("Skill")) if (try s.o.skills.reminder(a, s.o.skill_budget, null)) |text| try out.append(a, text);
         try out.appendSlice(a, try s.o.mcp.reminders(a, null, s.scope.tools));
         if (s.o.resumed and !s.caught_up) {
@@ -754,6 +782,10 @@ pub const Session = struct {
         out.last_request_id = try a.dupe(u8, r.last_request_id);
         out.usage = .{};
         for (r.usage.entries.items) |e| try out.usage.add(a, e.model, e.usage);
+        out.agent_usage = .{};
+        for (s.agent_usage.entries.items) |e| try out.agent_usage.add(a, e.model, e.usage);
+        s.agent_usage = .{};
+        _ = s.agent_arena.reset(.retain_capacity);
         const denials = try a.alloc(json.Value, r.denials.len);
         for (denials, r.denials) |*x, d| x.* = try json.clone(a, d);
         out.denials = denials;
@@ -1033,6 +1065,7 @@ const Context = struct {
     fn wait(x: *Context, s: *Session, arena: Allocator) Allocator.Error![]const Block {
         s.rt.pumpUntil(&x.done);
         for (x.warnings.items) |w| s.say("{s}", .{w});
+        s.o.agents.shareInstructions(x.instructions);
         return prompt.context(arena, .{
             .cwd = s.o.cwd,
             .add_dirs = s.scope.workspace.write_roots[1..], // the first is `cwd`

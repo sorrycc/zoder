@@ -433,8 +433,12 @@ const App = struct {
         var hooks: q.HookEngine = .{ .rt = rt };
         defer if (!app.leave_now) hooks.deinit();
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
+        // The rest follows when everything it needs exists.
+        var agents: q.subagent.Agents = undefined;
+        agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
         try builtin.appendSlice(a, &.{
+            try agents.tool(a),
             try skill_tool.tool(a),
             try bash.tool(a),
             try q.edit_tool.tool(a, &host),
@@ -593,6 +597,40 @@ const App = struct {
         mcp.on_scope = .{ .ptr = &sign_in, .func = q.oauth_flow.SignIn.missingRights };
         try mcp.configure(servers);
 
+        const definitions = try app.loadAgents(plan, catalog);
+        defer if (!app.leave_now) definitions.destroy();
+        const skill_budget = try app.skillBudget(plan, if (fake == null) try custom.selector.window(a, model_key) else null, wire_model);
+        const kept: ?q.paths.DataPaths = if (args.no_session_persistence) null else plan.data;
+        agents = .{
+            .rt = rt,
+            .svc = &services,
+            .registry = definitions,
+            .tools = &registry,
+            .tasks = &tasks,
+            .engine = engine,
+            .executor = &executor,
+            .skills = skills,
+            .skill_budget = skill_budget,
+            .mcp = mcp,
+            .catalog = catalog,
+            .env = app.env,
+            .data = kept,
+            .recorder = .{ .rt = rt, .data = kept, .session_id = choice.id, .warn = .{ .ptr = app, .func = warnText } },
+            .home = plan.paths.home,
+            .version = q.version,
+            .limits = .fromEnv(app.env),
+            .compaction = .fromEnv(app.env),
+            .sessions = agents.sessions,
+            .instruction_files = .{
+                .user_root = plan.paths.user_root,
+                .cwd = plan.cwd,
+                .user = readsFrom(args.setting_sources, .user),
+                .project = readsFrom(args.setting_sources, .project),
+            },
+            .warn = .{ .ptr = app, .func = warnText },
+        };
+        defer if (!app.leave_now) agents.deinit();
+
         const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
         var session: q.headless.Session = undefined;
         session.init(rt, &services, &emitter, scope, .{
@@ -613,7 +651,8 @@ const App = struct {
             .registry = &registry,
             .skills = skills,
             .skill_tool = &skill_tool,
-            .skill_budget = try app.skillBudget(plan, if (fake == null) try custom.selector.window(a, model_key) else null, wire_model),
+            .skill_budget = skill_budget,
+            .agents = &agents,
             .hidden_tools = never_shown,
             .hooks = &hooks,
             .hook_diagnostics = hook_problems,
@@ -693,6 +732,25 @@ const App = struct {
             .builtin = plan.args.deferred.enable_builtin_skills orelse if (plan.args.deferred.disable_builtin_skills) &.{} else null,
             .overrides = layers.items,
         };
+    }
+
+    fn readsFrom(list: ?[]const q.settings.Source, wanted: q.settings.Source) bool {
+        return std.mem.findScalar(q.settings.Source, list orelse return true, wanted) != null;
+    }
+
+    /// The built-in agents, and those of the user and the project.
+    fn loadAgents(app: *App, plan: Plan, catalog: q.providers.Catalog) Error!*q.agent_registry {
+        const a = app.arena;
+        const r = try q.agent_registry.init(app.gpa, catalog);
+        errdefer r.destroy();
+        const own = try std.fs.path.join(a, &.{ plan.paths.user_root, "agents" });
+        const project = try std.fs.path.join(a, &.{ plan.cwd, plan.paths.dir_name, "agents" });
+        try r.load(app.io, .{
+            .user = if (readsFrom(plan.args.setting_sources, .user)) own else null,
+            .project = if (readsFrom(plan.args.setting_sources, .project) and !std.mem.eql(u8, own, project)) project else null,
+        });
+        for (r.failures.items) |f| app.warn("[agents] {s}: {s}", .{ f.location, f.message });
+        return r;
     }
 
     fn skillBudget(app: *App, plan: Plan, context: ?u32, model: []const u8) Error!q.skill_listing.Budget {
@@ -875,7 +933,21 @@ const App = struct {
             else => return app.fail(1, "Error: cannot read fake responses {s}: {t}\n", .{ file, e }),
         };
         const delay = std.fmt.parseInt(u64, q.util.getenv(app.env, "QODER_FAKE_STREAM_DELAY_MS"), 10) catch null;
-        return q.fake.FakeProvider.init(app.arena, text, model, delay) catch |e| switch (e) {
+        var fake = q.fake.FakeProvider.init(app.arena, text, model, delay) catch |e| return app.badFake(e, file);
+        const routes = q.util.getenv(app.env, q.fake.routes_env);
+        if (routes.len == 0) return fake;
+        const v = q.json.parseOrNull(app.arena, routes) orelse .null;
+        if (v != .object) return app.fail(1, "Error: {s} is not a JSON object\n", .{q.fake.routes_env});
+        for (v.object.keys(), v.object.values()) |key, x| {
+            const name = if (x == .string) x.string else "";
+            const own = q.util.readFile(app.arena, app.io, name, max_fake_file_bytes) orelse return app.fail(1, "Error: cannot read fake responses {s}\n", .{name});
+            fake.route(app.arena, key, own) catch |e| return app.badFake(e, name);
+        }
+        return fake;
+    }
+
+    fn badFake(app: *App, e: q.fake.FakeProvider.Error, file: []const u8) Error {
+        return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidResponses => app.fail(1, "Error: {s} is not a list of JSON responses\n", .{file}),
         };

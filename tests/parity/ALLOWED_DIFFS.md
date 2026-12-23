@@ -16,12 +16,12 @@ request; anything not listed here is a failure.
 | Skills are listed by name | QC lists them as the file system returns them |
 | `mcp_context` has no `plugin` | There are no plugins |
 | Files with long or binary output of MCP tools have other paths | They are with the session, not in `/tmp` |
-| Request `tools` are not compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The seven definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
+| Of the request `tools` only the names of those that both sides have are compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
 | Session files are in `~/.qodercli-zig`, output of background commands too | QC's directories are never written; its background output goes to `/tmp/qwen-code-<uid>` |
 | No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
-| Frames about tasks and compaction are compared without their position (`unordered`) | In QC they overtake the messages; here they come when it happens |
+| Frames about tasks and compaction are compared without their position, and those of agents that run at the same time agent by agent (`unordered`) | In QC they overtake the messages; here they come when it happens |
 | `status: null` once at the end of a compaction | QC can send it twice |
-| No list of agents in the first message | Phase 5 |
+| The list of agents lacks `statusline-setup`, and names only tools that exist here | See "Agents" |
 | The system prompt lacks the lines in `omitted-prompt-lines.txt` | They describe tools that are not registered yet |
 
 ## In single scenarios (`differs` in `scenarios.ts`)
@@ -30,7 +30,7 @@ request; anything not listed here is a failure.
 |---|---|---|
 | `gemini-tool`, `gemini-tool-null-args` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
-| `hooks_*`, `mcp_*`, `skills*` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
+| `hooks_*`, `mcp_*`, `skills*`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
@@ -131,6 +131,26 @@ request; anything not listed here is a failure.
 | `TaskStop` with a name that several agents have finds none of them | QC stops the first one |
 | `AGENTS.md` in subdirectories is not loaded while working there | Not planned; the main conversation does the same |
 | A conversation kept only in memory starts with a note when its start was dropped | A request has to start with the user |
+| Until phase 5 part 3, an agent that should run in the background runs in the foreground, and its result and stderr say so | There is nothing yet that could wake the conversation |
+| Until phase 5 part 4, `isolation: worktree` fails, and `skills`, `mcpServers` and `hooks` of a definition are left out with a warning | Not there yet; sharing the directory instead would be worse than failing |
+| A deny rule such as `Agent(plan)` refuses the type `Plan` before any hook runs, like `Agent(Plan)` | QC lets the call go as far as the permission check when only the case differs |
+| Frames of an agent that another agent started name the call that started it, and there are frames about its task | In QC the agent in between takes these events: messages name the outermost call, and nothing tells about the task |
+| At most 10 other tools run at once; calls of the Agent tool do not count | QC has no such limit for tools; agents have one of their own on both sides |
+
+## Worktrees of agents
+
+The module is in `src/agent/worktree.zig` and tested by `tests/worktree/run.sh`.
+Agents do not use it yet.
+
+| Difference | Reason |
+|---|---|
+| An existing directory or branch is never used again or reset; another name is tried once | It can belong to QC, the user or another process |
+| `core.hooksPath` is not set, and `settings.local.json` not copied | The first changes the configuration of the user, and settings come from the session |
+| `worktree.sparsePaths` only works where `extensions.worktreeConfig` is on already; otherwise all files are checked out, with a warning | Git would switch it on in `.git/config` of the user |
+| In a submodule the worktree is made below the submodule | QC puts it into `.git/modules` |
+| The agent starts in the same subdirectory as its parent | QC always starts at the top |
+| More counts as a change: commits that no branch has, files hidden with `assume-unchanged` or `skip-worktree`, an unfinished rebase, submodules, ignored files that Write wrote; when a check fails, the worktree stays | Deleting it would lose work that nobody was told about |
+| Old worktrees are cleaned up only when this program made them | QC looks at names |
 
 ## Control protocol
 

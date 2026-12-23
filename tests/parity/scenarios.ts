@@ -4,6 +4,8 @@ export interface Scenario {
   name: string;
   args: string[];
   replies: Reply[];
+  /** What agents get, by their whole prompt. */
+  agents?: Record<string, Reply[]>;
   exit: number;
   /** Provider fields; `baseUrl` and `apiKey` are filled in by the runner. */
   provider?: Record<string, unknown>;
@@ -98,6 +100,12 @@ const skillFiles = {
   'src/a.ts': 'x\n',
 };
 const commits ='for i in 1 2 3 4 5 6 7; do echo $i > a; git add a; git commit -qm "commit $i"; done';
+
+/** A call of the Agent tool that waits for the agent. */
+const agent = (prompt: string, more: object = {}): [string, object] => ['Agent', { description: `About ${prompt}`, prompt, run_in_background: false, ...more }];
+/** Thinks, says something and calls tools. */
+const talk = (text: string, ...list: [string, object][]): Reply => ({ body: chat.thinking(`about ${text}`) + chat.text(text) + use(...list).body });
+const many = (n: number, f: (i: number) => [string, object]) => Array.from({ length: n }, (_, i) => f(i));
 
 export const scenarios: Scenario[] = [
   { name: 'chat-text', args: ['-p', 'hi'], format: 'text', replies: [hello], exit: 0 },
@@ -364,7 +372,7 @@ export const scenarios: Scenario[] = [
     use(['Skill', { skill: 'release' }]), use(['Skill', { skill: 'tool' }]), use(['Bash', { command: 'npm publish' }]), use(['Skill', { skill: 'denied' }]), hello], exit: 0 },
   { name: 'skills-slash', args: ['-p', '/release 1.2 b', '--include-hook-events', '--yolo'], unordered: true, files: skillFiles, differs: ['stderr'], settings: hooks({ PreToolUse: [sh('cat')], PostToolUse: [sh('cat')], UserPromptSubmit: [sh('cat')] }), replies: [hello], exit: 0 },
   // Run from its source, QC does not know its own variables in these files.
-  { name: 'skills-slash-builtin', args: ['-p', '/skill-creator'], differs: ['request[0].body.messages[1].content[5].text'], replies: [hello], exit: 0 },
+  { name: 'skills-slash-builtin', args: ['-p', '/skill-creator'], differs: ['request[0].body.messages[1].content[6].text'], replies: [hello], exit: 0 },
   { name: 'skills-slash-output', args: ['-p', '/bad', '--yolo'], files: { '.qoder/skills/bad/SKILL.md': md('allowed-tools: Bash(echo *)', 'x !`echo out; echo err >&2; exit 3` y\n```!\necho "$PWD"\n```') }, replies: [hello], exit: 0 },
   { name: 'skills-slash-denied', args: ['-p', '/denied'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 1, requests: 0 },
   { name: 'skills-slash-close', args: ['-p', '/relase now'], files: skillFiles, differs: ['stderr'], replies: [hello], exit: 0 },
@@ -372,5 +380,33 @@ export const scenarios: Scenario[] = [
   { name: 'skills-only', args: ['-p', 'hi', '--enable-builtin-skills', 'hook-config,skill-creator', '--setting-sources', 'user', '--add-dir', '<ws>/more'], files: { ...skillFiles, 'more/.qoder/skills/added/SKILL.md': 'Added' }, differs: ['stderr'], replies: [hello], exit: 0 },
   { name: 'skills-window', args: ['-p', 'hi', '--context-window', '4000'], files: Object.fromEntries([...'abcdefgh'].map((n) => [`.qoder/skills/${n}/SKILL.md`, md(`description: ${`about ${n} `.repeat(30)}`, 'x')])), differs: ['stderr'], replies: [hello], exit: 0 },
   { name: 'skills-resume', args: ['-p', 'hi', '--session-id', sessionId], files: { '.qoder/skills/one/SKILL.md': 'One' }, settings: { mcpServers: { fake: fake('names=echo', 'instructions=Use it') } }, replies: [say('one'), say('two')], then: [['-p', 'more', '--resume', sessionId]], exit: 0, requests: 2 },
+  // ---- agents
+  // The state of the repository is that of the moment when the agent starts.
+  { name: 'subagent-foreground', args: ['-p', 'hi', '--yolo'], env: { QODER_EXPOSE_TOKEN_USAGE: '1' }, files: { 'AGENTS.md': 'Be kind.\n', a: 'alpha\n', '.qoder/skills/one/SKILL.md': 'One' }, setup: git('git add . && git commit -qm init'),
+    replies: [use(['Bash', { command: 'echo x > new', description: 'Write' }]), use(agent('look')), hello], agents: { look: [talk('looking', ['Read', { file_path: '<ws>/a' }]), say('found it')] }, exit: 0, requests: 5 },
+  { name: 'subagent-foreground-bare', args: ['-p', 'hi'], files: { 'AGENTS.md': 'Be kind.\n' }, setup: git('git add . && git commit -qm init'), replies: [use(agent('look', { subagent_type: 'explore' })), use(agent('plan', { subagent_type: 'Plan' })), hello], agents: { look: [say('here')], plan: [say('so')] }, exit: 0, requests: 5 },
+  { name: 'subagent-foreground-own', args: ['-p', 'hi'], files: { a: 'alpha\n', '.qoder/agents/one.md': md('name: one\ndescription: Reads\ntools: Read, Bash, Nope\ndisallowedTools: Bash\nmaxTurns: 1', 'You read.'), '~/.qoder/agents/deep/two.md': md('name: two\ndescription: Two\npermissionMode: accept-edits', 'You write.') },
+    replies: [use(agent('read', { subagent_type: 'one' })), use(agent('write', { subagent_type: 'two' })), hello], agents: { read: [talk('partly', ['Read', { file_path: '<ws>/a' }])], write: [use(['Write', { file_path: '<ws>/b', content: 'x\n' }]), say('done')] }, exit: 0, requests: 6 },
+  { name: 'subagent-foreground-refused', args: ['-p', 'hi', '--include-hook-events'], settings: { permissions: { deny: ['Agent(Plan)'] }, ...hooks({ PreToolUse: [sh('echo pre')], PostToolUseFailure: [sh('echo failed')] }) }, differs: ['stderr'],
+    replies: [use(agent('x', { subagent_type: 'nope' })), use(['Agent', { prompt: 'x' }]), use(agent('x', { isolation: 'other' })), use(agent('x', { subagent_type: 'Plan' })), use(agent('x', { subagent_type: 'fork' })), hello], agents: { x: [say('never')] }, exit: 0, requests: 6 },
+  { name: 'subagent-foreground-failed', unordered: true, args: ['-p', 'hi', '--include-hook-events'], env: { QODER_EXPOSE_TOKEN_USAGE: '1' }, settings: hooks({ PostToolUse: [sh('echo ok')], PostToolUseFailure: [sh('echo failed')] }), differs: ['stderr'], files: { '.qoder/agents/lost.md': md('name: lost\ndescription: Lost\nmodel: gone/m', 'Lost.') },
+    replies: [use(agent('broken')), use(agent('lost', { subagent_type: 'lost' })), hello], agents: { broken: [httpError(400, { message: 'bad', code: 'nope' })], lost: [say('never')] }, exit: 0, requests: 4 },
+  { name: 'subagent-foreground-denied', args: ['-p', 'hi'], env: { QODER_EXPOSE_TOKEN_USAGE: '1' }, replies: [use(agent('touch')), hello], agents: { touch: [use(['Bash', { command: 'touch x', description: 'Touch' }], ['Nope', {}]), say('could not')] }, exit: 0, requests: 4 },
+  { name: 'subagent-foreground-json', args: ['-p', 'hi'], format: 'json', env: { QODER_EXPOSE_TOKEN_USAGE: '1' }, replies: [use(agent('look')), hello], agents: { look: [say('here')] }, exit: 0, requests: 3 },
+  { name: 'subagent-foreground-text', args: ['-p', 'hi'], format: 'text', replies: [use(agent('look')), hello], agents: { look: [say('here')] }, exit: 0, requests: 3 },
+  { name: 'subagent-foreground-only', args: ['-p', 'hi'], env: { QODER_ENABLE_AGENT_SESSIONS: '0' }, replies: [use(['Agent', { description: '', prompt: 'look' }]), hello], agents: { look: [say('here')] }, exit: 0, requests: 3 },
+  // They end in the opposite order.
+  { name: 'subagent-parallel', unordered: true, args: ['-p', 'hi'], files: { a: 'alpha\n' }, replies: [use(agent('one'), agent('two'), agent('three')), hello], agents: { one: [{ ...say('1'), delay: 1200 }], two: [use(['Read', { file_path: '<ws>/a' }]), { ...say('2'), delay: 600 }], three: [say('3')] }, exit: 0, requests: 6 },
+  // More than the limit of other tools, and one more than there may be.
+  { name: 'subagent-parallel-limit', unordered: true, args: ['-p', 'hi'], replies: [use(...many(21, (i) => agent(`n${i}`))), use(agent('n0')), hello], agents: Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`n${i}`, [{ ...say(`r${i}`), delay: 1500 }]])), exit: 0, requests: 24 },
+  { name: 'subagent-frames-partial', args: ['-p', 'hi', '--include-partial-messages'], files: { a: 'alpha\n' }, replies: [use(agent('look')), hello], agents: { look: [talk('looking', ['Read', { file_path: '<ws>/a' }]), say('found it')] }, exit: 0, requests: 4 },
+  { name: 'subagent-frames-text', args: ['-p', 'hi', '--forward-subagent-text'], files: { a: 'alpha\n' }, replies: [use(agent('look')), use(agent('broken')), hello], agents: { look: [talk('looking', ['Read', { file_path: '<ws>/a' }]), say('found it')], broken: [httpError(400, { message: 'bad' })] }, exit: 0, requests: 6 },
+  { name: 'subagent-frames-both', args: ['-p', 'hi', '--forward-subagent-text', '--include-partial-messages'], replies: [use(agent('look')), hello], agents: { look: [talk('looking', ['Glob', { pattern: '*' }]), say('found it')] }, exit: 0, requests: 4 },
+  { name: 'subagent-frames-text-format', args: ['-p', 'hi', '--forward-subagent-text'], format: 'json', replies: [hello], exit: 1, requests: 0 },
+  { name: 'subagent-frames-progress', args: ['-p', 'hi', '--yolo'], files: { 'a/rather/long/way/down/to/the/file.txt': 'alpha\n', '.qoder/skills/one/SKILL.md': md('description: First', 'One') }, replies: [use(agent('work')), hello],
+    agents: { work: [use(['Read', { file_path: '<ws>/a/rather/long/way/down/to/the/file.txt' }], ['Glob', { pattern: '*.txt', path: '<ws>/a' }], ['Grep', { pattern: 'x', glob: '*.c' }]), use(['Bash', { command: 'true' }]), use(['Write', { file_path: '<ws>/b', content: 'x' }]), use(['Edit', { file_path: '/tmp/qz-none', old_string: 'x', new_string: 'y' }]), use(['Skill', { skill: 'one' }]), use(['Read', {}]), say('done')] }, exit: 0, requests: 9 },
+  { name: 'subagent-frames-retry', args: ['-p', 'hi'], replies: [use(agent('look')), hello], agents: { look: [cut('hel'), say('found it')] }, exit: 0, requests: 4 },
+  { name: 'subagent-frames-compact', unordered: true, args: ['-p', 'hi', '--yolo'], provider: small, files: { b1: 'one\n', b2: 'two\n', b3: 'three\n' }, replies: [use(agent('long')), hello],
+    agents: { long: [use(['Read', { file_path: '<ws>/b1' }]), sized(use(['Read', { file_path: '<ws>/b2' }]), 45_000), say('<summary>agent:long</summary>'), use(['Read', { file_path: '<ws>/b3' }]), say('fin')] }, exit: 0, requests: 7 },
   { name: 'hooks_async', args: ['-p', 'hi', '--yolo'], settings: { hooks: { PreToolUse: [{ async: true, hooks: [sh('echo from the background')] }] } }, replies: [use(['Bash', { command: 'sleep 0.7' }]), hello], exit: 0 },
 ];

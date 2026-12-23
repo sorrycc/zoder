@@ -15,9 +15,31 @@ const Allocator = std.mem.Allocator;
 
 const method = "generateContentStream";
 
-pub const FakeProvider = struct {
+/// `QODERCLI_ZIG_FAKE_ROUTES`: a JSON object with files of responses. The keys
+/// are `main` and the whole prompts of agents, which ask at the same time.
+pub const routes_env = "QODERCLI_ZIG_FAKE_ROUTES";
+
+/// Answers one conversation in order.
+const Script = struct {
+    /// "" for every conversation without a script of its own.
+    key: []const u8 = "",
     calls: []const json.Value,
     next: usize = 0,
+
+    fn parse(arena: Allocator, key: []const u8, text: []const u8) FakeProvider.Error!Script {
+        var calls: std.ArrayList(json.Value) = .empty;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+            try calls.append(arena, json.parse(arena, line) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidResponses);
+        }
+        return .{ .key = key, .calls = calls.items };
+    }
+};
+
+pub const FakeProvider = struct {
+    main: Script,
+    routes: std.ArrayList(Script) = .empty,
     /// Sends every recorded chunk with this pause, instead of the last only.
     delay_ms: ?u64 = null,
     config: providers.ProviderConfig,
@@ -27,20 +49,28 @@ pub const FakeProvider = struct {
 
     /// `text` is the file content; everything is allocated in `arena`.
     pub fn init(arena: Allocator, text: []const u8, model_key: ?[]const u8, delay_ms: ?u64) Error!FakeProvider {
-        var calls: std.ArrayList(json.Value) = .empty;
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
-            try calls.append(arena, json.parse(arena, line) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidResponses);
-        }
         const key = model_key orelse "fake/fake";
         const id = key[if (std.mem.findScalar(u8, key, '/')) |i| i + 1 else 0..];
         return .{
-            .calls = calls.items,
+            .main = try .parse(arena, "", text),
             .delay_ms = delay_ms,
             .config = .{ .id = "fake", .base_url = "", .api_key = "", .protocol = .gemini, .auth = .bearer, .default_model = id, .models = &.{} },
             .model = .{ .id = id, .key = key, .display_name = id },
         };
+    }
+
+    /// Gives one conversation its own responses; see `routes_env`.
+    pub fn route(f: *FakeProvider, arena: Allocator, key: []const u8, text: []const u8) Error!void {
+        const script: Script = try .parse(arena, key, text);
+        if (std.mem.eql(u8, key, "main")) f.main = script else try f.routes.append(arena, script);
+    }
+
+    fn scriptFor(f: *FakeProvider, req: *const types.Request) *Script {
+        // The prompt is the end of the first message, behind the context.
+        if (req.purpose != .main and req.messages.len > 0) for (req.messages[0].blocks) |b| if (b == .text) {
+            for (f.routes.items) |*x| if (std.mem.eql(u8, x.key, b.text.text)) return x;
+        };
+        return &f.main;
     }
 
     pub fn provider(f: *FakeProvider) c.Provider {
@@ -57,9 +87,10 @@ pub const FakeProvider = struct {
         const run = try rt.gpa.create(Run);
         errdefer rt.gpa.destroy(run);
         run.* = .{ .f = f, .arena = arena, .req = req, .call = null, .stream = .init(rt, sink, req.cancel) };
-        if (f.next < f.calls.len) run.call = f.calls[f.next];
+        const script = f.scriptFor(req);
+        if (script.next < script.calls.len) run.call = script.calls[script.next];
         try rt.spawn(.{ .ctx = run, .func = Run.destroy }, Run.main, run);
-        f.next += 1;
+        script.next += 1;
     }
 };
 

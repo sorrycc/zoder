@@ -1,5 +1,5 @@
-// A local provider: replies are chosen by the first path segment and the
-// number of requests that segment has already seen.
+// A local provider: replies are chosen by the first path segment, by the
+// conversation, and by the number of requests that conversation already made.
 import type { Reply } from './sse.ts';
 
 export interface Recorded {
@@ -7,10 +7,25 @@ export interface Recorded {
   path: string;
   headers: Record<string, string>;
   body: any;
+  /** The prompt of the agent that asks; '' for the main conversation. */
+  route: string;
+}
+
+/**
+ * The key of `routes` that a text of the first user message is equal to.
+ * Agents run at the same time, so the order of their requests says nothing.
+ * After a compaction the prompt is gone; the summary can say `agent:<key>`.
+ */
+function routeOf(body: any, routes: Record<string, Reply[]>): string {
+  const list = body?.messages ?? body?.contents ?? (Array.isArray(body?.input) ? body.input : []);
+  const first = list.find((m: any) => m.role === 'user');
+  const parts = first?.content ?? first?.parts ?? [];
+  const texts: string[] = typeof parts === 'string' ? [parts] : parts.map((b: any) => b.text ?? '');
+  return Object.keys(routes).find((k) => k && texts.some((t) => t.trim() === k || t.includes(`agent:${k}`))) ?? '';
 }
 
 export function startMock() {
-  const replies = new Map<string, Reply[]>();
+  const scripts = new Map<string, Record<string, Reply[]>>();
   const requests = new Map<string, Recorded[]>();
   const server = Bun.serve({
     port: 0,
@@ -20,25 +35,30 @@ export function startMock() {
       const url = new URL(req.url);
       const key = url.pathname.split('/')[1] ?? '';
       const seen = requests.get(key);
-      const script = replies.get(key);
-      if (!seen || !script) return new Response('unknown scenario', { status: 404 });
+      const routes = scripts.get(key);
+      if (!seen || !routes) return new Response('unknown scenario', { status: 404 });
       const text = await req.text();
       let body: any = text;
       try {
         body = JSON.parse(text);
       } catch {}
+      const route = routeOf(body, routes);
       seen.push({
         method: req.method,
         path: url.pathname.slice(key.length + 1) + url.search,
         headers: Object.fromEntries(req.headers),
         body,
+        route,
       });
-      const reply = script[Math.min(seen.length, script.length) - 1];
+      const n = seen.filter((r) => r.route === route).length;
+      const script = routes[route];
+      const reply = script[Math.min(n, script.length) - 1];
       if (reply.delay) await Bun.sleep(reply.delay);
       const stream = new ReadableStream({
         start(controller) {
           // Every response has an id of its own; QC joins answers with the same one.
-          const body = reply.body.replaceAll(/"(chatcmpl|msg|resp)[-_]1"/g, `"$1-${seen.length}"`);
+          const id = route ? `${Object.keys(routes).indexOf(route)}-${n}` : `${n}`;
+          const body = reply.body.replaceAll(/"(chatcmpl|msg|resp)[-_]1"/g, `"$1-${id}"`);
           controller.enqueue(new TextEncoder().encode(body));
           if (!reply.hang) controller.close();
         },
@@ -51,11 +71,16 @@ export function startMock() {
   });
   return {
     port: server.port,
-    register(key: string, script: Reply[]) {
-      replies.set(key, script);
+    /** `agents`: what agents get, by their prompt. */
+    register(key: string, script: Reply[], agents: Record<string, Reply[]> = {}) {
+      scripts.set(key, { '': script, ...agents });
       requests.set(key, []);
     },
-    requests: (key: string) => requests.get(key) ?? [],
+    /** Those of the main conversation, then those of each agent. */
+    requests: (key: string) => {
+      const order = Object.keys(scripts.get(key) ?? {});
+      return [...(requests.get(key) ?? [])].sort((a, b) => order.indexOf(a.route) - order.indexOf(b.route));
+    },
     stop: () => server.stop(true),
   };
 }

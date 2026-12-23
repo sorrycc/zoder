@@ -62,6 +62,7 @@ pub const Args = struct {
     no_session_persistence: bool = false,
     include_partial_messages: bool = false,
     replay_user_messages: bool = false,
+    forward_subagent_text: bool = false,
     fake_responses: ?[]const u8 = null,
     proxy: ?[]const u8 = null,
     debug: bool = false,
@@ -88,7 +89,7 @@ const Id = enum {
     print, prompt, model, cwd, workspace, config_dir, output_format, output_format_alias, input_format,
     system_prompt, system_prompt_file, append_system_prompt, append_system_prompt_file, settings,
     setting_sources, max_turns, max_output_tokens, reasoning_effort, thinking, thinking_budget,
-    context_window, session_id, include_partial_messages, replay_user_messages, fake_responses,
+    context_window, session_id, include_partial_messages, replay_user_messages, forward_subagent_text, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
     add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
     permission_prompt_tool, mcp_config, allowed_mcp_server_names,
@@ -123,6 +124,7 @@ const options = [_]Option{
     .{ .long = "session-id", .arity = .value, .id = .session_id },
     .{ .long = "include-partial-messages", .id = .include_partial_messages },
     .{ .long = "replay-user-messages", .id = .replay_user_messages },
+    .{ .long = "forward-subagent-text", .id = .forward_subagent_text },
     .{ .long = "fake-responses", .arity = .value, .id = .fake_responses },
     .{ .long = "proxy", .arity = .value, .id = .proxy },
     .{ .long = "debug", .short = 'd', .id = .debug },
@@ -158,7 +160,6 @@ const options = [_]Option{
     .{ .long = "delete-session", .arity = .value, .id = .later },
     .{ .long = "agent", .arity = .value, .id = .later },
     .{ .long = "agents", .arity = .value, .id = .later },
-    .{ .long = "forward-subagent-text", .id = .later },
     // No effect without a terminal UI.
     .{ .long = "quiet", .short = 'q', .id = .ignored },
     .{ .long = "screen-reader", .id = .ignored },
@@ -362,6 +363,7 @@ const Parser = struct {
             .session_id => o.session_id = v,
             .include_partial_messages => o.include_partial_messages = true,
             .replay_user_messages => o.replay_user_messages = true,
+            .forward_subagent_text => o.forward_subagent_text = true,
             .fake_responses => o.fake_responses = v,
             .proxy => o.proxy = v,
             .debug => o.debug = true,
@@ -578,6 +580,7 @@ pub const usage =
     \\      --input-format <format>       text or stream-json
     \\      --include-partial-messages    Add stream events to stream-json output
     \\      --replay-user-messages        Echo user messages in stream-json output
+    \\      --forward-subagent-text       Add text and thinking of agents to stream-json output
     \\      --system-prompt[-file] <s>    Replace the default system prompt
     \\      --append-system-prompt[-file] <s>
     \\                                    Append to the system prompt

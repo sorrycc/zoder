@@ -249,7 +249,12 @@ pub const CompactionState = struct {
 
 // ---- tools ------------------------------------------------------------------
 
-pub const Traits = struct { read_only: bool, concurrency_safe: bool };
+pub const Traits = struct {
+    read_only: bool,
+    concurrency_safe: bool,
+    /// The tool limits by itself how many calls run at once.
+    unlimited: bool = false,
+};
 
 pub const PermissionTarget = struct {
     /// Canonical name used by rules.
@@ -288,6 +293,9 @@ pub const Tool = struct {
         traits: *const fn (*anyopaque, *const ToolCall) Traits,
         /// Returns the problem with the input, or null.
         validate: *const fn (*anyopaque, *ToolCall) ?[]const u8,
+        /// Like `validate`, for a call that is well-formed and still cannot
+        /// run. The model gets the text as it is, and no hook hears of it.
+        refuse: ?*const fn (*anyopaque, *ToolCall) ?[]const u8 = null,
         /// Read-only checks that fail a call before the user is asked.
         preflight: ?*const fn (*anyopaque, *ToolCall, ToolCont) void = null,
         permission_target: *const fn (*anyopaque, *const ToolCall) PermissionTarget,
@@ -800,6 +808,9 @@ pub const TurnResult = struct {
     duration_ms: u64 = 0,
     api_ms: u64 = 0,
     usage: UsageByModel = .{},
+    /// Of agents that ended since the last result: part of `modelUsage`, but not
+    /// of `usage`. Set by the session.
+    agent_usage: UsageByModel = .{},
     /// Of the last request that answered; "" when none did.
     last_request_id: []const u8 = "",
     context_usage_ratio: ?f64 = null,

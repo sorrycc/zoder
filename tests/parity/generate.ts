@@ -31,7 +31,7 @@ const dropped = [
   /agent-team teammate|agent spawned with a name/,
 ];
 
-async function tools() {
+async function sentTools(env: Record<string, string> = {}): Promise<any[]> {
   const mock = startMock();
   mock.register('gen', [{ body: chat.text('ok') + chat.end() }]);
   const root = mkdtempSync(join(tmpdir(), 'qz-gen-'));
@@ -42,13 +42,21 @@ async function tools() {
   const providers = { gen: { baseUrl: `http://127.0.0.1:${mock.port}/gen`, apiKey: 'k', models: [{ model: 'm1' }] } };
   writeFileSync(join(home, '.qoder/settings.json'), JSON.stringify({ providers }));
   const child = Bun.spawn(['bun', join(qcDir, 'packages/cli/bin.ts'), '-p', 'hi', '-m', 'gen/m1'], {
-    cwd: ws, env: { PATH: process.env.PATH, HOME: home, ...brand }, stdin: 'ignore', stdout: 'ignore', stderr: 'inherit',
+    cwd: ws, env: { PATH: process.env.PATH, HOME: home, ...brand, ...env }, stdin: 'ignore', stdout: 'ignore', stderr: 'inherit',
   });
   await child.exited;
   const sent = mock.requests('gen')[0].body.tools.map((t: any) => t.function);
   mock.stop();
   rmSync(root, { recursive: true, force: true });
-  const names = ['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Skill', 'TaskStop', 'Write'];
+  return sent;
+}
+
+async function tools() {
+  const sent = await sentTools();
+  // Without sessions agents never run in the background, and the tool says so.
+  const alone = (await sentTools({ QODER_ENABLE_AGENT_SESSIONS: '0' })).find((t) => t.name === 'Agent');
+  sent.push({ ...alone, name: 'Agent without sessions' });
+  const names = ['Agent', 'Agent without sessions', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Skill', 'TaskStop', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

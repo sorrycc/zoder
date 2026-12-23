@@ -1,0 +1,1275 @@
+//! Git worktrees for agents that work apart from their parent: create, open
+//! again, look for changes, remove, and clean up after a crash. Location, names
+//! and the owner marker follow QC `services/worktreeService.ts`.
+//!
+//! What must hold: a worktree with changes, or one that cannot be checked, is
+//! never deleted. Nothing outside of the own index is touched, `git worktree
+//! prune` never runs, and neither the configuration nor the ignore files of the
+//! user change. `--force` is only for a checkout that no agent has seen.
+//!
+//! Everything blocks on git: call it from jobs only. Allocators must be arenas.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const git = @import("../base/git.zig");
+const platform = @import("../base/platform.zig");
+const Cancel = @import("../runtime/Cancel.zig");
+const paths = @import("../permission/paths.zig");
+const replace = @import("task_record.zig").replace;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Environ = std.process.Environ;
+
+const command_ms = 5_000;
+const fetch_ms = 5_000;
+const add_ms = 10 * 60_000;
+const repo_lock_ms = 30_000;
+/// Another agent may be checking out a large repository meanwhile.
+const create_lock_ms = add_ms;
+const lock_step_ms = 100;
+const max_lock_retries = 3;
+const max_slug = 256;
+const max_error_bytes = 2_000;
+const max_record_bytes = 4 << 20;
+const max_included_files = 10_000;
+const max_included_bytes = 1 << 30;
+/// In one command; far below the limit for arguments.
+const max_checked_paths = 200;
+const day_ms = 24 * 60 * 60_000;
+const stale_ms = day_ms;
+const forget_ms = 30 * day_ms;
+
+const marker_name = "qoder-worktree.json";
+const base_name = "QODER_BASE";
+
+/// Cleaning up goes on after the agent was canceled.
+const never: Cancel = .{};
+
+pub const Host = struct {
+    io: Io,
+    /// Finds git; `base/git.zig` cleans it.
+    env: *const Environ.Map,
+    /// `~/.qodercli-zig`
+    data_root: []const u8,
+    /// Usually `.qoder`.
+    config_dir_name: []const u8,
+};
+
+/// `worktree` in the settings.
+pub const Settings = struct {
+    base_ref: enum { fresh, head } = .fresh,
+    sparse_paths: []const []const u8 = &.{},
+    symlink_directories: []const []const u8 = &.{},
+
+    /// Values that make no sense count as absent, as in QC.
+    pub fn from(a: Allocator, v: json.Value) Allocator.Error!Settings {
+        return .{
+            .base_ref = if (std.mem.eql(u8, json.str(v, "baseRef"), "head")) .head else .fresh,
+            .sparse_paths = try strings(a, v, "sparsePaths"),
+            .symlink_directories = try strings(a, v, "symlinkDirectories"),
+        };
+    }
+};
+
+pub const CreateOptions = struct {
+    agent_id: []const u8,
+    agent_type: []const u8,
+    session_id: []const u8,
+    /// Of the parent; absolute.
+    cwd: []const u8,
+    /// `Workspace.project_root` of the parent.
+    project_root: []const u8,
+    settings: Settings = .{},
+};
+
+const State = enum { creating, ready, removed_clean };
+
+/// `<index>/<slug>.json`
+const Record = struct {
+    state: State = .creating,
+    agent_id: []const u8,
+    agent_type: []const u8,
+    session_id: []const u8,
+    path: []const u8,
+    branch: []const u8,
+    /// "" until it is known.
+    base: []const u8 = "",
+    common_dir: []const u8,
+    main_root: []const u8,
+    source_root: []const u8,
+    /// Where the parent was, below `source_root`.
+    subdir: []const u8,
+    created_ms: i64,
+    ended_ms: ?i64 = null,
+    writes: []const []const u8 = &.{},
+    links: []const []const u8 = &.{},
+    sparse: bool = false,
+
+    fn save(r: *const Record, a: Allocator, io: Io, file: []const u8) !void {
+        const v = try json.object(a, .{
+            .version = 1,
+            .state = @as([]const u8, @tagName(r.state)),
+            .agent_id = r.agent_id,
+            .agent_type = r.agent_type,
+            .session_id = r.session_id,
+            .path = r.path,
+            .branch = r.branch,
+            .base = r.base,
+            .common_dir = r.common_dir,
+            .main_root = r.main_root,
+            .source_root = r.source_root,
+            .subdir = r.subdir,
+            .created_ms = r.created_ms,
+            .ended_ms = r.ended_ms,
+            .writes = r.writes,
+            .links = r.links,
+            .sparse = r.sparse,
+        });
+        try replace(a, io, file, try json.stringifyOpts(a, v, .{ .sort_keys = false }));
+    }
+
+    /// null for a file that is missing, damaged or from another version.
+    fn load(a: Allocator, io: Io, file: []const u8) Allocator.Error!?Record {
+        const text = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(max_record_bytes)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+        const v = json.parseOrNull(a, text) orelse return null;
+        if (json.int(v, "version") != 1) return null;
+        const r: Record = .{
+            .state = std.meta.stringToEnum(State, json.str(v, "state")) orelse return null,
+            .agent_id = json.str(v, "agent_id"),
+            .agent_type = json.str(v, "agent_type"),
+            .session_id = json.str(v, "session_id"),
+            .path = json.str(v, "path"),
+            .branch = json.str(v, "branch"),
+            .base = json.str(v, "base"),
+            .common_dir = json.str(v, "common_dir"),
+            .main_root = json.str(v, "main_root"),
+            .source_root = json.str(v, "source_root"),
+            .subdir = json.str(v, "subdir"),
+            .created_ms = json.int(v, "created_ms"),
+            .ended_ms = if (json.get(v, "ended_ms")) |x| (if (x == .integer) x.integer else null) else null,
+            .writes = try strings(a, v, "writes"),
+            .links = try strings(a, v, "links"),
+            .sparse = json.boolean(v, "sparse"),
+        };
+        // Git gets these as arguments.
+        for ([_][]const u8{ r.path, r.common_dir, r.main_root, r.source_root }) |p| if (p.len == 0 or p[0] != '/') return null;
+        if (r.session_id.len == 0 or !std.mem.startsWith(u8, r.branch, "worktree-agent-")) return null;
+        if (r.base.len > 0 and !isCommit(r.base)) return null;
+        return r;
+    }
+
+    /// A git command about the whole repository runs here.
+    fn home(r: *const Record, a: Allocator, io: Io) Allocator.Error![]const u8 {
+        // Next to a bare repository there is no checkout.
+        return if (util.exists(io, try join(a, r.main_root, ".git"))) r.main_root else r.common_dir;
+    }
+};
+
+pub const Worktree = struct {
+    /// Real path.
+    root: []const u8,
+    /// Where the agent starts.
+    cwd: []const u8,
+    /// Set before `removeIfUnchanged` and `close`: files that Write and Edit
+    /// wrote. Absolute.
+    writes: []const []const u8 = &.{},
+    /// Further checkouts that must stay closed to the agent, besides the main
+    /// one and that of its parent.
+    more_roots: []const []const u8 = &.{},
+    /// What the base is called: `origin/main`, `HEAD`.
+    base_ref: []const u8 = "",
+    /// The parent has changes, or another commit, that are missing here.
+    differs: bool = false,
+    /// The directory of the parent does not exist in the base commit.
+    subdir_missing: bool = false,
+    has_submodules: bool = false,
+    /// Git does not ignore the directory of worktrees.
+    unignored: bool = false,
+    /// For stderr.
+    warnings: []const []const u8 = &.{},
+
+    rec: Record,
+    /// Of `rec`.
+    file: []const u8,
+    /// Held until `close`; ends with the process.
+    lock: Io.File,
+
+    pub fn branch(w: *const Worktree) []const u8 {
+        return w.rec.branch;
+    }
+    pub fn base(w: *const Worktree) []const u8 {
+        return w.rec.base;
+    }
+    /// The main checkout; a real path, like `sourceRoot`.
+    pub fn mainRoot(w: *const Worktree) []const u8 {
+        return w.rec.main_root;
+    }
+    /// The checkout of the parent; can be the main one.
+    pub fn sourceRoot(w: *const Worktree) []const u8 {
+        return w.rec.source_root;
+    }
+    /// Directories that are the same as in the main checkout.
+    pub fn links(w: *const Worktree) []const []const u8 {
+        return w.rec.links;
+    }
+};
+
+pub const CreateError = error{ NotARepository, BareRepository, NoCommits, Busy, Canceled, AlreadyExists, UnsafeLocation, GitFailed, OutOfMemory };
+/// `Gone`: the directory is not there any more, or not what it was.
+pub const ReopenError = CreateError || error{Gone};
+
+pub const Reason = enum { files, commits, other_branch, operation, hidden_files, ignored_files, submodules };
+pub const Verdict = union(enum) { unchanged, changed: Reason, unknown: []const u8 };
+
+// ---- small things -----------------------------------------------------------
+
+fn strings(a: Allocator, v: json.Value, key: []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (json.arr(v, key)) |x| if (x == .string) try out.append(a, x.string);
+    return out.items;
+}
+
+fn join(a: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    return std.fs.path.join(a, &.{ dir, name });
+}
+
+fn isCommit(s: []const u8) bool {
+    if (s.len != 40 and s.len != 64) return false;
+    for (s) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+fn realPath(a: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
+    return Io.Dir.cwd().realPathFileAlloc(io, path, a) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else null;
+}
+
+/// Something is there, a broken link included. Trouble counts as yes.
+fn occupied(io: Io, path: []const u8) bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| return e != error.FileNotFound and e != error.NotDir;
+    return true;
+}
+
+fn kindOf(io: Io, path: []const u8) ?Io.File.Kind {
+    const st = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+    return st.kind;
+}
+
+fn nowMs(io: Io) i64 {
+    return Io.Clock.real.now(io).toMilliseconds();
+}
+
+/// Below the repository, without tricks. Without a slash at the end; null for
+/// a path that is not acceptable.
+fn relativePath(raw: []const u8) ?[]const u8 {
+    const p = std.mem.trimEnd(u8, util.trimSpace(raw), "/");
+    if (p.len == 0 or p[0] == '/' or std.mem.findScalar(u8, p, 0) != null) return null;
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return null;
+    return p;
+}
+
+/// `agent-<type>-<end of the id>`, as in QC.
+pub fn slugOf(a: Allocator, agent_type: []const u8, agent_id: []const u8, long: bool) Allocator.Error![]const u8 {
+    var name: std.ArrayList(u8) = .empty;
+    for (util.trimSpace(agent_type)) |ch| {
+        const c: u8 = if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-') ch else '-';
+        if (c == '-' and name.items.len > 0 and name.items[name.items.len - 1] == '-') continue;
+        try name.append(a, c);
+    }
+    const suffix = agent_id[agent_id.len -| @as(usize, if (long) 16 else 8)..];
+    var clean = std.mem.trim(u8, name.items, "._-");
+    const room = max_slug - "agent-".len - 1 - suffix.len;
+    if (clean.len > room) clean = std.mem.trimEnd(u8, clean[0..room], "._-");
+    return std.fmt.allocPrint(a, "agent-{s}-{s}", .{ if (clean.len > 0) clean else "agent", suffix });
+}
+
+/// Where the records of a repository are.
+fn indexDir(a: Allocator, h: Host, common_dir: []const u8, main_root: []const u8) Allocator.Error![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(common_dir, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    var name: std.ArrayList(u8) = .empty;
+    for (std.fs.path.basename(main_root)) |ch| if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-') try name.append(a, ch);
+    const shown = name.items[0..@min(name.items.len, 40)];
+    return std.fmt.allocPrint(a, "{s}/worktree-index/{s}-{s}", .{ h.data_root, if (shown.len > 0) shown else "repo", hex[0..12] });
+}
+
+// ---- locks ------------------------------------------------------------------
+
+/// Ends with the process. Unlike the lock of a session, a file system without
+/// locks is a failure: nothing could be deleted safely there.
+fn takeLock(io: Io, path: []const u8) error{ Busy, Failed }!Io.File {
+    for (0..100) |_| {
+        const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return error.Failed;
+        const locked = file.tryLock(io, .exclusive) catch {
+            file.close(io);
+            return error.Failed;
+        };
+        if (!locked) {
+            file.close(io);
+            return error.Busy;
+        }
+        // `sweep` deletes lock files: this one could be a deleted file.
+        const mine = file.stat(io) catch null;
+        const named = Io.Dir.cwd().statFile(io, path, .{}) catch null;
+        if (mine != null and named != null and mine.?.inode == named.?.inode) return file;
+        file.close(io);
+    }
+    return error.Failed;
+}
+
+/// Always after the lock of a worktree, never before.
+fn repoLock(a: Allocator, io: Io, index: []const u8, wait_ms: i64, cancel: *const Cancel, diag: *[]const u8) CreateError!Io.File {
+    const path = try join(a, index, "repo.lock");
+    var left = wait_ms;
+    while (true) : (left -= lock_step_ms) {
+        return takeLock(io, path) catch |e| {
+            if (e == error.Failed) {
+                diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: cannot lock {s}", .{path});
+                return error.GitFailed;
+            }
+            if (left <= 0) {
+                diag.* = "Failed to create worktree: other worktrees of this repository are being created for too long.";
+                return error.Busy;
+            }
+            try cancel.sleep(io, lock_step_ms);
+            continue;
+        };
+    }
+}
+
+// ---- git --------------------------------------------------------------------
+
+const Git = struct {
+    a: Allocator,
+    h: Host,
+    dir: []const u8,
+    cancel: *const Cancel = &never,
+
+    fn run(g: Git, args: []const []const u8, timeout_ms: u32) git.Error!git.Output {
+        return git.run(g.a, g.h.io, g.h.env, args, .{ .dir = g.dir, .timeout_ms = timeout_ms }, g.cancel);
+    }
+
+    /// The output without its last line break; null for a failed command.
+    fn read(g: Git, args: []const []const u8) git.Error!?[]const u8 {
+        const o = try g.run(args, command_ms);
+        if (o.code != 0) return null;
+        return if (std.mem.endsWith(u8, o.stdout, "\n")) o.stdout[0 .. o.stdout.len - 1] else o.stdout;
+    }
+
+    /// null when `ref` names no commit.
+    fn commit(g: Git, ref: []const u8) git.Error!?[]const u8 {
+        const id = try g.read(&.{ "rev-parse", "--verify", "--quiet", try std.mem.concat(g.a, u8, &.{ ref, "^{commit}" }) }) orelse return null;
+        return if (isCommit(id)) id else null;
+    }
+
+    fn hasRef(g: Git, ref: []const u8) git.Error!bool {
+        return (try g.run(&.{ "show-ref", "--verify", "--quiet", ref }, command_ms)).code == 0;
+    }
+};
+
+fn gitError(a: Allocator, e: git.Error, diag: *[]const u8) CreateError {
+    switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {},
+    }
+    diag.* = std.fmt.allocPrint(a, "Failed to create worktree: {s}", .{switch (e) {
+        error.NotFound => "git was not found.",
+        error.Timeout => "git took too long.",
+        error.OutputTooLarge => "git wrote too much.",
+        else => "git could not be started.",
+    }}) catch return error.OutOfMemory;
+    return error.GitFailed;
+}
+
+fn gitFailed(a: Allocator, stderr: []const u8, diag: *[]const u8) CreateError {
+    diag.* = std.fmt.allocPrint(a, "Failed to create worktree: {s}", .{util.cutUtf8(util.trimSpace(stderr), max_error_bytes)}) catch return error.OutOfMemory;
+    return error.GitFailed;
+}
+
+fn unsupported(a: Allocator, diag: *[]const u8, what: []const u8, e: CreateError) CreateError {
+    diag.* = std.fmt.allocPrint(a, "Cannot create an isolated worktree: {s}. Retry with isolation: \"default\" to share the current directory.", .{what}) catch return error.OutOfMemory;
+    return e;
+}
+
+/// Another git process was faster.
+fn isLocked(stderr: []const u8) bool {
+    for ([_][]const u8{ ".lock': File exists", "cannot lock ref", "could not lock" }) |s| if (std.mem.find(u8, stderr, s) != null) return true;
+    return false;
+}
+
+const Repo = struct {
+    source_root: []const u8,
+    main_root: []const u8,
+    common_dir: []const u8,
+    subdir: []const u8,
+};
+
+fn findRepo(a: Allocator, h: Host, dir: []const u8, cancel: *const Cancel, diag: *[]const u8) CreateError!Repo {
+    const g: Git = .{ .a = a, .h = h, .dir = dir, .cancel = cancel };
+    const none = try std.fmt.allocPrint(a, "{s} is not inside a Git repository", .{dir});
+    // Not `--path-format`: git before 2.31 does not know it.
+    const o = g.run(&.{ "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir", "--show-prefix" }, command_ms) catch |e| return if (e == error.NotFound) unsupported(a, diag, none, error.NotARepository) else gitError(a, e, diag);
+    if (o.code != 0) {
+        const bare = g.read(&.{ "rev-parse", "--is-bare-repository" }) catch |e| return gitError(a, e, diag);
+        if (bare != null and std.mem.eql(u8, bare.?, "true")) return unsupported(a, diag, try std.fmt.allocPrint(a, "{s} is a bare repository", .{dir}), error.BareRepository);
+        return unsupported(a, diag, none, error.NotARepository);
+    }
+    var lines: [4][]const u8 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, o.stdout[0..o.stdout.len -| 1], '\n');
+    while (it.next()) |line| : (n += 1) {
+        if (n == lines.len) break;
+        lines[n] = line;
+    }
+    if (n != lines.len or it.next() != null) {
+        diag.* = "Failed to create worktree: the path of the repository contains a line break.";
+        return error.UnsafeLocation;
+    }
+    var real: [3][]const u8 = undefined;
+    for (&real, lines[0..3]) |*r, p| r.* = try realPath(a, h.io, try std.fs.path.resolve(a, &.{ dir, p })) orelse return unsupported(a, diag, none, error.NotARepository);
+    const source, const common, const private = real;
+    return .{
+        .source_root = source,
+        .common_dir = common,
+        .subdir = std.mem.trimEnd(u8, lines[3], "/"),
+        .main_root = blk: {
+            // Also right for a submodule, whose repository is somewhere else.
+            if (std.mem.eql(u8, common, private)) break :blk source;
+            const parent = util.dirname(common);
+            if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) break :blk parent;
+            // A worktree of a submodule.
+            const of: Git = .{ .a = a, .h = h, .dir = common, .cancel = cancel };
+            const file = try join(a, common, "config");
+            const tree = (of.read(&.{ "config", "--file", file, "core.worktree" }) catch |e| return gitError(a, e, diag)) orelse break :blk parent;
+            break :blk try realPath(a, h.io, try std.fs.path.resolve(a, &.{ common, tree })) orelse parent;
+        },
+    };
+}
+
+/// What git knows about a checkout.
+const Checkout = struct { root: []const u8, common_dir: []const u8, private: []const u8 };
+
+/// null unless `dir` is the top of a linked worktree. Git would go on looking
+/// in the parent directories, and find the main checkout.
+fn checkoutAt(a: Allocator, h: Host, dir: []const u8) git.Error!?Checkout {
+    const g: Git = .{ .a = a, .h = h, .dir = dir };
+    const text = try g.read(&.{ "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" }) orelse return null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var real: [3][]const u8 = undefined;
+    for (&real) |*r| r.* = try realPath(a, h.io, try std.fs.path.resolve(a, &.{ dir, it.next() orelse return null })) orelse return null;
+    const own = try realPath(a, h.io, dir) orelse return null;
+    if (it.next() != null or !paths.same(real[0], own) or std.mem.eql(u8, real[1], real[2])) return null;
+    return .{ .root = real[0], .common_dir = real[1], .private = real[2] };
+}
+
+// ---- owner marker -----------------------------------------------------------
+
+fn markerText(a: Allocator, session_id: []const u8, pid: i64) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "{{\n  \"version\": 1,\n  \"ownerSessionId\": {f},\n  \"ownerPid\": {d}\n}}\n", .{ json.fmtString(session_id), pid });
+}
+
+/// The session that QC and this program regard as the owner; null for none.
+fn ownerOf(a: Allocator, io: Io, private: []const u8) Allocator.Error!?[]const u8 {
+    const text = util.readFile(a, io, try join(a, private, marker_name), 64 << 10) orelse return null;
+    const v = json.parseOrNull(a, text) orelse return null;
+    const id = json.str(v, "ownerSessionId");
+    return if (json.int(v, "version") == 1 and id.len > 0) id else null;
+}
+
+fn writeNew(io: Io, path: []const u8, text: []const u8) !void {
+    const file = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, text);
+}
+
+// ---- create -----------------------------------------------------------------
+
+/// The caller explains a failure with `diag`, which is never empty then, and
+/// must not go on in the shared directory. Run `sweep` once before the first.
+pub fn create(a: Allocator, h: Host, o: CreateOptions, cancel: *const Cancel, diag: *[]const u8) CreateError!Worktree {
+    diag.* = "Failed to create worktree.";
+    const repo = try findRepo(a, h, o.cwd, cancel, diag);
+    var more: []const []const u8 = &.{};
+    if (paths.below(repo.source_root, o.project_root) == null) {
+        // The parent moved to another repository; its project stays closed, too.
+        var ignored: []const u8 = "";
+        if (findRepo(a, h, o.project_root, cancel, &ignored)) |x| {
+            more = try a.dupe([]const u8, &.{ x.source_root, x.main_root });
+        } else |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            // Without a repository the directory itself is all there is.
+            else => more = try a.dupe([]const u8, &.{try realPath(a, h.io, o.project_root) orelse o.project_root}),
+        }
+    }
+    var w = createAs(a, h, o, repo, try slugOf(a, o.agent_type, o.agent_id, false), cancel, diag) catch |e| switch (e) {
+        error.AlreadyExists => try createAs(a, h, o, repo, try slugOf(a, o.agent_type, o.agent_id, true), cancel, diag),
+        else => return e,
+    };
+    w.more_roots = more;
+    return w;
+}
+
+fn createAs(a: Allocator, h: Host, o: CreateOptions, repo: Repo, slug: []const u8, cancel: *const Cancel, diag: *[]const u8) CreateError!Worktree {
+    const io = h.io;
+    const index = try indexDir(a, h, repo.common_dir, repo.main_root);
+    _ = Io.Dir.cwd().createDirPathStatus(io, index, .fromMode(0o700)) catch |e| return cannotWrite(a, index, e, diag);
+    const parent = try std.fs.path.join(a, &.{ repo.main_root, h.config_dir_name, "worktrees" });
+    var rec: Record = .{
+        .agent_id = o.agent_id,
+        .agent_type = o.agent_type,
+        .session_id = o.session_id,
+        .path = try join(a, parent, slug),
+        .branch = try std.fmt.allocPrint(a, "worktree-{s}", .{slug}),
+        .common_dir = repo.common_dir,
+        .main_root = repo.main_root,
+        .source_root = repo.source_root,
+        .subdir = repo.subdir,
+        .created_ms = nowMs(io),
+    };
+    const file = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ index, slug });
+    const lock_path = try std.fmt.allocPrint(a, "{s}/{s}.lock", .{ index, slug });
+    diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: {s} or its branch exists already.", .{rec.path});
+    const lock = takeLock(io, lock_path) catch |e| {
+        if (e == error.Busy) return error.AlreadyExists;
+        diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: cannot lock {s}", .{lock_path});
+        return error.GitFailed;
+    };
+    errdefer lock.close(io);
+    if (occupied(io, file)) return error.AlreadyExists;
+    const g: Git = .{ .a = a, .h = h, .dir = try rec.home(a, io), .cancel = cancel };
+    if (try taken(g, &rec, slug, diag)) return error.AlreadyExists;
+    errdefer Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+
+    // The repository can contain a link that leads somewhere else.
+    const facts = try paths.resolve(a, io, parent);
+    if (facts.real == null or paths.below(repo.main_root, facts.real.?) == null) {
+        diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: {s} leads outside of the repository.", .{parent});
+        return error.UnsafeLocation;
+    }
+    if ((g.commit("HEAD") catch |e| return gitError(a, e, diag)) == null and ((Git{ .a = a, .h = h, .dir = repo.source_root, .cancel = cancel }).commit("HEAD") catch |e| return gitError(a, e, diag)) == null)
+        return unsupported(a, diag, "the repository has no commits", error.NoCommits);
+
+    rec.save(a, io, file) catch |e| return cannotWrite(a, file, e, diag);
+    var touched = false;
+    errdefer undo(a, h, &rec, file, touched);
+    Io.Dir.cwd().createDirPath(io, parent) catch |e| return cannotWrite(a, parent, e, diag);
+
+    var w: Worktree = .{ .root = rec.path, .cwd = rec.path, .rec = rec, .file = file, .lock = lock };
+    var warnings: std.ArrayList([]const u8) = .empty;
+    const wanted = try sparsePaths(a, o.settings.sparse_paths, diag);
+    var private: []const u8 = undefined;
+    {
+        const repo_lock = try repoLock(a, io, index, create_lock_ms, cancel, diag);
+        defer repo_lock.close(io);
+        const start = try findBase(a, h, g, repo, o.settings, diag);
+        rec.base = start.id;
+        w.base_ref = start.ref;
+        w.differs = start.differs;
+        if (wanted.len > 0) {
+            const on = g.read(&.{ "config", "--type=bool", "extensions.worktreeConfig" }) catch |e| return gitError(a, e, diag);
+            rec.sparse = on != null and std.mem.eql(u8, on.?, "true");
+            // Git would switch it on in `.git/config`, which belongs to the user.
+            if (!rec.sparse) try warnings.append(a, "worktree.sparsePaths needs extensions.worktreeConfig in the Git configuration of the repository; checking out all files.");
+        }
+        rec.save(a, io, file) catch |e| return cannotWrite(a, file, e, diag);
+        // Another program could have been faster.
+        if (try taken(g, &rec, slug, diag)) return error.AlreadyExists;
+        touched = true;
+        try addTree(a, h, g, &rec, wanted, diag);
+        private = try claim(a, h, &rec, diag);
+    }
+    w.root = try realPath(a, io, rec.path) orelse rec.path;
+
+    try include(a, h, &rec, w.root, cancel, &warnings);
+    try link(a, h, &rec, w.root, file, o.settings.symlink_directories, &warnings);
+    if (cancel.requested()) return error.Canceled;
+    if (rec.subdir.len > 0) {
+        const dir = try join(a, w.root, rec.subdir);
+        const real = try realPath(a, io, dir);
+        if (kindOf(io, dir) == .directory and real != null and paths.below(w.root, real.?) != null) w.cwd = dir else w.subdir_missing = true;
+    }
+    w.has_submodules = util.exists(io, try join(a, w.root, ".gitmodules"));
+    // Only in a checkout; next to a bare repository nothing can be added.
+    if (g.dir.ptr == rec.main_root.ptr) if (g.run(&.{ "check-ignore", "-q", "--", rec.path }, command_ms)) |r| {
+        w.unignored = r.code == 1;
+    } else |_| {};
+    rec.state = .ready;
+    rec.save(a, io, file) catch |e| return cannotWrite(a, file, e, diag);
+    w.rec = rec;
+    w.warnings = warnings.items;
+    return w;
+}
+
+fn cannotWrite(a: Allocator, path: []const u8, e: anyerror, diag: *[]const u8) CreateError {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    diag.* = std.fmt.allocPrint(a, "Failed to create worktree: cannot write {s}: {t}", .{ path, e }) catch return error.OutOfMemory;
+    return error.GitFailed;
+}
+
+/// The directory, its registration or the branch exists. They can belong to
+/// QC, the user or another process, so they are neither reused nor reset.
+fn taken(g: Git, rec: *const Record, slug: []const u8, diag: *[]const u8) CreateError!bool {
+    if (occupied(g.h.io, rec.path)) return true;
+    if (occupied(g.h.io, try std.fs.path.join(g.a, &.{ rec.common_dir, "worktrees", slug }))) return true;
+    return g.hasRef(try refOf(g.a, rec)) catch |e| gitError(g.a, e, diag);
+}
+
+fn refOf(a: Allocator, rec: *const Record) Allocator.Error![]const u8 {
+    return std.mem.concat(a, u8, &.{ "refs/heads/", rec.branch });
+}
+
+fn sparsePaths(a: Allocator, list: []const []const u8, diag: *[]const u8) CreateError![]const []const u8 {
+    const out = try a.alloc([]const u8, list.len);
+    for (out, list) |*x, raw| x.* = relativePath(raw) orelse {
+        diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: Invalid worktree sparsePaths entry {f}: expected a repository-relative path without \".\", \"..\", or empty segments.", .{json.fmtString(raw)});
+        return error.GitFailed;
+    };
+    return out;
+}
+
+const Base = struct { id: []const u8, ref: []const u8, differs: bool };
+
+fn findBase(a: Allocator, h: Host, g: Git, repo: Repo, s: Settings, diag: *[]const u8) CreateError!Base {
+    const source: Git = .{ .a = a, .h = h, .dir = repo.source_root, .cancel = g.cancel };
+    const fail = struct {
+        fn fail(x: Git, d: *[]const u8, e: git.Error) CreateError {
+            return gitError(x.a, e, d);
+        }
+    }.fail;
+    const head = source.commit("HEAD") catch |e| return fail(g, diag, e);
+    var id: ?[]const u8 = null;
+    var ref: []const u8 = "HEAD";
+    if (s.base_ref == .head) {
+        id = head;
+    } else if (defaultBranch(g) catch |e| return fail(g, diag, e)) |branch| {
+        ref = try std.mem.concat(a, u8, &.{ "origin/", branch });
+        const full = try std.mem.concat(a, u8, &.{ "refs/remotes/", ref });
+        const fetched = Io.Dir.cwd().statFile(h.io, try join(a, repo.common_dir, "FETCH_HEAD"), .{}) catch null;
+        if (fetched == null or nowMs(h.io) - fetched.?.mtime.toMilliseconds() > stale_ms) {
+            // What is there already is good enough when this fails.
+            _ = g.run(&.{ "fetch", "--no-recurse-submodules", "origin", branch }, fetch_ms) catch |e| switch (e) {
+                error.OutOfMemory, error.Canceled => return fail(g, diag, e),
+                else => {},
+            };
+        }
+        id = g.commit(full) catch |e| return fail(g, diag, e);
+    } else id = (g.commit("HEAD") catch |e| return fail(g, diag, e)) orelse head;
+    const start = id orelse {
+        diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: cannot resolve {s}.", .{ref});
+        return error.GitFailed;
+    };
+    const same = head != null and std.mem.eql(u8, head.?, start);
+    return .{ .id = start, .ref = ref, .differs = !same or try hasChanges(source, h.config_dir_name) };
+}
+
+/// Of `origin`; null without any remote branch to start from.
+fn defaultBranch(g: Git) git.Error!?[]const u8 {
+    if (try g.read(&.{ "symbolic-ref", "--short", "refs/remotes/origin/HEAD" })) |text| if (std.mem.startsWith(u8, text, "origin/")) {
+        const name = text["origin/".len..];
+        if (name.len > 0 and name[0] != '-' and try g.hasRef(try std.mem.concat(g.a, u8, &.{ "refs/remotes/origin/", name }))) return name;
+    };
+    for ([_][]const u8{ "main", "master" }) |name| if (try g.hasRef(try std.mem.concat(g.a, u8, &.{ "refs/remotes/origin/", name }))) return name;
+    return null;
+}
+
+/// Of the parent, apart from worktrees. When in doubt, yes: it is only a note.
+fn hasChanges(g: Git, config_dir_name: []const u8) Allocator.Error!bool {
+    const o = g.run(&.{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else true;
+    if (o.code != 0) return true;
+    const own = try std.mem.concat(g.a, u8, &.{ config_dir_name, "/worktrees/" });
+    var it = std.mem.tokenizeScalar(u8, o.stdout, 0);
+    while (it.next()) |x| if (!(std.mem.startsWith(u8, x, "?? ") and std.mem.startsWith(u8, x[3..], own))) return true;
+    return false;
+}
+
+/// Sets `rec.sparse` also when the worktree takes that over from the checkout
+/// of the user: git copies the setting, and leaves files out.
+fn addTree(a: Allocator, h: Host, g: Git, rec: *Record, sparse: []const []const u8, diag: *[]const u8) CreateError!void {
+    var args: std.ArrayList([]const u8) = .empty;
+    // Even where the user has no reflogs: without one nobody can tell whether
+    // the agent left commits that no branch has.
+    try args.appendSlice(a, &.{ "-c", "core.logAllRefUpdates=true", "worktree", "add", "--no-track" });
+    if (rec.sparse) try args.append(a, "--no-checkout");
+    try args.appendSlice(a, &.{ "-b", rec.branch, rec.path, rec.base });
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const o = g.run(args.items, add_ms) catch |e| return gitError(a, e, diag);
+        if (o.code == 0) break;
+        if (tries == max_lock_retries or !isLocked(o.stderr)) return gitFailed(a, o.stderr, diag);
+        _ = try discard(a, h, rec);
+        try g.cancel.sleep(h.io, lock_step_ms);
+    }
+    const inside: Git = .{ .a = a, .h = h, .dir = rec.path, .cancel = g.cancel };
+    if (!rec.sparse) {
+        const on = inside.read(&.{ "config", "--type=bool", "core.sparseCheckout" }) catch |e| return gitError(a, e, diag);
+        rec.sparse = on != null and std.mem.eql(u8, on.?, "true");
+        return;
+    }
+    const set = try std.mem.concat(a, []const u8, &.{ &.{ "sparse-checkout", "set", "--cone", "--" }, sparse });
+    for ([_][]const []const u8{ set, &.{"checkout"} }) |cmd| {
+        const o = inside.run(cmd, add_ms) catch |e| return gitError(a, e, diag);
+        if (o.code != 0) return gitFailed(a, o.stderr, diag);
+    }
+}
+
+/// Writes where the worktree started, and whose it is: QC cleans up old
+/// worktrees with such names, but leaves those that have an owner.
+fn claim(a: Allocator, h: Host, rec: *const Record, diag: *[]const u8) CreateError![]const u8 {
+    const c = (checkoutAt(a, h, rec.path) catch |e| return gitError(a, e, diag)) orelse {
+        diag.* = "Failed to create worktree: git does not recognize it.";
+        return error.GitFailed;
+    };
+    const base = try std.mem.concat(a, u8, &.{ rec.base, "\n" });
+    for ([_][2][]const u8{ .{ base_name, base }, .{ marker_name, try markerText(a, rec.session_id, platform.pid()) } }) |x| {
+        const path = try join(a, c.private, x[0]);
+        writeNew(h.io, path, x[1]) catch |e| return cannotWrite(a, path, e, diag);
+    }
+    return c.private;
+}
+
+/// After a failure: the agent has never seen this checkout.
+fn undo(a: Allocator, h: Host, rec: *const Record, file: []const u8, touched: bool) void {
+    if (touched) {
+        var ignored: []const u8 = "";
+        const lock = repoLock(a, h.io, util.dirname(file), repo_lock_ms, &never, &ignored) catch return;
+        defer lock.close(h.io);
+        // Otherwise the record stays, for `sweep`.
+        if (!(discard(a, h, rec) catch return)) return;
+    }
+    Io.Dir.cwd().deleteFile(h.io, file) catch {};
+}
+
+/// Removes what `git worktree add` left behind. Only for a checkout that was
+/// never given to an agent. True when nothing is left.
+fn discard(a: Allocator, h: Host, rec: *const Record) Allocator.Error!bool {
+    const g: Git = .{ .a = a, .h = h, .dir = try rec.home(a, h.io) };
+    // Twice: git locks a worktree while it creates it.
+    _ = g.run(&.{ "worktree", "remove", "--force", "--force", rec.path }, add_ms) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    Io.Dir.cwd().deleteDir(h.io, rec.path) catch {}; // only when it is empty
+    if (occupied(h.io, rec.path)) return false;
+    return dropBranch(g, rec);
+}
+
+/// Deletes the branch unless it moved. True when it is gone.
+fn dropBranch(g: Git, rec: *const Record) Allocator.Error!bool {
+    const ref = try refOf(g.a, rec);
+    if (rec.base.len > 0) _ = g.run(&.{ "update-ref", "-d", ref, rec.base }, command_ms) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    return !(g.hasRef(ref) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else true);
+}
+
+// ---- files that git does not bring along ------------------------------------
+
+/// Copies ignored files that `.worktreeinclude` lists. Failures are only told.
+fn include(a: Allocator, h: Host, rec: *const Record, root: []const u8, cancel: *const Cancel, warnings: *std.ArrayList([]const u8)) CreateError!void {
+    const io = h.io;
+    if (!util.exists(io, try join(a, rec.main_root, ".worktreeinclude"))) return;
+    const g: Git = .{ .a = a, .h = h, .dir = rec.main_root, .cancel = cancel };
+    var lists: [2][]const u8 = undefined;
+    for (&lists, [_][]const u8{ "--exclude-standard", "--exclude-from=.worktreeinclude" }) |*list, which| {
+        const o = g.run(&.{ "ls-files", "-z", "--others", "--ignored", which }, command_ms) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            else => return warnings.append(a, "The files in .worktreeinclude were not copied: git could not list them."),
+        };
+        if (o.code != 0) return warnings.append(a, "The files in .worktreeinclude were not copied: git could not list them.");
+        list.* = o.stdout;
+    }
+    var ignored: std.StringHashMapUnmanaged(void) = .empty;
+    var it = std.mem.tokenizeScalar(u8, lists[0], 0);
+    while (it.next()) |p| try ignored.put(a, p, {});
+    const own = try std.mem.concat(a, u8, &.{ h.config_dir_name, "/worktrees/" });
+    var wanted: std.ArrayList([]const u8) = .empty;
+    it = std.mem.tokenizeScalar(u8, lists[1], 0);
+    while (it.next()) |raw| {
+        const p = relativePath(raw) orelse continue;
+        if (!ignored.contains(raw) or !std.mem.eql(u8, p, raw) or std.ascii.startsWithIgnoreCase(p, own)) continue;
+        if (try mayCreate(a, io, root, try join(a, root, p))) try wanted.append(a, p);
+    }
+    const kept = try ignoredThere(.{ .a = a, .h = h, .dir = root, .cancel = cancel }, wanted.items);
+    var files: usize = 0;
+    var bytes: u64 = 0;
+    for (wanted.items) |p| {
+        if (cancel.requested()) return error.Canceled;
+        // It would count as a change, and `git add` would take a secret along.
+        if (!kept.contains(p)) {
+            try warnings.append(a, try std.fmt.allocPrint(a, "{s} was not copied to the worktree: Git does not ignore it there.", .{p}));
+            continue;
+        }
+        const from = try join(a, rec.main_root, p);
+        const st = Io.Dir.cwd().statFile(io, from, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .file) continue;
+        files += 1;
+        bytes += st.size;
+        if (files > max_included_files or bytes > max_included_bytes) return warnings.append(a, "Too many files match .worktreeinclude; the rest was not copied.");
+        const to = try join(a, root, p);
+        if (!try mayCreate(a, io, root, to)) continue;
+        Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), to, io, .{ .make_path = true, .replace = false }) catch |e| {
+            try warnings.append(a, try std.fmt.allocPrint(a, "{s} was not copied to the worktree: {t}", .{ p, e }));
+        };
+    }
+}
+
+fn isQuoted(path: []const u8) bool {
+    for (path) |ch| if (std.ascii.isControl(ch) or ch == '"' or ch == '\\') return true;
+    return false;
+}
+
+/// Those of `list` that the rules of the worktree ignore. Its commit can have
+/// other ignore files than the main checkout. When in doubt, none.
+fn ignoredThere(g: Git, list: []const []const u8) error{ OutOfMemory, Canceled }!std.StringHashMapUnmanaged(void) {
+    var out: std.StringHashMapUnmanaged(void) = .empty;
+    var rest = list;
+    while (rest.len > 0) {
+        const part = rest[0..@min(rest.len, max_checked_paths)];
+        rest = rest[part.len..];
+        // `-z` only works with a list on stdin.
+        const args = try std.mem.concat(g.a, []const u8, &.{ &.{ "-c", "core.quotePath=false", "check-ignore", "--" }, part });
+        const o = g.run(args, command_ms) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            else => continue,
+        };
+        if (o.code != 0) continue; // 1: none of them
+        var it = std.mem.tokenizeScalar(u8, o.stdout, '\n');
+        while (it.next()) |p| try out.put(g.a, p, {});
+        // Git still quotes these names, so ask for each.
+        for (part) |p| if (isQuoted(p)) {
+            const one = g.run(&.{ "check-ignore", "-q", "--", p }, command_ms) catch |e| switch (e) {
+                error.OutOfMemory, error.Canceled => |x| return x,
+                else => continue,
+            };
+            if (one.code == 0) try out.put(g.a, p, {});
+        };
+    }
+    return out;
+}
+
+/// Nothing is there yet, and no link leads out of the worktree.
+fn mayCreate(a: Allocator, io: Io, root: []const u8, path: []const u8) Allocator.Error!bool {
+    if (occupied(io, path)) return false;
+    const facts = try paths.resolve(a, io, util.dirname(path));
+    return facts.real != null and paths.below(root, facts.real.?) != null;
+}
+
+/// Links directories that are too large to have twice.
+fn link(a: Allocator, h: Host, rec: *Record, root: []const u8, file: []const u8, wanted: []const []const u8, warnings: *std.ArrayList([]const u8)) CreateError!void {
+    const io = h.io;
+    var made: std.ArrayList([]const u8) = .empty;
+    for (wanted) |raw| {
+        const dir = relativePath(raw) orelse {
+            try warnings.append(a, try std.fmt.allocPrint(a, "worktree.symlinkDirectories: \"{s}\" is not a path below the repository.", .{raw}));
+            continue;
+        };
+        const from = try join(a, rec.main_root, dir);
+        const kind = kindOf(io, from) orelse continue; // not there, so nothing to share
+        const real = try realPath(a, io, from);
+        // A link somewhere in the path would have another real path.
+        if (kind != .directory or real == null or !paths.same(real.?, from)) {
+            try warnings.append(a, try std.fmt.allocPrint(a, "worktree.symlinkDirectories: \"{s}\" is not a real directory.", .{dir}));
+            continue;
+        }
+        const to = try join(a, root, dir);
+        if (!try mayCreate(a, io, root, to)) continue;
+        // Before it exists: a link that nobody knows would count as a change.
+        try made.append(a, dir);
+        rec.links = made.items;
+        rec.save(a, io, file) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+        Io.Dir.cwd().createDirPath(io, util.dirname(to)) catch {};
+        Io.Dir.cwd().symLink(io, from, to, .{ .is_directory = true }) catch |e| {
+            _ = made.pop();
+            rec.links = made.items;
+            try warnings.append(a, try std.fmt.allocPrint(a, "worktree.symlinkDirectories: \"{s}\" was not linked: {t}", .{ dir, e }));
+        };
+    }
+}
+
+fn isOwnLink(a: Allocator, io: Io, rec: *const Record, path: []const u8) Allocator.Error!bool {
+    for (rec.links) |l| if (std.mem.eql(u8, l, path)) {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const n = Io.Dir.cwd().readLink(io, try join(a, rec.path, l), &buf) catch return false;
+        return std.mem.eql(u8, buf[0..n], try join(a, rec.main_root, l));
+    };
+    return false;
+}
+
+// ---- inspect ----------------------------------------------------------------
+
+/// Whether an agent left anything in the worktree that would be lost with it.
+pub fn inspect(a: Allocator, h: Host, w: *const Worktree) Verdict {
+    var why: []const u8 = "";
+    const reason = look(a, h, w, &why) catch |e| return .{ .unknown = if (e == error.Unknown) why else @errorName(e) };
+    return if (reason) |r| .{ .changed = r } else .unchanged;
+}
+
+fn look(a: Allocator, h: Host, w: *const Worktree, why: *[]const u8) (git.Error || error{Unknown})!?Reason {
+    const io = h.io;
+    const rec = &w.rec;
+    const c = try checkoutAt(a, h, rec.path) orelse return unknown(why, "It is not a worktree any more.");
+    if (!paths.same(c.common_dir, rec.common_dir)) return unknown(why, "It belongs to another repository.");
+    const owner = try ownerOf(a, io, c.private) orelse return unknown(why, "It has no owner.");
+    if (!std.mem.eql(u8, owner, rec.session_id)) return unknown(why, "It belongs to another session.");
+    if (rec.base.len == 0) return unknown(why, "Where it started is not known.");
+    const g: Git = .{ .a = a, .h = h, .dir = c.root };
+
+    const status = try g.run(&.{ "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none" }, command_ms);
+    if (status.code != 0) return unknown(why, "git status failed.");
+    var it = std.mem.tokenizeScalar(u8, status.stdout, 0);
+    while (it.next()) |x| {
+        // An ignore rule for a directory does not cover a link to one.
+        if (!std.mem.startsWith(u8, x, "?? ") or !try isOwnLink(a, io, rec, x[3..])) return .files;
+    }
+
+    const ref = try refOf(a, rec);
+    const on = try g.read(&.{ "symbolic-ref", "-q", "HEAD" }) orelse return .other_branch;
+    if (!std.mem.eql(u8, on, ref)) return .other_branch;
+    for ([_][]const u8{ "HEAD", ref }) |name| {
+        const id = try g.commit(name) orelse return unknown(why, "A reference is broken.");
+        if (!std.mem.eql(u8, id, rec.base)) return .commits;
+    }
+
+    // Commits without a branch would be gone with the worktree.
+    const log = util.readFile(a, io, try std.fs.path.join(a, &.{ c.private, "logs", "HEAD" }), 32 << 20) orelse return unknown(why, "It has no reflog.");
+    var moves: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, log, '\n');
+    while (lines.next()) |line| : (moves += 1) {
+        var ids = std.mem.tokenizeScalar(u8, line, ' ');
+        for (0..2) |_| {
+            const id = ids.next() orelse return unknown(why, "Its reflog is damaged.");
+            if (!std.mem.eql(u8, id, rec.base) and !std.mem.allEqual(u8, id, '0')) return .commits;
+        }
+    }
+    if (moves == 0) return unknown(why, "Its reflog is empty.");
+
+    for ([_][]const u8{ "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer", "refs/worktree" }) |name|
+        if (occupied(io, try join(a, c.private, name))) return .operation;
+    if (occupied(io, try join(a, c.private, "modules"))) return .submodules;
+
+    const files = try g.run(&.{ "ls-files", "-v", "-s", "-z" }, command_ms);
+    if (files.code != 0) return unknown(why, "git ls-files failed.");
+    it = std.mem.tokenizeScalar(u8, files.stdout, 0);
+    while (it.next()) |x| {
+        const tab = std.mem.findScalar(u8, x, '\t') orelse return unknown(why, "git ls-files said something unexpected.");
+        const path = try join(a, c.root, x[tab + 1 ..]);
+        // Flags that hide changes from `git status`: assume-unchanged and
+        // skip-worktree. The latter is normal for files that are not there.
+        if (std.ascii.isLower(x[0])) return .hidden_files;
+        if (x[0] == 'S' and (!rec.sparse or occupied(io, path))) return .hidden_files;
+        if (std.mem.startsWith(u8, x[2..], "160000 ") and occupied(io, try join(a, path, ".git"))) return .submodules;
+    }
+
+    for (w.writes) |path| {
+        if (!occupied(io, path) or paths.below(c.root, path) == null) continue;
+        const r = try g.run(&.{ "check-ignore", "-q", "--", path }, command_ms);
+        switch (r.code) {
+            0 => return .ignored_files,
+            1 => {}, // then `git status` would have shown it
+            else => return unknown(why, "git check-ignore failed."),
+        }
+    }
+    return null;
+}
+
+fn unknown(why: *[]const u8, text: []const u8) error{Unknown} {
+    why.* = text;
+    return error.Unknown;
+}
+
+// ---- remove -----------------------------------------------------------------
+
+/// Looks again while no other process changes the repository. True only when
+/// the directory is gone; `close` still has to follow.
+pub fn removeIfUnchanged(a: Allocator, h: Host, w: *Worktree) bool {
+    return remove(a, h, w) catch false;
+}
+
+fn remove(a: Allocator, h: Host, w: *Worktree) CreateError!bool {
+    const io = h.io;
+    var ignored: []const u8 = "";
+    const lock = try repoLock(a, io, util.dirname(w.file), repo_lock_ms, &never, &ignored);
+    defer lock.close(io);
+    if (inspect(a, h, w) != .unchanged) return false;
+    const g: Git = .{ .a = a, .h = h, .dir = try w.rec.home(a, io) };
+    // Git refuses a worktree with files that it does not know.
+    var cut: std.ArrayList([]const u8) = .empty;
+    for (w.rec.links) |l| if (try isOwnLink(a, io, &w.rec, l)) {
+        Io.Dir.cwd().deleteFile(io, try join(a, w.rec.path, l)) catch continue;
+        try cut.append(a, l);
+    };
+    // Without --force: git looks once more.
+    _ = g.run(&.{ "worktree", "remove", w.rec.path }, add_ms) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    if (occupied(io, w.rec.path)) {
+        for (cut.items) |l| Io.Dir.cwd().symLink(io, try join(a, w.rec.main_root, l), try join(a, w.rec.path, l), .{ .is_directory = true }) catch {};
+        return false;
+    }
+    _ = try dropBranch(g, &w.rec);
+    w.rec.state = .removed_clean;
+    w.rec.links = &.{};
+    w.rec.ended_ms = nowMs(io);
+    w.rec.save(a, io, w.file) catch {};
+    return true;
+}
+
+/// The run is over: from now on others may use the worktree. It keeps its
+/// owner, so that QC does not clean it up.
+pub fn close(a: Allocator, h: Host, w: *Worktree) void {
+    release(a, h, w) catch {};
+    w.lock.close(h.io);
+}
+
+fn release(a: Allocator, h: Host, w: *Worktree) !void {
+    if (w.rec.state == .removed_clean) return;
+    w.rec.ended_ms = nowMs(h.io);
+    w.rec.writes = w.writes;
+    try w.rec.save(a, h.io, w.file);
+    try mark(a, h, &w.rec, 0);
+}
+
+/// Changes the process in the owner marker, when it is ours. False when not.
+fn setOwner(a: Allocator, h: Host, rec: *const Record, pid: i64) !bool {
+    const c = try checkoutAt(a, h, rec.path) orelse return false;
+    if (!paths.same(c.common_dir, rec.common_dir)) return false;
+    const owner = try ownerOf(a, h.io, c.private) orelse return false;
+    if (!std.mem.eql(u8, owner, rec.session_id)) return false;
+    try replace(a, h.io, try join(a, c.private, marker_name), try markerText(a, rec.session_id, pid));
+    return true;
+}
+
+fn mark(a: Allocator, h: Host, rec: *const Record, pid: i64) !void {
+    _ = try setOwner(a, h, rec, pid);
+}
+
+// ---- reopen -----------------------------------------------------------------
+
+/// What the metadata of an agent says about its worktree.
+pub const Meta = struct { path: []const u8, session_id: []const u8 };
+
+/// For an agent that goes on: takes its worktree again, or makes a new one of
+/// the same commit at the same path when it was removed without changes.
+pub fn reopen(a: Allocator, h: Host, m: Meta, cancel: *const Cancel, diag: *[]const u8) ReopenError!Worktree {
+    const io = h.io;
+    diag.* = try std.fmt.allocPrint(a, "its worktree {s} no longer exists.", .{m.path});
+    const file = try recordFor(a, h, m.path) orelse return error.Gone;
+    const stem = file[0 .. file.len - ".json".len];
+    const lock = takeLock(io, try std.mem.concat(a, u8, &.{ stem, ".lock" })) catch |e| {
+        if (e == error.Failed) return error.GitFailed;
+        diag.* = "its worktree is in use by another process.";
+        return error.Busy;
+    };
+    errdefer lock.close(io);
+    // It can have changed before the lock was free.
+    var rec = try Record.load(a, io, file) orelse return error.Gone;
+    if (!std.mem.eql(u8, rec.session_id, m.session_id) or !std.mem.eql(u8, rec.path, m.path)) return error.Gone;
+    switch (rec.state) {
+        .creating => return error.Gone,
+        .ready => {
+            const mine = setOwner(a, h, &rec, platform.pid()) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (!mine) return error.Gone;
+        },
+        .removed_clean => {
+            if (occupied(io, rec.path)) return error.Gone;
+            const g: Git = .{ .a = a, .h = h, .dir = try rec.home(a, io), .cancel = cancel };
+            const parent = util.dirname(rec.path);
+            const facts = try paths.resolve(a, io, parent);
+            if (facts.real == null or paths.below(rec.main_root, facts.real.?) == null) return error.UnsafeLocation;
+            Io.Dir.cwd().createDirPath(io, parent) catch |e| return cannotWrite(a, parent, e, diag);
+            const repo_lock = try repoLock(a, io, util.dirname(file), create_lock_ms, cancel, diag);
+            defer repo_lock.close(io);
+            if (try taken(g, &rec, std.fs.path.basename(rec.path), diag)) return error.AlreadyExists;
+            // The files of a sparse checkout are not recorded, so all come back.
+            rec.sparse = false;
+            rec.state = .creating;
+            rec.save(a, io, file) catch |e| return cannotWrite(a, file, e, diag);
+            errdefer {
+                rec.state = .removed_clean;
+                if (discard(a, h, &rec) catch false) rec.save(a, io, file) catch {};
+            }
+            try addTree(a, h, g, &rec, &.{}, diag);
+            _ = try claim(a, h, &rec, diag);
+        },
+    }
+    rec.state = .ready;
+    rec.ended_ms = null;
+    rec.save(a, io, file) catch |e| return cannotWrite(a, file, e, diag);
+    const root = try realPath(a, io, rec.path) orelse return error.Gone;
+    const dir = try join(a, root, rec.subdir);
+    const inside = rec.subdir.len > 0 and kindOf(io, dir) == .directory;
+    return .{
+        .root = root,
+        .cwd = if (inside) dir else root,
+        .subdir_missing = rec.subdir.len > 0 and !inside,
+        .has_submodules = util.exists(io, try join(a, root, ".gitmodules")),
+        .writes = rec.writes,
+        .rec = rec,
+        .file = file,
+        .lock = lock,
+    };
+}
+
+/// The repository may have moved, so every index is searched.
+fn recordFor(a: Allocator, h: Host, path: []const u8) Allocator.Error!?[]const u8 {
+    const root = try join(a, h.data_root, "worktree-index");
+    var dir = Io.Dir.cwd().openDir(h.io, root, .{ .iterate = true }) catch return null;
+    defer dir.close(h.io);
+    var it = dir.iterate();
+    while (it.next(h.io) catch null) |e| {
+        const file = try std.fmt.allocPrint(a, "{s}/{s}/{s}.json", .{ root, e.name, std.fs.path.basename(path) });
+        const rec = try Record.load(a, h.io, file) orelse continue;
+        if (std.mem.eql(u8, rec.path, path)) return file;
+    }
+    return null;
+}
+
+// ---- sweep ------------------------------------------------------------------
+
+/// Cleans up after earlier processes in the repository of `cwd`. Goes through
+/// the index only, never through directories, and skips what is in use.
+pub fn sweep(a: Allocator, h: Host, cwd: []const u8, now_ms: i64) void {
+    var ignored: []const u8 = "";
+    const repo = findRepo(a, h, cwd, &never, &ignored) catch return;
+    const index = indexDir(a, h, repo.common_dir, repo.main_root) catch return;
+    var dir = Io.Dir.cwd().openDir(h.io, index, .{ .iterate = true }) catch return;
+    defer dir.close(h.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(h.io) catch null) |e| if (std.mem.endsWith(u8, e.name, ".json")) names.append(a, a.dupe(u8, e.name) catch return) catch return;
+    for (names.items) |name| {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        sweepOne(arena.allocator(), h, index, name, now_ms) catch {};
+    }
+}
+
+fn sweepOne(a: Allocator, h: Host, index: []const u8, name: []const u8, now_ms: i64) !void {
+    const io = h.io;
+    const file = try join(a, index, name);
+    const lock_path = try std.mem.concat(a, u8, &.{ file[0 .. file.len - ".json".len], ".lock" });
+    const lock = takeLock(io, lock_path) catch return;
+    defer lock.close(io);
+    const rec = try Record.load(a, io, file) orelse return;
+    const age = now_ms - (rec.ended_ms orelse rec.created_ms);
+    const there = occupied(io, rec.path);
+    switch (rec.state) {
+        .removed_clean => if (age <= forget_ms) return,
+        .ready => if (!there and age <= forget_ms) return,
+        // The process died in the middle.
+        .creating => if (!there) {
+            var ignored: []const u8 = "";
+            const repo_lock = try repoLock(a, io, index, repo_lock_ms, &never, &ignored);
+            defer repo_lock.close(io);
+            if (rec.base.len > 0 and !try discard(a, h, &rec)) return;
+        },
+    }
+    if (there and rec.state != .removed_clean) {
+        if (age <= stale_ms) return;
+        var w: Worktree = .{ .root = rec.path, .cwd = rec.path, .writes = rec.writes, .rec = rec, .file = file, .lock = lock };
+        _ = removeIfUnchanged(a, h, &w); // its record stays for resuming
+        return;
+    }
+    Io.Dir.cwd().deleteFile(io, file) catch return;
+    Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+}
+
+// ---- tests ------------------------------------------------------------------
+// Everything about repositories is in `tests/worktree/run.sh`; here is what
+// needs none, and one way through all of it.
+
+const testing = std.testing;
+
+test "worktree: names follow QC" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = "a0123456789abcdef";
+    for ([_][2][]const u8{
+        .{ "general-purpose", "agent-general-purpose-89abcdef" },
+        .{ " my agent / x ", "agent-my-agent-x-89abcdef" },
+        .{ "..", "agent-agent-89abcdef" },
+        .{ "检查", "agent-agent-89abcdef" },
+        .{ "a--b._", "agent-a-b-89abcdef" },
+    }) |x| try testing.expectEqualStrings(x[1], try slugOf(a, x[0], id, false));
+    try testing.expectEqualStrings("agent-x-0123456789abcdef", try slugOf(a, "x", id, true));
+    const long = try slugOf(a, @import("../test_util.zig").repeat("abc.", 100), id, false);
+    try testing.expect(long.len <= max_slug and std.mem.endsWith(u8, long, "a-89abcdef"));
+}
+
+test "worktree: settings and paths from the repository" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s: Settings = try .from(a, try json.parse(a, "{\"baseRef\":\"head\",\"sparsePaths\":[\"a\",1],\"symlinkDirectories\":\"x\"}"));
+    try testing.expect(s.base_ref == .head and s.sparse_paths.len == 1 and s.symlink_directories.len == 0);
+    try testing.expect((try Settings.from(a, .null)).base_ref == .fresh);
+    for ([_][]const u8{ "", "/", "/a", "..", "a/../b", "a//b", "./a", "a\x00b" }) |p| try testing.expect(relativePath(p) == null);
+    try testing.expectEqualStrings("a/b", relativePath(" a/b/ ").?);
+}
+
+test "worktree: damaged records are not used" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try join(a, try tmp.dir.realPathFileAlloc(io, ".", a), "r.json");
+    const good: Record = .{ .agent_id = "a", .agent_type = "t", .session_id = "s", .path = "/p", .branch = "worktree-agent-x", .base = "0123456789012345678901234567890123456789", .common_dir = "/c", .main_root = "/m", .source_root = "/m", .subdir = "", .created_ms = 5, .links = &.{"l"} };
+    try good.save(a, io, file);
+    const back = (try Record.load(a, io, file)).?;
+    try testing.expect(back.created_ms == 5 and back.ended_ms == null and back.links.len == 1 and back.state == .creating);
+    const text = util.readFile(a, io, file, 1 << 20).?;
+    for ([_][2][]const u8{ .{ "\"/p\"", "\"p\"" }, .{ "\"version\":1", "\"version\":2" }, .{ "\"creating\"", "\"new\"" }, .{ "\"01234", "\"--all" }, .{ "worktree-agent-x", "main" }, .{ "}", "" } }) |x| {
+        try util.writeFile(io, file, try util.replaceAll(a, text, x[0], x[1]));
+        try testing.expect(try Record.load(a, io, file) == null);
+    }
+}
+
+test "worktree: create, change, keep, remove, reopen" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp: @import("../test_util.zig").SystemTmp = try .init();
+    defer tmp.deinit();
+    var env = try testing.environ.createMap(a);
+    for ([_][2][]const u8{ .{ "GIT_CONFIG_GLOBAL", "/dev/null" }, .{ "GIT_CONFIG_NOSYSTEM", "1" } }) |x| try env.put(x[0], x[1]);
+    const repo = try join(a, tmp.path(), "repo");
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/f", .data = "1\n" });
+    const h: Host = .{ .io = io, .env = &env, .data_root = try join(a, tmp.path(), "data"), .config_dir_name = ".qoder" };
+    const g: Git = .{ .a = a, .h = h, .dir = repo };
+    for ([_][]const []const u8{ &.{ "init", "-q" }, &.{ "add", "." }, &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "c" } }) |args| {
+        const o = try g.run(args, command_ms);
+        if (o.code != 0) std.debug.print("{s}\n", .{o.stderr});
+        try testing.expectEqual(0, o.code);
+    }
+    var diag: []const u8 = "";
+    const o: CreateOptions = .{ .agent_id = "a0123456789abcdef", .agent_type = "x", .session_id = "s", .cwd = repo, .project_root = repo };
+    var w = create(a, h, o, &never, &diag) catch |e| {
+        std.debug.print("{s}\n", .{diag});
+        return e;
+    };
+    try testing.expect(inspect(a, h, &w) == .unchanged and w.unignored and !w.differs);
+    try testing.expectError(error.Busy, reopen(a, h, .{ .path = w.rec.path, .session_id = "s" }, &never, &diag));
+    const file = try join(a, w.root, "new");
+    try util.writeFile(io, file, "x");
+    try testing.expect(inspect(a, h, &w).changed == .files and !removeIfUnchanged(a, h, &w) and util.exists(io, file));
+    close(a, h, &w);
+    try testing.expectError(error.Gone, reopen(a, h, .{ .path = w.rec.path, .session_id = "other" }, &never, &diag));
+    w = try reopen(a, h, .{ .path = w.rec.path, .session_id = "s" }, &never, &diag);
+    try Io.Dir.cwd().deleteFile(io, file);
+    try testing.expect(removeIfUnchanged(a, h, &w) and !util.exists(io, w.root));
+    close(a, h, &w);
+    // The same path and commit again.
+    const old = w.root;
+    w = try reopen(a, h, .{ .path = w.rec.path, .session_id = "s" }, &never, &diag);
+    try testing.expectEqualStrings(old, w.root);
+    try testing.expect(inspect(a, h, &w) == .unchanged);
+    // Canceled at once: nothing is left behind.
+    var canceled: Cancel = .{};
+    canceled.set();
+    try testing.expectError(error.Canceled, create(a, h, o, &canceled, &diag));
+    close(a, h, &w);
+}

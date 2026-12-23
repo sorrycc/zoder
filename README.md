@@ -3,11 +3,12 @@
 A headless qodercli in Zig: one small binary for scripts, CI, evaluations and
 the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
-**Status: phase 4 of 5.** The agent loop, configuration, four model protocols,
-all output formats, the tools Read, Write, Edit, Glob, Grep, Bash, Skill and
-TaskStop, permissions, saved sessions, compaction, the control protocol of the
-Agent SDKs, MCP servers with OAuth, hooks and skills work. There are no
-subagents yet. Flags that need what is missing fail with a message.
+**Status: in phase 5 of 5.** The agent loop, configuration, four model
+protocols, all output formats, the tools Read, Write, Edit, Glob, Grep, Bash,
+Skill, TaskStop and Agent, permissions, saved sessions, compaction, the control
+protocol of the Agent SDKs, MCP servers with OAuth, hooks and skills work.
+Subagents run in the foreground only, one or several at once. Flags that need
+what is missing fail with a message.
 
 ## Use
 
@@ -83,6 +84,33 @@ PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification,
 PreCompact, PostCompact, Stop and StopFailure. A hook is a command, an HTTP
 request, a prompt or, in an SDK program, a callback.
 
+## Subagents
+
+The model can start `general-purpose`, `Explore` and `Plan`, and agents from
+Markdown files in `~/.qoder/agents` and `.qoder/agents`:
+
+```markdown
+---
+name: reviewer
+description: Reviews a change and lists what is wrong with it
+tools: Read, Grep, Glob, Bash
+maxTurns: 30
+---
+You review code. Report only what you are sure of.
+```
+
+`model`, `effort`, `disallowedTools`, `permissionMode`, `timeoutMins` and
+`temperature` work, too. Not yet: agents in the background (they run in the
+foreground and say so), in a git worktree of their own (`isolation: worktree`
+fails), and `skills`, `mcpServers` and `hooks` of an agent (left out with a
+warning).
+
+At most 20 agents run at once (`QODER_CLI_MAX_CONCURRENT_SUBAGENTS`), and agents
+cannot start others unless `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` is more than 1.
+Stream-json output has the calls of agents and their results;
+`--forward-subagent-text` adds what they say and think. Their conversations are
+next to that of the session, in `subagents/`.
+
 ## Agent SDKs
 
 An SDK starts one process per session and talks to it over stdin and stdout.
@@ -119,6 +147,7 @@ Needs Zig 0.17.1 on macOS or Linux.
 | `zig build crash` | Kills sessions at random moments and resumes them |
 | `zig build control` | Tests of the control protocol; needs python3 |
 | `zig build protocol` | Tests against fake MCP and OAuth servers; needs python3 |
+| `tests/worktree/run.sh [git...]` | Tests of worktrees in throwaway repositories, with each version of git |
 | `tests/sdk/run-pysdk.sh v1.0.17` | Tests of the Python SDK; needs `PYSDK_DIR` (default `~/Projects/qoder-agent-sdk-python`) |
 | `tests/sdk/run-pysdk.sh v1.0.20 --transport zig` | The same through the adapter |
 | `node tests/sdk/ts-smoke.mjs` | The TypeScript SDK; needs `TSSDK_DIR` (default `~/Projects/qoder-agent-sdk-typescript`) |
@@ -130,6 +159,8 @@ exit codes, output and requests. Intended differences are in
 
 `QODERCLI_ZIG_TEST_TOOLS=1` registers `StubEcho`, a tool for testing the loop,
 and enables the other `QODERCLI_ZIG_TEST_*` variables that the protocol tests use.
+`QODERCLI_ZIG_FAKE_ROUTES` gives each agent its own file of `--fake-responses`: a
+JSON object from prompts, or `main`, to files.
 
 ## Size and speed
 
@@ -155,7 +186,7 @@ Release build on an Apple silicon Mac, next to the figures for qodercli 1.2.2:
 | `src/hooks` | Commands, HTTP requests, prompts and callbacks that run at certain events |
 | `src/mcp` | The client for MCP servers, their tools; `oauth/` signs in |
 | `src/skills` | Reads, lists and runs skills |
-| `src/agent` | System prompt, AGENTS.md, git context, compaction |
+| `src/agent` | System prompt, AGENTS.md, git context, compaction, subagents and their worktrees |
 | `src/protocol` | Output frames and the control protocol |
 | `src/cli` | Arguments, the headless session and the one behind an SDK |
 | `adapters` | Transports for the SDKs |

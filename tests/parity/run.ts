@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { startMock } from './mock.ts';
 import { frames, opening, plain, request, type Paths } from './normalize.ts';
 import { scenarios, type Scenario } from './scenarios.ts';
+import type { Reply } from './sse.ts';
 
 const CONCURRENCY = 4;
 const TIMEOUT_MS = 60_000;
@@ -36,7 +37,8 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   const paths: Paths = { cwd: join(base, 'ws'), home: join(base, 'home'), port: mock.port! };
   mkdirSync(paths.cwd, { recursive: true });
   mkdirSync(join(paths.home, '.qoder'), { recursive: true });
-  mock.register(key, s.replies.map((r) => ({ ...r, body: r.body.replaceAll('<ws>', paths.cwd) })));
+  const here = (list: Reply[]) => list.map((r) => ({ ...r, body: r.body.replaceAll('<ws>', paths.cwd) }));
+  mock.register(key, here(s.replies), Object.fromEntries(Object.entries(s.agents ?? {}).map(([prompt, list]) => [prompt, here(list)])));
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
   const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider, ...(s.other && { [`${s.name}-other`]: { ...provider, ...s.other } }) } }), ...s.settings };
@@ -129,11 +131,11 @@ function diff(a: any, b: any, path: string, out: string[], allowed: string[] = [
  * The Zig prompt must be QC's prompt minus the lines listed in
  * omitted-prompt-lines.txt, in the same order.
  */
-function diffSystem(qc: string[], zig: string[], out: string[], more: string[] = []) {
+function diffSystem(qc: string[], zig: string[], path: string, out: string[], more: string[] = []) {
   const file = join(import.meta.dir, 'omitted-prompt-lines.txt');
   const omitted = new Set(existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
   const strip = (blocks: string[]) => blocks.join('\n\n').split('\n').filter((l) => l !== '' && !omitted.has(l) && !more.some((m) => l.startsWith(m)));
-  diff(strip(qc), strip(zig), 'system', out);
+  diff(strip(qc), strip(zig), path, out);
 }
 
 /** PARITY_EXACT=1: filters are whole names, to split the suite between processes. */
@@ -167,7 +169,14 @@ await Promise.all(
           diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
           const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);
           diff(bare(qc), bare(zig), 'request', problems, s.differs);
-          if (qc.requests[0] && zig.requests[0]) diffSystem(qc.requests[0].system, zig.requests[0].system, problems, s.omitted);
+          // One line per conversation is enough.
+          const known = new Set<string>();
+          for (const [i, r] of qc.requests.entries()) {
+            const other = zig.requests[i];
+            if (!other || known.has(r.route)) continue;
+            known.add(r.route);
+            diffSystem(r.system, other.system, `system[${i}]`, problems, s.omitted);
+          }
         }
       } catch (e) {
         problems.push(String(e));
