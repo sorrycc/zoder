@@ -40,6 +40,7 @@ const World = struct {
     inbox: Inbox,
     tasks: Tasks = undefined,
     hooks: HookEngine = undefined,
+    skill_body: @import("../skills/body.zig").Host = undefined,
     executor: Executor = undefined,
     engine: *Engine = undefined,
     mcp: *McpManager = undefined,
@@ -75,6 +76,7 @@ const World = struct {
         w.tasks = .{ .rt = rt, .output = .{ .ptr = w, .emit = emit }, .inbox = &w.inbox };
         w.bash = .{ .host = &w.host, .tasks = &w.tasks, .env = .{} };
         w.hooks = .{ .rt = rt };
+        w.skill_body = .{ .rt = rt, .engine = null, .bash = &w.bash, .config_dir_name = ".qoder", .user_root = root };
         w.engine = try .init(rt, .{ .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} }, .home = root, .data = data, .config_dir_name = ".qoder", .mode = .bypass_permissions });
         w.host.engine = w.engine;
         w.executor = .{ .registry = &w.tools, .hooks = w.hooks.hooks(), .engine = w.engine, .data = data };
@@ -92,6 +94,10 @@ const World = struct {
             .executor = &w.executor,
             .skills = w.skills,
             .mcp = w.mcp,
+            .hooks = &w.hooks,
+            .skill_body = &w.skill_body,
+            .homes = .{ .rt = rt, .host = .{ .io = testing.io, .env = w.t.env, .data_root = data.root, .config_dir_name = ".qoder" }, .hooks = &w.hooks, .warn = .{ .ptr = &w.agents, .func = Agents.warnText } },
+            .server_env = .{ .all = w.t.env, .project = w.t.env },
             .catalog = .{},
             .env = w.t.env,
             .data = data,
@@ -118,7 +124,7 @@ const World = struct {
     /// Until nothing runs and nobody is about to go on.
     fn settle(w: *World) !void {
         const end = util.monoMs(testing.io) + 20_000;
-        while (!w.done or w.tasks.running() > 0 or w.background.busy()) {
+        while (!w.done or w.tasks.running() > 0 or w.background.busy() or w.agents.homes.busy()) {
             if (util.monoMs(testing.io) > end) return error.TooLate;
             const id = try w.t.rt.after(20, .{});
             w.t.rt.pumpOnce();
@@ -247,6 +253,7 @@ inline fn agent(comptime prompt: []const u8, comptime more: []const u8) []const 
     return use("Agent", "{\"description\":\"d\",\"prompt\":\"" ++ prompt ++ "\"" ++ more ++ "}");
 }
 const wait_for_it = ",\"run_in_background\":false";
+const isolated = ",\"isolation\":\"worktree\"";
 
 test "subagent: agents run at once, and their results keep the order" {
     var w: World = undefined;
@@ -355,18 +362,18 @@ test "subagent: its background commands end with it" {
     try w.deinit();
 }
 
-test "subagent: what does not work yet is told" {
+test "worktree: without a repository the agent does not start" {
     var w: World = undefined;
-    try w.init(answer(agent("two", wait_for_it ++ ",\"isolation\":\"worktree\"") ++ "," ++ agent("two", ",\"isolation\":\"worktree\"")) ++ say("done"));
+    try w.init(answer(agent("two", wait_for_it ++ isolated) ++ "," ++ agent("two", isolated)) ++ say("done"));
     const a = w.arena.allocator();
     try w.fake.route(a, "two", answer(use("Write", "{\"file_path\":\"shared\",\"content\":\"x\"}")) ++ say("wrong"));
     try w.run();
     const got = try w.results();
     // It must not work in the directory of its parent instead.
-    try testing.expect(!got[0].is_error and std.mem.startsWith(u8, got[0].text, "Agent 'general-purpose' failed. Error: Agents in a worktree"));
+    try testing.expect(!got[0].is_error and std.mem.startsWith(u8, got[0].text, "Agent 'general-purpose' failed. Error: Cannot create an isolated worktree: /"));
     try testing.expect(std.mem.startsWith(u8, got[1].text, "Async agent launched"));
     try w.settle();
-    try testing.expect(std.mem.find(u8, w.told.items[0], "<summary>Agent \"d\" failed: Agents in a worktree") != null);
+    try testing.expect(std.mem.find(u8, w.told.items[0], "<summary>Agent \"d\" failed: Cannot create an isolated worktree") != null);
     try testing.expect(!util.exists(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "shared" })));
     try w.deinit();
 }
@@ -530,6 +537,32 @@ test "background: two messages start an agent once, as a new task" {
     }
 }
 
+test "background: messages of one turn arrive in their order" {
+    var w: World = undefined;
+    const send = struct {
+        inline fn send(comptime text: []const u8) []const u8 {
+            return use("SendMessage", "{\"to\":\"general-purpose\",\"summary\":\"s\",\"message\":\"" ++ text ++ "\"}");
+        }
+    }.send;
+    try w.init(answer(agent("one", wait_for_it)) ++ answer(send("m1") ++ "," ++ send("m2") ++ "," ++ send("m3")) ++ say("done"));
+    const a = w.arena.allocator();
+    try w.tools.setOwned(.builtin, &.{ try w.agents.tool(a), try @import("send_message.zig").tool(a, &w.background) });
+    w.scope.tools = try c.ToolView.mainView(a, &w.tools, .{});
+    // The first is held up the longest, and the last does not get through.
+    try w.hooks.add(&.{.{ .event = .PreToolUse, .source = .project, .matcher = "SendMessage", .name = "slow", .action = .{ .command = .{ .command = "in=$(cat); case $in in *m1*) sleep 0.4 ;; *m3*) exit 2 ;; esac" } } }});
+    try w.fake.route(a, "one", say("first") ++ say("second"));
+    try w.run();
+    try w.settle();
+    const got = try w.results();
+    try testing.expectEqual(4, got.len);
+    try holds(got[1].text, "resumed it in the background");
+    try holds(got[2].text, "Message included in the background wake");
+    try testing.expect(got[3].is_error);
+    const prompt = w.tasks.recipient("general-purpose").one.agent.?.prompt;
+    try testing.expect(std.mem.find(u8, prompt, "m1").? < std.mem.find(u8, prompt, "m2").?);
+    try w.deinit();
+}
+
 test "background: a resumed agent works where it was, unless its type is denied" {
     var w: World = undefined;
     try w.init(answer(agent("one", "")) ++ say("done"));
@@ -620,7 +653,9 @@ test "background: agents take slots until they end" {
     try w.init(answer(agent("one", "") ++ "," ++ agent("one", "") ++ "," ++ agent("one", "")) ++ say("done"));
     const a = w.arena.allocator();
     w.agents.limits.concurrent = 2;
-    try w.fake.route(a, "one", answer(use("Bash", "{\"command\":\"until [ -e go ]; do sleep 0.02; done\"}") ++ "," ++ use("Bash", "{\"command\":\"true\"}")) ++ say("x") ++ say("x") ++ say("x"));
+    // Both that get a slot keep it until `go` is there.
+    const waits = answer(use("Bash", "{\"command\":\"until [ -e go ]; do sleep 0.02; done\"}"));
+    try w.fake.route(a, "one", waits ++ waits ++ say("x") ++ say("x"));
     try w.run();
     const got = try w.results();
     try testing.expect(!got[0].is_error and !got[1].is_error and got[2].is_error);
@@ -704,5 +739,138 @@ test "subagent: permission rules see the type that runs" {
         call.input = try json.object(a, .{ .subagent_type = x[0] });
         try testing.expectEqualStrings(x[1], tool.vtable.permission_target(tool.ptr, &call).kind.content);
     }
+    try w.deinit();
+}
+
+// ---- many -------------------------------------------------------------------
+// `zig build stress-subagents` runs this one. It takes too long for every day.
+
+const stress_env = "QODERCLI_ZIG_STRESS";
+const stress_agents = 200;
+const stress_at_once = 20;
+
+/// File descriptors of this process.
+fn openFiles() usize {
+    var n: usize = 0;
+    for (0..4096) |fd| n += @intFromBool(std.c.fcntl(@intCast(fd), std.c.F.GETFD) != -1);
+    return n;
+}
+
+/// What the agents of the stress test do, by their number.
+const Fate = enum { answers, uses_tools, parks, fails, breaks, stopped, stopped_early };
+
+const Stress = struct {
+    w: *World,
+    random: std.Random,
+    started: usize = 0,
+    ended: usize = 0,
+    most: usize = 0,
+    /// When to stop which task.
+    stops: std.ArrayList(struct { id: [17]u8, at: i64 }) = .empty,
+
+    fn done(ctx: *anyopaque, _: *c.Runtime, _: *const @import("subagent.zig").Outcome) void {
+        @as(*Stress, @ptrCast(@alignCast(ctx))).ended += 1;
+    }
+
+    fn launch(s: *Stress, fate: Fate) !void {
+        const w = s.w;
+        const a = w.arena.allocator();
+        const slot = w.tasks.acquireAgentSlot(stress_at_once) orelse return error.TooMany;
+        const n = s.started;
+        const prompt = try std.fmt.allocPrint(a, "agent {d}", .{n});
+        const root = w.tmp.path();
+        const ms = s.random.uintLessThan(u32, 60);
+        const quick = try std.fmt.allocPrint(a, "{{\"functionCall\":{{\"name\":\"Bash\",\"args\":{{\"command\":\"echo {s} >/dev/null; sleep 0.0{d:0>2}\"}}}}}}", .{ root, ms });
+        const later = try std.fmt.allocPrint(a, "{{\"functionCall\":{{\"name\":\"Bash\",\"args\":{{\"command\":\"echo {s} >/dev/null; sleep 0.{d}\",\"run_in_background\":true}}}}}}", .{ root, 1 + ms % 4 });
+        const never = try std.fmt.allocPrint(a, "{{\"functionCall\":{{\"name\":\"Bash\",\"args\":{{\"command\":\"until [ -e {s}/never ]; do sleep 0.05; done\"}}}}}}", .{root});
+        const calls = struct {
+            fn calls(x: Allocator, part: []const u8) ![]const u8 {
+                return std.fmt.allocPrint(x, "{{\"method\":\"generateContentStream\",\"response\":[{{\"candidates\":[{{\"content\":{{\"parts\":[{s}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}}}]}}\n", .{part});
+            }
+        }.calls;
+        try w.fake.route(a, prompt, switch (fate) {
+            .answers => say("fine"),
+            .uses_tools => try std.mem.concat(a, u8, &.{ try calls(a, quick), try calls(a, quick), say("fine") }),
+            // It goes on when the command ends.
+            .parks => try std.mem.concat(a, u8, &.{ try calls(a, later), say("interim"), say("final") }),
+            .fails => "",
+            .breaks => "{\"method\":\"other\"}\n",
+            .stopped, .stopped_early => try calls(a, never),
+        });
+        const background = fate == .parks or s.random.boolean();
+        try @import("subagent.zig").launch(&w.agents, .{
+            .parent = w.scope,
+            .definition = w.registry.get("general-purpose").?,
+            .prompt = prompt,
+            .description = prompt,
+            .tool_use_id = null,
+            .slot = slot,
+            .background = background,
+        }, if (background) null else .{ .ctx = s, .func = done });
+        s.started += 1;
+        if (background) s.ended += 1;
+        if (fate == .stopped or fate == .stopped_early) {
+            const x = w.tasks.list.items[w.tasks.list.items.len - 1].task.public_id;
+            const wait: i64 = if (fate == .stopped) 100 + ms * 3 else ms / 20;
+            try s.stops.append(a, .{ .id = x[0..17].*, .at = util.monoMs(testing.io) + wait });
+        }
+    }
+
+    fn step(s: *Stress) !void {
+        const w = s.w;
+        const now = util.monoMs(testing.io);
+        var i: usize = 0;
+        while (i < s.stops.items.len) {
+            const x = s.stops.items[i];
+            if (x.at > now) {
+                i += 1;
+                continue;
+            }
+            _ = s.stops.swapRemove(i);
+            _ = try w.tasks.stop(&x.id, null, .sdk_stop);
+        }
+        s.most = @max(s.most, w.tasks.slots);
+        const id = try w.t.rt.after(5, .{});
+        w.t.rt.pumpOnce();
+        w.t.rt.cancelTimer(id);
+    }
+
+    fn run(s: *Stress, count: usize) !void {
+        const w = s.w;
+        const end = util.monoMs(testing.io) + 60_000;
+        const goal = s.started + count;
+        while (s.started < goal or s.stops.items.len > 0 or s.ended < s.started or w.tasks.running() > 0 or w.background.busy()) {
+            if (util.monoMs(testing.io) > end) return error.TooLate;
+            while (s.started < goal and w.tasks.slots < stress_at_once) try s.launch(s.random.enumValue(Fate));
+            try s.step();
+        }
+    }
+};
+
+test "stress: many agents end in every way" {
+    if (!testing.environ.containsUnemptyConstant(stress_env)) return error.SkipZigTest;
+    var w: World = undefined;
+    try w.init(say("unused"));
+    w.done = true;
+    const seed: u64 = @bitCast(util.nowNs(testing.io));
+    errdefer std.debug.print("seed {d}\n", .{seed});
+    var prng: std.Random.DefaultPrng = .init(seed);
+    var s: Stress = .{ .w = &w, .random = prng.random() };
+    // Whatever is opened once and stays is there afterwards.
+    try s.run(stress_at_once);
+    const files = openFiles();
+    try s.run(stress_agents);
+    try testing.expectEqual(stress_at_once, s.most);
+    try testing.expectEqual(files, openFiles());
+    var ends: [4]usize = @splat(0);
+    for (w.tasks.list.items) |e| {
+        try testing.expect(e.settled and e.task.status != .running);
+        if (e.task.agent != null) ends[@backingInt(e.task.status)] += 1;
+    }
+    // Each kind has happened. Those that were woken are there twice.
+    try testing.expect(ends[1] > 0 and ends[2] > 0 and ends[3] > 0 and ends[1] + ends[2] + ends[3] >= stress_agents);
+    // Every command has this path in its text.
+    const found = try std.process.run(w.arena.allocator(), testing.io, .{ .argv = &.{ "/usr/bin/pgrep", "-f", w.tmp.path() } });
+    try testing.expectEqualStrings("", found.stdout);
     try w.deinit();
 }

@@ -27,6 +27,9 @@ pub const Options = struct {
     add_dirs: []const []const u8 = &.{},
     /// null: the parent's, or one made from `cwd`. Strings are copied.
     workspace: ?c.Workspace = null,
+    /// null: what the parent uses now. Copied.
+    inherited: ?*const c.Selection = null,
+    lineage: []const *const anyopaque = &.{},
 };
 
 pub const default_max_turns = 1000;
@@ -65,7 +68,8 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
         .model_key = try a.dupe(u8, opts.model_key),
         .effort = try dupeOptional(a, opts.effort),
         .temperature = opts.temperature,
-        .inherited = if (opts.parent) |p| (if (p.selection) |x| try x.clone(a) else if (p.inherited) |x| try x.clone(a) else null) else null,
+        .lineage = try a.dupe(*const anyopaque, opts.lineage),
+        .inherited = if (opts.inherited) |x| try x.clone(a) else if (opts.parent) |p| (if (p.selection) |x| try x.clone(a) else if (p.inherited) |x| try x.clone(a) else null) else null,
         .max_turns = opts.max_turns,
         .cwd = cwd,
         .workspace = workspace,

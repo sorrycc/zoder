@@ -35,6 +35,15 @@ const OWN_FILES: [RegExp, string][] = [
   [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/subagents\//g, '<subagents>/'],
   // The Monitor tool does not exist here.
   [/To wait for a condition, use Monitor with [^)]*\)\. /g, ''],
+  // Worktrees have the end of the agent id in their names.
+  [/\bagent-([\w-]+)-[0-9a-f]{8}\b/g, 'agent-$1-<id>'],
+  // What only this side tells about them; see "Worktrees of agents".
+  [/\nThe main working tree is at [^\n]*(?=[^]*<\/worktree_context>)/g, ''],
+  [/\n\nworktreePath: [^\n]*\nworktreeBranch: [^\n]*/g, ''],
+  // The parent may read them, but not write there without a question.
+  [/\n - Additional working directories: [^\n]*\/\.qoder\/worktrees\/[^\n]*/g, ''],
+  [/(?:\n\n)?<system-reminder>\n# Environment update\n- Additional working directories added: [^\n]*\/\.qoder\/worktrees\/[^\n]*\n<\/system-reminder>\n?/g, ''],
+  [/(?:\n\n| )(?:Note: the worktree starts from [^\n<]*|Do not add \.qoder\/worktrees\/ to Git\.)/g, ''],
 ];
 /** Ids of background commands. */
 const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)| \(|$)/g;
@@ -162,7 +171,8 @@ function hookInput(raw: string, p: Paths): any {
   const v = walk(JSON.parse(raw), p);
   for (const k of HOOK_EXTRAS) delete v[k];
   // QC does not know the model yet when the user starts a skill.
-  if (v.tool_use_id?.startsWith('skill-')) delete v.model;
+  // or say which agent starts with it.
+  if (v.tool_use_id?.startsWith('skill-')) for (const k of ['model', 'agent_id', 'agent_type']) delete v[k];
   if (v.mcp_context) delete v.mcp_context.plugin;
   if (v.tool_response) delete v.tool_response.telemetryExecutionId;
   return v;
@@ -172,7 +182,7 @@ export const plain = (s: string, p: Paths) => text(s, p);
 
 /** The request with only the names of its tools, and the system prompt split off. */
 export function request(r: Recorded, p: Paths): { route: string; path: string; headers: any; body: any; system: string[] } {
-  const { route } = r;
+  const route = text(r.route, p);
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.headers)) {
     if (!SKIPPED_HEADERS.has(k)) headers[k] = k === 'session-id' ? '<sid>' : v;
@@ -198,6 +208,8 @@ export function request(r: Recorded, p: Paths): { route: string; path: string; h
   if (body.systemInstruction) take(body.systemInstruction, 'parts');
   for (const m of [...(body.messages ?? []), ...(Array.isArray(body.input) ? body.input : []), ...(body.contents ?? [])]) {
     if (m.role === 'system' || m.role === 'developer') take(m, 'content');
+    // Of these nothing may be left; see OWN_FILES.
+    else if (Array.isArray(m.content)) m.content = m.content.filter((b: any) => typeof b.text !== 'string' || text(b.text, p) !== '');
   }
   return { route, path: r.path, headers: walk(headers, p), body: walk(body, p), system: system.map((s) => text(s, p)) };
 }

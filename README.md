@@ -3,12 +3,12 @@
 A headless qodercli in Zig: one small binary for scripts, CI, evaluations and
 the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
-**Status: in phase 5 of 5.** The agent loop, configuration, four model
+**Status: all 5 phases are done.** The agent loop, configuration, four model
 protocols, all output formats, the tools Read, Write, Edit, Glob, Grep, Bash,
 Skill, TaskStop and Agent, permissions, saved sessions, compaction, the control
-protocol of the Agent SDKs, MCP servers with OAuth, hooks and skills work.
-Subagents run in the foreground only, one or several at once. Flags that need
-what is missing fail with a message.
+protocol of the Agent SDKs, MCP servers with OAuth, hooks, skills and subagents,
+also in the background and in git worktrees, work. Flags that need what is
+missing fail with a message.
 
 ## Use
 
@@ -87,8 +87,11 @@ in.
 
 Hooks of these events run: SessionStart, SessionEnd, UserPromptSubmit,
 PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification,
-PreCompact, PostCompact, Stop and StopFailure. A hook is a command, an HTTP
-request, a prompt or, in an SDK program, a callback.
+PreCompact, PostCompact, Stop, StopFailure, SubagentStart and SubagentStop. A
+hook is a command, an HTTP request, a prompt or, in an SDK program, a callback.
+
+A skill with `context: fork` runs in an agent of its own, and only its answer
+comes back. When you start it with `/name`, that answer is the result.
 
 ## Subagents
 
@@ -105,10 +108,15 @@ maxTurns: 30
 You review code. Report only what you are sure of.
 ```
 
-`model`, `effort`, `disallowedTools`, `permissionMode`, `timeoutMins` and
-`temperature` and `background` work, too. Not yet: agents in a git worktree of
-their own (`isolation: worktree` fails), and `skills`, `mcpServers` and `hooks`
-of an agent (left out with a warning).
+`model`, `effort`, `disallowedTools`, `permissionMode`, `timeoutMins`,
+`temperature`, `background` and `isolation` work, too. So do `skills` (the agent
+starts with their text), `mcpServers` (names of servers, or servers that only
+this agent sees) and `hooks` (`Stop` is the end of the agent).
+
+`--agents '{"name": {"description": "…", "prompt": "…"}}'` adds types for one
+run, and an SDK program can define its own. `--agent name`, or `agent` in the
+settings, makes the main conversation an agent of that type: it gets the prompt,
+the tools and the model of the definition.
 
 Agents run in the background unless the model asks for the result at once, and
 the model gets a turn when one has finished. An interrupt does not stop them;
@@ -127,12 +135,30 @@ Stream-json output has the calls of agents and their results;
 `--forward-subagent-text` adds what they say and think. Their conversations are
 next to that of the session, in `subagents/`.
 
+### Worktrees
+
+With `isolation: worktree`, in the definition or in the call, an agent gets a git
+worktree and a branch of its own in `.qoder/worktrees` of the main checkout, as
+with qodercli. It starts from the default branch of `origin`; with
+`"worktree": {"baseRef": "head"}` in the settings from your `HEAD`. Changes that
+are not committed are not there.
+
+When the agent leaves nothing behind, the worktree and the branch are removed.
+Otherwise they stay for good, and the result names them: merge the branch, then
+`git worktree remove <path>`. A worktree with changes, or one that cannot be
+checked, is never deleted, and those of qodercli or yours are never touched. Put
+`.qoder/worktrees/` into `.gitignore`; the program does not do that for you.
+
+This protects against mistakes and is not a sandbox: Write and Edit cannot leave
+the worktree for your checkout, but a command in Bash or an MCP server can. MCP
+servers are shared with the session and work in the original directory.
+
 ## Agent SDKs
 
 An SDK starts one process per session and talks to it over stdin and stdout.
-Turns, interrupts, permission callbacks, hooks, skills, MCP servers with their
-sign-in, also those inside the SDK program, and `resolve_model` work. Models come from the settings above or from
-`resolve_model`; the Qoder account that the SDKs ask for is not used, so
+Turns, interrupts, permission callbacks, hooks, skills, agents, MCP servers with
+their sign-in, also those inside the SDK program, and `resolve_model` work.
+Models come from the settings above or from `resolve_model`; the Qoder account that the SDKs ask for is not used, so
 `qodercli_auth()` is enough.
 
 | SDK | How |
@@ -163,7 +189,9 @@ Needs Zig 0.17.1 on macOS or Linux.
 | `zig build crash` | Kills sessions at random moments and resumes them |
 | `zig build control` | Tests of the control protocol; needs python3 |
 | `zig build protocol` | Tests against fake MCP and OAuth servers; needs python3 |
-| `tests/worktree/run.sh [git...]` | Tests of worktrees in throwaway repositories, with each version of git |
+| `zig build stress-subagents` | Runs hundreds of agents, looks for leaks, and measures how soon a host gets answers |
+| `tests/worktree/run.sh [git...]` | Tests of worktrees and of agents in them, in throwaway repositories, with each version of git |
+| `zig build worktree-probe && bun tests/worktree/qc.ts` | Whether the cleanup of qodercli leaves these worktrees alone; needs `QC_DIR` |
 | `tests/sdk/run-pysdk.sh v1.0.17` | Tests of the Python SDK; needs `PYSDK_DIR` (default `~/Projects/qoder-agent-sdk-python`) |
 | `tests/sdk/run-pysdk.sh v1.0.20 --transport zig` | The same through the adapter |
 | `node tests/sdk/ts-smoke.mjs` | The TypeScript SDK; needs `TSSDK_DIR` (default `~/Projects/qoder-agent-sdk-typescript`) |
@@ -202,7 +230,7 @@ Release build on an Apple silicon Mac, next to the figures for qodercli 1.2.2:
 | `src/hooks` | Commands, HTTP requests, prompts and callbacks that run at certain events |
 | `src/mcp` | The client for MCP servers, their tools; `oauth/` signs in |
 | `src/skills` | Reads, lists and runs skills |
-| `src/agent` | System prompt, AGENTS.md, git context, compaction, subagents and their worktrees |
+| `src/agent` | System prompt, AGENTS.md, git context, compaction; subagents, their definitions, background tasks, worktrees, and skills that run in one |
 | `src/protocol` | Output frames and the control protocol |
 | `src/cli` | Arguments, the headless session and the one behind an SDK |
 | `adapters` | Transports for the SDKs |

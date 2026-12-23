@@ -99,9 +99,44 @@ pub const Scope = struct {
     busy: bool = false,
     /// What the user said when a refusal stopped this agent; in `arena`.
     refusal: ?[]const u8 = null,
+    /// In a worktree: files that Write and Edit were asked to write. Git does
+    /// not show those that it ignores. In `arena`.
+    written: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Some are missing in `written`.
+    writes_lost: bool = false,
+    /// Runs before a file is written that is new in `written`.
+    on_write: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque) void } = null,
+    /// Definitions of agents whose own MCP servers this one can use, from the
+    /// outermost on; known to `agent/subagent.zig`. In `arena`.
+    lineage: []const *const anyopaque = &.{},
 
     pub fn retain(s: *Scope) void {
         s.refs += 1;
+    }
+
+    /// Before the file is written, because that can fail halfway.
+    pub fn noteWrite(s: *Scope, path: []const u8) void {
+        if (!s.workspace.clean_git_env) return;
+        // An agent or skill without a worktree of its own shares that of its
+        // parent, which must know as well what would be lost there.
+        var next: ?*Scope = s;
+        while (next) |x| : (next = x.parent) {
+            if (!x.workspace.clean_git_env or !std.mem.eql(u8, x.workspace.root, s.workspace.root)) return;
+            x.addWrite(path);
+        }
+    }
+
+    fn addWrite(s: *Scope, path: []const u8) void {
+        if (s.written.contains(path)) return;
+        if (s.on_write) |f| f.func(f.ptr);
+        const a = s.arena.allocator();
+        const own = a.dupe(u8, path) catch {
+            s.writes_lost = true;
+            return;
+        };
+        s.written.put(a, own, {}) catch {
+            s.writes_lost = true;
+        };
     }
 
     /// The key of the model that this conversation uses, also for an agent
@@ -256,6 +291,9 @@ pub const Traits = struct {
     concurrency_safe: bool,
     /// The tool limits by itself how many calls run at once.
     unlimited: bool = false,
+    /// Calls that run together start in the order they were made, however long
+    /// hooks and permission checks take for each.
+    ordered: bool = false,
 };
 
 pub const PermissionTarget = struct {
@@ -669,7 +707,7 @@ pub const HookEvent = enum {
     /// Whether anything in this program raises the event yet.
     pub fn fired(e: HookEvent) bool {
         return switch (e) {
-            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification => true,
+            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop => true,
             else => false,
         };
     }
@@ -845,7 +883,7 @@ pub const TurnResult = struct {
     err: ?ModelError = null,
     /// A result for input that never reached a Turn.
     not_started: bool = false,
-    /// A hook refused the input.
+    /// A hook refused the input, or a skill dealt with it.
     refused: bool = false,
     /// `error_code` when it is a number.
     numeric_code: ?u32 = null,

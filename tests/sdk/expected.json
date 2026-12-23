@@ -66,7 +66,17 @@
     "tests/query_mcp/functional/test_oauth_authenticate_silent_refresh.py": "puts a token into the store of the original program, which is never read here; tests/protocol/mcp_oauth_refresh.py covers the feature",
     "tests/query_mcp/functional/test_elicitation_*": "servers cannot ask the user for input here",
     "tests/query_mcp/functional/test_http_server_public_deepwiki.py": "goes to the internet",
-    "tests/agents": "phase 5",
+    "tests/agents": "all of them need QODER_PERSONAL_ACCESS_TOKEN of a real account, or skip themselves, and a model that delegates on its own. They also look for task ids such as `alimited-…`, which the original program does not make any more. Those that matter follow; pysdk_cases.py and cases_agents.py ask the same questions offline",
+    "tests/agents/test_agent_tools.py::test_agent_definition_tools_omitted_does_not_inherit_parent_allowed_tools": "real account; wants `tools` in task_started, which only a resumed agent has: test_agent_without_tools_gets_those_of_its_parent",
+    "tests/agents/test_agent_tools.py::test_agent_definition_tools_whitelist_limits_subagent_tools_and_returns_artifact": "real account; old task ids: test_agent_with_a_list_of_tools",
+    "tests/agents/test_agent_disallowed_tools.py::test_agent_definition_disallowed_tools_omitted_does_not_inherit_parent_disallowed_tools": "real account; wants `tools` in task_started: test_agent_without_a_disallowed_tool",
+    "tests/agents/test_agent_disallowed_tools.py::test_agent_definition_disallowed_tools_removes_read_from_subagent_tool_table": "real account; old task ids: test_agent_without_a_disallowed_tool",
+    "tests/agents/test_agent_disallowed_tools.py (the first)": "skipped by the SDK itself",
+    "tests/agents/test_agent_max_turns.py": "real account; old task ids; wants `failed` at the limit where both programs say `completed`: test_agent_with_a_limit_of_turns",
+    "tests/agents/test_agent_permission_mode.py": "real account; old task ids; `plan` is not supported here: test_agent_with_a_permission_mode",
+    "tests/agents/test_session_agent_from_sdk_agents.py": "real account: test_main_conversation_as_an_agent_of_the_host",
+    "tests/agents/test_subagent_isolated_context.py": "real account: test_agent_keeps_what_it_saw_to_itself",
+    "tests/agents/test_boundary_multi_agent_task_isolation.py": "real account: test_tasks_of_several_agents",
     "tests/skills_loading_control (the rest)": "leave out the required `auth` option, or are about skills of plugins and agents; cases_skills.py covers the feature",
     "tests/rewind_api, tests/plugins_loading_control, tests/session_stores, tests/cloud_agent, tests/test_usage_info.py, tests/auth": "out of scope: rewinding, plugins, session stores, Qoder accounts"
   }

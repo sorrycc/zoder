@@ -372,6 +372,8 @@ const App = struct {
         var display: []const u8 = undefined;
         var wire_model: []const u8 = undefined;
         var provider: q.contracts.Provider = undefined;
+        const agent_name = args.agent orelse plan.settings.string(&.{"agent"});
+        var no_model = false;
         if (fake) |*f| {
             provider = f.provider();
             model_key = f.model.key;
@@ -387,7 +389,9 @@ const App = struct {
                 wire_model = ref.model.id;
             } else {
                 // The host can still choose a model, for every request or for all.
-                if (!controlled) return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
+                no_model = !controlled;
+                // So can the agent that the main conversation is; see below.
+                if (no_model and agent_name == null) return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
                 display = model_key;
                 wire_model = model_key;
             }
@@ -602,6 +606,21 @@ const App = struct {
 
         const definitions = try app.loadAgents(plan, catalog);
         defer if (!app.leave_now) definitions.destroy();
+        // The SDK can still define it.
+        const main_agent = if (agent_name) |name| definitions.get(name) else null;
+        if (agent_name != null and main_agent == null and args.debug) app.warn("There is no agent type \"{s}\" yet; going on without it.", .{agent_name.?});
+        if (main_agent) |d| if (fake == null) if (d.model) |wanted| switch (try q.agent_model.resolve(a, catalog, wanted)) {
+            .found => |m| {
+                model_key = m.key;
+                display = m.display_name;
+                wire_model = m.id;
+                scope.model_key = m.key;
+                no_model = false;
+            },
+            .missing => return app.fail(exit_code.failure, "Error: {s}\n", .{try q.agent_model.notApplied(a, wanted, d.name)}),
+            .ambiguous => |why| return app.fail(exit_code.failure, "Error: {s}\n", .{why}),
+        };
+        if (no_model) return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
         const skill_budget = try app.skillBudget(plan, if (fake == null) try custom.selector.window(a, model_key) else null, wire_model);
         const kept: ?q.paths.DataPaths = if (args.no_session_persistence) null else plan.data;
         agents = .{
@@ -615,6 +634,16 @@ const App = struct {
             .skills = skills,
             .skill_budget = skill_budget,
             .mcp = mcp,
+            .hooks = &hooks,
+            .skill_body = &skill_body,
+            .homes = .{
+                .rt = rt,
+                .host = .{ .io = app.io, .env = app.env, .data_root = plan.data.root, .config_dir_name = plan.paths.dir_name },
+                .settings = try .from(a, plan.settings.get(&.{"worktree"}) orelse .null),
+                .hooks = &hooks,
+                .warn = .{ .ptr = &agents, .func = q.subagent.Agents.warnText },
+            },
+            .server_env = .{ .all = app.env, .project = try app.projectEnv(plan) },
             .catalog = catalog,
             .env = app.env,
             .data = kept,
@@ -634,6 +663,7 @@ const App = struct {
             .warn = .{ .ptr = app, .func = warnText },
         };
         defer if (!app.leave_now) agents.deinit();
+        skill_tool.fork = q.fork.runner(&agents);
         background.init(&agents, scope);
         defer if (!app.leave_now) background.deinit();
 
@@ -655,10 +685,14 @@ const App = struct {
         const style_name = if (active_style) |s| s.name else q.output_styles.default_name;
         const available_styles = try style_catalog.availableNames(a);
 
-        const system: q.prompt.SystemOptions = .{ .override = override, .append = append, .output_style = active_style, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
+        var system: q.prompt.SystemOptions = .{ .custom = override, .append = append, .output_style = active_style, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
         var session: q.headless.Session = undefined;
+        // As in QC, only a prompt from the command line gets it.
+        const initial = if (main_agent) |d| d.initial_prompt orelse "" else "";
+        const asked = args.prompt orelse "";
         session.init(rt, &services, &emitter, scope, .{
             .args = args,
+            .initial_prompt = initial,
             .env = app.env,
             .user_root = plan.paths.user_root,
             .home = plan.paths.home,
@@ -686,6 +720,12 @@ const App = struct {
             .hook_diagnostics = hook_problems,
             .hooks_incomplete = plan.settings.warnings.len > 0,
         });
+        if (main_agent) |d| {
+            try session.becomeAgent(d);
+            system.tools = scope.tools;
+            system.agent = definitions.texts.prompt(d, scope.tools, &registry);
+            session.setSystem(try q.prompt.system(a, system));
+        }
         host.touched = .{ .ctx = &session, .func = q.headless.Session.touched };
         host.read_ok = .{ .ctx = &session, .func = q.headless.Session.onRead };
         try session.jit_rules.restoreFromEntries(loaded.entries);
@@ -698,7 +738,8 @@ const App = struct {
             .sdk = sdk and lines,
             .stdio_prompts = stdio_prompts,
             .home = plan.paths.home,
-            .text_prompt = if (lines) null else args.prompt orelse "",
+            .text_prompt = if (lines) null else if (initial.len > 0 and asked.len > 0) try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ initial, asked }) else if (initial.len > 0) initial else asked,
+            .agent = agent_name,
             .catalog = catalog,
             .hooks = &hooks,
             .custom = if (fake == null) &custom else null,
@@ -780,6 +821,7 @@ const App = struct {
         try r.load(app.io, .{
             .user = if (readsFrom(plan.args.setting_sources, .user)) own else null,
             .project = if (readsFrom(plan.args.setting_sources, .project) and !std.mem.eql(u8, own, project)) project else null,
+            .flag = plan.args.agents,
         });
         for (r.failures.items) |f| app.warn("[agents] {s}: {s}", .{ f.location, f.message });
         return r;
@@ -799,12 +841,18 @@ const App = struct {
         return out;
     }
 
+    /// What the files of a project may use: not the keys of model providers.
+    fn projectEnv(app: *App, plan: Plan) Error!*const Environ.Map {
+        const out = try app.arena.create(Environ.Map);
+        out.* = try app.env.clone(app.arena);
+        for (try plan.settings.secretNames(app.arena)) |name| _ = out.swapRemove(name);
+        return out;
+    }
+
     /// The MCP servers of every source, those inside the SDK host included.
     fn mcpServers(app: *App, plan: Plan) Error![]const q.mcp_config.Server {
         const a = app.arena;
         const s = plan.settings;
-        var project_env = try app.env.clone(a);
-        for (try s.secretNames(a)) |name| _ = project_env.swapRemove(name);
         const with_project = if (plan.args.setting_sources) |list| std.mem.findScalar(q.settings.Source, list, .project) != null else true;
         const of = struct {
             fn of(x: q.settings.Settings, layer: q.settings.Layer) q.json.Value {
@@ -828,7 +876,7 @@ const App = struct {
             .cwd = plan.cwd,
             .strict = plan.args.deferred.strict_mcp_config,
             .env = app.env,
-            .project_env = &project_env,
+            .project_env = try app.projectEnv(plan),
         })) {
             .ok => |x| {
                 for (x.warnings) |w| app.warn("{s}", .{w});

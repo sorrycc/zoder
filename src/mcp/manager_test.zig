@@ -123,7 +123,7 @@ test "mcp manager: agents share a server that nobody else sees" {
     const s = try w.server("db", "0", "query");
     var one: Agent = .{ .w = &w };
     var two: Agent = .{ .w = &w };
-    try one.acquire("a1", &.{s});
+    try one.acquire("a1", &.{ s, s }); // listed twice, but given up once
     try testing.expect(!one.done); // never at once
     w.t.rt.pumpUntil(&one.done);
     try two.acquire("a2", &.{s});
@@ -189,14 +189,16 @@ test "mcp manager: each agent is told on its own" {
     const first = try w.m.reminders(a, null, main);
     try testing.expect(has(first, "mcp__db__query") and !has(first, "mcp__own__look"));
     const own = try w.m.reminders(a, "a1", child);
-    try testing.expect(has(own, "mcp__db__query") and has(own, "mcp__own__look"));
+    try testing.expect(has(own, "mcp__db__query"));
+    // Those of its own server are declared, so there is nothing to tell.
+    try testing.expect(!has(own, "mcp__own__look") and !w.registry.find("mcp__own__look").?.deferred);
     // Neither the main conversation nor another agent changes that.
     try testing.expectEqual(0, (try w.m.reminders(a, null, main)).len);
     try testing.expectEqual(0, (try w.m.reminders(a, "a1", child)).len);
     try testing.expectEqual(0, (try w.m.reminders(a, "a2", bare)).len);
     w.m.forget("a1");
     try testing.expectEqual(0, (try w.m.reminders(a, null, main)).len);
-    try testing.expect(has(try w.m.reminders(a, "a1", child), "mcp__own__look"));
+    try testing.expect(has(try w.m.reminders(a, "a1", child), "mcp__db__query"));
     w.m.dropAgent("a1");
     w.m.dropAgent("a1");
     w.m.release("a1");

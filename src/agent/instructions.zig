@@ -237,6 +237,15 @@ pub fn gitRoot(arena: Allocator, io: Io, dir: []const u8) Allocator.Error!?[]con
     }
 }
 
+/// Whether `root`, from `gitRoot`, is a linked worktree. Submodules have a file
+/// as `.git`, too, but nothing in common with another checkout.
+pub fn isWorktree(arena: Allocator, io: Io, root: []const u8) Allocator.Error!bool {
+    const text = util.readFile(arena, io, try path.join(arena, &.{ root, ".git" }), 4096) orelse return false;
+    const target = util.trimSpace(text);
+    if (!std.mem.startsWith(u8, target, "gitdir:")) return false;
+    return util.exists(io, try path.resolve(arena, &.{ root, util.trimSpace(target[7..]), "commondir" }));
+}
+
 /// The branch checked out in the repository around `dir`, without starting
 /// git. "HEAD" when there is none.
 pub fn gitBranch(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]const u8 {

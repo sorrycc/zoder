@@ -62,6 +62,7 @@ fn preflight(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const s = state(ptr, call);
     if (s.host.touched) |t| t.func(t.ctx, s.path);
+    call.scope.noteWrite(s.path);
     Host.background(call, cont, s, work, remember);
 }
 

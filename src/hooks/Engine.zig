@@ -178,10 +178,20 @@ pub fn registerCallbacks(e: *Engine, v: json.Value) Allocator.Error!void {
     }
 }
 
+pub const ScopedFor = enum {
+    /// Its text is in the conversation of the main agent.
+    skill,
+    /// A child agent has these in its definition. As in QC, `Stop` then means
+    /// the end of that agent, and `once` does not count.
+    agent,
+    /// A skill that runs in an agent of its own.
+    fork,
+};
+
 /// Replaces the hooks of a skill or an agent. Copies `v`, the `hooks` section
 /// of its file. The main agent sees those of owners that start with "skill:",
 /// an agent those with its id.
-pub fn registerScoped(e: *Engine, owner: []const u8, v: json.Value) Allocator.Error!void {
+pub fn registerScoped(e: *Engine, owner: []const u8, v: json.Value, what: ScopedFor) Allocator.Error!void {
     e.clearScoped(owner);
     var arena: std.heap.ArenaAllocator = .init(e.rt.gpa);
     errdefer arena.deinit();
@@ -189,6 +199,10 @@ pub fn registerScoped(e: *Engine, owner: []const u8, v: json.Value) Allocator.Er
     var loaded: config.Loaded = .{};
     try config.read(a, &loaded, try json.clone(a, v), .runtime);
     for (loaded.diagnostics.items) |d| try e.tell("Warning: {s}: {s}", .{ owner, d.message });
+    if (what != .skill) for (loaded.hooks.items) |*h| {
+        if (h.event == .Stop) h.event = .SubagentStop;
+        if (what == .agent) h.once = false;
+    };
     const gone = try a.alloc(bool, loaded.hooks.items.len);
     @memset(gone, false);
     const name = try a.dupe(u8, owner);
@@ -603,7 +617,8 @@ fn start(e: *Engine, run: *Run, input: json.Value) Allocator.Error!void {
 fn choose(e: *Engine, a: Allocator, scope: *const c.Scope, event: c.HookEvent, input: json.Value) Allocator.Error![]const Chosen {
     var out: std.ArrayList(Chosen) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    const value = matcher.subject(event, input);
+    // Who fires these leaves the type to `describe`.
+    const value = matcher.subject(event, input) orelse if (event == .SubagentStart or event == .SubagentStop) scope.agent_type else null;
     for (e.registered.items) |*h| try e.consider(a, &out, &seen, .{ .hook = h }, event, value);
     for (e.scoped.items) |*s| {
         if (s.dropped) continue;
@@ -964,12 +979,29 @@ test "hooks engine: background hooks and hooks of a skill" {
     try testing.expect(std.mem.endsWith(u8, util.trimSpace(f.said.items), "blocking error from command \"echo why >&2; exit 2\": why</system-reminder>"));
 
     const v = json.parseOrNull(f.arena.allocator(), "{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 0\",\"once\":true}]}]}").?;
-    try f.e.registerScoped("skill:x", v);
-    try f.e.registerScoped("other-agent", v);
+    try f.e.registerScoped("skill:x", v, .skill);
+    try f.e.registerScoped("other-agent", v, .agent);
+    try testing.expect(!f.e.scoped.items[1].hooks[0].once);
     try testing.expect(f.run(.PostToolUse, bash_ls).ran);
     try testing.expect(!f.run(.PostToolUse, bash_ls).ran);
     f.e.clearScoped("skill:x");
     try testing.expectEqual(1, f.e.scoped.items.len);
+}
+
+test "hooks engine: the matcher of SubagentStart and SubagentStop is the type" {
+    var f: Fixture = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    const parent = f.scope;
+    f.scope = try @import("../runtime/Scope.zig").create(f.t.rt, .{ .session_id = "S", .cwd = "/", .tools = &.{}, .parent = parent, .agent_id = "a1", .agent_type = "Plan" });
+    parent.release();
+    inline for (.{ c.HookEvent.SubagentStart, c.HookEvent.SubagentStop }) |event| {
+        inline for (.{ .{ "Explore", false }, .{ "Plan", true } }) |x| {
+            const text = "{\"" ++ @tagName(event) ++ "\":[{\"matcher\":\"" ++ x[0] ++ "\",\"hooks\":[{\"type\":\"command\",\"command\":\"exit 0\"}]}]}";
+            try f.e.registerScoped("a1", json.parseOrNull(f.arena.allocator(), text).?, .agent);
+            try testing.expectEqual(x[1], f.run(event, "{}").ran);
+        }
+    }
 }
 
 test "hooks engine: a hook that runs once stays until it succeeded" {
@@ -979,7 +1011,7 @@ test "hooks engine: a hook that runs once stays until it succeeded" {
     try f.e.registerScoped("skill:x", json.parseOrNull(f.arena.allocator(),
         \\{"PreToolUse":[{"hooks":[{"type":"command","command":"echo no >&2; exit 2","once":true}]}],
         \\ "PostToolUse":[{"async":true,"hooks":[{"type":"command","command":"echo once","once":true}]}]}
-    ).?);
+    ).?, .skill);
     for (0..2) |_| try testing.expectEqual(.deny, f.run(.PreToolUse, bash_ls).decision);
     for (0..2) |_| {
         _ = f.run(.PostToolUse, bash_ls);

@@ -31,6 +31,8 @@ request; anything not listed here is a failure.
 |---|---|---|
 | `gemini-tool`, `gemini-tool-null-args` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
+| `subagent-mcp` | The main conversation does not get the tool, and stderr names a missing server | See "Agents" |
+| `agents-flag-bad` | Wording on stderr | Different JSON parser |
 | `hooks_*`, `mcp_*`, `skills*`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
@@ -61,7 +63,7 @@ request; anything not listed here is a failure.
 | `--settings` overrides `model.name` | QC ignores that key in `--settings`; the design makes the flag the highest layer |
 | `--permission-mode auto` fails; as a default in the settings it becomes `default` with a warning | There is no classifier model |
 | `--yolo` fails when the settings disable it | QC warns and uses `default`; an explicit flag should not be ignored |
-| Writing `.qoder/settings.json` and other configuration always needs approval, also in yolo mode | QC lists these files as protected but lets the writes through |
+| Writing `.qoder/settings.json` and other configuration needs approval in every mode but yolo, whatever a rule allows | QC lists these files as protected but lets the writes through |
 | Read-only git commands ask when the repository configures programs that git would run | QC runs them without a check |
 | Commands and the headers of HTTP hooks do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
 | The `.env` of a project does not count in the `baseUrl` of providers from the user settings and `--settings` | A repository could send the user's keys to its own server |
@@ -123,7 +125,10 @@ request; anything not listed here is a failure.
 | Skills in subdirectories are not found while working there; usage does not change the order | Not planned |
 | No line about an activated skill on stdout | It is not part of the answer |
 | Commands inside a skill raise no PermissionRequest hook | They are checked like other commands, and refused when a question would be needed |
-| `context: fork` fails | Phase 5 |
+| Hooks in a skill with `context: fork` run in its agent | QC registers them under a name that it never looks up, so a restriction gets lost |
+| Hooks for calls in such a skill have the `agent_id` and `agent_type` of its agent | QC leaves them out; a host could not tell whose call it is |
+| `allowed-tools: Bash(git *)` gives such a skill Bash, limited by the rules | QC looks for a tool with that whole name and finds none |
+| Only a stop by its task id says `was cancelled` for `/skill`; an interrupt is an aborted turn | As for every other turn |
 | Built-in slash commands of the terminal UI are refused | QC sends some of them to the model as text |
 | Hooks for `/skill` get the model of the session | QC leaves it out |
 
@@ -150,24 +155,40 @@ request; anything not listed here is a failure.
 | An agent whose type was denied in the meantime is not resumed | Otherwise a message could start what the Agent tool refuses |
 | An agent whose conversation cannot be read is not resumed | QC starts it without its conversation |
 | `SendMessage` has no teammates, structured messages, files or other sessions, and its description asks for the `agentId` | There are no teams, and the name of an agent is its type, which several can have |
-| Until phase 5 part 4, `isolation: worktree` fails, and `skills`, `mcpServers` and `hooks` of a definition are left out with a warning | Not there yet; sharing the directory instead would be worse than failing |
+| Hooks for the skills that an agent starts with name the agent | QC leaves `agent_id` and `agent_type` out there |
+| Hooks of a skill in the main conversation do not hear of SubagentStart | They belong to that conversation; read in the source of QC, not compared |
+| A server in `mcpServers` that does not exist, or fails, is on stderr, and variables in a definition of the project do not see provider keys | QC only logs it; a repository could read the keys |
+| Tools of an agent's own servers are always declared | It has them because it needs them |
+| With `--agent`, `tools` and `disallowedTools` accept the same patterns as for other agents | QC only knows whole names there, so a restriction gets lost |
+| `--agent` with a model that is not configured ends the program with a message (`session-agent-model`); in an SDK `initialize` fails | QC starts, and every turn fails |
+| `agents_failed` also says when the whole `agents` object cannot be read | QC only logs it |
 | A deny rule such as `Agent(plan)` refuses the type `Plan` before any hook runs, like `Agent(Plan)` | QC lets the call go as far as the permission check when only the case differs |
 | Frames of an agent that another agent started name the call that started it, and there are frames about its task | In QC the agent in between takes these events: messages name the outermost call, and nothing tells about the task |
 | At most 10 other tools run at once; calls of the Agent tool do not count | QC has no such limit for tools; agents have one of their own on both sides |
 
 ## Worktrees of agents
 
-The module is in `src/agent/worktree.zig` and tested by `tests/worktree/run.sh`.
-Agents do not use it yet.
+Tested by `tests/worktree/run.sh`, and with the source of QC by
+`tests/worktree/qc.ts`.
 
 | Difference | Reason |
 |---|---|
+| The result of the call ends with the path and the branch of a worktree that was kept (`normalize.ts` drops these lines) | The description of the tool promises them; QC has them only where the model cannot see them |
+| A note says what the worktree starts from when changes of the parent are missing there, and not to add worktrees to Git when it does not ignore them (dropped, too) | The model would look for changes that are not there |
+| `<worktree_context>` also says where the main working tree is, and what else is special (dropped, too) | Paths in the task lead there |
+| The worktree is no additional directory of the parent, and none of the agent, whose working directory it is (dropped, too) | The parent may read it; writing there needs a question, and merging needs git |
+| The agent cannot write in the main checkout or in that of its parent, not even with `--yolo` | Isolation against mistakes; Bash is only checked as far as its command can be read |
+| Without a repository the message says what to do (`subagent-worktree-refused`) | QC repeats an error of git |
+| A relative path in a call is shown as the model wrote it (`subagent-worktree-definition`) | QC replaces it |
+| An agent whose worktree is gone or used by another process is not resumed; one that was removed without changes is made again | QC goes on in the directory of the parent |
+| WorktreeCreate and WorktreeRemove hooks do not run; stderr says so once | Only git worktrees are supported |
+| Grep and Glob do not enter `.qoder/worktrees`, unless the path of the call is in there | The parent would find every file several times |
 | An existing directory or branch is never used again or reset; another name is tried once | It can belong to QC, the user or another process |
 | `core.hooksPath` is not set, and `settings.local.json` not copied | The first changes the configuration of the user, and settings come from the session |
 | `worktree.sparsePaths` only works where `extensions.worktreeConfig` is on already; otherwise all files are checked out, with a warning | Git would switch it on in `.git/config` of the user |
 | In a submodule the worktree is made below the submodule | QC puts it into `.git/modules` |
 | The agent starts in the same subdirectory as its parent | QC always starts at the top |
-| More counts as a change: commits that no branch has, files hidden with `assume-unchanged` or `skip-worktree`, an unfinished rebase, submodules, ignored files that Write wrote; when a check fails, the worktree stays | Deleting it would lose work that nobody was told about |
+| More counts as a change: commits that no branch has, files hidden with `assume-unchanged` or `skip-worktree`, an unfinished rebase, submodules, ignored files that Write wrote, also when an agent inside wrote them; when a check fails, or the process died before it noted these files, the worktree stays | Deleting it would lose work that nobody was told about |
 | Old worktrees are cleaned up only when this program made them | QC looks at names |
 
 ## Control protocol

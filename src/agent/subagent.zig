@@ -1,17 +1,16 @@
 //! The Agent tool: starts a child agent, runs it to its end and reports what
 //! it found. Follows QC `agents/subagent-tool.ts` and `agents/run-agent.ts`.
 //!
-//!   refuse -> slot, model -> task -> scope and tools -> context (worker)
-//!     -> Turn -> stop its commands -> transcript and record -> result
+//!   refuse -> slot, model -> task -> worktree -> MCP servers
+//!     -> scope and tools -> context (worker) -> skills -> SubagentStart
+//!     -> Turn -> stop its commands -> transcript -> worktree -> record -> result
 //!
 //! Whatever happens after the task was registered goes through `Child.end`,
 //! the only place that gives back what the agent holds.
 //!
 //! In the background the call is answered as soon as the agent has its output
 //! file; the task table tells about the end. `background.zig` wakes agents that
-//! ended. Worktrees, preloaded skills, own MCP servers and hooks of a definition
-//! do not work yet; the first is an error, the others are left out with a
-//! warning.
+//! ended, and `fork.zig` runs skills this way.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -44,6 +43,13 @@ const task_record = @import("task_record.zig");
 const activity = @import("activity.zig");
 const origin = @import("origin.zig");
 const resume_session = @import("../session/resume.zig");
+const HookEngine = @import("../hooks/Engine.zig");
+const skill_body = @import("../skills/body.zig");
+const mcp_config = @import("../mcp/config.zig");
+const servers = @import("servers.zig");
+const preload_mod = @import("preload.zig");
+const home_mod = @import("home.zig");
+const Home = home_mod.Home;
 const Allocator = std.mem.Allocator;
 const Runtime = c.Runtime;
 const Block = types.Block;
@@ -52,8 +58,9 @@ pub const sessions_env = "QODER_ENABLE_AGENT_SESSIONS";
 /// How long the end of an agent waits for its background commands.
 const shell_limit_ms = 10_000;
 const shell_poll_ms = 20;
+/// How soon an agent that waits for its MCP servers notices an interrupt.
+const watch_ms = 100;
 
-const no_worktree_text = "Agents in a worktree of their own are not supported yet. Retry with isolation: \"default\" to share the current directory.";
 const nothing_said = "Agent execution completed.";
 
 /// What the agents of one session share. Main thread only.
@@ -68,6 +75,12 @@ pub const Agents = struct {
     skills: *Catalog,
     skill_budget: listing.Budget = .{},
     mcp: *McpManager,
+    hooks: *HookEngine,
+    /// Fills in the skills that agents start with.
+    skill_body: *const skill_body.Host,
+    homes: home_mod.Homes,
+    /// For the MCP servers in definitions.
+    server_env: servers.Env,
     catalog: providers.Catalog,
     env: *const std.process.Environ.Map,
     /// null keeps the conversations of agents in memory only.
@@ -103,6 +116,7 @@ pub const Agents = struct {
         var it = s.warned.keyIterator();
         while (it.next()) |k| s.rt.gpa.free(k.*);
         s.warned.deinit(s.rt.gpa);
+        s.homes.deinit();
         s.recorder.deinit();
     }
 
@@ -121,6 +135,11 @@ pub const Agents = struct {
     /// The agents that the conversation of `scope` can start, or what changed.
     pub fn reminder(s: *Agents, a: Allocator, scope: *const c.Scope) Allocator.Error!?[]const u8 {
         return s.registry.reminder(a, scope.agent_id, scope.tools, try s.engine.deniedAgents(a));
+    }
+
+    /// For `homes`.
+    pub fn warnText(ptr: *anyopaque, text: []const u8) void {
+        of(ptr).warnOnce("{s}", .{text});
     }
 
     fn warnOnce(s: *Agents, comptime fmt: []const u8, args: anytype) void {
@@ -148,7 +167,8 @@ fn of(ptr: *anyopaque) *Agents {
 
 /// The tools of the agent are checked one by one.
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
-    return .{ .read_only = true, .concurrency_safe = true, .unlimited = true };
+    // In order, so that at the limit the last ones are refused.
+    return .{ .read_only = true, .concurrency_safe = true, .unlimited = true, .ordered = true };
 }
 
 /// The schema says it all.
@@ -302,8 +322,15 @@ fn report(a: Allocator, o: *const Outcome) Allocator.Error!c.ToolResult {
         .terminationDetails = if (o.terminate == .max_turns) @as(?json.Value, try json.object(a, .{ .maxTurns = o.max_turns })) else null,
         .outputPath = o.output_path,
         .transcriptPath = @as(?[]const u8, if (o.transcript_path.len > 0) o.transcript_path else null),
+        .worktreePath = if (o.worktree) |w| @as(?[]const u8, w.path) else null,
+        .worktreeBranch = if (o.worktree) |w| @as(?[]const u8, w.branch) else null,
     });
-    return .{ .content = .{ .string = text }, .is_error = is_error, .structured = structured };
+    var shown: std.ArrayList(u8) = .empty;
+    try shown.appendSlice(a, text);
+    // The model cannot see the structured result.
+    if (o.worktree) |w| try shown.print(a, "\n\nworktreePath: {s}\nworktreeBranch: {s}", .{ w.path, w.branch });
+    if (o.note) |note| try shown.print(a, "\n\n{s}", .{note});
+    return .{ .content = .{ .string = shown.items }, .is_error = is_error, .structured = structured };
 }
 
 fn reasonName(t: Terminate) []const u8 {
@@ -341,7 +368,11 @@ pub const LaunchOptions = struct {
     /// "" for the model of the parent.
     model_key: []const u8 = "",
     slot: ?Tasks.Slot = null,
+    /// It gets a worktree of its own, or fails.
     worktree: bool = false,
+    /// The worktree it had before. Belongs to the agent once this succeeded.
+    home: ?*Home = null,
+    fork: ?Fork = null,
     /// It goes on when its parent ends or is interrupted.
     background: bool = false,
     /// Runs once, when the output file is there or the start failed.
@@ -350,6 +381,16 @@ pub const LaunchOptions = struct {
     earlier: ?*Earlier = null,
     /// null for the directory of the parent.
     cwd: ?[]const u8 = null,
+};
+
+/// The agent runs a skill for the one that called it: nothing is announced, it
+/// has the rights of the caller, and its definition only says which prompt,
+/// tools and servers it has.
+pub const Fork = struct {
+    /// `allowed-tools`: all it has, and allowed without a question.
+    tools: []const []const u8 = &.{},
+    effort: ?[]const u8 = null,
+    hooks: json.Value = .null,
 };
 
 /// What an agent goes on from.
@@ -397,6 +438,8 @@ pub const Outcome = struct {
     agent_type: []const u8,
     final_text: ?[]const u8 = null,
     error_text: ?[]const u8 = null,
+    /// What the model said was wrong.
+    failure: ?types.ModelError = null,
     /// The limit that was reached.
     max_turns: u32 = 0,
     output_path: []const u8,
@@ -405,6 +448,10 @@ pub const Outcome = struct {
     tokens: u64,
     tool_uses: u32,
     duration_ms: u64,
+    /// One that was kept.
+    worktree: ?struct { path: []const u8, branch: []const u8 } = null,
+    /// What else the caller should know.
+    note: ?[]const u8 = null,
 };
 
 /// Main thread, exactly once.
@@ -426,6 +473,7 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         .s = s,
         .arena = undefined,
         .d = o.definition,
+        .registered = o.definition,
         .parent = o.parent,
         .done = done,
         .started = o.started,
@@ -437,20 +485,37 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         .description = try a.dupe(u8, o.description),
         .tool_use_id = if (o.tool_use_id) |id| try a.dupe(u8, id) else null,
         .model_key = try a.dupe(u8, o.model_key),
-        .cwd = try a.dupe(u8, o.cwd orelse o.parent.cwd),
+        .cwd = try a.dupe(u8, if (o.home) |h| h.w.cwd else o.cwd orelse o.parent.cwd),
         .agent_id = if (o.earlier) |e| e.agent_id else Tasks.newAgentId(s.rt.io),
         .task_id = (if (o.earlier) |e| e.task_id else null) orelse Tasks.newAgentId(s.rt.io),
         .started_ms = util.monoMs(s.rt.io),
         .created_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
         .svc = s.svc.*,
+        .cancel = .{ .parent = if (o.background) &s.rt.root_cancel else &o.parent.cancel },
+        .wants_home = o.worktree,
+        .fork = o.fork,
     };
+    if (o.parent.selection orelse if (o.parent.inherited) |*i| i else null) |i| x.inherited = try i.clone(a);
+    if (o.fork) |f| {
+        x.task_id = x.agent_id;
+        const own = try a.create(Definition);
+        own.* = o.definition.*;
+        own.permission_mode = null;
+        own.skills = &.{};
+        own.hooks = .null;
+        own.timeout_minutes = null;
+        own.memory = false;
+        if (f.tools.len > 0) own.tools = try toolNames(a, f.tools);
+        x.d = own;
+        x.fork = .{ .tools = try dupeAll(a, f.tools), .effort = if (f.effort) |e| try a.dupe(u8, e) else null, .hooks = try json.clone(a, f.hooks) };
+    }
     if (s.data) |data| {
         x.transcript_path = try Sidechain.file(a, data, session, &x.agent_id);
         x.output_path = try std.fmt.allocPrint(a, "{s}/{s}.output", .{ try data.tasks(a, session), x.task_id });
     }
     x.key = try std.fmt.allocPrint(a, "a-{s}", .{x.agent_id});
     x.svc.output = .{ .ptr = x, .emit = Child.emit };
-    const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try toolsFor(s, a, o.definition, o.parent, o.background)) {
+    const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try toolsFor(s, a, o.definition, o.parent, o.background, &.{}, &.{})) {
         .ok => |b| b.view.names,
         .bad => null, // `begin` tells
     };
@@ -463,6 +528,7 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         .description = x.description,
         .output_path = x.output_path,
         .backgrounded = o.background,
+        .silent = o.fork != null,
         .started_ms = x.created_ms,
         .agent = .{
             .agent_id = &x.agent_id,
@@ -473,6 +539,9 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
             .model_key = if (x.model_key.len > 0) x.model_key else o.parent.modelKey(),
             .prompt = x.prompt,
             .cwd = x.cwd,
+            // Also when it ends before `livesHere`: a later run must not
+            // go on anywhere else.
+            .home = if (o.home) |h| h.w.rec.path else null,
         },
         .stop_ctx = x,
         .stop_fn = Child.stop,
@@ -485,14 +554,34 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         x.history = e.arena;
     }
     x.slot = o.slot;
+    x.home = o.home;
     x.arena = arena;
     o.parent.retain();
-    x.begin(o.worktree) catch x.failStart("Out of memory");
+    x.begin() catch x.failStart("Out of memory");
 }
 
-/// From what the parent has now.
-fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool) Allocator.Error!toolset.Built {
+/// `Bash(git *)` gives the agent Bash. What it may do there is in the rights.
+fn toolNames(a: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, list.len);
+    for (out, list) |*x, entry| {
+        const name = entry[0 .. std.mem.findScalar(u8, entry, '(') orelse entry.len];
+        x.* = try a.dupe(u8, util.trimSpace(name));
+    }
+    return out;
+}
+
+fn dupeAll(a: Allocator, list: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, list.len);
+    for (out, list) |*x, s| x.* = try a.dupe(u8, s);
+    return out;
+}
+
+/// From what the parent has now. `private` are tools of its own servers,
+/// `named` the keys of servers of the session that it asked for.
+fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool, private: []const []const u8, named: []const []const u8) Allocator.Error!toolset.Built {
     return toolset.build(a, .{
+        .private = private,
+        .servers = named,
         .definition = d,
         .parent = parent.tools,
         .registry = s.tools,
@@ -501,7 +590,7 @@ fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Sco
         .background = background,
     }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotPrivate => unreachable, // there are no private tools
+        error.NotPrivate => return .{ .bad = "The tools of its MCP servers belong to somebody else." },
     };
 }
 
@@ -517,7 +606,9 @@ const Child = struct {
     s: *Agents,
     /// While the worker prepares the context, only the worker uses it.
     arena: std.heap.ArenaAllocator,
+    /// Of a fork a changed copy of `registered`.
     d: *const Definition,
+    registered: *const Definition,
     parent: *c.Scope,
     done: ?OutcomeCont,
     started: ?StartedCont,
@@ -547,6 +638,28 @@ const Child = struct {
     started_ms: i64,
     created_ms: i64,
 
+    /// There is no scope while it gets ready. Afterwards both are set.
+    cancel: c.Cancel,
+    mode: ?c.PermissionMode = null,
+    /// What the parent used for the call; it may be somewhere else soon.
+    inherited: ?c.Selection = null,
+    fork: ?Fork,
+    wants_home: bool,
+    /// While it has it. `tree` is what remains to be said about it.
+    home: ?*Home = null,
+    leaving: ?*const Home = null,
+    tree: ?struct { path: []const u8, branch: []const u8, kept: bool = true, note: ?[]const u8 = null } = null,
+    /// MCP servers that are being started for it.
+    acquiring: usize = 0,
+    watcher: ?Runtime.TimerId = null,
+    /// It has servers of its own; the same for those of the agents above it.
+    has_servers: bool = false,
+    has_inherited: bool = false,
+    named_servers: []const []const u8 = &.{},
+    preloaded: []const []const u8 = &.{},
+    /// From SubagentStart hooks.
+    hints: []const []const u8 = &.{},
+
     scope: ?*c.Scope = null,
     side: ?*Sidechain = null,
     compactor: compact.Compactor = undefined,
@@ -568,6 +681,7 @@ const Child = struct {
     terminate: Terminate = .goal,
     final_text: ?[]const u8 = null,
     error_text: ?[]const u8 = null,
+    failure: ?types.ModelError = null,
     shells_until: i64 = 0,
     /// Its commands go on, and wake it when they end.
     parking: bool = false,
@@ -575,7 +689,7 @@ const Child = struct {
     kept: []const c.Message = &.{},
 
     /// Collected on a worker.
-    const Ready = struct { is_git: bool = false, git_status: ?[]const u8 = null, instructions: ?[]const u8 = null, branch: ?[]const u8 = null, output_path: ?[]const u8 = null };
+    const Ready = struct { is_git: bool = false, is_worktree: bool = false, git_status: ?[]const u8 = null, instructions: ?[]const u8 = null, branch: ?[]const u8 = null, output_path: ?[]const u8 = null };
 
     fn cast(ptr: *anyopaque) *Child {
         return @ptrCast(@alignCast(ptr));
@@ -587,6 +701,9 @@ const Child = struct {
 
     /// Also takes back what it asked the host: nobody else would end that wait.
     fn interrupt(x: *Child) void {
+        x.cancel.set();
+        // Their continuations run soon then.
+        if (x.acquiring > 0) x.releaseServers();
         const scope = x.scope orelse return;
         scope.cancel.set();
         if (x.s.executor.asker) |asker| asker.withdrawScope(asker.ptr, scope);
@@ -594,50 +711,200 @@ const Child = struct {
 
     // ---- start --------------------------------------------------------------
 
-    fn begin(x: *Child, worktree: bool) Allocator.Error!void {
+    fn begin(x: *Child) Allocator.Error!void {
         const s = x.s;
-        const a = x.arena.allocator();
         const d = x.d;
-        if (worktree) return x.failStart(no_worktree_text);
-        for ([_]struct { bool, []const u8 }{ .{ d.skills.len > 0, "skills" }, .{ d.mcp_servers != .null, "mcpServers" }, .{ d.hooks != .null, "hooks" } }) |field|
-            if (field[0]) s.warnOnce("Agent type '{s}': {s} is not supported yet; the agent starts without it.", .{ d.name, field[1] });
         if (d.memory) s.warnOnce("Agent type '{s}': memory is not supported; it is ignored.", .{d.name});
-        const mode = switch (try toolset.permissionMode(a, d, s.engine.bypass_disabled)) {
+        x.mode = switch (try toolset.permissionMode(x.arena.allocator(), d, s.engine.bypass_disabled)) {
             .bad => |why| return x.failStart(why),
             .ok => |m| blk: {
                 if (m.warning) |text| s.warnOnce("{s}", .{text});
                 break :blk m.mode;
             },
         };
+        if (x.fork == null) try x.save(.running, null, .{ .ctx = x, .func = saved });
+        if (!x.resumed) try x.saveMeta();
+        if (d.timeout_minutes) |n| x.timer = try s.rt.after(@as(u64, n) * 60_000, .{ .ctx = x, .func = expired });
+        // Whoever waits for the start should not wait for git as well.
+        if (x.started != null) return s.rt.spawn(.{ .ctx = x, .func = linked }, linkFirst, x);
+        try x.moveIn();
+    }
+
+    fn saveMeta(x: *Child) Allocator.Error!void {
+        // One that shares the worktree of its parent has no path of its own. A
+        // later process must not let it go on in the main checkout.
+        const isolated = x.wants_home or x.home != null or x.parent.workspace.clean_git_env;
+        try x.s.recorder.saveMeta(&x.agent_id, &.{
+            .agent_type = x.d.name,
+            .tool_use_id = x.tool_use_id,
+            .description = x.description,
+            .isolation = if (isolated) "worktree" else null,
+            .worktree_path = if (x.home) |h| h.w.rec.path else null,
+            .worktree_branch = if (x.home) |h| h.w.branch() else null,
+        }, .{ .ctx = x, .func = saved });
+    }
+
+    // ---- the worktree -------------------------------------------------------
+
+    fn moveIn(x: *Child) Allocator.Error!void {
+        const s = x.s;
+        if (x.home != null) return x.livesHere();
+        if (!x.wants_home) return x.connect();
+        try s.homes.make(.{
+            .agent_id = &x.agent_id,
+            .agent_type = x.d.name,
+            .session_id = x.parent.session_id,
+            .cwd = x.cwd,
+            .project_root = x.parent.workspace.project_root,
+        }, &x.cancel, .{ .ctx = x, .func = movedIn });
+    }
+
+    fn movedIn(ctx: *anyopaque, _: *Runtime, m: home_mod.Moved) void {
+        const x = cast(ctx);
+        switch (m) {
+            .canceled => x.canceled(),
+            // Never in the directory of its parent instead.
+            .failed => |why| x.failStart(x.arena.allocator().dupe(u8, why) catch "Out of memory"),
+            .ok => |home| {
+                x.home = home;
+                x.livesHere() catch x.failStart("Out of memory");
+            },
+        }
+    }
+
+    fn livesHere(x: *Child) Allocator.Error!void {
+        const a = x.arena.allocator();
+        const w = &x.home.?.w;
+        x.cwd = try a.dupe(u8, w.cwd);
+        x.tree = .{ .path = try a.dupe(u8, w.rec.path), .branch = try a.dupe(u8, w.branch()) };
+        try x.s.tasks.moveIn(x.task, w.rec.path, w.cwd);
+        if (!x.resumed) try x.saveMeta();
+        if (x.cancel.requested()) return x.canceled();
+        try x.connect();
+    }
+
+    // ---- MCP servers --------------------------------------------------------
+
+    /// Starts the servers that only this agent sees. One in the background can
+    /// outlive the agents above it, and then still needs theirs.
+    fn connect(x: *Child) Allocator.Error!void {
+        const s = x.s;
+        const a = x.arena.allocator();
+        const wanted = try servers.read(a, x.d, s.server_env);
+        for (wanted.warnings) |text| s.warnOnce("{s}", .{text});
+        for (wanted.named) |name| if (s.mcp.find(name) == null)
+            s.warnOnce("Agent type '{s}': there is no MCP server \"{s}\"; the agent starts without it.", .{ x.d.name, name });
+        x.named_servers = try servers.keys(a, wanted.named);
+        var above: std.ArrayList(mcp_config.Server) = .empty;
+        if (x.background) for (x.parent.lineage) |p| {
+            const d: *const Definition = @ptrCast(@alignCast(p));
+            try above.appendSlice(a, (try servers.read(a, d, s.server_env)).own);
+        };
+        x.has_servers = wanted.own.len > 0;
+        x.has_inherited = above.items.len > 0;
+        // Such servers publish a new list of tools at once, also while a call
+        // still uses the old one.
+        if (x.has_servers or x.has_inherited) x.keepTools();
+        const other = try x.inheritedOwner(a);
+        const cont: McpManager.AcquireCont = .{ .ctx = x, .func = acquired };
+        if (x.has_servers) {
+            try s.mcp.acquire(&x.agent_id, wanted.own, cont);
+            x.acquiring += 1;
+        }
+        if (x.has_inherited) {
+            // The first one cannot be taken back without its continuation.
+            if (s.mcp.acquire(other, above.items, cont)) |_| {
+                x.acquiring += 1;
+            } else |e| if (x.acquiring == 0) return e;
+        }
+        if (x.acquiring == 0) return x.enter();
+        x.watch();
+    }
+
+    /// Nobody tells an agent that the one waiting for it was interrupted, and a
+    /// server can take a minute.
+    fn watch(x: *Child) void {
+        x.watcher = x.s.rt.after(watch_ms, .{ .ctx = x, .func = struct {
+            fn on(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
+                const y = cast(ctx.?);
+                y.watcher = null;
+                if (y.acquiring == 0) return;
+                if (y.cancel.requested()) y.releaseServers() else y.watch();
+            }
+        }.on }) catch null;
+    }
+
+    fn keepTools(x: *Child) void {
+        if (x.holding) return;
+        x.s.mcp.hold();
+        x.holding = true;
+    }
+
+    fn inheritedOwner(x: *const Child, a: Allocator) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/inherited", .{x.agent_id});
+    }
+
+    fn acquired(ctx: ?*anyopaque, _: *Runtime, r: McpManager.Acquired) void {
+        const x = cast(ctx.?);
+        x.acquiring -= 1;
+        // As in QC, the agent starts without them.
+        if (!x.cancel.requested()) for (r.failures) |f| x.s.warnOnce("Agent type '{s}': MCP server \"{s}\": {s}", .{ x.d.name, f.server, f.message });
+        if (x.acquiring > 0) return;
+        if (x.watcher) |id| x.s.rt.cancelTimer(id);
+        if (x.cancel.requested()) return x.canceled();
+        x.enter() catch x.failStart("Out of memory");
+    }
+
+    fn releaseServers(x: *Child) void {
+        if (x.has_servers) x.s.mcp.release(&x.agent_id);
+        if (!x.has_inherited) return;
+        var buf: [32]u8 = undefined;
+        x.s.mcp.release(std.fmt.bufPrint(&buf, "{s}/inherited", .{x.agent_id}) catch unreachable); // it fits
+    }
+
+    // ---- the scope ----------------------------------------------------------
+
+    fn enter(x: *Child) Allocator.Error!void {
+        const s = x.s;
+        const a = x.arena.allocator();
+        const d = x.d;
         const tools = switch (try x.buildTools()) {
             .bad => |why| return x.failStart(why),
             .ok => |b| b,
         };
         for (tools.ignored) |entry| s.warnOnce("Agent type '{s}': \"{s}\" in disallowedTools has no effect. Only whole tools and Agent(<type>) can be taken away.", .{ d.name, entry });
+        var workspace: ?c.Workspace = null;
+        if (x.home) |home| {
+            workspace = home.workspace(a, &x.parent.workspace) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unsafe => return x.failStart("Failed to create worktree: the checkout to protect is not known."),
+            };
+            // Whatever it changes there concerns nobody else.
+            if (x.mode == null or x.mode == .default) x.mode = .accept_edits;
+        }
+        var lineage: std.ArrayList(*const anyopaque) = .empty;
+        try lineage.appendSlice(a, x.parent.lineage);
+        if (x.has_servers) try lineage.append(a, x.registered); // lives as long as the registry
         x.scope = try Scope.create(s.rt, .{
             .session_id = x.parent.session_id,
             .model_key = x.model_key,
-            .effort = if (d.effort) |e| @tagName(e) else null,
+            .effort = (if (x.fork) |f| f.effort else null) orelse if (d.effort) |e| @tagName(e) else null,
             .temperature = d.temperature,
             .max_turns = d.max_turns,
             .cwd = x.cwd,
-            .permission_mode = mode,
+            .permission_mode = x.mode,
             .tools = tools.view,
             .parent = x.parent,
             .parent_tool_use_id = x.tool_use_id,
             .agent_id = &x.agent_id,
             .agent_type = d.name,
             .background = x.background,
+            .workspace = workspace,
+            .inherited = if (x.inherited) |*i| i else null,
+            .lineage = lineage.items,
         });
-        if (x.background) {
-            s.mcp.hold();
-            x.holding = true;
-        }
-        try x.save(.running, null, .{ .ctx = x, .func = saved });
-        if (!x.resumed) try s.recorder.saveMeta(&x.agent_id, &.{ .agent_type = d.name, .tool_use_id = x.tool_use_id, .description = x.description }, .{ .ctx = x, .func = saved });
-        if (d.timeout_minutes) |n| x.timer = try s.rt.after(@as(u64, n) * 60_000, .{ .ctx = x, .func = expired });
-        // Whoever waits for the start should not wait for git as well.
-        if (x.started != null) return s.rt.spawn(.{ .ctx = x, .func = linked }, linkFirst, x);
+        if (x.home) |home| try home.follow(x.scope.?);
+        if (x.background) x.keepTools();
         try s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x);
     }
 
@@ -656,8 +923,8 @@ const Child = struct {
         const x = cast(ctx.?);
         x.takeLink();
         x.tellStarted();
-        if (x.scope.?.cancel.requested()) return x.canceled();
-        x.s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x) catch x.failStart("Out of memory");
+        if (x.cancel.requested()) return x.canceled();
+        x.moveIn() catch x.failStart("Out of memory");
     }
 
     fn takeLink(x: *Child) void {
@@ -675,7 +942,11 @@ const Child = struct {
 
     fn buildTools(x: *Child) Allocator.Error!toolset.Built {
         const s = x.s;
-        const built = try toolsFor(s, x.arena.allocator(), x.d, x.parent, x.background);
+        const a = x.arena.allocator();
+        const got: McpManager.Acquired = if (x.has_servers) try s.mcp.acquired(&x.agent_id, a) else .{};
+        // Some of its servers can be the same as those of the session.
+        const named = try std.mem.concat(a, []const u8, &.{ x.named_servers, got.session_servers });
+        const built = try toolsFor(s, a, x.d, x.parent, x.background, got.tool_names, named);
         x.generation = s.tools.generation();
         x.parent_tools = x.parent.tools;
         return built;
@@ -694,6 +965,7 @@ const Child = struct {
             .output_path = x.output_path,
             .transcript_path = x.transcript_path,
             .status = status,
+            .worktree_path = if (x.tree) |t| (if (t.kept) t.path else null) else null,
             .summary = summary,
             .result = if (status == .running) null else x.final_text orelse x.error_text,
             .created_ms = x.created_ms,
@@ -735,12 +1007,16 @@ const Child = struct {
         const a = x.arena.allocator();
         const io = s.rt.io;
         const cwd = x.scope.?.cwd;
-        x.ready.is_git = (instructions.gitRoot(a, io, cwd) catch null) != null;
-        x.ready.branch = instructions.gitBranch(a, io, cwd) catch null;
+        if (instructions.gitRoot(a, io, cwd) catch null) |root| {
+            x.ready.is_git = true;
+            x.ready.is_worktree = instructions.isWorktree(a, io, root) catch false;
+        }
+        x.ready.branch = if (x.tree) |t| t.branch else instructions.gitBranch(a, io, cwd) catch null;
         if (x.ready.output_path == null) x.link();
         if (x.d.bare or x.resumed) return .{};
         // Collected anew: the session may be old, and the directory another.
         x.ready.git_status = git_context.collect(a, io, s.env, cwd, &x.scope.?.cancel);
+        if (x.fork != null) return .{}; // as in QC, without AGENTS.md
         if (s.has_instructions) {
             x.ready.instructions = s.shared_instructions;
         } else {
@@ -755,7 +1031,56 @@ const Child = struct {
         const x = cast(ctx.?);
         x.takeLink();
         if (x.scope.?.cancel.requested()) return x.canceled();
+        x.preload() catch x.failStart("Out of memory");
+    }
+
+    // ---- skills and hooks ---------------------------------------------------
+
+    fn preload(x: *Child) Allocator.Error!void {
+        const s = x.s;
+        if (x.resumed or x.d.skills.len == 0) return x.greet();
+        try preload_mod.start(s.rt, x.arena.allocator(), .{
+            .names = x.d.skills,
+            .catalog = s.skills,
+            .body = s.skill_body,
+            .hooks = x.svc.hooks,
+            .scope = x.scope.?,
+        }, .{ .ctx = x, .func = preloadedAll });
+    }
+
+    fn preloadedAll(ctx: *anyopaque, _: *Runtime, r: preload_mod.Result) void {
+        const x = cast(ctx);
+        if (x.scope.?.cancel.requested()) return x.canceled();
+        switch (r) {
+            .failed => |why| x.failStart(why),
+            .ok => |texts| {
+                x.preloaded = texts;
+                x.greet() catch x.failStart("Out of memory");
+            },
+        }
+    }
+
+    /// Tells hooks that it starts. They cannot prevent it.
+    fn greet(x: *Child) Allocator.Error!void {
+        if (x.fork) |f| {
+            if (f.hooks == .object) try x.s.hooks.registerScoped(&x.agent_id, f.hooks, .fork);
+            return x.talk();
+        }
+        const h = x.svc.hooks;
+        h.fire(h.ptr, x.scope.?, .SubagentStart, json.emptyObject(), .{ .ctx = x, .func = greeted });
+    }
+
+    fn greeted(ctx: ?*anyopaque, _: *Runtime, o: *const c.HookOutcome) void {
+        const x = cast(ctx.?);
+        if (x.scope.?.cancel.requested()) return x.canceled();
+        x.takeHints(o) catch return x.failStart("Out of memory");
         x.talk() catch x.failStart("Out of memory");
+    }
+
+    fn takeHints(x: *Child, o: *const c.HookOutcome) Allocator.Error!void {
+        x.hints = try dupeAll(x.arena.allocator(), o.reminders);
+        // As in QC, only now: its own hooks do not hear about the start.
+        if (x.d.hooks == .object) try x.s.hooks.registerScoped(&x.agent_id, x.d.hooks, .agent);
     }
 
     /// Puts the first message together and starts the Turn.
@@ -785,21 +1110,28 @@ const Child = struct {
             try x.side.?.restore(x.entries);
             try resume_session.restoreFiles(&scope.read_state, x.entries);
             // It knows the rest.
-            return x.ask(task, system, try a.dupe(Block, &.{task}));
+            var again: std.ArrayList(Block) = .empty;
+            for (x.hints) |text| try again.append(a, .{ .text = .{ .text = text } });
+            try again.append(a, task);
+            return x.ask(task, system, again.items);
         }
 
         const about = try prompt.context(a, .{
             .cwd = scope.cwd,
             .add_dirs = scope.workspace.write_roots[1..], // the first is the workspace itself
             .is_git = x.ready.is_git,
+            .is_worktree = x.ready.is_worktree,
             .shell = util.getenv(s.env, "SHELL"),
             .model = x.modelId(),
             .instructions = x.ready.instructions,
+            .worktree = if (x.home) |home| try home.context(a) else null,
+            .preloaded = x.preloaded,
             .git_status = x.ready.git_status,
             .date = try prompt.localDate(a, s.rt.io),
             .bypass = s.engine.effectiveMode(scope) == .bypass_permissions and scope.tools.contains("Bash"),
         });
         var blocks: std.ArrayList(Block) = .empty;
+        for (x.hints) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         try blocks.appendSlice(a, about[0..prompt.general_blocks]);
         for (try x.news(a)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         try blocks.appendSlice(a, about[prompt.general_blocks..]);
@@ -820,6 +1152,9 @@ const Child = struct {
             .drain_input = .{ .ptr = x, .func = drain },
             .before_request = &x.before_request,
             .on_overflow = x.compactor.onOverflow(),
+            .overlay = if (x.fork) |f| .{ .allowed_tools = f.tools } else null,
+            .end_hooks = x.fork == null,
+            .transcript_path = x.transcript_path,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => unreachable, // the scope is new
@@ -905,6 +1240,7 @@ const Child = struct {
     fn emit(ptr: *anyopaque, scope: *const c.Scope, f: c.Frame) void {
         const x = cast(ptr);
         const s = x.s;
+        if (x.fork != null) return; // the call has a result, that is all
         const out = s.svc.output;
         switch (f) {
             .assistant => |m| {
@@ -945,7 +1281,7 @@ const Child = struct {
         x.terminate = if (x.timed_out) .timeout else if (x.broken) .failed else .aborted;
         x.error_text = if (x.timed_out) "Agent timed out." else if (x.broken) x.broken_buf[0..x.broken_len] else "Operation cancelled by user";
         // Nobody sees the call that was refused, so the report has the reason.
-        if (x.terminate == .aborted and x.background and !x.stopped()) if (x.scope.?.refusal) |why| {
+        if (x.terminate == .aborted and x.background and !x.stopped()) if (x.scope) |scope| if (scope.refusal) |why| {
             x.error_text = why;
         };
         x.end();
@@ -961,8 +1297,9 @@ const Child = struct {
         const x = cast(ctx);
         const s = x.s;
         const a = x.arena.allocator();
-        // As in QC, no result counts what agents in the background use.
-        if (s.used) |u| if (!inBackground(x.scope.?)) u.func(u.ptr, &r.usage);
+        // As in QC, no result counts what agents in the background and skills
+        // of their own use.
+        if (s.used) |u| if (x.fork == null and !inBackground(x.scope.?)) u.func(u.ptr, &r.usage);
         switch (r.outcome) {
             .aborted => return x.canceled(),
             .end_turn, .max_turns => {
@@ -980,6 +1317,7 @@ const Child = struct {
                     };
                 }
                 if (x.error_text == null) x.error_text = a.dupe(u8, message) catch "Out of memory";
+                if (r.err) |e| x.failure = e.clone(a) catch null;
             },
         }
         x.end();
@@ -1024,7 +1362,7 @@ const Child = struct {
         if (!x.parking and s.tasks.ownsLiveShell(&x.agent_id) and util.monoMs(s.rt.io) < x.shells_until) {
             if (s.rt.after(shell_poll_ms, .{ .ctx = x, .func = lookAgain })) |_| return else |_| {}
         }
-        const side = x.side orelse return x.record();
+        const side = x.side orelse return x.moveOut();
         x.side = null;
         const log = side.log();
         if (s.data == null and s.ended != null) x.kept = keepHistory(x.arena.allocator(), log) catch &.{};
@@ -1044,10 +1382,36 @@ const Child = struct {
     }
 
     fn closed(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
-        cast(ctx.?).record();
+        cast(ctx.?).moveOut();
+    }
+
+    /// Removes the worktree when the agent left nothing there. Not while its
+    /// commands may still write: then the worktree waits with it.
+    fn moveOut(x: *Child) void {
+        const s = x.s;
+        const home = x.home orelse return x.record();
+        // Agents that it started can go on there; `tidy` looks after them.
+        if (x.parking or s.tasks.worksIn(home.w.root)) {
+            if (x.tree) |*t| t.note = home.note(x.arena.allocator(), s.homes.host.config_dir_name, true) catch null;
+            return x.record();
+        }
+        x.home = null;
+        x.leaving = home; // valid until the continuation returns
+        s.homes.leave(home, !s.tasks.ownsLiveShell(&x.agent_id), .{ .ctx = x, .func = struct {
+            fn on(ctx: ?*anyopaque, _: *Runtime, r: Runtime.Result) void {
+                const y = cast(ctx.?);
+                if (y.tree) |*t| {
+                    t.kept = !r.ok;
+                    t.note = y.leaving.?.note(y.arena.allocator(), y.s.homes.host.config_dir_name, t.kept) catch null;
+                }
+                y.record();
+            }
+        }.on });
     }
 
     fn record(x: *Child) void {
+        // It has no record, but what `saveMeta` was given still needs `x`.
+        if (x.fork != null) return x.s.recorder.barrier(.{ .ctx = x, .func = over }) catch x.finish();
         const killed = if (x.background) x.stopped() else x.terminate == .aborted;
         const text = std.fmt.allocPrint(x.arena.allocator(), "Agent \"{s}\" {s}", .{
             if (util.trimSpace(x.description).len > 0) x.description else x.d.name,
@@ -1076,17 +1440,25 @@ const Child = struct {
             .agent_type = x.d.name,
             .final_text = x.final_text,
             .error_text = x.error_text,
+            .failure = x.failure,
             .max_turns = x.d.max_turns,
             .output_path = x.output_path,
             .transcript_path = x.transcript_path,
             .tokens = used.input + used.output,
             .tool_uses = if (x.scope) |scope| scope.tool_uses else 0,
             .duration_ms = @intCast(util.monoMs(s.rt.io) - x.started_ms),
+            .worktree = if (x.tree) |t| (if (t.kept) .{ .path = t.path, .branch = t.branch } else null) else null,
+            .note = if (x.tree) |t| t.note else null,
         };
+        // The next run gets it, or `tidy` when there is none.
+        if (x.home) |home| {
+            x.home = null;
+            s.homes.park(home);
+        }
         // A refused question that stops only the agent is a failure of its own.
         const killed = x.terminate == .aborted and x.stopped();
         // Stopped after the record of its end was written.
-        if (x.background and x.task.status == .killed) x.save(.cancelled, null, .{}) catch {};
+        if (x.background and x.fork == null and x.task.status == .killed) x.save(.cancelled, null, .{}) catch {};
         const messages = s.tasks.inbox.takeKind(&x.agent_id, .messages, x.arena.allocator()) catch &.{};
         const waiting = x.parking and !x.stopped() and s.tasks.waitsForShell(&x.agent_id);
         if (!waiting) s.tasks.inbox.purge(&x.agent_id);
@@ -1102,8 +1474,13 @@ const Child = struct {
             .result = full orelse if (x.background) x.error_text else x.final_text orelse x.error_text,
             .max_turns = if (x.terminate == .max_turns) x.d.max_turns else null,
             .usage = .{ .tokens = o.tokens, .tool_uses = o.tool_uses, .duration_ms = o.duration_ms },
+            .worktree_path = if (o.worktree) |w| w.path else null,
+            .worktree_branch = if (o.worktree) |w| w.branch else null,
+            .note = o.note,
         });
         if (x.slot) |*slot| slot.release();
+        x.releaseServers();
+        s.hooks.clearScoped(&x.agent_id);
         s.registry.dropAgent(&x.agent_id);
         s.skills.dropAgent(&x.agent_id);
         s.mcp.dropAgent(&x.agent_id);

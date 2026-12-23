@@ -11,6 +11,7 @@
 const Background = @This();
 
 const std = @import("std");
+const util = @import("../base/util.zig");
 const ids = @import("../base/ids.zig");
 const c = @import("../runtime/contracts.zig");
 const Tasks = @import("../runtime/tasks.zig");
@@ -19,6 +20,8 @@ const subagent = @import("subagent.zig");
 const task_record = @import("task_record.zig");
 const Registry = @import("registry.zig");
 const origin = @import("origin.zig");
+const home_mod = @import("home.zig");
+const Home = home_mod.Home;
 const Agents = subagent.Agents;
 const Allocator = std.mem.Allocator;
 const Runtime = c.Runtime;
@@ -36,6 +39,9 @@ starting: std.StringArrayHashMapUnmanaged(*Start) = .empty,
 histories: std.StringArrayHashMapUnmanaged(*History) = .empty,
 /// Agents that could not be woken, by id.
 retries: std.StringArrayHashMapUnmanaged(*Retry) = .empty,
+/// Messages to agents of an earlier process, whose records are being read. The
+/// list belongs to `send_message.zig`.
+lookups: ?*anyopaque = null,
 closed: bool = false,
 
 const History = struct { arena: std.heap.ArenaAllocator, messages: []const c.Message };
@@ -105,7 +111,13 @@ fn changed(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
     b.look();
 }
 
+/// Leaves the worktrees of agents that do not wait any more.
+pub fn tidy(b: *Background) void {
+    b.agents.homes.tidy(b.agents.tasks, b.starting);
+}
+
 fn look(b: *Background) void {
+    b.tidy();
     if (b.closed) return;
     for (b.agents.tasks.list.items) |e| {
         const x = &e.task;
@@ -211,6 +223,7 @@ fn parkedStopped(ptr: *anyopaque, x: *const Tasks.Task) void {
         .tool_use_id = x.tool_use_id,
         .output_path = x.output_path,
         .transcript_path = if (s.data) |data| Sidechain.file(arena.allocator(), data, b.main.session_id, g.agent_id) catch return else "",
+        .worktree_path = g.worktree_path,
         .status = .cancelled,
         .result = g.result,
         .created_ms = x.started_ms,
@@ -233,14 +246,17 @@ pub const Target = struct {
     model_key: []const u8,
     /// The call that its frames belong to.
     tool_use_id: ?[]const u8,
-    /// Where it worked; null when nobody knows.
+    /// Where it worked; null for an agent of an earlier process, whose metadata
+    /// then says whether it had a worktree.
     cwd: ?[]const u8 = null,
+    /// It works only there, or not at all.
+    worktree: ?[]const u8 = null,
     parent: *c.Scope,
 };
 
 pub fn targetOf(x: *const Tasks.Task) Target {
     const g = x.agent.?;
-    return .{ .agent_id = g.agent_id, .task_id = x.public_id, .name = g.name, .agent_type = g.agent_type, .description = x.description, .model_key = g.model_key, .tool_use_id = x.tool_use_id, .cwd = g.cwd, .parent = x.scope };
+    return .{ .agent_id = g.agent_id, .task_id = x.public_id, .name = g.name, .agent_type = g.agent_type, .description = x.description, .model_key = g.model_key, .tool_use_id = x.tool_use_id, .cwd = g.cwd, .worktree = g.home, .parent = x.scope };
 }
 
 /// Valid only during the call.
@@ -269,8 +285,12 @@ const Start = struct {
     /// Only the worker uses it while it reads.
     history: ?std.heap.ArenaAllocator,
     entries: []const c.Entry = &.{},
+    /// Its worktree, until the agent has it.
+    home: ?*Home = null,
 
     fn destroy(x: *Start) void {
+        // It can still be waiting for its commands.
+        if (x.home) |home| x.b.agents.homes.park(home);
         if (x.history) |*h| h.deinit();
         x.target.parent.release();
         var arena = x.arena; // holds `x` itself
@@ -310,6 +330,7 @@ fn start(b: *Background, t: Target, why: Why, text: ?[]const u8, cont: ?AnswerCo
     inline for (.{ "agent_id", "task_id", "name", "agent_type", "description", "model_key" }) |name| @field(x.target, name) = try a.dupe(u8, @field(t, name));
     if (t.tool_use_id) |id| x.target.tool_use_id = try a.dupe(u8, id);
     if (t.cwd) |dir| x.target.cwd = try a.dupe(u8, dir);
+    if (t.worktree) |dir| x.target.worktree = try a.dupe(u8, dir);
     if (text) |s_| try x.texts.append(a, try a.dupe(u8, s_));
     try b.starting.put(gpa, x.target.agent_id, x);
     errdefer _ = b.starting.swapRemove(x.target.agent_id);
@@ -338,22 +359,55 @@ fn load(_: Allocator, x: *Start) Runtime.Result {
     const s = x.b.agents;
     const got = Sidechain.load(x.history.?.allocator(), s.rt.io, s.data.?, x.b.main.session_id, x.target.agent_id) catch |e| return .{ .ok = false, .text = @errorName(e) };
     if (got) |l| x.entries = l.entries;
+    if (x.target.cwd) |dir| {
+        // One without a worktree of its own can have worked in that of the agent
+        // that started it, which is removed when nothing changed there.
+        if (x.target.worktree == null and !util.exists(s.rt.io, dir)) return .{ .ok = false, .text = "the directory it worked in no longer exists." };
+        return .{};
+    }
+    const a = x.history.?.allocator();
+    // Without it nobody knows whether the agent may work in the directory of
+    // its parent.
+    const meta = task_record.readMeta(a, s.rt.io, s.data.?, x.b.main.session_id, x.target.agent_id) catch return .{ .ok = false, .text = "Out of memory" };
+    const m = meta orelse return .{ .ok = false, .text = "Its metadata was not saved." };
+    if (m.isolation != null and std.mem.eql(u8, m.isolation.?, "worktree")) x.target.worktree = m.worktree_path orelse return .{ .ok = false, .text = "it has no worktree of its own to go on in." };
     return .{};
 }
 
 fn loaded(ctx: ?*anyopaque, _: *Runtime, r: Runtime.Result) void {
     const x: *Start = @ptrCast(@alignCast(ctx.?));
-    const b = x.b;
+    const homes = &x.b.agents.homes;
+    if (!r.ok) return x.b.proceed(x, r.text);
+    const path = x.target.worktree orelse return x.b.proceed(x, null);
+    x.home = homes.take(x.target.agent_id);
+    if (x.home != null) return x.b.proceed(x, null);
+    homes.open(x.target.agent_id, path, x.b.main.session_id, &x.b.agents.rt.root_cancel, .{ .ctx = x, .func = opened }) catch x.b.proceed(x, "Out of memory");
+}
+
+fn opened(ctx: *anyopaque, _: *Runtime, m: home_mod.Moved) void {
+    const x: *Start = @ptrCast(@alignCast(ctx));
+    switch (m) {
+        .ok => |home| {
+            x.home = home;
+            x.b.proceed(x, null);
+        },
+        .canceled => x.b.proceed(x, "The session is closing."),
+        .failed => |why| x.b.proceed(x, why),
+    }
+}
+
+/// `wrong`: why it cannot go on.
+fn proceed(b: *Background, x: *Start, wrong: ?[]const u8) void {
     // From here on it counts as running, or it failed.
     _ = b.starting.swapRemove(x.target.agent_id);
-    const problem = if (r.ok) b.go(x) catch "Out of memory" else r.text;
+    const problem: ?[]const u8 = if (wrong) |w| w else b.go(x) catch "Out of memory";
     if (problem) |why| {
         x.answer(.{ .failed = why });
         const by_message = x.why == .message;
         if (!by_message) b.again(x.target.agent_id, why);
         x.destroy();
         // A command can have reported in the meantime.
-        if (by_message) b.look();
+        if (by_message) b.look() else b.tidy();
     }
 }
 
@@ -384,7 +438,10 @@ fn go(b: *Background, x: *Start) Allocator.Error!?[]const u8 {
     }
     try texts.appendSlice(a, x.texts.items);
     const prompt = try std.mem.join(a, "\n\n", texts.items);
+    const home = x.home;
+    x.home = null; // the agent has it, unless this fails
     subagent.launch(s, .{
+        .home = home,
         .parent = t.parent,
         .definition = d,
         .prompt = prompt,
@@ -396,6 +453,7 @@ fn go(b: *Background, x: *Start) Allocator.Error!?[]const u8 {
         .earlier = &earlier,
         .cwd = t.cwd,
     }, null) catch |e| {
+        x.home = home;
         for (notices) |n| s.tasks.inbox.push(n) catch {}; // for the next attempt
         return e;
     };

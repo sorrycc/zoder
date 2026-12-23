@@ -81,14 +81,21 @@ pub fn run(rt: *Runtime, tasks: *Tasks, background: *Background, recorder: *Reco
     background.close();
     tasks.stopAll(if (hurried) .shutdown else .wait_ceiling);
     var limit = util.monoMs(rt.io) + @as(i64, if (hurried) hurried_limit_ms else stop_limit_ms);
-    while ((tasks.running() > 0 or background.starting.count() > 0) and util.monoMs(rt.io) < limit) {
+    const left = struct {
+        /// Worktrees count until they were checked.
+        fn left(t: *Tasks, b: *Background) bool {
+            b.tidy();
+            return t.running() > 0 or b.starting.count() > 0 or b.agents.homes.busy();
+        }
+    }.left;
+    while (left(tasks, background) and util.monoMs(rt.io) < limit) {
         try pumpFor(rt, 100);
         if (hurried or !rt.root_cancel.requested()) continue;
         // The signal came while they were stopping.
         hurried = true;
         limit = @min(limit, util.monoMs(rt.io) + hurried_limit_ms);
     }
-    if (tasks.running() == 0 and background.starting.count() == 0) return true;
+    if (!left(tasks, background)) return true;
 
     // The records say at least how far it got.
     var written = false;

@@ -36,7 +36,7 @@ pub fn tool(arena: Allocator, b: *Background) Allocator.Error!c.Tool {
 }
 
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
-    return .{ .read_only = true, .concurrency_safe = true };
+    return .{ .read_only = true, .concurrency_safe = true, .ordered = true };
 }
 
 /// It reaches only agents of this session, whose tools are checked anyway.
@@ -70,6 +70,8 @@ const Send = struct {
     agent_id: []const u8 = "",
     status: []const u8 = "",
     record: ?task_record.Record = null,
+    /// Its record is read after that of this one.
+    next: ?*Send = null,
 
     fn finish(x: *Send, v: Allocator.Error!json.Value) void {
         const a = x.call.arena;
@@ -130,7 +132,15 @@ fn begin(b: *Background, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!vo
     }
     // An agent of an earlier process: only the id of its task finds it.
     if (b.agents.data == null) return unreachableAgent(x);
+    // One after the other, or two messages could change places.
+    if (b.lookups) |first| {
+        var last: *Send = @ptrCast(@alignCast(first));
+        while (last.next) |y| last = y;
+        last.next = x;
+        return;
+    }
     try b.agents.rt.spawn(.{ .ctx = x, .func = looked }, look, x);
+    b.lookups = x;
 }
 
 fn unreachableAgent(x: *Send) void {
@@ -146,6 +156,18 @@ fn look(_: Allocator, x: *Send) c.Runtime.Result {
 
 fn looked(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
     const x: *Send = @ptrCast(@alignCast(ctx.?));
+    const b = x.b;
+    var next = x.next;
+    deliver(x); // `x` can be gone after this
+    while (next) |y| {
+        if (b.agents.rt.spawn(.{ .ctx = y, .func = looked }, look, y)) |_| break else |_| {}
+        next = y.next;
+        unreachableAgent(y);
+    }
+    b.lookups = next;
+}
+
+fn deliver(x: *Send) void {
     const r = x.record orelse return unreachableAgent(x);
     // It can be an earlier task of an agent that this process knows.
     if (x.b.agents.tasks.agentById(r.agent_id)) |t| return toAgent(x, t) catch unreachableAgent(x);

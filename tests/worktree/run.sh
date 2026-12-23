@@ -1,19 +1,22 @@
 #!/bin/bash
-# Tests of src/agent/worktree.zig in throwaway repositories:
+# Tests of src/agent/worktree.zig, and with agents.py of agents that use it, in
+# throwaway repositories:
 #
 #   tests/worktree/run.sh [git binary...]
 #
 # Without arguments: the first git in PATH and /usr/bin/git. Never touches a
 # real repository or the configuration of the user, and needs no network.
-# Numbers in names are those of the design, 05 §13.14. Scenarios that need an
-# agent follow with task 13.
+# Numbers in names are those of the design, 05 §13.14. The one that needs the
+# source of QC, 18, is in qc.ts.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
+here=$PWD
 if [ -z "${PROBE:-}" ]; then
-  zig build worktree-probe || exit 1
+  zig build install worktree-probe || exit 1
   PROBE=$PWD/zig-out/bin/worktree-probe
 fi
 export PROBE
+export ZIG_SDK_BIN=${ZIG_SDK_BIN:-$PWD/zig-out/bin/qodercli-zig}
 
 if [ "${WORKTREE_GIT:-}" = "" ]; then
   gits=("$@")
@@ -603,5 +606,6 @@ for g in race changes trouble files plain submodules base directories interrupte
   checks=$((checks + c))
   failures=$((failures + f))
 done
+PYTHONDONTWRITEBYTECODE=1 python3 "$here/tests/worktree/agents.py" || failures=$((failures + 1))
 echo "$((checks - failures))/$checks checks passed with $version"
 [ $failures -eq 0 ]

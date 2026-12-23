@@ -75,8 +75,7 @@ pub fn build(a: Allocator, options: Options) error{ OutOfMemory, NotPrivate }!Bu
     var ignored: std.ArrayList([]const u8) = .empty;
     for (d.disallowed_tools) |entry| {
         if (agentTypes(entry)) |list| {
-            var it = std.mem.splitScalar(u8, list, ',');
-            while (it.next()) |t| if (util.trimSpace(t).len > 0) try types.append(a, util.trimSpace(t));
+            try splitTypes(a, &types, list);
         } else if (d.source != .builtin and std.mem.findScalar(u8, entry, '(') != null) try ignored.append(a, entry);
     }
 
@@ -97,6 +96,47 @@ pub fn build(a: Allocator, options: Options) error{ OutOfMemory, NotPrivate }!Bu
     if (builtin.refusal(d, view)) |text| return .{ .bad = text };
     if (view.names.len == 0) return .{ .bad = try std.fmt.allocPrint(a, "Agent type '{s}' is unavailable because its resolved tool set is empty.", .{d.name}) };
     return .{ .ok = .{ .view = view, .ignored = ignored.items } };
+}
+
+/// What a definition leaves of the tools when the main conversation is an agent
+/// of its type. Everything is in `a`.
+pub const MainLimits = struct {
+    deny: []const []const u8 = &.{},
+    deny_types: []const []const u8 = &.{},
+    /// From `Agent(a, b)` in its tools; null for all.
+    allow_types: ?[]const []const u8 = null,
+};
+
+pub fn mainLimits(a: Allocator, d: *const Definition, registry: *const c.Registry) Allocator.Error!MainLimits {
+    var named = d.*;
+    if (d.tools) |list| named.tools = try mcpRules(a, list);
+    named.disallowed_tools = try mcpRules(a, d.disallowed_tools);
+    const o: Options = .{ .definition = &named, .parent = &.{}, .registry = registry, .depth = 0, .max_depth = 1, .background = false };
+    var deny: std.ArrayList([]const u8) = .empty;
+    var hidden = false;
+    for (registry.entries.items) |*e| {
+        const name = e.tool.spec.name;
+        if (takenAway(&o, name) or !selects(&o, name)) try deny.append(a, name) else hidden = hidden or e.tool.deferred;
+    }
+    if (hidden) {
+        // Without these nothing could be done with the others.
+        var kept: usize = 0;
+        for (deny.items) |name| if (!listed(&mcp_entries, name) or takenAway(&o, name)) {
+            deny.items[kept] = name;
+            kept += 1;
+        };
+        deny.shrinkRetainingCapacity(kept);
+    }
+    var only: std.ArrayList([]const u8) = .empty;
+    if (d.tools) |list| for (list) |entry| if (agentTypes(entry)) |types| try splitTypes(a, &only, types);
+    var without: std.ArrayList([]const u8) = .empty;
+    for (d.disallowed_tools) |entry| if (agentTypes(entry)) |types| try splitTypes(a, &without, types);
+    return .{ .deny = deny.items, .deny_types = without.items, .allow_types = if (only.items.len > 0) only.items else null };
+}
+
+fn splitTypes(a: Allocator, out: *std.ArrayList([]const u8), list: []const u8) Allocator.Error!void {
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |t| if (util.trimSpace(t).len > 0) try out.append(a, util.trimSpace(t));
 }
 
 /// The entries with the names of MCP tools as the registry spells them.
@@ -136,6 +176,11 @@ fn selects(o: *const Options, name: []const u8) bool {
 fn refuses(o: *const Options, name: []const u8) bool {
     if (listed(&names.never, name)) return true;
     if (std.mem.eql(u8, name, "Agent") and o.depth >= o.max_depth) return true;
+    return takenAway(o, name);
+}
+
+/// By `disallowedTools`.
+fn takenAway(o: *const Options, name: []const u8) bool {
     for (o.definition.disallowed_tools) |entry| {
         if (std.mem.eql(u8, entry, "*") or matches(o, entry, name)) return true;
         // Every type, as in permission rules.

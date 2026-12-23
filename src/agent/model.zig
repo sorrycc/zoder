@@ -86,6 +86,11 @@ pub fn choose(a: Allocator, catalog: providers.Catalog, env: []const u8, wanted:
     };
 }
 
+/// The main conversation cannot be an agent whose model does not exist.
+pub fn notApplied(a: Allocator, name: []const u8, agent: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "Could not apply model \"{s}\" for session agent \"{s}\".", .{ name, agent });
+}
+
 fn inherits(name: []const u8) bool {
     return std.mem.eql(u8, name, "inherit");
 }

@@ -128,12 +128,16 @@ pub const ViewFilter = struct {
     allow: ?[]const []const u8 = null,
     deny: []const []const u8 = &.{},
     deny_agent_types: []const []const u8 = &.{},
+    /// Of the main view only; null allows all.
+    allow_agent_types: ?[]const []const u8 = null,
 };
 
 /// Immutable. `names` is in byte order, which keeps request prefixes stable.
 pub const ToolView = struct {
     names: []const []const u8 = &.{},
     denied_agent_types: []const []const u8 = &.{},
+    /// null allows all. Child agents have the limit of their parent, too.
+    allowed_agent_types: ?[]const []const u8 = null,
 
     pub fn contains(v: *const ToolView, canonical: []const u8) bool {
         for (v.names) |n| if (std.mem.eql(u8, n, canonical)) return true;
@@ -151,7 +155,7 @@ pub const ToolView = struct {
         }
         std.mem.sort([]const u8, names.items, {}, lessThan);
         const v = try arena.create(ToolView);
-        v.* = .{ .names = names.items, .denied_agent_types = f.deny_agent_types };
+        v.* = .{ .names = names.items, .denied_agent_types = f.deny_agent_types, .allowed_agent_types = f.allow_agent_types };
         return v;
     }
 
@@ -174,6 +178,7 @@ pub const ToolView = struct {
         v.* = .{
             .names = names.items,
             .denied_agent_types = try std.mem.concat(arena, []const u8, &.{ parent.denied_agent_types, f.deny_agent_types }),
+            .allowed_agent_types = parent.allowed_agent_types,
         };
         return v;
     }
@@ -181,7 +186,11 @@ pub const ToolView = struct {
     /// A copy that depends on nothing else.
     pub fn clone(v: *const ToolView, a: Allocator) error{OutOfMemory}!*ToolView {
         const out = try a.create(ToolView);
-        out.* = .{ .names = try dupeList(a, v.names), .denied_agent_types = try dupeList(a, v.denied_agent_types) };
+        out.* = .{
+            .names = try dupeList(a, v.names),
+            .denied_agent_types = try dupeList(a, v.denied_agent_types),
+            .allowed_agent_types = if (v.allowed_agent_types) |list| try dupeList(a, list) else null,
+        };
         return out;
     }
 

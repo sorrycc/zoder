@@ -34,6 +34,10 @@ pub const Options = struct {
     on_overflow: ?c.OnOverflow = null,
     /// Of a skill that the user started. Copied.
     overlay: ?c.QueryOverlay = null,
+    /// Tell hooks how the Turn ends.
+    end_hooks: bool = true,
+    /// Of an agent, for its hooks; "" for none.
+    transcript_path: []const u8 = "",
 };
 
 pub const StartError = error{ OutOfMemory, Busy };
@@ -413,13 +417,21 @@ fn answered(t: *Turn) error{OutOfMemory}!void {
 
 const AfterHook = fn (*Turn, *const c.HookOutcome) error{OutOfMemory}!void;
 
-/// Tells Stop hooks that the main agent is about to stop. Other agents have
-/// an event of their own.
+/// Tells hooks that the agent is about to stop. Child agents have an event of
+/// their own.
 fn fireStop(t: *Turn, comptime next: AfterHook) void {
-    if (t.scope.agent_id != null) return next(t, &.{}) catch t.fail(oom);
-    const input = json.object(t.step.allocator(), .{ .stop_hook_active = t.continuations > 0, .last_assistant_message = t.last_answer.items }) catch return t.fail(oom);
+    if (!t.opts.end_hooks) return next(t, &.{}) catch t.fail(oom);
+    const a = t.step.allocator();
+    const active = t.continuations > 0;
+    const child = t.scope.agent_id != null;
+    const answer = t.last_answer.items;
+    const input = (if (child) json.object(a, .{
+        .stop_hook_active = active,
+        .agent_transcript_path = @as(?[]const u8, if (t.opts.transcript_path.len > 0) t.opts.transcript_path else null),
+        .last_assistant_message = @as(?[]const u8, if (answer.len > 0) answer else null),
+    }) else json.object(a, .{ .stop_hook_active = active, .last_assistant_message = answer })) catch return t.fail(oom);
     const h = t.svc.hooks;
-    h.fire(h.ptr, t.scope, .Stop, input, .{ .ctx = t, .func = struct {
+    h.fire(h.ptr, t.scope, if (child) .SubagentStop else .Stop, input, .{ .ctx = t, .func = struct {
         fn on(ctx: ?*anyopaque, _: *Runtime, o: *const c.HookOutcome) void {
             const x: *Turn = @ptrCast(@alignCast(ctx.?));
             next(x, o) catch x.fail(oom);
@@ -713,7 +725,7 @@ fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) 
 fn fail(t: *Turn, e: types.ModelError) void {
     t.emitSynthetic(e.message) catch {};
     t.failure = e;
-    if (t.scope.agent_id != null) return t.failed();
+    if (!t.opts.end_hooks) return t.failed();
     // `e` lives in the step arena, which stays until the Turn is over.
     const input = json.object(t.step.allocator(), .{
         .@"error" = failureName(e.kind),

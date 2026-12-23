@@ -222,6 +222,10 @@ const CallRun = struct {
     hook_stop: bool = false,
     /// Changes the mode after this call, not during it.
     late_updates: []const c.PermissionUpdate = &.{},
+    /// It may run, but an earlier `ordered` call has not begun.
+    waits: bool = false,
+    /// The tool runs, or never will.
+    begun: bool = false,
     /// A hook gave another result.
     replaced: bool = false,
     /// What a hook left of the file that the call wrote; null: nothing readable.
@@ -549,7 +553,33 @@ const CallRun = struct {
 
     fn execute(x: *CallRun) void {
         if (x.call.cancel.requested()) return x.fail(canceled_text);
+        if (x.ordered() and x.follows()) {
+            x.waits = true;
+            return;
+        }
+        x.begun = true;
         x.tool.?.vtable.run(x.tool.?.ptr, x.call, .{ .ctx = x, .func = afterRun });
+        // One that waits still counts as active, so the batch has not ended.
+        if (x.ordered()) x.wakeNext();
+    }
+
+    fn ordered(x: *const CallRun) bool {
+        const tool = x.tool orelse return false;
+        return tool.vtable.traits(tool.ptr, x.call).ordered;
+    }
+
+    /// Whether an earlier call has to begin first.
+    fn follows(x: *const CallRun) bool {
+        for (x.run.calls[0..x.index]) |*y| if (!y.begun and y.ordered()) return true;
+        return false;
+    }
+
+    fn wakeNext(x: *CallRun) void {
+        for (x.run.calls[x.index + 1 ..]) |*y| if (!y.begun and y.ordered()) {
+            if (!y.waits or y.follows()) return;
+            y.waits = false;
+            return y.execute();
+        };
     }
 
     fn afterRun(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
@@ -802,6 +832,10 @@ const CallRun = struct {
         final.hook_stop = x.hook_stop;
         if (x.reminders.items.len > 0 and !x.call.cancel.requested()) final.followup = x.withReminders(result.followup) catch result.followup;
         x.run.batch.results[x.index] = final;
+        if (!x.begun) {
+            x.begun = true;
+            if (x.ordered()) x.wakeNext();
+        }
         x.run.settled();
     }
 };

@@ -20,8 +20,13 @@ pub const OutputStyle = struct {
 };
 
 pub const SystemOptions = struct {
-    /// Replaces the default prompt.
+    // Each of these replaces the default prompt; the first one counts.
+    /// Of the SDK host.
     override: ?[]const u8 = null,
+    /// Of the agent that the main conversation is.
+    agent: ?[]const u8 = null,
+    /// `--system-prompt`
+    custom: ?[]const u8 = null,
     append: ?[]const u8 = null,
     output_style: ?OutputStyle = null,
     tools: *const c.ToolView,
@@ -34,7 +39,7 @@ pub const SystemOptions = struct {
 pub fn system(arena: Allocator, o: SystemOptions) Allocator.Error![]const Block {
     var blocks: std.ArrayList(Block) = .empty;
     const extra = o.append orelse "";
-    if (o.override) |text| {
+    if (o.override orelse o.agent orelse o.custom) |text| {
         try blocks.append(arena, textBlock(try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ override_prefix, text })));
         if (extra.len > 0) try blocks.append(arena, textBlock(extra));
         return blocks.items;
@@ -133,6 +138,8 @@ pub const Context = struct {
     cwd: []const u8,
     add_dirs: []const []const u8 = &.{},
     is_git: bool,
+    /// A linked one, also when the user made it.
+    is_worktree: bool = false,
     /// `SHELL`, or "" when unset.
     shell: []const u8,
     /// The model id sent to the provider.
@@ -141,6 +148,10 @@ pub const Context = struct {
     instructions: ?[]const u8 = null,
     /// Rendered `model_decision` rules index block.
     model_decision_rules: ?[]const u8 = null,
+    /// Of an agent: where its worktree comes from.
+    worktree: ?[]const u8 = null,
+    /// Of an agent: skills it starts with.
+    preloaded: []const []const u8 = &.{},
     /// Rendered by `git_context.collect`.
     git_status: ?[]const u8 = null,
     /// YYYY-MM-DD
@@ -165,7 +176,7 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
         \\<system-reminder>
         \\# Environment
         \\You have been invoked in the following environment:{s}
-        \\ - Primary working directory: {s}
+        \\ - Primary working directory: {s}{s}
         \\ - Is a git repository: {}{s}{s}
         \\ - Platform: {s}
         \\ - Shell: {s}
@@ -177,6 +188,7 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
     , .{
         " ", // QC has a space before the line break
         x.cwd,
+        if (x.is_worktree) "\n - This is a git worktree — an isolated copy of the repository. Run all commands from this directory. Do NOT `cd` to the original repository root." else "",
         x.is_git,
         if (x.add_dirs.len > 0) "\n - Additional working directories: " else "",
         try std.mem.join(arena, ", ", x.add_dirs),
@@ -188,6 +200,8 @@ pub fn context(arena: Allocator, x: Context) Allocator.Error![]const Block {
     try blocks.append(arena, textBlock(try std.fmt.allocPrint(arena, "<system-reminder>\nYou are powered by the model {s}.\n</system-reminder>\n", .{x.model})));
     if (x.instructions) |s| try blocks.append(arena, textBlock(s));
     if (x.model_decision_rules) |s| try blocks.append(arena, textBlock(s));
+    if (x.worktree) |s| try blocks.append(arena, textBlock(s));
+    for (x.preloaded) |s| try blocks.append(arena, textBlock(s));
     if (x.git_status) |s| try blocks.append(arena, textBlock(s));
     try blocks.append(arena, textBlock(try std.fmt.allocPrint(arena, "<system-reminder>\nToday's date is {s}.\n</system-reminder>\n", .{x.date})));
     if (x.bypass) try blocks.append(arena, textBlock(bypass_text));

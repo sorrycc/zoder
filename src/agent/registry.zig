@@ -229,13 +229,17 @@ fn ignored(ch: u8) bool {
 /// Deny rules for the Agent tool; see `Engine.deniedAgents`.
 pub const Denied = @import("../permission/Engine.zig").DeniedAgents;
 
+fn listed(types: []const []const u8, name: []const u8) bool {
+    for (types) |t| if (std.ascii.eqlIgnoreCase(t, name)) return true;
+    return false;
+}
+
 /// Why an agent with the tools in `view` cannot start `d`, or null.
 pub fn refusal(a: Allocator, d: *const Definition, view: *const c.ToolView, denied: Denied) Allocator.Error!?[]const u8 {
     if (builtin.refusal(d, view)) |text| return text;
-    for (view.denied_agent_types) |t| if (std.ascii.eqlIgnoreCase(t, d.name)) return try std.fmt.allocPrint(a, "Agent type '{s}' is disabled via disallowedTools configuration.", .{d.name});
-    const ruled_out = denied.all or for (denied.types) |t| {
-        if (std.ascii.eqlIgnoreCase(t, d.name)) break true;
-    } else false;
+    if (listed(view.denied_agent_types, d.name)) return try std.fmt.allocPrint(a, "Agent type '{s}' is disabled via disallowedTools configuration.", .{d.name});
+    const missing = if (view.allowed_agent_types) |list| !listed(list, d.name) else false;
+    const ruled_out = denied.all or missing or listed(denied.types, d.name);
     return if (ruled_out) try std.fmt.allocPrint(a, "Agent type '{s}' is not allowed by current permission settings.", .{d.name}) else null;
 }
 

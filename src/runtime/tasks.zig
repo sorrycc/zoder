@@ -89,8 +89,13 @@ pub const AgentPart = struct {
     waiting_for_shell: bool = false,
     max_turns: ?u32 = null,
     usage: ?AgentUsage = null,
+    /// Told: a worktree that was kept.
     worktree_path: ?[]const u8 = null,
     worktree_branch: ?[]const u8 = null,
+    /// Behind the usual note in the notification.
+    note: ?[]const u8 = null,
+    /// The worktree it works in and goes on in, also after it was removed.
+    home: ?[]const u8 = null,
 };
 
 /// `tokens` is input plus output; cached tokens are part of the input.
@@ -109,6 +114,7 @@ pub const Outcome = struct {
     usage: ?AgentUsage = null,
     worktree_path: ?[]const u8 = null,
     worktree_branch: ?[]const u8 = null,
+    note: ?[]const u8 = null,
 };
 
 rt: *c.Runtime,
@@ -220,7 +226,7 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     x.tool_use_id = try dupeOptional(a, task.tool_use_id);
     if (x.agent) |*g| {
         inline for (.{ "agent_id", "name", "agent_type", "model_key", "prompt", "cwd" }) |name| @field(g, name) = try a.dupe(u8, @field(g, name));
-        inline for (.{ "result", "worktree_path", "worktree_branch" }) |name| @field(g, name) = try dupeOptional(a, @field(g, name));
+        inline for (.{ "result", "worktree_path", "worktree_branch", "note", "home" }) |name| @field(g, name) = try dupeOptional(a, @field(g, name));
         if (g.tools) |list| {
             const own = try a.alloc([]const u8, list.len);
             for (own, list) |*to, s| to.* = try a.dupe(u8, s);
@@ -381,6 +387,19 @@ fn ownedShell(x: *const Task, agent_id: []const u8) bool {
     return x.status == .running and ownedBy(x, agent_id);
 }
 
+/// Whether an agent or a command that was started in the workspace at `root`
+/// can still write there. Agents with a worktree of their own do not count.
+pub fn worksIn(t: *const Tasks, root: []const u8) bool {
+    for (t.list.items) |e| {
+        const waits = if (e.task.agent) |g| g.waiting_for_shell else false;
+        if ((e.settled and !waits) or !e.holds_scope) continue;
+        if (e.task.agent) |g| if (g.home != null) continue;
+        const w = &e.task.scope.workspace;
+        if (w.clean_git_env and std.mem.eql(u8, w.root, root)) return true;
+    }
+    return false;
+}
+
 /// The latest deadline of the running shells, or null when one has none.
 pub fn lastDeadline(t: *const Tasks) ?i64 {
     var out: ?i64 = null;
@@ -415,6 +434,7 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
         g.usage = outcome.usage;
         g.worktree_path = dupeOptional(a, outcome.worktree_path) catch null;
         g.worktree_branch = dupeOptional(a, outcome.worktree_branch) catch null;
+        g.note = dupeOptional(a, outcome.note) catch null;
         if (x.status == .killed) {
             t.told(e);
             return true;
@@ -427,6 +447,16 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
     if (undelivered(x)) t.deliver(x);
     t.releaseOwner(x);
     return true;
+}
+
+/// The worktree that a running agent got.
+pub fn moveIn(t: *Tasks, x: *Task, path: []const u8, cwd: []const u8) error{OutOfMemory}!void {
+    _ = t;
+    const e: *Entry = @fieldParentPtr("task", x);
+    const a = e.arena.allocator();
+    const own = try a.dupe(u8, cwd);
+    x.agent.?.home = try a.dupe(u8, path);
+    x.agent.?.cwd = own;
 }
 
 /// An agent that waits for its commands does so no longer when the last one
@@ -685,7 +715,8 @@ fn notification(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
 
     var tail: std.ArrayList(u8) = .empty;
     if (x.agent) |g| {
-        try tag(a, &head, "note", if (g.waiting_for_shell and g.max_turns == null) waiting_note else completion_note);
+        const usual = if (g.waiting_for_shell and g.max_turns == null) waiting_note else completion_note;
+        try tag(a, &head, "note", if (g.note) |more| try std.fmt.allocPrint(a, "{s} {s}", .{ usual, more }) else usual);
         if (g.usage) |u| try tail.print(a, "\n<usage><subagent_tokens>{d}</subagent_tokens><tool_uses>{d}</tool_uses><duration_ms>{d}</duration_ms></usage>", .{ u.tokens, u.tool_uses, u.duration_ms });
         if (g.worktree_path) |path| {
             try tail.appendSlice(a, "\n<worktree><worktreePath>");

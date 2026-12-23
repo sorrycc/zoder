@@ -213,3 +213,16 @@ def test_the_end_of_the_session(model):
         s.exit(0)
         check(time.monotonic() - begin_ < 4.5, "took too long")
         equal([f["status"] for f in ends(s)], ["stopped"])
+
+
+def test_a_new_mode_counts_for_running_agents(model):
+    wait = bash("until [ -e go ]; do sleep 0.02; done")
+    script = {"work": [tools(wait), tools(("Write", {"file_path": "made", "content": "x"})), text("ok")]}
+    allowed = ["--allowed-tools", "Bash"]
+    with Run(model, [tools(later("work")), text("waiting"), text("heard")], args=allowed, **script) as s:
+        answered(s)
+        s.ok("set_permission_mode", mode="acceptEdits")
+        with open(s.path("go"), "w"):
+            pass
+        s.until(is_end, "end")
+        check(os.path.exists(s.path("made")), "it was asked about")

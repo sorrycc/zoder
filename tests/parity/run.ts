@@ -38,7 +38,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   mkdirSync(paths.cwd, { recursive: true });
   mkdirSync(join(paths.home, '.qoder'), { recursive: true });
   const here = (list: Reply[]) => list.map((r) => ({ ...r, body: r.body.replaceAll('<ws>', paths.cwd) }));
-  mock.register(key, here(s.replies), Object.fromEntries(Object.entries(s.agents ?? {}).map(([prompt, list]) => [prompt, here(list)])));
+  mock.register(key, here(s.replies), Object.fromEntries(Object.entries(s.agents ?? {}).map(([prompt, list]) => [prompt.replaceAll('<ws>', paths.cwd), here(list)])));
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
   const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider, ...(s.other && { [`${s.name}-other`]: { ...provider, ...s.other } }) } }), ...s.settings };
@@ -46,7 +46,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   for (const [name, body] of Object.entries(s.files ?? {})) {
     const file = name.startsWith('~/') ? join(paths.home, name.slice(2)) : join(paths.cwd, name);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, body);
+    writeFileSync(file, body.replaceAll('<fixtures>', join(import.meta.dir, '../fixtures')));
   }
   const env: Record<string, string> = {
     PATH: `${join(base, 'bin')}:${process.env.PATH}`,

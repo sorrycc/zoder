@@ -105,6 +105,9 @@ const Record = struct {
     writes: []const []const u8 = &.{},
     links: []const []const u8 = &.{},
     sparse: bool = false,
+    /// A run has written files that are not in `writes` yet. After a crash
+    /// nobody knows them.
+    unrecorded: bool = false,
 
     fn save(r: *const Record, a: Allocator, io: Io, file: []const u8) !void {
         const v = try json.object(a, .{
@@ -125,6 +128,7 @@ const Record = struct {
             .writes = r.writes,
             .links = r.links,
             .sparse = r.sparse,
+            .unrecorded = r.unrecorded,
         });
         try replace(a, io, file, try json.stringifyOpts(a, v, .{ .sort_keys = false }));
     }
@@ -151,6 +155,7 @@ const Record = struct {
             .writes = try strings(a, v, "writes"),
             .links = try strings(a, v, "links"),
             .sparse = json.boolean(v, "sparse"),
+            .unrecorded = json.boolean(v, "unrecorded"),
         };
         // Git gets these as arguments.
         for ([_][]const u8{ r.path, r.common_dir, r.main_root, r.source_root }) |p| if (p.len == 0 or p[0] != '/') return null;
@@ -174,6 +179,8 @@ pub const Worktree = struct {
     /// Set before `removeIfUnchanged` and `close`: files that Write and Edit
     /// wrote. Absolute.
     writes: []const []const u8 = &.{},
+    /// False when some are missing in `writes`.
+    writes_known: bool = true,
     /// Further checkouts that must stay closed to the agent, besides the main
     /// one and that of its parent.
     more_roots: []const []const u8 = &.{},
@@ -1004,10 +1011,19 @@ fn remove(a: Allocator, h: Host, w: *Worktree) CreateError!bool {
     }
     _ = try dropBranch(g, &w.rec);
     w.rec.state = .removed_clean;
+    w.rec.unrecorded = false;
     w.rec.links = &.{};
     w.rec.ended_ms = nowMs(io);
     w.rec.save(a, io, w.file) catch {};
     return true;
+}
+
+/// The run is about to write its first file. Until `close` the record says that
+/// `writes` is not complete.
+pub fn expectWrites(a: Allocator, h: Host, w: *Worktree) void {
+    if (w.rec.unrecorded) return;
+    w.rec.unrecorded = true;
+    w.rec.save(a, h.io, w.file) catch {};
 }
 
 /// The run is over: from now on others may use the worktree. It keeps its
@@ -1021,6 +1037,7 @@ fn release(a: Allocator, h: Host, w: *Worktree) !void {
     if (w.rec.state == .removed_clean) return;
     w.rec.ended_ms = nowMs(h.io);
     w.rec.writes = w.writes;
+    w.rec.unrecorded = !w.writes_known;
     try w.rec.save(a, h.io, w.file);
     try mark(a, h, &w.rec, 0);
 }
@@ -1164,7 +1181,7 @@ fn sweepOne(a: Allocator, h: Host, index: []const u8, name: []const u8, now_ms: 
         },
     }
     if (there and rec.state != .removed_clean) {
-        if (age <= stale_ms) return;
+        if (age <= stale_ms or rec.unrecorded) return;
         var w: Worktree = .{ .root = rec.path, .cwd = rec.path, .writes = rec.writes, .rec = rec, .file = file, .lock = lock };
         _ = removeIfUnchanged(a, h, &w); // its record stays for resuming
         return;

@@ -139,15 +139,15 @@ def test_interrupt_while_it_is_filled_in(model):
         equal(s.result()["result"], "next")
 
 
-def test_forks_need_agents(model):
-    s = begin(model, {"f": md("description: d\ncontext: fork", "Go")}, tools(("Skill", {"skill": "f"})), text("done"))
+def test_a_fork_that_the_user_starts(model):
+    s = begin(model, {"f": md("description: d\ncontext: fork", "Go")}, text("apart"), text("done"))
     with s:
-        why = 'Skill "f" requires subagent support, which is not available in this build.'
-        s.user("go")
-        equal(s.tool_result()["content"], "Error: " + why)
-        s.result()
         s.user("/f")
-        equal(s.result()["errors"], [why])
+        equal(s.result()["result"], "apart")
+        # The conversation does not hear of it.
+        s.user("go")
+        equal(s.result()["result"], "done")
+        check("apart" not in json.dumps(s.requests()[1]["body"]["messages"][1:]), "told")
 
 
 def test_after_a_compaction(model):

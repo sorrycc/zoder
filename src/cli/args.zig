@@ -64,6 +64,10 @@ pub const Args = struct {
     include_partial_messages: bool = false,
     replay_user_messages: bool = false,
     forward_subagent_text: bool = false,
+    /// The type of agent that the main conversation is.
+    agent: ?[]const u8 = null,
+    /// JSON with definitions of agents.
+    agents: ?[]const u8 = null,
     fake_responses: ?[]const u8 = null,
     proxy: ?[]const u8 = null,
     debug: bool = false,
@@ -94,7 +98,7 @@ const Id = enum {
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
     add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
     permission_prompt_tool, mcp_config, allowed_mcp_server_names,
-    no_session_persistence, continue_latest, resume_session, fork_session, list_sessions,
+    no_session_persistence, continue_latest, resume_session, fork_session, list_sessions, agent, agents,
     ignored, later, unsupported,
     // zig fmt: on
 };
@@ -155,13 +159,13 @@ const options = [_]Option{
     .{ .long = "mcp-config", .arity = .value, .id = .mcp_config },
     // Servers inside the SDK are not limited by it.
     .{ .long = "allowed-mcp-server-names", .arity = .value, .id = .allowed_mcp_server_names },
+    .{ .long = "agent", .arity = .value, .id = .agent },
+    .{ .long = "agents", .arity = .value, .id = .agents },
     // Planned for later phases.
     .{ .long = "resume-session-at", .arity = .value, .id = .later },
     .{ .long = "resume-drops-turn", .arity = .value, .id = .later },
     .{ .long = "name", .short = 'n', .arity = .value, .id = .later },
     .{ .long = "delete-session", .arity = .value, .id = .later },
-    .{ .long = "agent", .arity = .value, .id = .later },
-    .{ .long = "agents", .arity = .value, .id = .later },
     // No effect without a terminal UI.
     .{ .long = "quiet", .short = 'q', .id = .ignored },
     .{ .long = "screen-reader", .id = .ignored },
@@ -366,6 +370,8 @@ const Parser = struct {
             .include_partial_messages => o.include_partial_messages = true,
             .replay_user_messages => o.replay_user_messages = true,
             .forward_subagent_text => o.forward_subagent_text = true,
+            .agent => o.agent = v,
+            .agents => o.agents = v,
             .fake_responses => o.fake_responses = v,
             .proxy => o.proxy = v,
             .debug => o.debug = true,
@@ -601,6 +607,9 @@ pub const usage =
     \\      --tools <names...>            Only these built-in tools
     \\      --allowed-tools <rules>       Rules that allow calls, such as "Bash(git *)"
     \\      --disallowed-tools <rules>    Rules that deny calls
+    \\      --agent <type>                Type of agent that the main conversation is
+    \\      --agents <json>               More types of agents: {"name": {"description": "…",
+    \\                                    "prompt": "…"}}
     \\      --add-dir <dirs>              More directories the agent may use
     \\      --permission-prompt-tool <t>  Who answers permission questions: stdio, or a
     \\                                    tool of an SDK program

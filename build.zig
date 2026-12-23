@@ -93,6 +93,20 @@ pub fn build(b: *std.Build) void {
     crash.has_side_effects = true;
     b.step("crash", "Kill sessions at random moments and resume them").dependOn(&crash.step);
 
+    // Many agents at once: in one process with an allocator that finds leaks,
+    // then in the program while a host reads and asks.
+    const stress = b.step("stress-subagents", "Run hundreds of agents and look for what they leave behind");
+    const stress_test = b.addRunArtifact(b.addTest(.{ .root_module = lib, .filters = &.{"stress: "} }));
+    stress_test.setEnvironmentVariable("QODERCLI_ZIG_STRESS", "1");
+    stress_test.has_side_effects = true;
+    stress.dependOn(&stress_test.step);
+    const streams = b.addSystemCommand(&.{ "python3", "tests/sdk/stress_agents.py" });
+    streams.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
+    streams.addPrefixedArtifactArg("--binary=", exe);
+    streams.has_side_effects = true;
+    streams.step.dependOn(&stress_test.step); // it measures time
+    stress.dependOn(&streams.step);
+
     // Worktrees of agents, with a program that calls the module.
     const worktree_mod = b.createModule(.{
         .root_source_file = b.path("tests/worktree/main.zig"),

@@ -32,6 +32,8 @@ const CustomProvider = @import("../model/custom.zig").CustomProvider;
 const headless = @import("headless.zig");
 const input = @import("input.zig");
 const prompt = @import("../agent/prompt.zig");
+const agent_model = @import("../agent/model.zig");
+const agent_registry = @import("../agent/registry.zig");
 const exit_code = @import("exit_code.zig");
 const Allocator = std.mem.Allocator;
 
@@ -67,6 +69,8 @@ pub const Options = struct {
     output_style: []const u8 = "default",
     available_output_styles: []const []const u8 = &.{"default"},
     prompt: prompt.SystemOptions,
+    /// `--agent`
+    agent: ?[]const u8 = null,
 };
 
 pub const ControlSession = struct {
@@ -91,6 +95,8 @@ pub const ControlSession = struct {
     joined: std.ArrayList(ids.Uuid) = .empty,
     /// Set when the input broke; the session ends with this error.
     broken: ?[]const u8 = null,
+    /// Agents of the host that cannot be used.
+    agents_failed: []const agent_registry.Failure = &.{},
 
     const Request = struct {
         arena: std.heap.ArenaAllocator,
@@ -813,7 +819,8 @@ pub const ControlSession = struct {
         s.session.announce();
         s.control.reply(r.id, try json.object(a, .{
             .commands = try s.commandList(a, false),
-            .agents = json.emptyArray(a),
+            .agents = try s.agentList(a),
+            .agents_failed = try s.failedAgents(a),
             .skills = try s.commandList(a, true),
             .output_style = s.o.output_style,
             .available_output_styles = s.o.available_output_styles,
@@ -868,13 +875,54 @@ pub const ControlSession = struct {
         if (json.get(body, "hooks")) |v| try s.o.hooks.registerCallbacks(v);
         try s.connectServers(body);
         try s.describeServers(a);
+        // Behind the servers, whose tools an agent can leave out.
+        if (json.get(body, "agents")) |v| if (v == .object) try s.registerAgents(a, v);
+        if (try s.becomeAgent(a)) |problem| return problem;
         s.o.prompt.tools = s.session.scope.tools;
         s.session.setSystem(try prompt.system(a, s.o.prompt));
         return null;
     }
 
+    fn registerAgents(s: *ControlSession, a: Allocator, v: json.Value) Allocator.Error!void {
+        const registry = s.session.o.agents.registry;
+        const got = try registry.addSdk(a, v);
+        s.agents_failed = got.failed;
+        for (got.failed) |f| s.session.say("[agents] {s}: {s}", .{ f.name orelse f.location, f.message });
+    }
+
+    /// `--agent` can name a type that only the host defines. Once it is applied
+    /// nothing changes any more.
+    fn becomeAgent(s: *ControlSession, a: Allocator) Allocator.Error!?[]const u8 {
+        const name = s.o.agent orelse return null;
+        if (s.session.o.main_agent != null) return null;
+        const agents = s.session.o.agents;
+        const d = agents.registry.get(name) orelse return null;
+        // Without providers there is only the model of the test.
+        if (s.o.custom != null) if (d.model) |wanted| switch (try agent_model.resolve(a, s.o.catalog, wanted)) {
+            .found => |m| _ = s.setModel(m.key),
+            .ambiguous => |why| return why,
+            .missing => return try agent_model.notApplied(a, wanted, name),
+        };
+        try s.session.becomeAgent(d);
+        s.o.prompt.agent = agents.registry.texts.prompt(d, s.session.scope.tools, s.session.o.registry);
+        return null;
+    }
+
+    fn agentList(s: *ControlSession, a: Allocator) Allocator.Error!json.Value {
+        var out = json.emptyArray(a);
+        for (s.session.o.agents.registry.active.values()) |d| try json.push(&out, try json.object(a, .{ .name = d.name, .description = d.description, .model = d.model }));
+        return out;
+    }
+
+    /// null when all of them can be used.
+    fn failedAgents(s: *ControlSession, a: Allocator) Allocator.Error!?json.Value {
+        if (s.agents_failed.len == 0) return null;
+        var out = json.emptyArray(a);
+        for (s.agents_failed) |f| try json.push(&out, try json.object(a, .{ .name = f.name, .@"error" = f.message }));
+        return out;
+    }
+
     fn problemWith(a: Allocator, body: json.Value) Allocator.Error!?[]const u8 {
-        if (json.get(body, "agents")) |v| if (filled(v)) return "SDK agents are not supported yet";
         if (json.get(body, "skills")) |v| if (v != .null) {
             if (v != .array) return "invalid skills allowlist";
             for (v.array.items) |x| if (x != .string) return "invalid skills allowlist";

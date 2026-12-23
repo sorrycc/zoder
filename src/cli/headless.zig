@@ -28,7 +28,11 @@ const origin = @import("../agent/origin.zig");
 const instructions = @import("../agent/instructions.zig");
 const jit_instructions = @import("../agent/jit_instructions.zig");
 const git_context = @import("../agent/git_context.zig");
-const Agents = @import("../agent/subagent.zig").Agents;
+const subagent = @import("../agent/subagent.zig");
+const Agents = subagent.Agents;
+const fork = @import("../agent/fork.zig");
+const toolset = @import("../agent/toolset.zig");
+const Definition = @import("../agent/definition.zig").Definition;
 const Background = @import("../agent/background.zig");
 const wind_down = @import("../agent/wind_down.zig");
 const HookEngine = @import("../hooks/Engine.zig");
@@ -96,6 +100,10 @@ pub const Options = struct {
     skill_budget: listing.Budget = .{},
     agents: *Agents,
     background: *Background,
+    /// What the main conversation is; see `becomeAgent`.
+    main_agent: ?*const Definition = null,
+    /// `initialPrompt` of that agent; stands before the prompt of a text run.
+    initial_prompt: []const u8 = "",
     /// Tools that exist but must not be shown to the model.
     hidden_tools: []const []const u8 = &.{},
     hooks: *HookEngine,
@@ -302,8 +310,10 @@ pub const Session = struct {
                     break :blk "";
                 },
             };
+            // Not earlier: alone it is no reason to stop waiting for stdin.
+            text = try s.withInitial(a, text);
             if (piped.len > 0) text = if (text.len > 0) try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ piped, text }) else piped;
-        }
+        } else text = try s.withInitial(a, text);
         if (text.len == 0) {
             s.fatal = exit_code.input;
             return;
@@ -313,6 +323,12 @@ pub const Session = struct {
         try s.context.start(s);
         const blocks = [_]Block{.{ .text = .{ .text = text } }};
         try s.submit(&blocks);
+    }
+
+    fn withInitial(s: *const Session, a: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+        const first = s.o.initial_prompt;
+        if (first.len == 0) return text;
+        return if (text.len > 0) std.fmt.allocPrint(a, "{s}\n\n{s}", .{ first, text }) else first;
     }
 
     fn runLines(s: *Session) error{OutOfMemory}!void {
@@ -402,7 +418,17 @@ pub const Session = struct {
 
     /// Makes the tools that servers offer now visible. No tool may be running.
     pub fn refresh(s: *Session) error{OutOfMemory}!void {
-        if (!try s.o.mcp.sync()) return;
+        if (try s.o.mcp.sync()) try s.chooseTools();
+    }
+
+    /// The main conversation is an agent of this type from now on: it has the
+    /// tools of the definition. Model and prompt are up to the caller.
+    pub fn becomeAgent(s: *Session, d: *const Definition) error{OutOfMemory}!void {
+        s.o.main_agent = d;
+        try s.chooseTools();
+    }
+
+    fn chooseTools(s: *Session) error{OutOfMemory}!void {
         const a = s.arena.allocator();
         var hidden: std.ArrayList([]const u8) = .empty;
         for (s.o.registry.entries.items) |*e| {
@@ -412,7 +438,9 @@ pub const Session = struct {
             if ((try s.o.engine.hiddenTools(a, &.{name})).len > 0) try hidden.append(a, e.tool.spec.name);
         }
         try hidden.appendSlice(a, s.o.hidden_tools);
-        s.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items });
+        const limits: toolset.MainLimits = if (s.o.main_agent) |d| try toolset.mainLimits(a, d, s.o.registry) else .{};
+        try hidden.appendSlice(a, limits.deny);
+        s.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items, .deny_agent_types = limits.deny_types, .allow_agent_types = limits.allow_types });
     }
 
     /// For `init` frames.
@@ -756,7 +784,8 @@ pub const Session = struct {
     const Started = struct { skill: *const Catalog.Skill, metadata: []const u8, text: []const u8 };
 
     /// Fills in a skill, with the hooks that a call of the Skill tool has.
-    /// null: it did not work, and that was reported.
+    /// null: there is a result already, because it did not work or because the
+    /// skill ran in an agent of its own.
     fn expand(s: *Session, a: Allocator, wanted: *const Catalog.Skill, wanted_args: []const u8) error{OutOfMemory}!?Started {
         const id = try std.fmt.allocPrint(a, "skill-{s}", .{ids.newUuid(s.rt.io)});
         var in = try json.object(a, .{ .skill = wanted.name, .args = @as(?[]const u8, if (wanted_args.len > 0) wanted_args else null) });
@@ -768,12 +797,32 @@ pub const Session = struct {
         }
         if (pre.updated_input) |v| if (v == .object) for (v.object.keys(), v.object.values()) |k, x| try json.put(a, &in, k, x);
         const args = json.str(in, "args");
+        var failure: ?types.ModelError = null;
         const result: body.Rendered = blk: {
             const skill = s.o.skills.get(json.str(in, "skill")) orelse break :blk .{ .failed = "Requested skill is unavailable." };
             if (try s.o.skills.refusal(a, skill, true, true)) |r| break :blk .{ .failed = r.text };
-            if (skill.fork) break :blk .{ .failed = try skill_tool.noFork(a, skill.name) };
             const r = try s.render(a, skill, args);
             if (r == .failed) break :blk r;
+            if (skill.fork) {
+                const o = try s.runApart(a, skill, args, r.ok);
+                failure = o.failure;
+                const said = switch (o.result) {
+                    .failed => |why| break :blk .{ .failed = why },
+                    .stopped => {
+                        if (s.scope.cancel.requested()) break :blk .{ .failed = "Fork skill cancelled" };
+                        // Alone, by its task id. As in QC that is not an error.
+                        const what = try std.fmt.allocPrint(a, "/{s} {s}", .{ skill.name, args });
+                        _ = try s.fire(a, .PostToolUseFailure, try json.object(a, .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in, .@"error" = "Fork skill cancelled" }));
+                        s.finish(.{ .outcome = .end_turn, .not_started = true, .refused = true, .text = try std.fmt.allocPrint(a, "{s} was cancelled.", .{util.trimSpace(what)}) });
+                        return null;
+                    },
+                    .ok => |text| util.trimSpace(text orelse ""),
+                };
+                const shown = if (said.len > 0) said else "Command completed";
+                _ = try s.fire(a, .PostToolUse, try json.object(a, .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in, .tool_response = .{ .success = true, .commandName = skill.name, .status = "forked", .result = shown } }));
+                s.finish(.{ .outcome = .end_turn, .not_started = true, .refused = true, .text = shown });
+                return null;
+            }
             const more = .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in, .tool_response = .{ .success = true, .commandName = skill.name, .status = "inline" } };
             _ = try s.fire(a, .PostToolUse, try json.object(a, more));
             return .{ .skill = skill, .metadata = try slash.metadata(a, wanted.name, wanted_args), .text = r.ok };
@@ -782,8 +831,43 @@ pub const Session = struct {
         if (s.scope.cancel.requested()) {
             s.finish(.{ .outcome = .aborted, .aborted_while = .streaming, .not_started = true });
             s.failed = true;
+        } else if (failure) |e| {
+            s.finish(.{ .outcome = .err, .not_started = true, .refused = true, .err = e });
+            s.failed = true;
         } else s.notStarted(result.failed);
         return null;
+    }
+
+    const Apart = struct { result: fork.Result, failure: ?types.ModelError = null };
+
+    /// Runs a skill in an agent and waits for it. The model of this
+    /// conversation does not hear about it.
+    fn runApart(s: *Session, a: Allocator, skill: *const Catalog.Skill, args: []const u8, text: []const u8) error{OutOfMemory}!Apart {
+        const Wait = struct {
+            a: Allocator,
+            done: bool = false,
+            out: Apart = .{ .result = .{ .failed = "Out of memory" } },
+
+            fn on(ctx: *anyopaque, _: *Runtime, o: *const subagent.Outcome) void {
+                const w: *@This() = @ptrCast(@alignCast(ctx));
+                w.done = true;
+                w.out = w.copy(o) catch return;
+            }
+            fn copy(w: *@This(), o: *const subagent.Outcome) Allocator.Error!Apart {
+                return .{
+                    .result = switch (fork.resultOf(o)) {
+                        .ok => |said| .{ .ok = if (said) |t| try w.a.dupe(u8, t) else null },
+                        .failed => |why| .{ .failed = try w.a.dupe(u8, why) },
+                        .stopped => .stopped,
+                    },
+                    .failure = if (o.failure) |e| try e.clone(w.a) else null,
+                };
+            }
+        };
+        var wait: Wait = .{ .a = a };
+        if (try fork.start(s.o.agents, a, s.scope, null, skill, args, text, .{ .ctx = &wait, .func = Wait.on })) |why| return .{ .result = .{ .failed = why } };
+        s.rt.pumpUntil(&wait.done);
+        return wait.out;
     }
 
     fn notStarted(s: *Session, why: []const u8) void {
@@ -994,13 +1078,7 @@ pub const Session = struct {
         const denials = try a.alloc(json.Value, r.denials.len);
         for (denials, r.denials) |*x, d| x.* = try json.clone(a, d);
         out.denials = denials;
-        if (r.err) |e| out.err = .{
-            .kind = e.kind,
-            .message = try a.dupe(u8, e.message),
-            .code = if (e.code) |x| try a.dupe(u8, x) else null,
-            .status = e.status,
-            .provider_message = if (e.provider_message) |x| try a.dupe(u8, x) else null,
-        };
+        if (r.err) |e| out.err = try e.clone(a);
         s.result = out;
     }
 
@@ -1221,6 +1299,7 @@ const Context = struct {
     warnings: std.ArrayList([]const u8) = .empty,
     is_git: bool = false,
     collected: instructions.Collected = .{},
+    is_worktree: bool = false,
     git_status: ?[]const u8 = null,
 
     const Job = struct { s: *Session, x: *Context };
@@ -1244,7 +1323,10 @@ const Context = struct {
         const a = x.arena.allocator(); // thread-safe, and the main thread stays out until `done`
         const io = s.rt.io;
         const sources = s.o.args.setting_sources;
-        x.is_git = (instructions.gitRoot(a, io, s.o.cwd) catch null) != null;
+        if (instructions.gitRoot(a, io, s.o.cwd) catch null) |root| {
+            x.is_git = true;
+            x.is_worktree = instructions.isWorktree(a, io, root) catch false;
+        }
         var status = io.async(git_context.collect, .{ a, io, s.o.env, s.o.cwd, &s.scope.cancel });
         x.collected = instructions.collectDetailed(a, io, .{
             .user_root = s.o.user_root,
@@ -1272,6 +1354,7 @@ const Context = struct {
             .cwd = s.o.cwd,
             .add_dirs = s.scope.workspace.write_roots[1..], // the first is `cwd`
             .is_git = x.is_git,
+            .is_worktree = x.is_worktree,
             .shell = util.getenv(s.o.env, "SHELL"),
             .model = s.o.model_wire,
             .instructions = x.collected.instructions,

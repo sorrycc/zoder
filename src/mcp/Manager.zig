@@ -94,8 +94,9 @@ needs_auth: ?auth.NeedsAuthCallback = null,
 on_scope: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, *Client, []const u8) bool } = null,
 acquiring: std.ArrayList(*Acquire) = .empty,
 closed: bool = false,
-/// Agents in the background. They run while the main conversation brings the
-/// registry up to date, so what they may use must not be freed.
+/// Agents in the background, which run while the main conversation brings the
+/// registry up to date, and those with servers of their own. What they may use
+/// must not be freed.
 holds: usize = 0,
 /// Tools that were replaced in the meantime.
 replaced: std.ArrayList(std.heap.ArenaAllocator) = .empty,
@@ -365,8 +366,9 @@ fn publish(m: *Manager, e: *Entry) Allocator.Error!void {
     if (x.status == .auth_required and e.session) {
         if (m.o.sign_in_tool) |f| try list.append(a, try f(m.o.sign_in_ptr.?, a, e.name()));
     } else if (x.usable()) for (x.tools) |*t| {
-        // Those of the SDK host were always declared.
-        const deferred = x.server.isDeferred(t.original, m.o.lazy and x.server.kind != .sdk);
+        // Those of the SDK host were always declared, and an agent has its own
+        // servers because it needs them.
+        const deferred = e.session and x.server.isDeferred(t.original, m.o.lazy and x.server.kind != .sdk);
         const taken = m.o.registry.takenFrom(.{ .mcp = e.key }, t.name) or for (list.items) |other| {
             if (std.mem.eql(u8, other.spec.name, t.name)) break true;
         } else false;
@@ -586,6 +588,8 @@ pub fn acquire(m: *Manager, owner: []const u8, servers: []const config.Server, c
             try x.failures.append(a, .{ .server = try a.dupe(u8, s.name), .message = try conflict(a, s.name) });
             continue;
         } else try m.add(s);
+        // Listed twice: `release` gives it up once.
+        if (std.mem.findScalar(*Entry, x.wanted.items, e) != null) continue;
         const own = try e.arena.allocator().dupe(u8, owner);
         try e.owners.append(gpa, own);
         try x.wanted.append(a, e);

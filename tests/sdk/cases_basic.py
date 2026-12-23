@@ -56,8 +56,12 @@ def refused(model, message, **fields):
         s.exit(1)
 
 
-def test_initialize_refuses_agents(model):
-    refused(model, "SDK agents are not supported yet", agents={"a": {}})
+def test_initialize_refuses_an_agent_that_cannot_be_applied(model):
+    with Session(model, args=["--agent", "a"]) as s:
+        message = 'Could not apply model "gone/m" for session agent "a".'
+        equal(s.error("initialize", agents={"a": {"description": "d", "prompt": "p", "model": "gone/m"}}), message)
+        equal(s.result()["errors"], [message])
+        s.exit(1)
 
 
 def test_initialize_refuses_skills(model):

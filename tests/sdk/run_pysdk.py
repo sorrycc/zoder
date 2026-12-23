@@ -26,10 +26,18 @@ def content(message):
 
 
 def obedient(body, number):
-    """Calls the tool the prompt describes, then says it is done."""
+    """Calls the tool the prompt describes, then says it is done. `STEPS` and a
+    JSON array says it exactly: calls `[[name, input], ...]` or a text, one
+    after the other. Agents can get such a prompt from another one."""
     messages = body["messages"]
     at = max(i for i, m in enumerate(messages) if m["role"] == "user")
     prompt = content(messages[at])
+    if prompt.startswith("STEPS "):
+        steps = json.loads(prompt[6:])
+        step = steps[min(sum(m["role"] == "assistant" for m in messages[at:]), len(steps) - 1)]
+        return text(step) if isinstance(step, str) else tools(*step)
+    if prompt == "SYSTEM":
+        return text(json.dumps(messages[0]["content"]))
     done = sum(m["role"] == "tool" for m in messages[at:])
     squeezed = re.sub(r"\W", "", prompt.lower())
     for offered in body.get("tools", []):

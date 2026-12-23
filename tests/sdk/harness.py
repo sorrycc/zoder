@@ -94,6 +94,9 @@ class FakeModel:
             handler.wfile.write(("data: %s\n\n" % json.dumps(data)).encode())
             handler.wfile.flush()
 
+        for part in reply.get("parts", ()):  # one after the other
+            chunk({"role": "assistant", "content": part})
+            time.sleep(reply.get("pause", 0))
         if reply.get("text"):
             chunk({"role": "assistant", "content": reply["text"]})
         for at, (name, value) in enumerate(reply.get("tools", ())):

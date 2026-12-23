@@ -311,7 +311,9 @@ test "bash process: cancel and timeout end the whole group" {
         const got = try r.end(x);
         try std.testing.expectEqual(why, got[0].why);
         try std.testing.expect(util.monoMs(std.testing.io) - start_ms < 3500);
-        const left = try std.fmt.parseInt(std.c.pid_t, util.trimSpace(got[1]), 10);
+        // The shell can still report the command that was killed before it.
+        const first = got[1][0 .. std.mem.findScalar(u8, got[1], '\n') orelse got[1].len];
+        const left = try std.fmt.parseInt(std.c.pid_t, first, 10);
         try std.testing.expect(!alive(left));
     }
 }

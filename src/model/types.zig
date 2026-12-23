@@ -240,6 +240,17 @@ pub const ModelError = struct {
     interruption: Interruption = .other,
     /// Set when output was already delivered.
     partial: ?Response = null,
+
+    /// What a result says about it, without the output.
+    pub fn clone(e: *const ModelError, a: Allocator) Allocator.Error!ModelError {
+        return .{
+            .kind = e.kind,
+            .message = try a.dupe(u8, e.message),
+            .code = if (e.code) |s| try a.dupe(u8, s) else null,
+            .status = e.status,
+            .provider_message = if (e.provider_message) |s| try a.dupe(u8, s) else null,
+        };
+    }
 };
 
 pub const Interruption = enum {

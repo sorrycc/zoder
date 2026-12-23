@@ -22,7 +22,7 @@ pub const SkillTool = struct {
     catalog: *Catalog,
     body: *const body.Host,
     hooks: *HookEngine,
-    /// null: there are no agents yet.
+    /// null only in tests: such skills are refused then.
     fork: ?ForkRunner = null,
 
     pub fn tool(s: *SkillTool, arena: Allocator) Allocator.Error!c.Tool {
@@ -34,7 +34,7 @@ pub const SkillTool = struct {
     pub fn consumed(s: *SkillTool, agent: ?[]const u8, skill: *const Skill, text: []const u8) void {
         var buf: [512]u8 = undefined;
         const owner = std.fmt.bufPrint(&buf, "skill:{s}", .{util.cutUtf8(skill.name, 500)}) catch return;
-        if (skill.hooks == .object) s.hooks.registerScoped(owner, skill.hooks) catch {} else s.hooks.clearScoped(owner);
+        if (skill.hooks == .object) s.hooks.registerScoped(owner, skill.hooks, .skill) catch {} else s.hooks.clearScoped(owner);
         s.catalog.activated(agent, skill, text) catch {};
     }
 
@@ -69,7 +69,7 @@ fn isMain(call: *const c.ToolCall) bool {
     return call.scope.agent_id == null;
 }
 
-fn failure(call: *c.ToolCall, text: []const u8, hard: bool) c.ToolResult {
+pub fn failure(call: *c.ToolCall, text: []const u8, hard: bool) c.ToolResult {
     const own = std.fmt.allocPrint(call.arena, "Error: {s}", .{text}) catch text;
     return .{ .content = .{ .string = own }, .is_error = true, .structured = json.object(call.arena, .{ .isHardFailure = hard }) catch null };
 }
