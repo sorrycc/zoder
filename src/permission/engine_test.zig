@@ -585,3 +585,126 @@ test "permission engine: NotebookEdit follows Edit rules, accept_edits, and prot
     const out_target = try nb(&w, a, "<T>/outside/nb.ipynb");
     try std.testing.expectEqualStrings("ask", try w.decide(.accept_edits, out_target, .none, false));
 }
+
+test "tools.exclude: hides tools, honors aliases and case, blocks allow and yolo, handles MCP and Agent()" {
+    var t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp: SystemTmp = try .init();
+    defer tmp.deinit();
+    const root = try a.dupe(u8, tmp.path());
+    const ws = try std.fs.path.join(a, &.{ root, "P" });
+    try tmp.dir.createDirPath(std.testing.io, "P");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "P/a", .data = "ok\n" });
+    try t.env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+
+    const merged = try json.parse(a,
+        \\{"tools":{"exclude":[
+        \\  "ShellTool","ReadFileTool","GrepTool","MCP CallTool",
+        \\  "bash","RipGrepTool","*","WebSearch",
+        \\  "Bash(rm *)","Write(*)","Glob()",
+        \\  "mcp__a__echo","mcp__b__*","mcp__c","mcp__搜索__x",
+        \\  "Agent(Explore, Plan)"
+        \\]}}
+    );
+    var expanded: std.EnumArray(settings_mod.Layer, json.Value) = .initFill(json.emptyObject());
+    expanded.set(.project, try json.parse(a, "{\"tools\":{\"exclude\":\"Write\"}}"));
+    const settings: settings_mod.Settings = .{
+        .merged = merged,
+        .layers = .initFill(json.emptyObject()),
+        .expanded = expanded,
+        .warnings = &.{},
+    };
+    const data: DataPaths = .{
+        .root = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig" }),
+        .project = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig/projects/p" }),
+    };
+    const engine = try Engine.init(t.rt, .{
+        .settings = settings,
+        .home = try std.fs.path.join(a, &.{ root, "home" }),
+        .data = data,
+        .config_dir_name = ".qoder",
+        .allowed = &.{ "Bash", "Read", "mcp__a__echo", "mcp__b__echo" },
+    });
+    defer engine.deinit();
+    var view: c.ToolView = .{};
+    const scope = try Scope.create(t.rt, .{ .session_id = "s", .cwd = ws, .tools = &view });
+    defer scope.release();
+
+    const mcp_names = @import("../mcp/names.zig");
+    const non_ascii = try mcp_names.qualified(a, "搜索", "x");
+    const all_names = [_][]const u8{
+        "Agent",         "Bash",          "Edit",          "Glob",
+        "Grep",          "Read",          "Write",         "mcp_call",
+        "mcp_list",      "mcp__a__echo",  "mcp__a__add",   "mcp__b__echo",
+        "mcp__b2__echo", "mcp__c__echo",  "mcp__c2__echo", non_ascii,
+    };
+    const hidden = try engine.hiddenTools(a, &all_names);
+    const has = struct {
+        fn f(list: []const []const u8, name: []const u8) bool {
+            for (list) |x| if (std.mem.eql(u8, x, name)) return true;
+            return false;
+        }
+    }.f;
+    // Class aliases and MCP patterns are hidden.
+    for ([_][]const u8{ "Bash", "Read", "Grep", "mcp_call", "mcp__a__echo", "mcp__b__echo", "mcp__c__echo", non_ascii }) |n| {
+        try std.testing.expect(has(hidden, n));
+    }
+    // Unmatched case, RipGrepTool, bare *, content rules, non-matching MCP tools, and Agent stay visible.
+    for ([_][]const u8{ "Agent", "Edit", "Glob", "Write", "mcp_list", "mcp__a__add", "mcp__b2__echo", "mcp__c2__echo" }) |n| {
+        try std.testing.expect(!has(hidden, n));
+    }
+
+    // Defense in depth: even with allow rules, PreToolUse allow, and yolo, excluded tools are denied.
+    const Seen = struct {
+        done: bool = false,
+        got: []const u8 = "",
+        fn on(ctx: *anyopaque, _: *c.Runtime, d: *const c.Decision) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.done = true;
+            s.got = @tagName(d.*);
+        }
+    };
+    for (all_modes) |mode| {
+        engine.mode = mode;
+        var call: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen: Seen = .{};
+        engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "echo hi", .cwd = ws } } }, .allow, null, .{ .ctx = &seen, .func = Seen.on });
+        t.rt.pumpUntil(&seen.done);
+        try std.testing.expectEqualStrings("deny", seen.got);
+    }
+
+    // Read in tools.exclude hides the Read tool without breaking @file reads (Access.read).
+    const access = Engine.Access.init(engine, scope);
+    defer access.deinit();
+    const file_a = try std.fs.path.join(a, &.{ ws, "a" });
+    try std.testing.expectEqual(Engine.Access.Answer.automatic, try access.read(a, .{ .lexical = file_a, .real = file_a }));
+
+    // Agent(Explore, Plan) flows into deniedAgents without hiding Agent itself.
+    const denied = try engine.deniedAgents(a);
+    try std.testing.expect(!denied.all);
+    try std.testing.expectEqual(2, denied.types.len);
+    try std.testing.expectEqualStrings("Explore", denied.types[0]);
+    try std.testing.expectEqualStrings("Plan", denied.types[1]);
+
+    // Warnings report invalid layer type and ineffective Tool(...) entries, not unknown bare names.
+    const warns = try engine.warnings(a, &all_names);
+    try std.testing.expectEqual(4, warns.len);
+    try std.testing.expect(std.mem.find(u8, warns[0], "invalid tools.exclude") != null);
+    try std.testing.expect(std.mem.find(u8, warns[1], "Bash(rm *)") != null);
+    try std.testing.expect(std.mem.find(u8, warns[2], "Write(*)") != null);
+    try std.testing.expect(std.mem.find(u8, warns[3], "Glob()") != null);
+
+    // Agent(*) excludes the whole Agent tool and denies all agent types.
+    const all_agent_engine = try Engine.init(t.rt, .{
+        .settings = .{ .merged = try json.parse(a, "{\"tools\":{\"exclude\":[\"Agent(*)\"]}}"), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = try std.fs.path.join(a, &.{ root, "home" }),
+        .data = data,
+        .config_dir_name = ".qoder",
+    });
+    defer all_agent_engine.deinit();
+    try std.testing.expect((try all_agent_engine.hiddenTools(a, &.{"Agent"})).len == 1);
+    try std.testing.expect((try all_agent_engine.deniedAgents(a)).all);
+}

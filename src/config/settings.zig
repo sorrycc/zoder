@@ -211,6 +211,7 @@ const strategies: std.StaticStringMap(Strategy) = .initComptime(.{
     .{ "providers", .shallow_merge },
     .{ "blockedMarketplaces", .union_list },
     .{ "skills.disabled", .union_list },
+    .{ "tools.exclude", .union_list },
     .{ "mcp.enabledProjectMcpServers", .union_list },
     .{ "mcp.disabledProjectMcpServers", .union_list },
 });
@@ -231,6 +232,7 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
         const strategy = strategies.get(field);
         const next: Value = switch (value) {
             .object => |o| blk: {
+                if (strategy == .union_list and previous != null and previous.? == .array) break :blk previous.?;
                 var merged = if (previous != null and previous.? == .object) previous.? else json.emptyObject();
                 if (strategy == .shallow_merge) {
                     var names = o.iterator();
@@ -248,7 +250,7 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
                 }
                 break :blk merged;
             },
-            else => value,
+            else => if (strategy == .union_list and previous != null and previous.? == .array) previous.? else value,
         };
         try target.object.put(arena, key, next);
     }
@@ -374,4 +376,26 @@ test "settings: the home directory is recognized through a link" {
     f.home = "link";
     const s = try f.load(null, null);
     try std.testing.expectEqual(Layer.user, s.origin(&.{"a"}).?);
+}
+
+test "settings: tools.exclude unions across layers and resists empty or invalid overrides" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("home/.qoder/settings.json", "{\"tools\":{\"exclude\":[\"Bash\"]}}");
+    try f.write("ws/.qoder/settings.json", "{\"tools\":{\"exclude\":[\"Write\",\"Bash\"]}}");
+    try f.write("ws/.qoder/settings.local.json", "{\"tools\":{\"exclude\":[]}}");
+    const s = try f.load(null, "{\"tools\":{\"exclude\":[\"Glob\"]}}");
+    const list = s.get(&.{ "tools", "exclude" }).?.array.items;
+    try std.testing.expectEqual(3, list.len);
+    try std.testing.expectEqualStrings("Bash", list[0].string);
+    try std.testing.expectEqualStrings("Write", list[1].string);
+    try std.testing.expectEqualStrings("Glob", list[2].string);
+
+    // A higher layer with null or a non-array must not erase a lower layer's exclusions.
+    try f.write("ws/.qoder/settings.json", "{\"tools\":{\"exclude\":null}}");
+    try f.write("ws/.qoder/settings.local.json", "{\"tools\":{\"exclude\":\"Write\"}}");
+    const s2 = try f.load(null, "{\"tools\":{\"exclude\":{}}}");
+    const list2 = s2.get(&.{ "tools", "exclude" }).?.array.items;
+    try std.testing.expectEqual(1, list2.len);
+    try std.testing.expectEqualStrings("Bash", list2[0].string);
 }

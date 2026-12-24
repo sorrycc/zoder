@@ -44,7 +44,10 @@ request; anything not listed here is a failure.
 | `effort-invalid`, `thinking-no-budget`, `max-retries-invalid` | No "unexpected critical error" prefix and stack trace | They are usage errors |
 | `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
-| `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
+| `tools-flag`, `tools-exclude-yolo`, `tools-exclude-allow-rule`, `tools-exclude-layers`, `tools-exclude-aliases`, `tools-exclude-combine`, `tools-exclude-subagent` | The prompt does not mention Bash | `--tools` or `tools.exclude` left it out |
+| `tools-exclude-content-and-agent` | `stderr` | Non-`Agent` parenthesized entries such as `Bash(rm *)`, `Read()`, and `Write(*)` in `tools.exclude` print a warning on stderr directing the user to `permissions.deny`; QC silently ignores them |
+| `tools-exclude-mcp-patterns`, `tools-exclude-mcp-bare` | Direct calls to MCP tools excluded by `mcp__<server>__*`, `mcp__<server>`, or `mcp__*` are refused (`Tool "..." not found.`) | QC's `RootToolRegistry.getTool()` checks `getExcludeTools()` against its own empty tool map, so wildcard and server-level MCP exclusions hide tools from declarations yet still execute direct calls; here the restriction holds and users see the call refused |
+| `tools-exclude-mcp-lazy` | Excluded MCP tools are omitted from lazy catalog reminders and `mcp_list`, and refused by `mcp_get` and `mcp_call` | QC's lazy MCP meta-tools do not consult `tools.exclude`, so excluded MCP tools remain listed and callable via `mcp_call`; here they stay hidden and refused |
 | `resume-unknown`, `session-name-resume` | "Searched current project:" | Other worktrees of the repository are not searched |
 | `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `image-resume-and-compact`, `task-list-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
@@ -182,6 +185,8 @@ request; anything not listed here is a failure.
 | `--agent` with a model that is not configured ends the program with a message (`session-agent-model`); in an SDK `initialize` fails | QC starts, and every turn fails |
 | `agents_failed` also says when the whole `agents` object cannot be read | QC only logs it |
 | A deny rule such as `Agent(plan)` refuses the type `Plan` before any hook runs, like `Agent(Plan)` | QC lets the call go as far as the permission check when only the case differs |
+| `Agent(<type>)` in `tools.exclude` matches agent types without regard to ASCII case, and `Agent(*)` hides the `Agent` tool and denies every agent type | QC matches `Agent(<type>)` case-sensitively and treats `*` literally, so a user writing `Agent(explore)` or `Agent(*)` would see those restrictions silently fail; here they fail closed |
+| Non-array `tools.exclude` in a higher settings layer prints a warning on stderr and preserves lower-layer exclusions | Prevents a malformed project, local, or `--settings` entry from silently dropping user exclusions |
 | Frames of an agent that another agent started name the call that started it, and there are frames about its task | In QC the agent in between takes these events: messages name the outermost call, and nothing tells about the task |
 | At most 10 other tools run at once; calls of the Agent tool do not count | QC has no such limit for tools; agents have one of their own on both sides |
 

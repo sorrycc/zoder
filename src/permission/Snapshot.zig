@@ -13,6 +13,8 @@ refs: std.atomic.Value(u32) = .init(1),
 allow: []const rules.Rule = &.{},
 deny: []const rules.Rule = &.{},
 ask: []const rules.Rule = &.{},
+/// Canonicalized entries from `tools.exclude`. Owned by `Engine.arena`.
+excluded_tools: []const []const u8 = &.{},
 home: []const u8,
 /// This program's own directory; always protected.
 data_root: []const u8,
@@ -63,6 +65,19 @@ pub fn list(s: *const Snapshot, behavior: c.RuleBehavior) []const rules.Rule {
 pub fn toolRule(s: *const Snapshot, behavior: c.RuleBehavior, tool: []const u8) ?rules.Rule {
     for (s.list(behavior)) |r| if (r.content == null and rules.toolMatches(r.tool, tool)) return r;
     return null;
+}
+
+/// Whether `tool` is excluded by `tools.exclude` settings.
+pub fn isExcluded(s: *const Snapshot, tool: []const u8) bool {
+    const canonical = c.Registry.canonicalName(tool);
+    for (s.excluded_tools) |entry| {
+        if (std.mem.startsWith(u8, entry, "mcp__")) {
+            if (rules.toolMatches(entry, canonical)) return true;
+        } else if (std.mem.eql(u8, entry, canonical)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 pub fn hasContentRule(s: *const Snapshot, behavior: c.RuleBehavior, tool: []const u8) bool {

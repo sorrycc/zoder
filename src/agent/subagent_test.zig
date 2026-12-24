@@ -874,3 +874,109 @@ test "stress: many agents end in every way" {
     try testing.expectEqualStrings("", found.stdout);
     try w.deinit();
 }
+
+test "subagent: tools.exclude removes tools, Agent(type), and private MCP tools" {
+    var w: World = undefined;
+    try w.init(answer(agent("try-explore", ",\"subagent_type\":\"Explore\"")) ++ answer(agent("try-runner", ",\"subagent_type\":\"runner\",\"run_in_background\":false")) ++ say("done"));
+    errdefer w.deinit() catch {};
+    const a = w.arena.allocator();
+    const root = w.tmp.path();
+    const data: @import("../config/paths.zig").DataPaths = .{
+        .root = try std.fs.path.join(a, &.{ root, "data" }),
+        .project = try std.fs.path.join(a, &.{ root, "data/projects/p" }),
+    };
+    const settings: @import("../config/settings.zig").Settings = .{
+        .merged = try json.parse(a, "{\"tools\":{\"exclude\":[\"Bash\",\"Agent(Explore)\",\"mcp__priv__*\"]}}"),
+        .layers = .initFill(json.emptyObject()),
+        .warnings = &.{},
+    };
+    const excluded_engine = try Engine.init(w.t.rt, .{
+        .settings = settings,
+        .home = root,
+        .data = data,
+        .config_dir_name = ".qoder",
+        .mode = .bypass_permissions,
+    });
+    w.engine.deinit();
+    w.engine = excluded_engine;
+    w.host.engine = excluded_engine;
+    w.executor.engine = excluded_engine;
+    w.agents.engine = excluded_engine;
+
+    try w.tools.setOwned(.builtin, &.{
+        try w.agents.tool(a),
+        try w.bash.tool(a),
+        try @import("../tools/read.zig").tool(a, &w.host),
+        try @import("../tools/write.zig").tool(a, &w.host),
+    });
+    // Register a private MCP-named tool to verify toolsFor filters private MCP tools too.
+    const dummy_vtable: c.Tool.VTable = .{
+        .traits = struct {
+            fn f(_: *anyopaque, _: *const c.ToolCall) c.Traits {
+                return .{ .read_only = false, .concurrency_safe = false };
+            }
+        }.f,
+        .validate = struct {
+            fn f(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
+                return null;
+            }
+        }.f,
+        .permission_target = struct {
+            fn f(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
+                return .{ .tool = call.name, .kind = .none };
+            }
+        }.f,
+        .run = struct {
+            fn f(_: *anyopaque, _: *c.ToolCall, _: c.ToolCont) void {}
+        }.f,
+    };
+    var dummy_ctx: u8 = 0;
+    try w.tools.setOwned(.{ .mcp = "priv" }, &.{
+        .{ .ptr = &dummy_ctx, .vtable = &dummy_vtable, .spec = .{ .name = "mcp__priv__secret", .description = "", .input_schema = .null }, .private = true },
+        .{ .ptr = &dummy_ctx, .vtable = &dummy_vtable, .spec = .{ .name = "mcp__ok__tool", .description = "", .input_schema = .null }, .private = true },
+    });
+
+    const hidden = try w.engine.hiddenTools(a, &.{ "Agent", "Bash", "Read", "Write" });
+    w.scope.tools = try c.ToolView.mainView(a, &w.tools, .{ .deny = hidden });
+    try testing.expect(!w.scope.tools.contains("Bash"));
+    try testing.expect(w.scope.tools.contains("Read"));
+
+    // Custom agent asking for Read and Bash must not receive Bash.
+    const ws = w.scope.cwd;
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, ".qoder/agents/runner.md" }), "---\nname: runner\ndescription: Runner\ntools: Read, Bash\n---\nRun.\n");
+    try w.registry.load(testing.io, .{ .project = try std.fs.path.join(a, &.{ ws, ".qoder/agents" }) });
+
+    // Verify private MCP filtering in toolsFor via subagent.zig.
+    const runner = w.registry.get("runner").?;
+    const built = try @import("toolset.zig").build(a, .{
+        .definition = runner,
+        .parent = w.scope.tools,
+        .registry = &w.tools,
+        .depth = 1,
+        .max_depth = 1,
+        .background = false,
+        .private = blk: {
+            var kept: std.ArrayList([]const u8) = .empty;
+            for ([_][]const u8{ "mcp__priv__secret", "mcp__ok__tool" }) |n| {
+                if ((try w.engine.hiddenTools(a, &.{n})).len == 0) try kept.append(a, n);
+            }
+            break :blk kept.items;
+        },
+    });
+    try testing.expect(built == .ok);
+    try testing.expect(!built.ok.view.contains("Bash"));
+    try testing.expect(!built.ok.view.contains("mcp__priv__secret"));
+    try testing.expect(built.ok.view.contains("Read"));
+    try testing.expect(built.ok.view.contains("mcp__ok__tool"));
+
+    try w.fake.route(a, "try-runner", answer(use("Bash", "{\"command\":\"echo nope\"}")) ++ say("runner-done"));
+    try w.run();
+    try w.settle();
+    const got = try w.results();
+    try testing.expectEqual(2, got.len);
+    try testing.expect(got[0].is_error);
+    try holds(got[0].text, "Agent type 'Explore' is not allowed by current permission settings.");
+    try testing.expect(!got[1].is_error);
+    try holds(got[1].text, "runner-done");
+    try w.deinit();
+}

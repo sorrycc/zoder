@@ -11,6 +11,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const settings_mod = @import("../config/settings.zig");
+const mcp_names = @import("../mcp/names.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const Snapshot = @import("Snapshot.zig");
 const rules = @import("rules.zig");
@@ -48,6 +49,14 @@ plan_file: ?[]const u8 = null,
 on_mode_change: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, c.PermissionMode) void } = null,
 /// Added by permission updates, for this session only.
 directories: []const []const u8 = &.{},
+/// Canonicalized entries from `tools.exclude`; immutable after init.
+excluded_tools: []const []const u8 = &.{},
+/// Agent types named by `Agent(...)` entries in `tools.exclude`.
+excluded_agent_types: []const []const u8 = &.{},
+/// Set when `tools.exclude` contains `Agent(*)`.
+excluded_all_agents: bool = false,
+/// Diagnostics about ineffective or malformed `tools.exclude` entries.
+exclude_warnings: []const []const u8 = &.{},
 /// Grows with every change of the rules or the mode.
 changes: u64 = 0,
 /// Slows down `recheck`, so that tests can act before it ends.
@@ -110,6 +119,7 @@ pub fn init(rt: *c.Runtime, o: Options) error{OutOfMemory}!*Engine {
     local.* = try std.mem.concat(a, []const u8, &.{ local.*, try dupe(a, o.local) });
     e.sources.getPtr(.cli).set(.allow, try dupe(a, o.allowed));
     e.sources.getPtr(.cli).set(.deny, try dupe(a, o.disallowed));
+    try e.loadExcludes(a, o.settings);
     e.snapshot = try Snapshot.create(rt.gpa, .{ .home = "", .data_root = "", .config_dir_name = "" });
     errdefer e.snapshot.release();
     e.snapshot.home = try a.dupe(u8, o.home);
@@ -169,6 +179,7 @@ fn rebuild(e: *Engine) error{OutOfMemory}!void {
         @field(s, @tagName(b)) = out.items;
     }
     s.directories = try dupe(a, e.directories);
+    s.excluded_tools = e.excluded_tools;
     s.plan_file = e.plan_file;
     e.snapshot = s;
     e.changes += 1;
@@ -196,26 +207,126 @@ pub fn warnings(e: *const Engine, a: Allocator, known: []const []const u8) Alloc
                 try out.append(a, try std.fmt.allocPrint(a, "Permission rule \"{s}\" ({s}, {s}) matches no file. Start the path with \"/\" for the project, \"//\" for the file system or \"~/\".", .{ r.text, @tagName(b), r.source.wireName() }));
         }
     };
+    try out.appendSlice(a, e.exclude_warnings);
     return out.items;
 }
 
-/// Tools that a rule denies completely; the model does not see them.
+/// Tools that a rule denies completely or `tools.exclude` removes; the model
+/// does not see them.
 pub fn hiddenTools(e: *const Engine, a: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for (names) |n| if (e.snapshot.toolRule(.deny, n) != null) try out.append(a, n);
+    for (names) |n| if (e.snapshot.toolRule(.deny, n) != null or e.snapshot.isExcluded(n)) try out.append(a, n);
     return out.items;
 }
 
 pub const DeniedAgents = struct { all: bool = false, types: []const []const u8 = &.{} };
 
-/// The types of agents that deny rules for the Agent tool name.
+/// The types of agents that deny rules or `tools.exclude` name for the Agent tool.
 pub fn deniedAgents(e: *const Engine, a: Allocator) Allocator.Error!DeniedAgents {
+    if (e.excluded_all_agents or e.snapshot.isExcluded("Agent")) return .{ .all = true };
     var types: std.ArrayList([]const u8) = .empty;
     for (e.snapshot.list(.deny)) |r| if (std.mem.eql(u8, r.tool, "Agent") or std.mem.eql(u8, r.tool, "*")) {
         const content = r.content orelse return .{ .all = true };
         try types.append(a, try a.dupe(u8, content));
     };
+    for (e.excluded_agent_types) |t| try types.append(a, try a.dupe(u8, t));
     return .{ .types = types.items };
+}
+
+/// QC class / `configurationName` aliases matched by `ToolRegistry.isToolEnabledByConfig`.
+const exclude_class_aliases: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "AgentTool", "Agent" },
+    .{ "ShellTool", "Bash" },
+    .{ "EditTool", "Edit" },
+    .{ "EnterPlanModeTool", "EnterPlanMode" },
+    .{ "ExitPlanModeTool", "ExitPlanMode" },
+    .{ "GlobTool", "Glob" },
+    .{ "GrepTool", "Grep" },
+    .{ "NotebookEditTool", "NotebookEdit" },
+    .{ "ReadFileTool", "Read" },
+    .{ "SendMessageTool", "SendMessage" },
+    .{ "ActivateSkillTool", "Skill" },
+    .{ "TaskCreateTool", "TaskCreate" },
+    .{ "TaskGetTool", "TaskGet" },
+    .{ "TaskListTool", "TaskList" },
+    .{ "TaskStopTool", "TaskStop" },
+    .{ "TaskUpdateTool", "TaskUpdate" },
+    .{ "WebFetchTool", "WebFetch" },
+    .{ "WriteFileTool", "Write" },
+    .{ "MCP ListTool", "mcp_list" },
+    .{ "MCP GetTool", "mcp_get" },
+    .{ "MCP CallTool", "mcp_call" },
+});
+
+fn canonicalExcludeName(name: []const u8) []const u8 {
+    return exclude_class_aliases.get(name) orelse c.Registry.canonicalName(name);
+}
+
+fn excludeAgentTypes(entry: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, entry, "Agent(") or entry[entry.len - 1] != ')') return null;
+    const inner = entry["Agent(".len .. entry.len - 1];
+    return if (inner.len == 0 or std.mem.findScalar(u8, inner, ')') != null) null else inner;
+}
+
+fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Allocator.Error!void {
+    var tools_out: std.ArrayList([]const u8) = .empty;
+    var agent_types: std.ArrayList([]const u8) = .empty;
+    var warns: std.ArrayList([]const u8) = .empty;
+
+    for ([_]settings_mod.Layer{ .user, .project, .local, .flag }) |layer| {
+        const tools_sec = json.get(settings.expanded.get(layer), "tools") orelse continue;
+        const raw_exc = json.get(tools_sec, "exclude") orelse continue;
+        if (raw_exc != .array and raw_exc != .null) {
+            try warns.append(a, try std.fmt.allocPrint(a, "Ignoring invalid tools.exclude in {s} settings: expected an array of tool names.", .{@tagName(layer)}));
+        }
+    }
+
+    const merged = settings.get(&.{ "tools", "exclude" }) orelse {
+        e.exclude_warnings = warns.items;
+        return;
+    };
+    if (merged != .array) {
+        e.exclude_warnings = warns.items;
+        return;
+    }
+
+    for (merged.array.items) |item| {
+        if (item != .string) continue;
+        const raw = item.string;
+        if (raw.len == 0) continue;
+        if (excludeAgentTypes(raw)) |list| {
+            var it = std.mem.splitScalar(u8, list, ',');
+            var any = false;
+            while (it.next()) |part| {
+                const trimmed = util.trimSpace(part);
+                if (trimmed.len == 0) continue;
+                any = true;
+                if (std.mem.eql(u8, trimmed, "*")) {
+                    e.excluded_all_agents = true;
+                    try tools_out.append(a, "Agent");
+                } else {
+                    try agent_types.append(a, try a.dupe(u8, trimmed));
+                }
+            }
+            if (!any) {
+                try warns.append(a, try std.fmt.allocPrint(a, "tools.exclude entry \"{s}\" has no effect. Only tool names, MCP patterns, and Agent(<type>) are supported; use permissions.deny for conditional rules.", .{raw}));
+            }
+            continue;
+        }
+        if (std.mem.findScalar(u8, raw, '(') != null and raw[raw.len - 1] == ')') {
+            try warns.append(a, try std.fmt.allocPrint(a, "tools.exclude entry \"{s}\" has no effect. Only tool names, MCP patterns, and Agent(<type>) are supported; use permissions.deny for conditional rules.", .{raw}));
+            continue;
+        }
+        if (std.mem.startsWith(u8, raw, "mcp__")) {
+            try tools_out.append(a, try mcp_names.rule(a, try a.dupe(u8, raw)));
+        } else {
+            try tools_out.append(a, try a.dupe(u8, canonicalExcludeName(raw)));
+        }
+    }
+
+    e.excluded_tools = tools_out.items;
+    e.excluded_agent_types = agent_types.items;
+    e.exclude_warnings = warns.items;
 }
 
 // ---- mode -------------------------------------------------------------------
@@ -487,6 +598,10 @@ fn decide(a: Allocator, x: *Check) Allocator.Error!c.Decision {
     }
     const s: *const Snapshot = &view;
     const tool = x.target.tool;
+    if (s.isExcluded(tool)) return .{ .deny = .{
+        .kind = .rule,
+        .message = try std.fmt.allocPrint(a, "{s} is excluded by tools.exclude settings.", .{tool}),
+    } };
     if (s.toolRule(.deny, tool)) |r| return .{ .deny = .{
         .kind = .rule,
         .message = try std.fmt.allocPrint(a, "{s} is denied by a {s} rule: {s}", .{ tool, r.source.wireName(), r.text }),

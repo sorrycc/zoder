@@ -761,7 +761,11 @@ const App = struct {
         const style_name = if (active_style) |s| s.name else q.output_styles.default_name;
         const available_styles = try style_catalog.availableNames(a);
 
-        var system: q.prompt.SystemOptions = .{ .custom = override, .append = append, .output_style = active_style, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0 };
+        const explore_available = if (definitions.get("Explore")) |d|
+            (try q.agent_registry.refusal(a, d, view, try engine.deniedAgents(a))) == null
+        else
+            false;
+        var system: q.prompt.SystemOptions = .{ .custom = override, .append = append, .output_style = active_style, .tools = view, .user_root = plan.paths.user_root, .skills = (try skills.modelVisible(a, true)).len > 0, .explore = explore_available };
         var session: q.headless.Session = undefined;
         // As in QC, only a prompt from the command line gets it.
         const initial = if (main_agent) |d| d.initial_prompt orelse "" else "";

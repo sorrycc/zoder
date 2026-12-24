@@ -33,6 +33,8 @@ pub const SystemOptions = struct {
     user_root: []const u8,
     /// There is a skill that the model may start.
     skills: bool = false,
+    /// The Explore subagent type is available.
+    explore: bool = true,
 };
 
 /// A stable block, which providers can cache, and a dynamic one.
@@ -124,7 +126,9 @@ fn render(arena: Allocator, template: []const u8, o: SystemOptions) Allocator.Er
         if (std.mem.startsWith(u8, line, open)) {
             const end = std.mem.find(u8, line, "}}") orelse continue;
             const name = line[open.len..end];
-            if (!o.tools.contains(name) or (!o.skills and std.mem.eql(u8, name, "Skill"))) continue;
+            if (std.mem.eql(u8, name, "Agent(Explore)")) {
+                if (!o.tools.contains("Agent") or !o.explore) continue;
+            } else if (!o.tools.contains(name) or (!o.skills and std.mem.eql(u8, name, "Skill"))) continue;
             line = line[end + 2 ..];
         }
         if (!first) try out.append(arena, '\n');
@@ -289,6 +293,13 @@ test "instructions prompt: tool lines and overrides" {
     });
     try std.testing.expectEqual(1, overridden.len);
     try std.testing.expect(std.mem.find(u8, overridden[0].text.text, "ARRR") == null);
+
+    const agent_view: c.ToolView = .{ .names = &.{"Agent"} };
+    const with_explore = try system(a, .{ .tools = &agent_view, .user_root = "/u", .explore = true });
+    try std.testing.expect(std.mem.find(u8, with_explore[1].text.text, "subagent_type=Explore") != null);
+    const without_explore = try system(a, .{ .tools = &agent_view, .user_root = "/u", .explore = false });
+    try std.testing.expect(std.mem.find(u8, without_explore[1].text.text, "subagent_type=Explore") == null);
+    try std.testing.expect(std.mem.find(u8, without_explore[1].text.text, "Use the Agent tool with specialized agents") != null);
 }
 
 test "instructions prompt: context order" {

@@ -29,6 +29,7 @@ const ToolHost = @import("../tools/Host.zig");
 const Catalog = @import("../skills/Catalog.zig");
 const listing = @import("../skills/listing.zig");
 const McpManager = @import("../mcp/Manager.zig");
+const mcp_tools = @import("../mcp/tools.zig");
 const Sidechain = @import("../session/store.zig").Sidechain;
 const Registry = @import("registry.zig");
 const Definition = @import("definition.zig").Definition;
@@ -579,8 +580,13 @@ fn dupeAll(a: Allocator, list: []const []const u8) Allocator.Error![]const []con
 /// From what the parent has now. `private` are tools of its own servers,
 /// `named` the keys of servers of the session that it asked for.
 fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool, private: []const []const u8, named: []const []const u8) Allocator.Error!toolset.Built {
+    var allowed_private: std.ArrayList([]const u8) = .empty;
+    for (private) |name| {
+        const lookup = if (s.tools.find(name)) |t| (if (mcp_tools.bound(t)) |x| x.qualified else name) else name;
+        if ((try s.engine.hiddenTools(a, &.{lookup})).len == 0) try allowed_private.append(a, name);
+    }
     return toolset.build(a, .{
-        .private = private,
+        .private = allowed_private.items,
         .servers = named,
         .definition = d,
         .parent = parent.tools,
