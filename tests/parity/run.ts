@@ -22,6 +22,11 @@ const binary = binaryArg === '-' ? '-' : resolve(binaryArg);
 const qcDir = process.env.QC_DIR ?? join(homedir(), 'Projects/qodercli');
 const mock = startMock();
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'qz-parity-')));
+/**
+ * Bun's cache of QC's transpiled source, for all scenarios: in each one's own
+ * HOME it is about 1000 files and 18 MB, written again at every start.
+ */
+const bunCache = join(root, 'bun-cache');
 
 interface Outcome {
   exit: number | null;
@@ -68,6 +73,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
       BRAND_PROJECT_CONFIG_DIR_NAME: '.qoder',
       BRAND_ENV_PREFIX: 'QODER_',
       BRAND_FIXED_ENV_PREFIX: 'QODER_',
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: bunCache,
     });
   }
   // The runs of one scenario share their directories and the reply script.
@@ -189,6 +195,7 @@ await Promise.all(
 );
 if (cacheFile) writeFileSync(cacheFile, JSON.stringify(cache));
 mock.stop();
-rmSync(root, { recursive: true, force: true });
+// The result first: removing many files can take long on a busy machine.
 console.log(`${selected.length - failed}/${selected.length} scenarios match (${Math.round((Date.now() - started) / 1000)}s)`);
+rmSync(root, { recursive: true, force: true });
 process.exit(failed === 0 ? 0 : 1);
