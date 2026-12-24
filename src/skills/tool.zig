@@ -6,6 +6,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const HookEngine = @import("../hooks/Engine.zig");
+const Engine = @import("../permission/Engine.zig");
 const ToolHost = @import("../tools/Host.zig");
 const body = @import("body.zig");
 const Catalog = @import("Catalog.zig");
@@ -101,11 +102,15 @@ fn target(ptr: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
     const skill = s.catalog.get(name) orelse return .{ .tool = "Skill", .kind = .{ .content = name }, .default = .ask };
     const plain = skill.allowed_tools.len == 0 and skill.hooks == .null and skill.shell.len == 0 and (!skill.fork or skill.source == .builtin);
     const refusal = s.catalog.refusal(call.arena, skill, false, isMain(call)) catch null;
+    const plan_fork_refusal: ?[]const u8 = if (skill.fork) blk: {
+        if (s.body.engine) |e| if (e.effectiveMode(call.scope) == .plan) break :blk Engine.plan_agent_deny_text;
+        break :blk null;
+    } else null;
     return .{
         .tool = "Skill",
         .kind = .{ .content = skill.name },
         .default = if (plain) .allow else .ask,
-        .refusal = if (refusal) |r| r.text else null,
+        .refusal = plan_fork_refusal orelse if (refusal) |r| r.text else null,
     };
 }
 

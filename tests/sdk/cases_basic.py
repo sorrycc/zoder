@@ -76,8 +76,18 @@ def test_initialize_refuses_memory(model):
     refused(model, "Unsupported initialize option: memory", memory={"enabled": True})
 
 
-def test_initialize_refuses_plan_mode(model):
-    refused(model, 'Permission mode "plan" is not supported by qodercli-zig', permissionMode="plan")
+def test_initialize_plan_mode(model):
+    with Session(model) as s:
+        r = s.init(permissionMode="plan")
+        equal(r["permissionMode"], "plan")
+        equal(s.frames[0]["permissionMode"], "plan")
+        check("EnterPlanMode" in s.frames[0]["tools"] and "ExitPlanMode" in s.frames[0]["tools"], s.frames[0]["tools"])
+        s.end()
+        s.exit(0)
+
+
+def test_initialize_refuses_auto_mode(model):
+    refused(model, 'Permission mode "auto" is not supported by qodercli-zig', permissionMode="auto")
 
 
 def test_message_before_initialize(model):
@@ -132,10 +142,11 @@ def test_settings_requests(model):
         equal([m["isDefault"] for m in s.ok("get_models")["models"]], [False, True])
         equal(s.error("set_permission_mode"), "missing mode")
         equal(s.error("set_permission_mode", mode="zzz"), "unknown permission_mode: zzz")
-        for mode in ("plan", "auto"):
-            equal(s.error("set_permission_mode", mode=mode), 'Permission mode "%s" is not supported by qodercli-zig' % mode)
-        for mode in ("default", "acceptEdits", "bypassPermissions", "dontAsk"):
+        equal(s.error("set_permission_mode", mode="auto"), 'Permission mode "auto" is not supported by qodercli-zig')
+        for mode in ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"):
             equal(s.ok("set_permission_mode", mode=mode), None)
+        check("Don't ask" in s.error("set_permission_mode", mode="plan"), "dontAsk blocks plan")
+        equal(s.ok("set_permission_mode", mode="default"), None)
         equal(s.error("stop_task"), "missing task_id")
         equal(s.ok("stop_task", task_id="gone"), None)
         equal(s.ok("mcp_status"), {"servers": []})
@@ -148,6 +159,13 @@ def test_bypass_disabled_by_settings(model):
     with Session(model, settings={"security": {"disableYoloMode": True}}) as s:
         s.init()
         equal(s.error("set_permission_mode", mode="bypassPermissions"), "Bypass permissions mode is disabled by settings.")
+
+
+def test_plan_disabled_by_settings(model):
+    with Session(model, settings={"general": {"plan": {"enabled": False}}}) as s:
+        s.init()
+        equal(s.error("set_permission_mode", mode="plan"), "Plan mode is disabled.")
+        check("EnterPlanMode" not in s.frames[0]["tools"] and "ExitPlanMode" not in s.frames[0]["tools"], s.frames[0]["tools"])
 
 
 def test_end_session(model):

@@ -22,6 +22,7 @@ const Store = @import("../session/store.zig").Store;
 const compact = @import("../agent/compact.zig");
 const Compactor = compact.Compactor;
 const prompt = @import("../agent/prompt.zig");
+const plan_mod = @import("../agent/plan.zig");
 const attachments = @import("../agent/attachments.zig");
 const agent_registry = @import("../agent/registry.zig");
 const InputQueue = @import("../protocol/InputQueue.zig");
@@ -86,6 +87,7 @@ pub const Options = struct {
     system: []const Block,
     stderr: *Io.Writer,
     engine: *Engine,
+    plan: ?*plan_mod.PlanState = null,
     /// Holds the conversation so far when a session is resumed.
     store: *Store,
     tasks: *Tasks,
@@ -235,6 +237,7 @@ pub const Session = struct {
         };
         s.before_request = .{s.compactor.beforeRequest()};
         s.compactor.retell = .{ .ptr = s, .func = retell };
+        if (o.plan != null) o.engine.on_mode_change = .{ .ptr = s, .func = onModeChange };
         o.tasks.main_input = s.queue.mainInput();
         o.agents.used = .{ .ptr = s, .func = agentUsed };
         s.showAgents(o.args.include_partial_messages, o.args.forward_subagent_text);
@@ -243,6 +246,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(s: *Session) void {
+        s.o.engine.on_mode_change = null;
         s.o.tasks.main_input = null;
         s.o.agents.used = null;
         s.queue.deinit();
@@ -491,7 +495,45 @@ pub const Session = struct {
         if (try s.o.skills.invoked(a, null)) |texts| try out.append(a, texts);
         try out.appendSlice(a, list);
         if (jit_text) |text| try out.append(a, text);
+        if (try s.planPostCompact(a)) |text| try out.append(a, text);
         return out.items;
+    }
+
+    fn onModeChange(ptr: *anyopaque, mode: c.PermissionMode) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        const ps = s.o.plan orelse return;
+        if (mode == .plan) {
+            if (!ps.active) {
+                Io.Dir.cwd().createDirPath(s.rt.io, ps.plans_dir) catch {};
+                _ = ps.beginNewPlanIteration(s.rt.io) catch {};
+                ps.enter();
+                if (ps.planFilePath(s.arena.allocator(), s.rt.io)) |p| {
+                    s.o.engine.setPlanFile(p) catch {};
+                } else |_| {}
+            }
+        } else if (ps.active) {
+            ps.exit();
+        }
+    }
+
+    fn planReminders(s: *Session, a: Allocator, is_human_turn: bool) Allocator.Error![]const []const u8 {
+        const ps = s.o.plan orelse return &.{};
+        const log = s.o.store.log();
+        const history = try log.vtable.messages(log.ptr, a, null);
+        return ps.reminders(a, s.rt.io, history, .{
+            .is_human_turn = is_human_turn,
+            .has_plan_tools = s.scope.tools.contains("ExitPlanMode"),
+            .agent_available = false,
+        });
+    }
+
+    fn planPostCompact(s: *Session, a: Allocator) Allocator.Error!?[]const u8 {
+        const ps = s.o.plan orelse return null;
+        return ps.postCompactReminder(a, s.rt.io, .{
+            .is_human_turn = false,
+            .has_plan_tools = s.scope.tools.contains("ExitPlanMode"),
+            .agent_available = false,
+        });
     }
 
     // ---- one submission -----------------------------------------------------
@@ -634,6 +676,7 @@ pub const Session = struct {
             }
         }
         if (has_bypass) try blocks.append(a, about[before_bypass]);
+        for (try s.planReminders(a, true)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         if (started) |x|
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
         else if (started_mcp) |x|
@@ -850,6 +893,7 @@ pub const Session = struct {
         const result: body.Rendered = blk: {
             const skill = s.o.skills.get(json.str(in, "skill")) orelse break :blk .{ .failed = "Requested skill is unavailable." };
             if (try s.o.skills.refusal(a, skill, true, true)) |r| break :blk .{ .failed = r.text };
+            if (skill.fork and s.o.engine.effectiveMode(s.scope) == .plan) break :blk .{ .failed = Engine.plan_agent_deny_text };
             const r = try s.render(a, skill, args);
             if (r == .failed) break :blk r;
             if (skill.fork) {
@@ -1243,6 +1287,7 @@ pub const Session = struct {
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, try s.o.hooks.drainAsync(a));
         try extra.appendSlice(a, try s.news(a));
+        try extra.appendSlice(a, try s.planReminders(a, false));
         if (try s.taskReminder(a)) |text| try extra.append(a, text);
         if (extra.items.len == 0) return queued;
         const blocks = try a.alloc(Block, extra.items.len);

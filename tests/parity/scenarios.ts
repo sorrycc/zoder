@@ -909,4 +909,38 @@ export const scenarios: Scenario[] = [
       },
     ];
   })(),
+  // ---- plan mode (L3)
+  { name: 'plan-mode-yolo', args: ['-p', 'hi', '--permission-mode', 'plan', '--yolo'],
+    replies: [use(['Write', { file_path: '<ws>/x', content: 'ok\n' }]), hello], exit: 0, requests: 2 },
+  { name: 'plan-mode-readonly', args: ['-p', 'Plan how to fix src/sum.js', '--permission-mode', 'plan', '--allowed-tools', 'Write,Edit,Bash'],
+    differs: ['stdout', 'request'],
+    files: { 'src/sum.js': 'export function sum(a, b) { return a - b; }\n' },
+    replies: [
+      use(['Read', { file_path: '<ws>/src/sum.js' }]),
+      use(['Write', { file_path: '<ws>/src/sum.js', content: 'mutated\n' }]),
+      use(['Edit', { file_path: '<ws>/src/sum.js', old_string: '-', new_string: '+' }]),
+      use(['Bash', { command: 'touch hacked' }]),
+      use(['Bash', { command: 'echo hi > hacked' }]),
+      use(['Bash', { command: 'ls src && cat src/sum.js' }]),
+      say('Plan: change - to + in src/sum.js'),
+    ],
+    exit: 0, requests: 7 },
+  { name: 'plan-mode-settings', args: ['-p', 'plan it'],
+    differs: ['stdout', 'request'],
+    settings: { general: { defaultPermissionMode: 'plan' } },
+    files: { 'src/sum.js': 'export function sum(a, b) { return a - b; }\n' },
+    replies: [
+      use(['Read', { file_path: '<ws>/src/sum.js' }]),
+      use(['Write', { file_path: '<ws>/src/sum.js', content: 'mutated\n' }]),
+      say('Plan: change - to +'),
+    ],
+    exit: 0, requests: 3 },
+  { name: 'plan-mode-resume-compact', args: ['-p', 'plan ' + 'long '.repeat(400), '--permission-mode', 'plan', '--session-id', sessionId],
+    differs: ['stdout', 'request'],
+    replies: [say('draft plan'), say('<summary>PLAN SUMMARY</summary>'), say('continued plan')],
+    then: [
+      ['-p', '/compact', '--resume', sessionId, '--permission-mode', 'plan'],
+      ['-p', 'continue', '--resume', sessionId, '--permission-mode', 'plan'],
+    ],
+    exit: 0, requests: 3 },
 ];

@@ -471,8 +471,8 @@ const Parser = struct {
 
         if (p.unsupported) |name| return p.fail("Error: {s} is not supported by qodercli-zig.", .{name});
         if (p.later) |name| return p.fail("Error: {s} is not supported yet by qodercli-zig.", .{name});
-        for ([_][]const u8{ "auto", "plan" }) |mode| if (o.permission_mode) |m| if (eql(u8, m, mode))
-            return p.fail("Permission mode \"{s}\" is not supported by qodercli-zig", .{mode});
+        if (o.permission_mode) |m| if (eql(u8, m, "auto"))
+            return p.fail("Permission mode \"{s}\" is not supported by qodercli-zig", .{m});
         if (!o.print and p.prompt_flag == null and o.input_format != .@"stream-json" and !o.list_sessions and !o.list_models and o.delete_session == null)
             return p.fail("qodercli-zig only supports non-interactive mode. Use -p/--print.", .{});
 
@@ -626,7 +626,7 @@ pub const usage =
     \\      --thinking <mode>             auto, adaptive, enabled, or disabled
     \\      --thinking-budget <tokens>    Fixed thinking budget
     \\      --context-window <size>       Context window in tokens
-    \\      --permission-mode <mode>      default, accept_edits, dont_ask, or
+    \\      --permission-mode <mode>      default, plan, accept_edits, dont_ask, or
     \\                                    bypass_permissions
     \\      --yolo                        Same as --permission-mode bypass_permissions
     \\      --tools <names...>            Only these built-in tools
@@ -744,7 +744,10 @@ test "args: messages" {
     try t.fails(&.{ "-p", "-n" }, "error: option '--name' argument missing");
     try t.fails(&.{ "-p", "-c", "-r" }, "Cannot combine --continue, --resume, --remote, and --remote-session.");
     try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported by qodercli-zig.");
-    try t.fails(&.{ "-p", "--permission-mode", "plan" }, "Permission mode \"plan\" is not supported by qodercli-zig");
+    try t.fails(&.{ "-p", "--permission-mode", "auto" }, "Permission mode \"auto\" is not supported by qodercli-zig");
+    try std.testing.expectEqualStrings("plan", (try t.ok(&.{ "-p", "--permission-mode", "plan" })).permission_mode.?);
+    try std.testing.expectEqualStrings("bypass_permissions", (try t.ok(&.{ "-p", "--permission-mode", "plan", "--yolo" })).permission_mode.?);
+    try std.testing.expectEqualStrings("bypass_permissions", (try t.ok(&.{ "-p", "--yolo", "--permission-mode", "plan" })).permission_mode.?);
     try t.fails(&.{ "-p", "hi", "--prompt", "yo" }, "Cannot use both a positional prompt and the --prompt flag together");
     try t.fails(&.{ "-p", "--acp" }, "Error: --acp is not supported by qodercli-zig.");
     try t.fails(&.{"hi"}, "qodercli-zig only supports non-interactive mode. Use -p/--print.");

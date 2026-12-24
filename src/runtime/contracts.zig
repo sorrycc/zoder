@@ -312,6 +312,16 @@ pub const PermissionTarget = struct {
     default: enum { allow, ask } = .ask,
     /// Nobody can allow this call, for this reason.
     refusal: ?[]const u8 = null,
+    /// True for MCP tools whose server annotation declares `readOnlyHint: true`.
+    read_only: bool = false,
+    /// True when no mode (including bypassPermissions) may auto-approve an `ask`.
+    bypass_immune: bool = false,
+    /// False when even a tool-level allow rule cannot auto-approve an `ask`.
+    fillable: bool = true,
+    /// Custom ask message for `kind == .none` with `default == .ask`.
+    ask_message: ?[]const u8 = null,
+    /// True when `kind == .none` offers no allow-rule suggestions.
+    no_suggestions: bool = false,
 };
 
 /// `permission_target` is required so that a new tool cannot forget it.
@@ -360,6 +370,8 @@ pub const ToolCall = struct {
     /// Hooks and permission replies may replace it.
     input: json.Value,
     input_modified_by_hook: bool = false,
+    /// True once an external approval surface (`can_use_tool`) approved this call.
+    approved_by_host: bool = false,
     /// The assistant message that made the call.
     message_uuid: Uuid,
     arena: Allocator,

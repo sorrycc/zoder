@@ -92,7 +92,8 @@ fn valid(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
 
 /// What a server says about its own tools does not grant anything.
 fn target(ptr: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
-    return .{ .tool = of(ptr).tool.qualified, .kind = .none, .default = .ask };
+    const t = of(ptr).tool;
+    return .{ .tool = t.qualified, .kind = .none, .default = .ask, .read_only = t.read_only };
 }
 
 fn hookContext(ptr: *anyopaque, call: *const c.ToolCall) Allocator.Error!?json.Value {
@@ -344,7 +345,7 @@ fn callTraits(ptr: *anyopaque, call: *const c.ToolCall) c.Traits {
 /// Rules are about the tool that runs.
 fn callTarget(ptr: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
     const name = json.str(call.input, "toolName");
-    if (find(ptr, call, name)) |t| return .{ .tool = t.qualified, .kind = .none, .default = .ask };
+    if (find(ptr, call, name)) |t| return .{ .tool = t.qualified, .kind = .none, .default = .ask, .read_only = t.read_only };
     // Nobody has to be asked about a call that cannot work.
     const why = std.fmt.allocPrint(call.arena, "No connected MCP server offers a tool named {s}.", .{name}) catch "No connected MCP server offers this tool.";
     return .{ .tool = name, .kind = .none, .refusal = why };

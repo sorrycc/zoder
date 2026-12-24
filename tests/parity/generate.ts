@@ -32,7 +32,7 @@ const dropped = [
   /^- (To create a teammate|A session has one implicit team|Teammates form)/,
 ];
 
-async function sentTools(env: Record<string, string> = {}): Promise<any[]> {
+async function sentTools(env: Record<string, string> = {}, extraArgs: string[] = []): Promise<any[]> {
   const mock = startMock();
   mock.register('gen', [{ body: chat.text('ok') + chat.end() }]);
   const root = mkdtempSync(join(tmpdir(), 'qz-gen-'));
@@ -42,7 +42,7 @@ async function sentTools(env: Record<string, string> = {}): Promise<any[]> {
   mkdirSync(ws);
   const providers = { gen: { baseUrl: `http://127.0.0.1:${mock.port}/gen`, apiKey: 'k', models: [{ model: 'm1' }] } };
   writeFileSync(join(home, '.qoder/settings.json'), JSON.stringify({ providers }));
-  const child = Bun.spawn(['bun', join(qcDir, 'packages/cli/bin.ts'), '-p', 'hi', '-m', 'gen/m1'], {
+  const child = Bun.spawn(['bun', join(qcDir, 'packages/cli/bin.ts'), '-p', 'hi', '-m', 'gen/m1', ...extraArgs], {
     cwd: ws, env: { PATH: process.env.PATH, HOME: home, ...brand, ...env }, stdin: 'ignore', stdout: 'ignore', stderr: 'inherit',
   });
   await child.exited;
@@ -89,7 +89,13 @@ async function tools() {
   const about = team.find((t) => t.name === 'Agent').description.replace("with the agent's ID or name;", "with the agent's ID;");
   sent.push({ name: 'Agent with messages', description: about, parameters: plain.parameters });
   sent.push(sendMessage(team.find((t) => t.name === 'SendMessage')));
-  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
+  // Plan lifecycle tools are exposed only when an external approval surface exists.
+  const interactive = await sentTools({}, ['--permission-prompt-tool', 'stdio', '-o', 'stream-json']);
+  for (const planTool of ['EnterPlanMode', 'ExitPlanMode']) {
+    const found = interactive.find((t) => t.name === planTool);
+    if (found) sent.push(found);
+  }
+  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'Edit', 'EnterPlanMode', 'ExitPlanMode', 'Glob', 'Grep', 'Read', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

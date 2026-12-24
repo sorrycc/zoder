@@ -17,7 +17,7 @@ request; anything not listed here is a failure.
 | `mcp_context` has no `plugin` | There are no plugins |
 | Files with long or binary output of MCP tools have other paths | They are with the session, not in `/tmp` |
 | Of the request `tools` only the names of those that both sides have are compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
-| Session files, task lists and output of background commands are in `~/.qodercli-zig` | QC's directories are never written; its task lists are in `~/.qoder/tasks` and background output goes to `/tmp/qwen-code-<uid>` |
+| Session files, task lists, plan files and output of background commands are in `~/.qodercli-zig` | QC's directories are never written; its task lists are in `~/.qoder/tasks`, plan files in `~/.qoder/plans` and background output in `/tmp/qwen-code-<uid>` |
 | No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
 | Frames about tasks and compaction are compared without their position, and those of agents that run at the same time agent by agent (`unordered`) | In QC they overtake the messages; here they come when it happens |
 | `tools` of `task_started` has only the names that both sides have, and the tasks of `background_tasks_changed` are sorted | QC has more tools, and registers agents of one message in any order |
@@ -45,15 +45,10 @@ request; anything not listed here is a failure.
 | `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
-<<<<<<< HEAD
 | `resume-unknown`, `session-name-resume` | "Searched current project:" | Other worktrees of the repository are not searched |
-| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `image-resume-and-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `image-resume-and-compact`, `task-list-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
-=======
-| `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
-| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `task-list-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
-| `rules-compact` | Re-injected conditional rules appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
->>>>>>> 43d779f (feat: add TaskCreate, TaskGet, TaskList, and TaskUpdate tools (T2))
+| `plan-mode-readonly`, `plan-mode-settings`, `plan-mode-resume-compact` | `stdout` and `request` (`permissionMode: "plan"`, plan reminders, and strict read-only denials) | In plain `-p`, QC disables plan mode and falls back to `default`; here plan mode stays active, emits plan reminders, and refuses writes and non-read-only commands even with `--allowed-tools` |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 | `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
@@ -67,6 +62,8 @@ request; anything not listed here is a failure.
 | Output that cannot be written, for example on a full disk, ends with exit code 1 | QC treats it like a reader that left and exits with 0 |
 | `--settings` overrides `model.name` | QC ignores that key in `--settings`; the design makes the flag the highest layer |
 | `--permission-mode auto` fails; as a default in the settings it becomes `default` with a warning | There is no classifier model |
+| `--permission-mode plan` and `general.defaultPermissionMode: "plan"` stay active in plain `-p`, emit plan-mode reminders, and strictly refuse `Write`/`Edit` to project files, non-read-only `Bash` commands, non-read-only MCP tools, and `Agent`, even when allow rules or `--allowed-tools` name them (only the main agent's session plan file below `~/.qodercli-zig/plans/` may be written) | QC disables plan mode in plain `-p` (falling back to `default`), redirects `Write`/`Edit` to `~/.qoder/plans/` instead of denying, and lets `--allowed-tools Bash` run mutating commands |
+| `Agent` is refused while plan mode is active | Subagents can create git worktrees or override built-in definitions; keeping subagent code untouched requires refusing `Agent` in plan mode |
 | `--yolo` fails when the settings disable it | QC warns and uses `default`; an explicit flag should not be ignored |
 | Writing `.qoder/settings.json` and other configuration needs approval in every mode but yolo, whatever a rule allows | QC lists these files as protected but lets the writes through |
 | Read-only git commands ask when the repository configures programs that git would run | QC runs them without a check |
@@ -160,7 +157,7 @@ request; anything not listed here is a failure.
 | An agent type is matched without regard to case and separators only in ASCII | Unicode normalization is not worth its tables |
 | `disallowedTools` accepts `mcp__*`, `mcp__<server>__*` and `mcp__<server>`, does not regard case in `Agent(<type>)`, takes the whole Agent tool away with `Agent(*)`, and warns about entries such as `Bash(rm *)` | QC ignores both, so a restriction gets lost |
 | `permissionMode: auto` is ignored with a warning; an unknown mode is ignored with a warning, too | There is no classifier model; QC says nothing about the second |
-| `permissionMode: plan` fails | There is no plan mode |
+| `permissionMode: plan` fails | Agent-definition `permissionMode: plan` is out of scope |
 | `TaskStop` with a name that several agents have finds none of them | QC stops the first one |
 | Subagents do not load `AGENTS.md` in subdirectories while working there | On-demand instruction loading runs only in the main conversation; subagents do not track per-agent JIT instructions yet |
 | A conversation kept only in memory starts with a note when its start was dropped | A request has to start with the user |

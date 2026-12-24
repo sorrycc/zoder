@@ -197,9 +197,14 @@ const App = struct {
     fn permissionMode(app: *App, plan: Plan) Error!q.contracts.PermissionMode {
         const Mode = q.contracts.PermissionMode;
         const disabled = q.permission.bypassDisabled(plan.settings);
+        const plan_disabled = q.permission.planDisabled(plan.settings);
         if (plan.args.permission_mode) |m| {
             const mode = std.meta.stringToEnum(Mode, m).?; // validated by `args`
             if (mode == .bypass_permissions and disabled) return app.fail(exit_code.failure, "{s}\n", .{q.permission.disabled_text});
+            if (mode == .plan and plan_disabled) {
+                app.warn("Permission mode \"plan\" is disabled in your settings. Falling back to \"default\".", .{});
+                return .default;
+            }
             return mode;
         }
         const raw = plan.settings.string(&.{ "general", "defaultPermissionMode" }) orelse return .default;
@@ -207,8 +212,12 @@ const App = struct {
             app.warn("Invalid default permission mode \"{s}\" in settings. Falling back to \"default\".", .{raw});
             return .default;
         };
-        if (mode == .auto or mode == .plan) {
+        if (mode == .auto) {
             app.warn("Permission mode \"{s}\" is not supported by qodercli-zig. Falling back to \"default\".", .{raw});
+            return .default;
+        }
+        if (mode == .plan and plan_disabled) {
+            app.warn("Permission mode \"plan\" is disabled in your settings. Falling back to \"default\".", .{});
             return .default;
         }
         if (mode == .bypass_permissions and disabled) {
@@ -480,6 +489,16 @@ const App = struct {
         defer if (!app.leave_now) hooks.deinit();
         var task_tools: q.task_list.TaskTools = undefined;
         if (task_store_inst) |ts| task_tools = .{ .store = ts, .hooks = hooks.hooks() };
+        var plan_state = try q.plan.PlanState.init(app.gpa, try plan.data.plansDir(a), q.plan.Phase4Variant.fromEnv(app.env));
+        defer if (!app.leave_now) plan_state.deinit();
+        try plan_state.restoreFromEntries(a, app.io, loaded.entries, choice.source != null);
+        const initial_plan_file: ?[]const u8 = if (mode == .plan) blk: {
+            plan_state.enter();
+            break :blk try plan_state.planFilePath(a, app.io);
+        } else null;
+        const prompt_tool = if (stdio_prompts) null else args.deferred.permission_prompt_tool;
+        const has_plan_surface = controlled or prompt_tool != null;
+        var plan_tools: q.plan_mode_tool.PlanTools = undefined;
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
         // The rest follows when everything it needs exists.
         var agents: q.subagent.Agents = undefined;
@@ -499,6 +518,10 @@ const App = struct {
             try q.task_stop.tool(a, &tasks),
             try web_fetch.tool(a),
             try q.write_tool.tool(a, &host),
+        });
+        if (has_plan_surface and !q.permission.planDisabled(plan.settings)) try builtin.appendSlice(a, &.{
+            try plan_tools.enterTool(a),
+            try plan_tools.exitTool(a),
         });
         if (task_store_inst != null) try builtin.appendSlice(a, &.{
             try task_tools.createTool(a),
@@ -522,16 +545,17 @@ const App = struct {
             // The history of a copied session still points at these files.
             .readable = if (choice.source) |id| try a.dupe([]const u8, &.{try plan.data.toolResults(a, id)}) else &.{},
             .mode = mode,
+            .plan_file = initial_plan_file,
             .local = try app.alwaysAllowed(servers),
         });
         defer if (!app.leave_now) engine.deinit();
+        plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state };
         host.engine = engine;
         skill_body.engine = engine;
         if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_RECHECK_MS"), 10) catch 0;
         const names = try a.alloc([]const u8, builtin.items.len);
         for (names, builtin.items) |*n, t| n.* = t.spec.name;
         for (try engine.warnings(a, names)) |w| app.warn("{s}", .{w});
-        const prompt_tool = if (stdio_prompts) null else args.deferred.permission_prompt_tool;
         // It answers permission questions, so the model must not see it.
         const never_shown: []const []const u8 = if (prompt_tool) |t| try a.dupe([]const u8, &.{t}) else &.{};
         const hidden = try std.mem.concat(a, []const u8, &.{ try engine.hiddenTools(a, names), never_shown });
@@ -754,6 +778,7 @@ const App = struct {
             .system = try q.prompt.system(a, system),
             .stderr = app.stderr,
             .engine = engine,
+            .plan = &plan_state,
             .store = &store,
             .tasks = &tasks,
             .task_store = task_store_inst,

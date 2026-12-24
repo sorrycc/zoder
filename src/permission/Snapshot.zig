@@ -18,6 +18,8 @@ home: []const u8,
 data_root: []const u8,
 /// Usually `.qoder`.
 config_dir_name: []const u8,
+/// Current session plan file below `<data_root>/plans`, when in plan mode.
+plan_file: ?[]const u8 = null,
 /// Added while the session runs; they count like `--add-dir`.
 directories: []const []const u8 = &.{},
 

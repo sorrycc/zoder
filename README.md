@@ -5,10 +5,12 @@ the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
 **Status: all 5 phases are done.** The agent loop, configuration, four model
 protocols, all output formats, the tools Read, Write, Edit, Glob, Grep, Bash,
-WebFetch, Skill, TaskCreate, TaskGet, TaskList, TaskUpdate, TaskStop and Agent,
-permissions, saved sessions, compaction, the control protocol of the Agent SDKs,
-MCP servers with OAuth, hooks, skills and subagents, also in the background and
-in git worktrees, work. Flags that need what is missing fail with a message.
+WebFetch, Skill, TaskCreate, TaskGet, TaskList, TaskUpdate, TaskStop, Agent,
+and (with an SDK or `--permission-prompt-tool`) EnterPlanMode and ExitPlanMode,
+permissions (including `plan` mode), saved sessions, compaction, the control
+protocol of the Agent SDKs, MCP servers with OAuth, hooks, skills and
+subagents, also in the background and in git worktrees, work. Flags that need
+what is missing fail with a message.
 
 ## Use
 
@@ -35,6 +37,7 @@ qodercli-zig --list-models
 qodercli-zig -p "say hi" -m my/some-model
 git diff | qodercli-zig -p "review this" -m my/some-model -o json
 qodercli-zig -p --input-format stream-json -o stream-json -m my/some-model
+qodercli-zig -p "plan how to fix src/sum.js" --permission-mode plan
 qodercli-zig -p "fix the failing test" --allowed-tools "Bash(npm test *)" --permission-mode accept_edits
 qodercli-zig -p "now commit it" --continue --yolo -n "release prep"
 qodercli-zig --list-sessions
@@ -45,16 +48,21 @@ qodercli-zig --delete-session 1
 `--max-model-request-retries <count>` (or `general.maxAttempts` in settings),
 `-n`/`--name <name>`, and `--delete-session <index>`.
 
-Nobody can answer a permission question in this mode, so whatever would need
-one is denied: by default the agent can read the working directory and run
-read-only commands. Allow more with `--allowed-tools`, `permissions` in the
-settings, or a permission mode. Rules in a project's own settings count too,
-and the hooks and MCP servers that a project configures run by themselves (stderr
-names them), so do not run it in a repository you do not trust.
+Nobody can answer a permission question in plain `-p` mode, so whatever would
+need one is denied: by default the agent can read the working directory and run
+read-only commands. With `--permission-mode plan` (or `general.defaultPermissionMode: "plan"`),
+project files cannot be modified and non-read-only commands, non-read-only MCP
+tools and `Agent` are refused even when allow rules or `--allowed-tools` name
+them; only the session plan file below `~/.qodercli-zig/plans/` may be written.
+Allow more in other modes with `--allowed-tools`, `permissions` in the settings,
+or a permission mode (`--yolo` overrides `--permission-mode plan`). Rules in a
+project's own settings count too, and the hooks and MCP servers that a project
+configures run by themselves (stderr names them), so do not run it in a
+repository you do not trust.
 
-Sessions, task lists, long tool output and saved rules are in `~/.qodercli-zig`
-(`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read. Reading `.pdf` files
-uses Poppler (`pdfinfo` and `pdftotext`) when installed.
+Sessions, task lists, plan files, long tool output and saved rules are in
+`~/.qodercli-zig` (`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read.
+Reading `.pdf` files uses Poppler (`pdfinfo` and `pdftotext`) when installed.
 
 | Exit code | Meaning |
 |---|---|

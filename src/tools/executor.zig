@@ -501,6 +501,7 @@ const CallRun = struct {
     /// Checks again what must hold even for an approved call.
     fn approve(x: *CallRun, updated: ?json.Value, by_hook: bool) void {
         x.approved = true;
+        if (!by_hook) x.call.approved_by_host = true;
         const v = updated orelse return x.authorize();
         x.replaceInput(v) catch return x.fail("Out of memory");
         if (by_hook) x.call.input_modified_by_hook = true;

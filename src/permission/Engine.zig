@@ -23,6 +23,11 @@ const Allocator = std.mem.Allocator;
 
 pub const dont_ask_text = "This action needs approval, and the \"Don't ask\" permission mode does not prompt. Switch modes to approve it.";
 pub const disabled_text = "Bypass permissions mode is disabled by settings.";
+pub const plan_disabled_text = "Plan mode is disabled.";
+pub const plan_blocked_text = "Plan mode is unavailable while the \"Don't ask\" permission mode is active. Switch to another permission mode to use plan mode.";
+pub const plan_write_deny_text = "Plan mode is active: modifying project files is not allowed. Only the session plan file may be edited.";
+pub const plan_mcp_deny_text = "Plan mode is active: non-read-only MCP tools are not allowed.";
+pub const plan_agent_deny_text = "Plan mode is active: the Agent tool is not allowed in plan mode.";
 
 rt: *c.Runtime,
 /// Owns the rule texts; only grows.
@@ -33,7 +38,14 @@ data: DataPaths,
 /// More directories that Read never asks about.
 readable: []const []const u8,
 mode: c.PermissionMode,
+/// Non-plan mode to restore when leaving plan mode without an explicit target.
+pre_plan_mode: c.PermissionMode = .default,
 bypass_disabled: bool,
+plan_disabled: bool = false,
+/// Session plan file path allowed for Write/Edit by the main agent in plan mode.
+plan_file: ?[]const u8 = null,
+/// Notified on the main thread whenever the mode transitions into or out of `.plan`.
+on_mode_change: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, c.PermissionMode) void } = null,
 /// Added by permission updates, for this session only.
 directories: []const []const u8 = &.{},
 /// Grows with every change of the rules or the mode.
@@ -57,6 +69,8 @@ pub const Options = struct {
     /// Must outlive the engine.
     readable: []const []const u8 = &.{},
     mode: c.PermissionMode = .default,
+    /// Current session plan file path below `<data.root>/plans`, if any.
+    plan_file: ?[]const u8 = null,
 };
 
 pub fn init(rt: *c.Runtime, o: Options) error{OutOfMemory}!*Engine {
@@ -69,13 +83,16 @@ pub fn init(rt: *c.Runtime, o: Options) error{OutOfMemory}!*Engine {
         .data = o.data,
         .readable = o.readable,
         .mode = o.mode,
+        .pre_plan_mode = if (o.mode == .plan) .default else o.mode,
         .bypass_disabled = bypassDisabled(o.settings),
+        .plan_disabled = planDisabled(o.settings),
     };
     errdefer {
         e.arena.deinit();
         rt.gpa.destroy(e);
     }
     const a = e.arena.allocator();
+    if (o.plan_file) |p| e.plan_file = try a.dupe(u8, p);
     const Pair = struct { c.RuleSource, settings_mod.Layer };
     for ([_]Pair{ .{ .user, .user }, .{ .project, .project }, .{ .local, .local }, .{ .flag, .flag } }) |x| {
         const section = json.get(o.settings.layers.get(x[1]), "permissions") orelse continue;
@@ -115,6 +132,11 @@ pub fn bypassDisabled(s: settings_mod.Settings) bool {
     return false;
 }
 
+pub fn planDisabled(s: settings_mod.Settings) bool {
+    if (s.get(&.{ "general", "plan", "enabled" })) |v| if (v == .bool and !v.bool) return true;
+    return false;
+}
+
 fn strings(a: Allocator, v: json.Value) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (json.items(v)) |x| if (x == .string) {
@@ -147,9 +169,16 @@ fn rebuild(e: *Engine) error{OutOfMemory}!void {
         @field(s, @tagName(b)) = out.items;
     }
     s.directories = try dupe(a, e.directories);
+    s.plan_file = e.plan_file;
     e.snapshot = s;
     e.changes += 1;
     old.release();
+}
+
+/// Updates the session plan file path allowed for Write/Edit in plan mode.
+pub fn setPlanFile(e: *Engine, path: ?[]const u8) error{OutOfMemory}!void {
+    e.plan_file = if (path) |p| try e.arena.allocator().dupe(u8, p) else null;
+    try e.rebuild();
 }
 
 /// Problems with deny and ask rules that would make them silently useless.
@@ -204,11 +233,42 @@ pub fn effectiveMode(e: *const Engine, scope: *const c.Scope) c.PermissionMode {
     return if (mode == .bypass_permissions and e.bypass_disabled) .accept_edits else mode;
 }
 
-pub fn setMode(e: *Engine, m: c.PermissionMode) error{ UnsupportedMode, Disabled }!void {
-    if (m == .auto or m == .plan) return error.UnsupportedMode;
+pub fn setMode(e: *Engine, m: c.PermissionMode) error{ UnsupportedMode, Disabled, PlanDisabled, PlanBlocked }!void {
+    if (m == .auto) return error.UnsupportedMode;
     if (m == .bypass_permissions and e.bypass_disabled) return error.Disabled;
+    if (m == .plan) {
+        if (e.plan_disabled) return error.PlanDisabled;
+        if (e.mode == .dont_ask) return error.PlanBlocked;
+        if (e.mode != .plan) e.pre_plan_mode = e.mode;
+        e.mode = .plan;
+        e.changes += 1;
+        if (e.on_mode_change) |cb| cb.func(cb.ptr, .plan);
+        return;
+    }
+    const was_plan = e.mode == .plan;
     e.mode = m;
+    e.pre_plan_mode = m;
     e.changes += 1;
+    if (was_plan) if (e.on_mode_change) |cb| cb.func(cb.ptr, m);
+}
+
+/// Leaves plan mode and switches to `requested` (or restores `pre_plan_mode`,
+/// falling back to `.default` if `pre_plan_mode` is disabled or unsupported).
+pub fn exitPlanMode(e: *Engine, requested: ?c.PermissionMode) error{ UnsupportedMode, Disabled }!void {
+    const next: c.PermissionMode = if (requested) |req| blk: {
+        if (req == .auto) return error.UnsupportedMode;
+        if (req == .bypass_permissions and e.bypass_disabled) return error.Disabled;
+        break :blk if (req == .plan) .default else req;
+    } else blk: {
+        const pre = e.pre_plan_mode;
+        if (pre == .plan or pre == .auto or (pre == .bypass_permissions and e.bypass_disabled)) break :blk .default;
+        break :blk pre;
+    };
+    const was_plan = e.mode == .plan;
+    e.mode = next;
+    e.pre_plan_mode = next;
+    e.changes += 1;
+    if (was_plan) if (e.on_mode_change) |cb| cb.func(cb.ptr, next);
 }
 
 // ---- updates ----------------------------------------------------------------
@@ -225,9 +285,11 @@ pub fn applyNow(e: *Engine, a: Allocator, list: []const c.PermissionUpdate) []co
 
 /// All or nothing in memory. `Persist`: active, but not saved.
 pub fn applyUpdates(e: *Engine, list: []const c.PermissionUpdate) error{ OutOfMemory, Persist, UnsupportedMode }!void {
+    var sim_mode = e.mode;
     for (list) |u| if (u == .set_mode) {
         const m = u.set_mode.mode;
-        if (m == .auto or m == .plan or (m == .bypass_permissions and e.bypass_disabled)) return error.UnsupportedMode;
+        if (m == .auto or (m == .bypass_permissions and e.bypass_disabled) or (m == .plan and (e.plan_disabled or sim_mode == .dont_ask))) return error.UnsupportedMode;
+        sim_mode = m;
     };
     var next = e.sources;
     var directories = e.directories;
@@ -258,9 +320,22 @@ pub fn applyUpdates(e: *Engine, list: []const c.PermissionUpdate) error{ OutOfMe
         e.directories = old_directories;
         return err;
     };
+    var mode_changed = false;
     for (list) |u| if (u == .set_mode) {
-        e.mode = u.set_mode.mode;
+        const m = u.set_mode.mode;
+        if (m == .plan) {
+            if (e.mode != .plan) {
+                e.pre_plan_mode = e.mode;
+                mode_changed = true;
+            }
+            e.mode = .plan;
+        } else {
+            if (e.mode == .plan) mode_changed = true;
+            e.mode = m;
+            e.pre_plan_mode = m;
+        }
     };
+    if (mode_changed) if (e.on_mode_change) |cb| cb.func(cb.ptr, e.mode);
     for (list) |u| if (updates_mod.persistent(u)) |_| {
         updates_mod.save(a, e.rt.io, e.data, list) catch return error.Persist;
         break;
@@ -425,10 +500,27 @@ fn decide(a: Allocator, x: *Check) Allocator.Error!c.Decision {
 fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.Decision {
     const io = x.e.rt.io;
     const w = try s.workspace(a, x.scope.workspace);
+    if (x.mode == .plan) {
+        if (std.mem.eql(u8, x.target.tool, "Agent")) return .{ .deny = .{ .kind = .mode, .message = plan_agent_deny_text } };
+        if (std.mem.startsWith(u8, x.target.tool, "mcp__") and !x.target.read_only) return .{ .deny = .{ .kind = .mode, .message = plan_mcp_deny_text } };
+    }
     switch (x.target.kind) {
         .read_path => |p| return paths.checkRead(a, s, w, try internalDirs(a, x.e, x.scope), try paths.resolve(a, io, p)),
-        .write_path => |p| return paths.checkWrite(a, s, w, try paths.resolve(a, io, p)),
-        .shell => |sh| return bash.check(a, try bashInput(a, x, s, sh.command, sh.cwd)),
+        .write_path => |p| {
+            const facts = try paths.resolve(a, io, p);
+            if (x.mode == .plan) {
+                if (try paths.writeDeny(a, s, w, facts)) |r| return .{ .deny = r };
+                const allowed_plan = x.scope.agent_id == null and s.plan_file != null and try paths.isPlanFile(a, io, s.plan_file.?, facts);
+                if (!allowed_plan) return .{ .deny = .{ .kind = .mode, .message = plan_write_deny_text } };
+                if (try paths.writeAsk(a, s, w, facts)) |q| return q;
+                return .{ .allow = .{} };
+            }
+            return paths.checkWrite(a, s, w, facts);
+        },
+        .shell => |sh| {
+            const in = try bashInput(a, x, s, sh.command, sh.cwd);
+            return if (x.mode == .plan) bash.checkPlan(a, in) else bash.check(a, in);
+        },
         .web_fetch => |url| return web_fetch.check(a, s, url),
         .none, .content => {
             const content: ?[]const u8 = if (x.target.kind == .content) x.target.kind.content else null;
@@ -447,9 +539,18 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
                 };
             }
             if (x.target.default == .allow) return .{ .allow = .{} };
-            const suggestions = try a.alloc(c.PermissionUpdate, 1);
-            suggestions[0] = .{ .add_rules = .{ .rules = try a.dupe([]const u8, &.{x.target.tool}), .behavior = .allow, .destination = .local } };
-            return .{ .ask = .{ .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow {s}?", .{x.target.tool}) }, .fillable = true, .suggestions = suggestions } };
+            const suggestions: []const c.PermissionUpdate = if (x.target.no_suggestions) &.{} else blk: {
+                const list = try a.alloc(c.PermissionUpdate, 1);
+                list[0] = .{ .add_rules = .{ .rules = try a.dupe([]const u8, &.{x.target.tool}), .behavior = .allow, .destination = .local } };
+                break :blk list;
+            };
+            const message = x.target.ask_message orelse try std.fmt.allocPrint(a, "Allow {s}?", .{x.target.tool});
+            return .{ .ask = .{
+                .reason = .{ .kind = .other, .message = message },
+                .fillable = x.target.fillable,
+                .bypass_immune = x.target.bypass_immune,
+                .suggestions = suggestions,
+            } };
         },
     }
 }
@@ -457,12 +558,25 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
 fn stillDenied(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.Decision {
     const io = x.e.rt.io;
     const w = try s.workspace(a, x.scope.workspace);
+    if (x.mode == .plan) {
+        if (std.mem.eql(u8, x.target.tool, "Agent")) return .{ .deny = .{ .kind = .mode, .message = plan_agent_deny_text } };
+        if (std.mem.startsWith(u8, x.target.tool, "mcp__") and !x.target.read_only) return .{ .deny = .{ .kind = .mode, .message = plan_mcp_deny_text } };
+    }
     const reason: ?c.Reason = switch (x.target.kind) {
         .read_path => |p| try paths.readDeny(a, s, w, try paths.resolve(a, io, p)),
-        .write_path => |p| try paths.writeDeny(a, s, w, try paths.resolve(a, io, p)),
+        .write_path => |p| blk: {
+            const facts = try paths.resolve(a, io, p);
+            if (try paths.writeDeny(a, s, w, facts)) |r| break :blk r;
+            if (x.mode == .plan) {
+                const allowed_plan = x.scope.agent_id == null and s.plan_file != null and try paths.isPlanFile(a, io, s.plan_file.?, facts);
+                if (!allowed_plan) break :blk .{ .kind = .mode, .message = plan_write_deny_text };
+            }
+            break :blk null;
+        },
         .shell => |sh| {
             const in = try bashInput(a, x, s, sh.command, sh.cwd);
-            return try bash.denied(a, in, try analyze.analyze(a, sh.command)) orelse .{ .allow = .{} };
+            const parsed = try analyze.analyze(a, sh.command);
+            return (if (x.mode == .plan) try bash.planDenied(a, in, parsed) else try bash.denied(a, in, parsed)) orelse .{ .allow = .{} };
         },
         .none => null,
         .web_fetch => |url| try web_fetch.denied(a, s, url),
@@ -478,7 +592,7 @@ fn stillDenied(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.De
 fn internalDirs(a: Allocator, e: *const Engine, scope: *const c.Scope) Allocator.Error![]const []const u8 {
     const id = scope.session_id;
     var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(a, &.{ try e.data.toolResults(a, id), try e.data.tasks(a, id), try e.data.subagents(a, id) });
+    try out.appendSlice(a, &.{ try e.data.toolResults(a, id), try e.data.tasks(a, id), try e.data.subagents(a, id), try e.data.plansDir(a) });
     try out.appendSlice(a, e.readable);
     return out.items;
 }
@@ -502,6 +616,11 @@ fn combine(a: Allocator, s: *const Snapshot, tool: []const u8, hook: c.HookVerdi
     var q: c.Ask = undefined;
     var by_hook = false;
     if (own == .ask and own.ask.bypass_immune) {
+        // Unskippable tools with `fillable` (EnterPlanMode) still honor explicit
+        // allow rules, while surviving mode-level auto-approval.
+        if (own.ask.fillable and s.toolRule(.ask, tool) == null and hook != .ask and (hook == .allow or s.toolRule(.allow, tool) != null)) {
+            return .{ .allow = .{ .explicit = true } };
+        }
         q = own.ask;
     } else if (s.toolRule(.ask, tool)) |r| {
         q = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } };

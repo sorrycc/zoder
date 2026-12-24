@@ -127,6 +127,11 @@ pub const DataPaths = struct {
         const name = if (scope == .user) "user" else path.basename(p.project);
         return std.fmt.allocPrint(a, "{s}/permissions/{s}.json", .{ p.root, name });
     }
+
+    /// Global shared plans directory (`~/.qodercli-zig/plans`); never writes to `~/.qoder`.
+    pub fn plansDir(p: DataPaths, a: Allocator) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/plans", .{p.root});
+    }
 };
 
 const max_encoded_len = 200;

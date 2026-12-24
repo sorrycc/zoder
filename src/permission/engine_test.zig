@@ -367,3 +367,188 @@ test "effective mode: sessions, declarations and nesting" {
     defer other.deinit();
     try std.testing.expect((try other.engine.deniedAgents(a)).all);
 }
+
+test "plan mode: write, edit, bash, mcp, agent, hooks and allow rules" {
+    var w: World = undefined;
+    try w.init(.{
+        .allow = &.{
+            "Write",          "Edit",          "Edit(/**)",         "Edit(//<T>/**)",
+            "Bash",           "Bash(touch *)", "Bash(rm *)",        "Bash(git *)",
+            "Bash(echo *)",   "Bash(sed *)",   "Bash(python3 *)",   "Bash(bash *)",
+            "Bash(find *)",   "Bash(sort *)",  "Bash(uniq *)",      "Bash(xargs *)",
+            "Bash(cd *)",     "Bash(eval *)",  "mcp__*",            "Agent",
+            "EnterPlanMode",  "ExitPlanMode",
+        },
+    });
+    defer w.deinit();
+    const io = std.testing.io;
+    try w.tmp.dir.createDirPath(io, "home/.qodercli-zig/plans");
+    const plan_file = try w.at("home/.qodercli-zig/plans/swift-river.md");
+    const other_plan = try w.at("home/.qodercli-zig/plans/other.md");
+    const link_in_plans = try w.at("home/.qodercli-zig/plans/link.md");
+    try w.tmp.dir.writeFile(io, .{ .sub_path = "home/.qodercli-zig/plans/other.md", .data = "other\n" });
+    try w.tmp.dir.symLink(io, "../../../P/a", "home/.qodercli-zig/plans/link.md", .{});
+    try w.tmp.dir.symLink(io, "../home/.qodercli-zig/plans/swift-river.md", "P/plan-link.md", .{});
+    try w.engine.setPlanFile(plan_file);
+
+    // Project files, other plan files, and symlinks are always denied for Write/Edit,
+    // even with broad allow rules, an allow hook verdict, or on recheck.
+    for ([_][]const u8{
+        try w.at("P/a"),
+        try w.at("P/new"),
+        try w.at("P/.git/x"),
+        try w.at("outside/secret"),
+        try w.at("P/plan-link.md"),
+        other_plan,
+        link_in_plans,
+    }) |p| {
+        for ([_][]const u8{ "Write", "Edit" }) |tool_name| {
+            const target: c.PermissionTarget = .{ .tool = tool_name, .kind = .{ .write_path = p } };
+            try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .none, false));
+            try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .allow, false));
+            try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .none, true));
+        }
+    }
+
+    // Main agent may Write, Edit, and Read the active session plan file.
+    for ([_][]const u8{ "Write", "Edit" }) |tool_name| {
+        const target: c.PermissionTarget = .{ .tool = tool_name, .kind = .{ .write_path = plan_file } };
+        try std.testing.expectEqualStrings("allow", try w.decide(.plan, target, .none, false));
+        try std.testing.expectEqualStrings("allow", try w.decide(.plan, target, .none, true));
+    }
+    try std.testing.expectEqualStrings("allow", try w.read(.plan, plan_file));
+
+    // A subagent in plan mode may not write even the session plan file.
+    const sub = try Scope.create(w.t.rt, .{ .session_id = "s", .cwd = w.ws, .tools = &w.view, .parent = w.scope, .agent_id = "sub1" });
+    defer sub.release();
+    w.engine.mode = .plan;
+    var sub_call: c.ToolCall = .{ .scope = sub, .id = "2", .name = "Write", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &sub.cancel };
+    var seen_sub: World.Seen = .{ .a = w.arena.allocator() };
+    w.engine.check(&sub_call, .{ .tool = "Write", .kind = .{ .write_path = plan_file } }, .allow, null, .{ .ctx = &seen_sub, .func = World.Seen.on });
+    w.t.rt.pumpUntil(&seen_sub.done);
+    try std.testing.expectEqualStrings("deny", seen_sub.got);
+
+    // Read-only Bash commands are allowed in plan mode.
+    for ([_][]const u8{ "ls", "ls -la src", "cat a", "grep x a", "find . -name a", "echo hi", "ls > /dev/null 2>&1" }) |cmd| {
+        try std.testing.expectEqualStrings("allow", try w.bash(.plan, cmd));
+    }
+
+    // Mutating Bash commands and shell tricks are denied despite Bash allow rules and allow hooks.
+    for ([_][]const u8{
+        "touch x",
+        "rm a",
+        "echo x > out",
+        "echo x >> a",
+        "cat a | tee b",
+        "echo $(touch x)",
+        "(touch x)",
+        "X=1 touch x",
+        "git -c core.pager=x log",
+        "git commit -m x",
+        "git branch new",
+        "git checkout -b new",
+        "find . -delete",
+        "find . -exec rm {} \\;",
+        "sort -o f a",
+        "uniq a b",
+        "sed -i s/x/y/ a",
+        "python3 -c 'open(\"x\",\"w\")'",
+        "bash -c 'touch x'",
+        "xargs rm < a",
+        "cd src && touch x",
+        "eval 'touch x'",
+        "ls > <T>/home/.qodercli-zig/plans/swift-river.md",
+    }) |cmd| {
+        const target: c.PermissionTarget = .{ .tool = "Bash", .kind = .{ .shell = .{ .command = try w.text(cmd), .cwd = w.scope.cwd } } };
+        try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .none, false));
+        try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .allow, false));
+        try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .none, true));
+    }
+
+    // Non-read-only MCP tools are denied; read-only MCP tools follow normal rules.
+    const mcp_mut: c.PermissionTarget = .{ .tool = "mcp__srv__mutate", .kind = .none, .read_only = false };
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, mcp_mut, .none, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, mcp_mut, .allow, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, mcp_mut, .none, true));
+    const mcp_ro: c.PermissionTarget = .{ .tool = "mcp__srv__query", .kind = .none, .read_only = true };
+    try std.testing.expectEqualStrings("allow", try w.decide(.plan, mcp_ro, .none, false));
+
+    // Agent tool is denied in plan mode even with an Agent allow rule.
+    const agent_target: c.PermissionTarget = .{ .tool = "Agent", .kind = .{ .content = "Explore" } };
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, agent_target, .none, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, agent_target, .allow, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, agent_target, .none, true));
+
+    // Deny rules still block writing the session plan file.
+    const deny_plans = try w.text("Edit(/<T>/home/.qodercli-zig/plans/**)");
+    try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{deny_plans}, .behavior = .deny, .destination = .session } }});
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, .{ .tool = "Write", .kind = .{ .write_path = plan_file } }, .allow, false));
+
+    // If the session plan file itself is replaced with a symlink to a project file,
+    // isPlanFile rejects it and Write/Edit are denied.
+    try w.engine.applyUpdates(&.{.{ .replace_rules = .{ .rules = &.{}, .behavior = .deny, .destination = .session } }});
+    try w.engine.setPlanFile(link_in_plans);
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, .{ .tool = "Write", .kind = .{ .write_path = link_in_plans } }, .allow, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, .{ .tool = "Write", .kind = .{ .write_path = link_in_plans } }, .none, true));
+
+    // Recheck of a read-only Bash command in plan mode still honors Read deny rules.
+    const deny_outside = try w.text("Read(/<T>/outside/**)");
+    try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{deny_outside}, .behavior = .deny, .destination = .session } }});
+    const read_secret: c.PermissionTarget = .{ .tool = "Bash", .kind = .{ .shell = .{ .command = try w.text("cat <T>/outside/secret"), .cwd = w.scope.cwd } } };
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, read_secret, .allow, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.plan, read_secret, .none, true));
+}
+
+test "plan mode: EnterPlanMode, ExitPlanMode and mode transitions" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+
+    const enter: c.PermissionTarget = .{ .tool = "EnterPlanMode", .kind = .none, .bypass_immune = true, .fillable = true };
+    const exit_t: c.PermissionTarget = .{ .tool = "ExitPlanMode", .kind = .none, .bypass_immune = true, .fillable = false };
+
+    // Without rules, both EnterPlanMode and ExitPlanMode ask even in bypassPermissions, and deny in dontAsk.
+    try std.testing.expectEqualStrings("immune", try w.decide(.default, enter, .none, false));
+    try std.testing.expectEqualStrings("immune", try w.decide(.bypass_permissions, enter, .none, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.dont_ask, enter, .none, false));
+    try std.testing.expectEqualStrings("immune", try w.decide(.plan, exit_t, .none, false));
+    try std.testing.expectEqualStrings("immune", try w.decide(.bypass_permissions, exit_t, .none, false));
+    try std.testing.expectEqualStrings("deny", try w.decide(.dont_ask, exit_t, .none, false));
+
+    // Explicit allow rules fill EnterPlanMode, but never ExitPlanMode.
+    try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{ "EnterPlanMode", "ExitPlanMode" }, .behavior = .allow, .destination = .session } }});
+    try std.testing.expectEqualStrings("allow", try w.decide(.default, enter, .none, false));
+    try std.testing.expectEqualStrings("allow", try w.decide(.bypass_permissions, enter, .none, false));
+    try std.testing.expectEqualStrings("immune", try w.decide(.plan, exit_t, .none, false));
+    try std.testing.expectEqualStrings("immune", try w.decide(.bypass_permissions, exit_t, .none, false));
+
+    // Mode transitions: dontAsk blocks plan, pre_plan_mode is restored on exit, plan_disabled blocks plan.
+    try w.engine.setMode(.dont_ask);
+    try std.testing.expectError(error.PlanBlocked, w.engine.setMode(.plan));
+    try w.engine.setMode(.accept_edits);
+    try w.engine.setMode(.plan);
+    try std.testing.expectEqual(.plan, w.engine.mode);
+    // A subagent declaring bypassPermissions still stays in plan mode.
+    const child = try Scope.create(w.t.rt, .{ .session_id = "s", .cwd = w.ws, .tools = &w.view, .parent = w.scope, .permission_mode = .bypass_permissions });
+    defer child.release();
+    try std.testing.expectEqual(.plan, w.engine.effectiveMode(child));
+
+    try w.engine.exitPlanMode(null);
+    try std.testing.expectEqual(.accept_edits, w.engine.mode);
+    try w.engine.setMode(.plan);
+    try w.engine.exitPlanMode(.default);
+    try std.testing.expectEqual(.default, w.engine.mode);
+    // Sequential set_mode updates in one batch cannot bypass dontAsk -> plan.
+    try std.testing.expectError(error.UnsupportedMode, w.engine.applyUpdates(&.{
+        .{ .set_mode = .{ .mode = .dont_ask, .destination = .session } },
+        .{ .set_mode = .{ .mode = .plan, .destination = .session } },
+    }));
+    // Exiting plan mode falls back to default if pre_plan_mode became disabled.
+    try w.engine.setMode(.bypass_permissions);
+    try w.engine.setMode(.plan);
+    w.engine.bypass_disabled = true;
+    try w.engine.exitPlanMode(null);
+    try std.testing.expectEqual(.default, w.engine.mode);
+    w.engine.plan_disabled = true;
+    try std.testing.expectError(error.PlanDisabled, w.engine.setMode(.plan));
+}

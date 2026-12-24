@@ -607,6 +607,8 @@ pub const ControlSession = struct {
         s.session.o.engine.setMode(mode) catch |e| return switch (e) {
             error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by qodercli-zig", .{raw}),
             error.Disabled => Engine.disabled_text,
+            error.PlanDisabled => Engine.plan_disabled_text,
+            error.PlanBlocked => Engine.plan_blocked_text,
         };
         s.executor.reconsider();
         return null;

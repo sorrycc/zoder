@@ -333,3 +333,73 @@ def test_named_tool(model):
         check(r["content"].startswith('Error: Permission prompt tool "Read" failed'), r["content"])
         check("Read" not in [t["function"]["name"] for t in s.requests()[0]["body"]["tools"]], "the model sees the tool")
         check(json.dumps(s.frames).count("can_use_tool") == 0, "asked the host")
+
+
+def test_plan_mode_enter_and_exit_via_can_use_tool(model):
+    """EnterPlanMode and ExitPlanMode approve through can_use_tool, protect project files, and switch modes."""
+    with Session(model, args=STDIO + ["--allowed-tools", "Write,Edit,Bash,Agent"]) as s:
+        plans_dir = os.path.join(s.base, "state", "plans")
+        model.scripts[s.key] = [
+            tools(("EnterPlanMode", {})),
+            tools(write(s.path("project.txt"), "nope"), bash("touch hacked"), ("Agent", {"description": "sub", "prompt": "hi", "run_in_background": False})),
+            tools(("ExitPlanMode", {"approved": True, "permissionMode": "bypassPermissions"})),
+            tools(("ExitPlanMode", {"plan": "# Plan\n1. Create project.txt\n"})),
+            tools(write(s.path("project.txt"), "ok\n")),
+            text("done"),
+        ]
+        s.init()
+        s.user("go")
+        # 1. EnterPlanMode asks via can_use_tool even with broad allow rules.
+        q_enter = s.incoming_request("can_use_tool")
+        equal(q_enter["request"]["tool_name"], "EnterPlanMode")
+        s.reply(q_enter, {"behavior": "allow"})
+        enter_res = s.tool_result()
+        check(not enter_res.get("is_error"), enter_res["content"])
+        check(plans_dir in enter_res["content"], enter_res["content"])
+        check(".qoder/" not in enter_res["content"], enter_res["content"])
+
+        # 2. Write to project, mutating Bash, and Agent are all denied in plan mode without prompting.
+        for _ in range(3):
+            r = s.tool_result()
+            check(r.get("is_error"), r["content"])
+        equal(os.listdir(s.cwd), [])
+
+        # 3. First ExitPlanMode: model tried to forge approved=True; host rejects with feedback -> stays in plan mode.
+        q_exit1 = s.incoming_request("can_use_tool")
+        equal(q_exit1["request"]["tool_name"], "ExitPlanMode")
+        check("approved" not in q_exit1["request"]["input"], q_exit1["request"]["input"])
+        s.reply(q_exit1, {"behavior": "deny", "message": "add rollback steps"})
+        r_reject = s.tool_result()
+        check(r_reject.get("is_error") and "add rollback steps" in r_reject["content"], r_reject["content"])
+
+        # 4. Second ExitPlanMode: host approves and requests acceptEdits.
+        q_exit2 = s.incoming_request("can_use_tool")
+        equal(q_exit2["request"]["tool_name"], "ExitPlanMode")
+        s.reply(q_exit2, {"behavior": "allow", "updatedInput": {"approved": True, "permissionMode": "acceptEdits"}})
+        r_ok = s.tool_result()
+        check(not r_ok.get("is_error") and "approved exiting plan mode" in r_ok["content"].lower(), r_ok["content"])
+
+        # 5. Now in acceptEdits, Write to project.txt succeeds without prompting.
+        equal(s.result()["result"], "done")
+        with open(s.path("project.txt")) as f:
+            equal(f.read(), "ok\n")
+        equal(os.listdir(s.cwd), ["project.txt"])
+        # Next turn's init frame reports acceptEdits.
+        s.user("next")
+        model.scripts[s.key] = [text("ok")]
+        equal(s.until(lambda f: f["type"] == "system" and f["subtype"] == "init", "init")["permissionMode"], "acceptEdits")
+        s.result()
+
+
+def test_plan_mode_exit_without_approval_surface(model):
+    """Without a permission callback, ExitPlanMode cannot exit plan mode."""
+    with Session(model, [tools(("ExitPlanMode", {"approved": True})), tools(write("blocked.txt", "no")), text("done")],
+                 args=["--permission-mode", "plan", "--allowed-tools", "Write"]) as s:
+        s.init()
+        s.user("go")
+        r1 = s.tool_result()
+        check(r1.get("is_error") and "no approval surface" in r1["content"], r1["content"])
+        r2 = s.tool_result()
+        check(r2.get("is_error") and "Plan mode is active" in r2["content"], r2["content"])
+        equal(s.result()["result"], "done")
+        equal(os.listdir(s.cwd), [])

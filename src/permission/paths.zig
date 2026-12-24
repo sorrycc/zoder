@@ -279,6 +279,31 @@ pub fn writeDeny(a: Allocator, s: *const Snapshot, w: c.Workspace, f: Facts) All
     return null;
 }
 
+/// First Edit ask rule matching `f`, if any.
+pub fn writeAsk(a: Allocator, s: *const Snapshot, w: c.Workspace, f: Facts) Allocator.Error!?c.Decision {
+    var buf: [2][]const u8 = undefined;
+    for (f.both(&buf)) |p| if (try match(a, s, w, .Edit, .ask, p)) |r| return try ruleAsk(a, r);
+    return null;
+}
+
+/// Whether `f` resolves (both lexically and after symlink resolution) to the
+/// session's designated plan file `plan_file` directly inside its plans
+/// directory. Rejects broken/looping links and symlinks pointing elsewhere,
+/// including when `plan_file` itself has been replaced by a symlink.
+pub fn isPlanFile(a: Allocator, io: Io, plan_file: []const u8, f: Facts) Allocator.Error!bool {
+    const target_real = f.real orelse return false;
+    const plans_dir = std.fs.path.dirname(plan_file) orelse return false;
+    const base = std.fs.path.basename(plan_file);
+    if (base.len == 0) return false;
+    const dir_facts = try resolve(a, io, plans_dir);
+    const dir_real = dir_facts.real orelse return false;
+    const rel = below(dir_real, target_real) orelse return false;
+    if (std.mem.findScalar(u8, rel, '/') != null or !same(rel, base)) return false;
+    const pf = try resolve(a, io, plan_file);
+    const pf_real = pf.real orelse return false;
+    return same(f.lexical, pf.lexical) and same(target_real, pf_real);
+}
+
 pub fn checkWrite(a: Allocator, s: *const Snapshot, w: c.Workspace, f: Facts) Allocator.Error!c.Decision {
     if (try writeDeny(a, s, w, f)) |r| return .{ .deny = r };
     var buf: [2][]const u8 = undefined;

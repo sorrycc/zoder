@@ -50,6 +50,43 @@ pub fn denied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.D
     return null;
 }
 
+pub const plan_bash_deny_text = "Plan mode is active: only read-only shell commands are allowed.";
+pub const plan_git_program_deny_text = "Plan mode is active: this repository configures git to run external programs, which is not allowed in plan mode.";
+
+/// Plan-mode Bash check: never honors Bash allow rules; only commands proven
+/// read-only by `readonly.check` (with safe git config) may run.
+pub fn checkPlan(a: Allocator, in: Input) Allocator.Error!c.Decision {
+    const x = try analyze.analyze(a, in.command);
+    if (try denied(a, in, x)) |d| return d;
+    const v = try readonly.check(a, x) orelse return deny(.mode, plan_bash_deny_text);
+    if (try matching(a, in, x, .ask)) |r|
+        return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
+    return readOnlyPlan(a, in, v);
+}
+
+/// Plan-mode recheck after an approval (for example reading outside cwd):
+/// a command that is not read-only or reads a denied path is still denied.
+pub fn planDenied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.Decision {
+    if (try denied(a, in, x)) |d| return d;
+    const v = try readonly.check(a, x) orelse return deny(.mode, plan_bash_deny_text);
+    for (v.reads) |p| if (try paths.readDeny(a, in.s, in.w, try resolve(a, in, p))) |r| return .{ .deny = r };
+    if (v.uses_git and try readonly.gitRunsPrograms(a, in.io, in.env, in.cwd, in.cancel)) return deny(.mode, plan_git_program_deny_text);
+    return null;
+}
+
+fn readOnlyPlan(a: Allocator, in: Input, v: readonly.Verdict) Allocator.Error!c.Decision {
+    var question: ?c.Decision = null;
+    for (v.reads) |p| switch (try paths.checkRead(a, in.s, in.w, in.internal, try resolve(a, in, p))) {
+        .allow => {},
+        .deny => |r| return .{ .deny = r },
+        // Never fillable by a broad Bash allow rule in plan mode.
+        .ask => |q| question = question orelse .{ .ask = .{ .reason = .{ .kind = .other, .message = q.reason.message }, .fillable = false } },
+    };
+    if (v.uses_git and try readonly.gitRunsPrograms(a, in.io, in.env, in.cwd, in.cancel)) return deny(.mode, plan_git_program_deny_text);
+    if (question) |q| return q;
+    return .{ .allow = .{} };
+}
+
 pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     const x = try analyze.analyze(a, in.command);
     if (try denied(a, in, x)) |d| return d;
