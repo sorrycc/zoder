@@ -297,18 +297,24 @@ fn quoted(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
 }
 
 /// The whole script. The command appears once, in single quotes.
-fn script(r: *Run, effective_path: []const u8) Allocator.Error![]const u8 {
+fn script(r: *Run, launch_env: *const LaunchEnv) Allocator.Error![]const u8 {
     // Nothing follows a background command.
-    return scriptFor(r.b, r.arena.allocator(), r.scope, r.shell, effective_path, r.command, r.output, if (r.background) null else r.cwd_file);
+    return scriptFor(r.b, r.arena.allocator(), r.scope, r.shell, launch_env.host_path, launch_env.path, r.command, r.output, if (r.background) null else r.cwd_file);
 }
 
 /// For `shell -c`. `cwd_file` gets the directory where the command ended.
-pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, effective_path: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
+pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, host_path: []const u8, effective_path: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
     const prefix = shell_prefix.resolve(scope.rt.env);
     var inner: std.ArrayList(u8) = .empty;
-    // Restore PATH explicitly: `zsh -c` still sources `.zshenv`, and an unset
-    // PATH would otherwise fall back to the shell's compiled-in default.
-    try appendPart(a, &inner, try std.fmt.allocPrint(a, "export PATH={s}", .{try quoted(a, effective_path)}));
+    // Without a prefix, restore PATH explicitly: `zsh -c` still sources
+    // `.zshenv`, and an unset PATH would otherwise fall back to the shell's
+    // compiled-in default. With a prefix, the outer shell already exports
+    // `host_path` before invoking it; only export `effective_path` inside
+    // `inner` when settings `env.PATH` differs so sandbox/container wrappers
+    // (`env -i`, `docker exec`) keep their own PATH.
+    if (prefix == null or !std.mem.eql(u8, effective_path, host_path)) {
+        try appendPart(a, &inner, try std.fmt.allocPrint(a, "export PATH={s}", .{try quoted(a, effective_path)}));
+    }
     if (b.session_env) |s| if (s.script(s.ctx, scope.session_id)) |text| try appendPart(a, &inner, try std.fmt.allocPrint(a, "{{ {s}\n}}", .{text}));
     if (scope.workspace.clean_git_env) {
         // After the parts above, which could have set them again.
@@ -332,7 +338,6 @@ pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []c
     if (cwd_file) |file| try appendPart(a, &inner, try std.fmt.allocPrint(a, "pwd -P >| {s}", .{try quoted(a, file)}));
 
     if (prefix) |p| {
-        const host_path = scope.rt.env.get("PATH") orelse "";
         const body = try shell_prefix.wrapPosixCommand(a, inner.items, p);
         // Discard startup output (such as from `.zshenv`) and restore host PATH
         // before resolving the prefix so neither `.zshenv` nor settings
@@ -358,12 +363,13 @@ pub fn childEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.E
     return env;
 }
 
-/// The outer process environment and the `PATH` the command itself should see.
-/// When a shell prefix is active, the outer shell keeps the host `PATH` so
-/// `settings.json` `env.PATH` cannot spoof a bare prefix name, while `scriptFor`
-/// exports `path` inside the wrapped command.
+/// The outer process environment and the `PATH` values for `scriptFor`.
+/// When a shell prefix is active, the outer shell keeps the filtered host
+/// `PATH` so `settings.json` `env.PATH` cannot spoof a bare prefix name while
+/// still honoring `hidden` and redaction rules.
 pub const LaunchEnv = struct {
     env: std.process.Environ.Map,
+    host_path: []const u8,
     path: []const u8,
 };
 
@@ -371,13 +377,19 @@ pub fn launchEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.
     var env = try childEnv(b, a, scope);
     const effective_path = try a.dupe(u8, env.get("PATH") orelse "");
     if (shell_prefix.resolve(scope.rt.env) != null) {
-        if (scope.rt.env.get("PATH")) |host_path| {
-            try env.put("PATH", host_path);
+        var host_o = b.env;
+        host_o.clean_git = scope.workspace.clean_git_env;
+        host_o.extra = &.{};
+        const host_env = try env_mod.filter(a, scope.rt.env, host_o);
+        const host_path = try a.dupe(u8, host_env.get("PATH") orelse "");
+        if (host_env.get("PATH")) |hp| {
+            try env.put("PATH", hp);
         } else {
             _ = env.swapRemove("PATH");
         }
+        return .{ .env = env, .host_path = host_path, .path = effective_path };
     }
-    return .{ .env = env, .path = effective_path };
+    return .{ .env = env, .host_path = effective_path, .path = effective_path };
 }
 
 fn prepared(ctx: ?*anyopaque, rt: *c.Runtime, res: c.Runtime.Result) void {
@@ -399,7 +411,7 @@ fn launch(r: *Run) Allocator.Error!void {
     const a = r.arena.allocator();
     const launch_env = try launchEnv(r.b, a, r.scope);
     r.process = try Process.start(r.rt, .{
-        .argv = &.{ r.shell, "-c", try script(r, launch_env.path) },
+        .argv = &.{ r.shell, "-c", try script(r, &launch_env) },
         .env = &launch_env.env,
         .cwd = r.cwd,
         .output = r.output,
@@ -1173,7 +1185,7 @@ test "bash: shell prefix wraps commands, preserves cd/bg/exit/timeout, and fails
     // 1. scriptFor uses shell-agnostic extglob guard and keeps `: >| output` outside prefix.
     try env.env.put("PATH", "/usr/bin:/bin");
     try env.env.put("QODER_SHELL_PREFIX", wrapper);
-    const built = try scriptFor(&bash, a, scope, "/bin/zsh", "/usr/bin:/bin", "echo hi", "/tmp/out", "/tmp/cwd");
+    const built = try scriptFor(&bash, a, scope, "/bin/zsh", "/usr/bin:/bin", "/usr/bin:/bin", "echo hi", "/tmp/out", "/tmp/cwd");
     try std.testing.expect(std.mem.startsWith(u8, built, ": >| '/tmp/out' && "));
     try std.testing.expect(std.mem.find(u8, built, shell_prefix.agnostic_extglob_guard) != null);
     try std.testing.expect(std.mem.find(u8, built, wrapper) != null);
@@ -1561,4 +1573,30 @@ test "bash: PATH works with QODER_ENV_FILE, settings env.PATH, and shell prefix"
     try std.testing.expect(!prefixed_host.is_error);
     try std.testing.expectEqualStrings("HOST-PYTHON3", prefixed_host.content.string);
     try std.testing.expectEqualStrings("HOST_WRAP\nHOST_WRAP\n", util.readFile(a, io, prefix_log, 4096).?);
+
+    // 5. A sandbox prefix that clears and restricts PATH keeps its restricted PATH.
+    try tmp.dir.createDirPath(io, "safe-bin");
+    try writeExec(tmp.dir, "safe-bin/python3", "#!/bin/sh\necho SAFE-PYTHON3\n");
+    const safe_bin = try std.fs.path.join(a, &.{ root, "safe-bin" });
+    const sandbox_wrap = try std.fs.path.join(a, &.{ root, "sandbox-wrap" });
+    try writeExec(
+        tmp.dir,
+        "sandbox-wrap",
+        try std.fmt.allocPrint(a, "#!/bin/sh\nexec /usr/bin/env -i PATH='{s}' /bin/sh -c \"$1\"\n", .{safe_bin}),
+    );
+    try env.env.put("QODER_SHELL_PREFIX", sandbox_wrap);
+    const sandboxed = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "printf '%s|%s' \"$PATH\" \"$(python3)\"" }));
+    try std.testing.expect(!sandboxed.is_error);
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "{s}|SAFE-PYTHON3", .{safe_bin}),
+        sandboxed.content.string,
+    );
+
+    // 6. Filtered/hidden host PATH does not leak into outer env or script when prefixed.
+    bash.env.hidden = &.{"PATH"};
+    const le = try launchEnv(&bash, a, scope);
+    try std.testing.expect(le.env.get("PATH") == null);
+    try std.testing.expectEqualStrings("", le.host_path);
+    try std.testing.expectEqualStrings("", le.path);
+    bash.env.hidden = &.{};
 }

@@ -68,7 +68,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   }
   if (s.setup) {
     const date = '2026-01-02T03:04:05Z';
-    const r = Bun.spawnSync(['sh', '-c', s.setup], { cwd: paths.cwd, env: { ...env, PATH: env.PATH || baseEnv.PATH, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+    const r = Bun.spawnSync(['sh', '-c', s.setup], { cwd: paths.cwd, env: { ...env, PATH: env.PATH ? `${env.PATH}:${baseEnv.PATH}` : baseEnv.PATH, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
     if (r.exitCode !== 0) throw new Error(`${s.name}: setup failed: ${r.stderr}`);
   }
   if (side === 'qc') {
@@ -165,7 +165,7 @@ await Promise.all(
       const problems: string[] = [];
       try {
         // A changed scenario needs a new run.
-        const entry = `${s.name} ${Bun.hash(JSON.stringify(s))}`;
+        const entry = `${s.name} ${Bun.hash(JSON.stringify(s, (_, v) => (v === undefined ? '<undef>' : v)))}`;
         const qc = cache[entry] ?? (await runSide(s, 'qc'));
         if (cacheFile) cache[entry] = qc;
         if (dump) writeFileSync(join(dump, `${s.name}.qc.json`), JSON.stringify(qc, null, 1));
