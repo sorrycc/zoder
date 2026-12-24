@@ -2393,4 +2393,146 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
       return errs;
     },
   },
+  // ---- N6 invalid tool names
+  ...(() => {
+    const n64 = 'a'.repeat(64);
+    const n65 = 'a'.repeat(65);
+    const n200 = 'b'.repeat(200);
+    const longPrefix = 'x'.repeat(80);
+    return [
+      {
+        name: 'tool-name-chat',
+        args: ['-p', 'hi'],
+        files: { 'note.txt': 'ok\n' },
+        replies: [
+          use(
+            ['functions.my tool', {}],
+            ['a/b', {}],
+            ['a b', {}],
+            ['a.b', {}],
+            ['工具', {}],
+            ['tool🚀', {}],
+            [n64, {}],
+            [n65, {}],
+            [n200, {}],
+            [`${longPrefix}_1`, {}],
+            [`${longPrefix}_2`, {}],
+            [' ?', {}],
+            ['! ', {}],
+            ['Read', { file_path: '<ws>/note.txt' }],
+          ),
+          hello,
+        ],
+        exit: 0,
+        requests: 2,
+      },
+      {
+        name: 'tool-name-messages',
+        args: ['-p', 'hi'],
+        provider: claude,
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.tool(0, 'toolu_1', 'functions.my tool', '{}') +
+              messages.tool(1, 'toolu_2', 'a.b', '{}') +
+              messages.tool(2, 'toolu_3', 'a b', '{}') +
+              messages.tool(3, 'toolu_4', '工具🚀', '{}') +
+              messages.tool(4, 'toolu_5', n65, '{}') +
+              messages.end('tool_use'),
+          },
+          helloClaude,
+        ],
+        exit: 0,
+        requests: 2,
+      },
+      {
+        name: 'tool-name-responses',
+        args: ['-p', 'hi'],
+        provider: gpt,
+        replies: [
+          {
+            body:
+              responses.start() +
+              responses.tool(0, 'call_1', 'functions.my tool', '{}') +
+              responses.tool(1, 'call_2', 'a.b', '{}') +
+              responses.tool(2, 'call_3', 'a b', '{}') +
+              responses.tool(3, 'call_4', '工具🚀', '{}') +
+              responses.tool(4, 'call_5', n65, '{}') +
+              responses.end(),
+          },
+          helloResponses,
+        ],
+        exit: 0,
+        requests: 2,
+      },
+      {
+        name: 'tool-name-gemini',
+        differs: [
+          'stdout[1].message.content[0].id',
+          'stdout[2].message.content[0].id',
+          'stdout[3].message.content[0].id',
+          'stdout[4].message.content[0].id',
+          'stdout[5].message.content[0].id',
+          'stdout[6].message.content[0].tool_use_id',
+          'stdout[7].message.content[0].tool_use_id',
+          'stdout[8].message.content[0].tool_use_id',
+          'stdout[9].message.content[0].tool_use_id',
+          'stdout[10].message.content[0].tool_use_id',
+        ],
+        args: ['-p', 'hi'],
+        provider: google,
+        replies: [
+          {
+            body: gemini.parts(
+              [
+                { functionCall: { name: 'functions.my tool', args: {} } },
+                { functionCall: { name: 'a.b', args: {} } },
+                { functionCall: { name: 'a b', args: {} } },
+                { functionCall: { name: '工具🚀', args: {} } },
+                { functionCall: { name: n65, args: {} } },
+              ],
+              'STOP',
+            ),
+          },
+          helloGoogle,
+        ],
+        exit: 0,
+        requests: 2,
+      },
+      {
+        name: 'tool-name-resume',
+        args: ['-p', 'first', '--session-id', sessionId],
+        replies: [
+          use(['functions.my tool', {}], ['a/b', {}], ['a b', {}]),
+          say('turn1 ok'),
+          say('turn2 ok'),
+        ],
+        then: [['-p', 'second', '--resume', sessionId]],
+        exit: 0,
+        requests: 3,
+      },
+      {
+        name: 'tool-name-mcp-real',
+        args: ['-p', 'hi', '--yolo', '--include-hook-events'],
+        files: { 'note.txt': 'ok\n' },
+        settings: {
+          ...eager,
+          mcpServers: { fake: fake('names=echo') },
+          ...hooks({ PreToolUse: [sh('cat')], PostToolUse: [sh('cat')] }),
+        },
+        unordered: true,
+        replies: [
+          use(
+            ['functions.my tool', {}],
+            ['mcp__fake__echo', { text: 'kept' }],
+            ['Read', { file_path: '<ws>/note.txt' }],
+          ),
+          hello,
+        ],
+        exit: 0,
+        requests: 2,
+      },
+    ];
+  })(),
 ];

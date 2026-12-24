@@ -166,3 +166,102 @@ test "wire: image limit applies across all four protocols and skips non-vision m
         try std.testing.expect(std.mem.find(u8, body_novis, common.no_vision_text) != null);
     }
 }
+
+test "wire: normalized invalid tool names match across all four protocols and keep real tools unchanged" {
+    const json = @import("../base/json.zig");
+    const common = @import("wire/common.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Two turns reusing the same call id with two invalid names that clean to the same prefix,
+    // plus a real MCP tool call whose name must stay unchanged.
+    const raw = [_]types.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "go" } }} },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "functions.my tool", .input = json.emptyObject() } },
+            .{ .tool_use = .{ .id = "call_2", .name = "mcp__my-server__my_tool", .input = json.emptyObject() } },
+        } },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = .{ .string = "Error: Tool \"functions.my tool\" not found." }, .is_error = true } },
+            .{ .tool_result = .{ .tool_use_id = "call_2", .content = .{ .string = "mcp ok" } } },
+        } },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "functions/my tool", .input = json.emptyObject() } },
+        } },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = .{ .string = "Error: Tool \"functions/my tool\" not found." }, .is_error = true } },
+        } },
+    };
+    const norm = try history.normalize(a, &raw, "p");
+    const want_first = "functions_my_tool_vme3lz";
+    const want_second = norm[3].blocks[0].tool_use.name;
+    try std.testing.expect(!std.mem.eql(u8, want_first, want_second));
+    try std.testing.expect(std.mem.startsWith(u8, want_second, "functions_my_tool_"));
+
+    const tools = [_]types.ToolSpec{
+        .{ .name = "Read", .description = "read", .input_schema = json.emptyObject() },
+        .{ .name = "mcp__my-server__my_tool", .description = "mcp", .input_schema = json.emptyObject() },
+    };
+
+    for ([_]Protocol{ .chat, .messages, .responses, .gemini }) |proto| {
+        var t: common.TestRequest = .{};
+        t.provider.protocol = proto;
+        var req = t.request(norm);
+        req.tools = &tools;
+        const body = try encode(a, t.selection(), req);
+        const parsed = try json.parse(a, body);
+
+        switch (proto) {
+            .chat => {
+                const msgs = json.arr(parsed, "messages");
+                const tc1 = json.arr(msgs[2], "tool_calls");
+                try std.testing.expectEqualStrings(want_first, json.str(json.get(tc1[0], "function").?, "name"));
+                try std.testing.expectEqualStrings("mcp__my-server__my_tool", json.str(json.get(tc1[1], "function").?, "name"));
+                try std.testing.expectEqualStrings("call_1", json.str(msgs[3], "tool_call_id"));
+                try std.testing.expectEqualStrings("call_2", json.str(msgs[4], "tool_call_id"));
+                const tc2 = json.arr(msgs[5], "tool_calls");
+                try std.testing.expectEqualStrings("call_1_dup2", json.str(tc2[0], "id"));
+                try std.testing.expectEqualStrings(want_second, json.str(json.get(tc2[0], "function").?, "name"));
+                try std.testing.expectEqualStrings("call_1_dup2", json.str(msgs[6], "tool_call_id"));
+            },
+            .messages => {
+                const msgs = json.arr(parsed, "messages");
+                const c1 = json.arr(msgs[1], "content");
+                try std.testing.expectEqualStrings(want_first, json.str(c1[0], "name"));
+                try std.testing.expectEqualStrings("mcp__my-server__my_tool", json.str(c1[1], "name"));
+                const r1 = json.arr(msgs[2], "content");
+                try std.testing.expectEqualStrings("call_1", json.str(r1[0], "tool_use_id"));
+                try std.testing.expectEqualStrings("call_2", json.str(r1[1], "tool_use_id"));
+                const c2 = json.arr(msgs[3], "content");
+                try std.testing.expectEqualStrings("call_1_dup2", json.str(c2[0], "id"));
+                try std.testing.expectEqualStrings(want_second, json.str(c2[0], "name"));
+                const r2 = json.arr(msgs[4], "content");
+                try std.testing.expectEqualStrings("call_1_dup2", json.str(r2[0], "tool_use_id"));
+            },
+            .responses => {
+                const inp = json.arr(parsed, "input");
+                // developer, user, fn_call 1, fn_call 2, fn_out 1, fn_out 2, fn_call 3, fn_out 3
+                try std.testing.expectEqualStrings(want_first, json.str(inp[2], "name"));
+                try std.testing.expectEqualStrings("call_1", json.str(inp[2], "call_id"));
+                try std.testing.expectEqualStrings("mcp__my-server__my_tool", json.str(inp[3], "name"));
+                try std.testing.expectEqualStrings("call_1", json.str(inp[4], "call_id"));
+                try std.testing.expectEqualStrings("call_2", json.str(inp[5], "call_id"));
+                try std.testing.expectEqualStrings(want_second, json.str(inp[6], "name"));
+                try std.testing.expectEqualStrings("call_1_dup2", json.str(inp[6], "call_id"));
+                try std.testing.expectEqualStrings("call_1_dup2", json.str(inp[7], "call_id"));
+            },
+            .gemini => {
+                const contents = json.arr(parsed, "contents");
+                // user, model(2 calls), user(resp1), user(resp2), model(1 call), user(resp3)
+                const p1 = json.arr(contents[1], "parts");
+                try std.testing.expectEqualStrings(want_first, json.str(json.get(p1[0], "functionCall").?, "name"));
+                try std.testing.expectEqualStrings("mcp__my-server__my_tool", json.str(json.get(p1[1], "functionCall").?, "name"));
+                try std.testing.expectEqualStrings(want_first, json.str(json.get(json.arr(contents[2], "parts")[0], "functionResponse").?, "name"));
+                try std.testing.expectEqualStrings("mcp__my-server__my_tool", json.str(json.get(json.arr(contents[3], "parts")[0], "functionResponse").?, "name"));
+                try std.testing.expectEqualStrings(want_second, json.str(json.get(json.arr(contents[4], "parts")[0], "functionCall").?, "name"));
+                try std.testing.expectEqualStrings(want_second, json.str(json.get(json.arr(contents[5], "parts")[0], "functionResponse").?, "name"));
+            },
+        }
+    }
+}

@@ -28,7 +28,7 @@ request; anything not listed here is a failure.
 
 | Scenario | Difference | Reason |
 |---|---|---|
-| `gemini-tool`, `gemini-tool-null-args`, `thinking-recovery-non-anthropic-gemini` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
+| `gemini-tool`, `gemini-tool-null-args`, `thinking-recovery-non-anthropic-gemini`, `tool-name-gemini` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
 | `subagent-mcp` | The main conversation does not get the tool, and stderr names a missing server | See "Agents" |
 | `agents-flag-bad` | Wording on stderr | Different JSON parser |

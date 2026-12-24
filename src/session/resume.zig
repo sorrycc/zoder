@@ -571,3 +571,27 @@ test "resume: session line with lone surrogate loads with U+FFFD" {
     try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
     try std.testing.expectEqualStrings("hi \u{FFFD}", loaded.entries[0].message.blocks[0].text.text);
 }
+
+test "resume: old session with invalid tool name preserves transcript and sanitizes outbound request" {
+    const history = @import("../model/history.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b: Builder = .{ .a = a, .header = .{ .session_id = "11111111-2222-4333-8444-555555555555", .cwd = "/w", .version = "0" } };
+    try b.say(.user, "hi");
+    try b.add(.assistant, &.{.{ .tool_use = .{ .id = "call_1", .name = "functions.my tool", .input = json.emptyObject() } }}, &.{});
+    try b.add(.user, &.{.{ .tool_result = .{ .tool_use_id = "call_1", .content = .{ .string = "Error: Tool \"functions.my tool\" not found." }, .is_error = true } }}, &.{});
+    try b.say(.assistant, "ok");
+
+    const loaded = try parse(a, b.out.items);
+    try std.testing.expectEqual(@as(usize, 4), loaded.entries.len);
+    try std.testing.expectEqualStrings("functions.my tool", loaded.entries[1].message.blocks[0].tool_use.name);
+
+    const raw = try a.alloc(types.Message, loaded.entries.len);
+    for (raw, loaded.entries) |*m, e| m.* = e.message;
+    const outbound = try history.normalize(a, raw, "p");
+    try std.testing.expectEqualStrings("functions_my_tool_vme3lz", outbound[1].blocks[0].tool_use.name);
+    // Loaded transcript entry keeps the original unsanitized name.
+    try std.testing.expectEqualStrings("functions.my tool", loaded.entries[1].message.blocks[0].tool_use.name);
+}

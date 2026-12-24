@@ -17,6 +17,136 @@ const reminder_tag = "<system-reminder>";
 /// Every protocol refuses an empty name.
 const missing_name = "tool_name_missing";
 
+/// Wire-format hard upper bound for tool names across all protocols.
+pub const max_tool_name_length: usize = 64;
+const hash_suffix_length: usize = 6;
+const base36_alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+fn isJsWhitespace(cp: u21) bool {
+    return switch (cp) {
+        0x09...0x0D, 0x20, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        else => false,
+    };
+}
+
+/// Matches QC `hasToolName` (`name.trim().length > 0`).
+fn isBlankToolName(name: []const u8) bool {
+    var i: usize = 0;
+    while (i < name.len) {
+        const b = name[i];
+        if (b < 0x80) {
+            if (!isJsWhitespace(b)) return false;
+            i += 1;
+            continue;
+        }
+        var cp: u21 = 0xFFFD;
+        var step: usize = 1;
+        if (std.unicode.utf8ByteSequenceLength(b)) |n| {
+            if (i + n <= name.len) {
+                if (std.unicode.utf8Decode(name[i..][0..n])) |decoded| {
+                    cp = decoded;
+                    step = n;
+                } else |_| {}
+            }
+        } else |_| {}
+        if (!isJsWhitespace(cp)) return false;
+        i += step;
+    }
+    return true;
+}
+
+/// Sanitizes outbound tool names to `^[a-zA-Z0-9_-]{1,64}$`, matching QC
+/// `utils/tool-name-utils.ts` (`sanitizeToolName`) over UTF-16 code units.
+pub const ToolNameSanitizer = struct {
+    arena: Allocator,
+    forward: std.StringHashMapUnmanaged([]const u8) = .empty,
+    reverse: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    pub fn sanitize(s: *ToolNameSanitizer, name: []const u8) Allocator.Error![]const u8 {
+        if (s.forward.get(name)) |cached| return cached;
+
+        var cleaned: std.ArrayList(u8) = .empty;
+        try cleaned.ensureTotalCapacity(s.arena, name.len);
+        var unchanged = true;
+        var hash: i32 = 0;
+        var i: usize = 0;
+        while (i < name.len) {
+            const b = name[i];
+            if (b < 0x80) {
+                const valid = std.ascii.isAlphanumeric(b) or b == '_' or b == '-';
+                try cleaned.append(s.arena, if (valid) b else '_');
+                if (!valid) unchanged = false;
+                hash = (hash *% 31) +% @as(i32, b);
+                i += 1;
+                continue;
+            }
+            unchanged = false;
+            var cp: u21 = 0xFFFD;
+            var step: usize = 1;
+            if (std.unicode.utf8ByteSequenceLength(b)) |n| {
+                if (i + n <= name.len) {
+                    if (std.unicode.utf8Decode(name[i..][0..n])) |decoded| {
+                        cp = decoded;
+                        step = n;
+                    } else |_| {}
+                }
+            } else |_| {}
+            i += step;
+            if (cp <= 0xFFFF) {
+                try cleaned.append(s.arena, '_');
+                hash = (hash *% 31) +% @as(i32, @intCast(cp));
+            } else {
+                const u: u21 = cp - 0x10000;
+                const hi: u16 = @intCast(0xD800 + (u >> 10));
+                const lo: u16 = @intCast(0xDC00 + (u & 0x3FF));
+                try cleaned.appendSlice(s.arena, "__");
+                hash = (hash *% 31) +% @as(i32, hi);
+                hash = (hash *% 31) +% @as(i32, lo);
+            }
+        }
+
+        if (unchanged and cleaned.items.len <= max_tool_name_length) {
+            const owner = s.reverse.get(name);
+            if (owner == null or std.mem.eql(u8, owner.?, name)) {
+                try s.forward.put(s.arena, name, name);
+                try s.reverse.put(s.arena, name, name);
+                return name;
+            }
+        }
+
+        var suffix: [1 + hash_suffix_length]u8 = undefined;
+        suffix[0] = '_';
+        var mag: u32 = @abs(hash);
+        var k: usize = hash_suffix_length;
+        while (k > 0) {
+            k -= 1;
+            suffix[1 + k] = base36_alphabet[mag % 36];
+            mag /= 36;
+        }
+
+        const sanitized = cleaned.items;
+        const max_base = max_tool_name_length - suffix.len;
+        var result = try std.mem.concat(s.arena, u8, &.{ sanitized[0..@min(sanitized.len, max_base)], &suffix });
+
+        var counter: usize = 1;
+        while (s.reverse.get(result)) |existing| {
+            if (std.mem.eql(u8, existing, name)) break;
+            var tail_buf: [24]u8 = undefined;
+            const tail = std.fmt.bufPrint(&tail_buf, "{d}", .{counter}) catch unreachable;
+            const base = if (max_tool_name_length > suffix.len + tail.len)
+                max_tool_name_length - suffix.len - tail.len
+            else
+                0;
+            result = try std.mem.concat(s.arena, u8, &.{ sanitized[0..@min(sanitized.len, base)], &suffix, tail });
+            counter += 1;
+        }
+
+        try s.forward.put(s.arena, name, result);
+        try s.reverse.put(s.arena, result, name);
+        return result;
+    }
+};
+
 pub const default_max_request_images: usize = 50;
 pub const default_request_image_headroom_ratio: f64 = 0.4;
 pub const removed_image_placeholder = "[media removed: request limit]";
@@ -188,7 +318,7 @@ pub fn limitImages(arena: Allocator, messages: []const Message, limits: ImageLim
 /// `provider` is the id of the one that receives the request. The result
 /// shares memory with `messages`.
 pub fn normalize(arena: Allocator, messages: []const Message, provider: []const u8) Allocator.Error![]const Message {
-    var calls: Calls = .{ .arena = arena };
+    var calls: Calls = .{ .arena = arena, .names = .{ .arena = arena } };
     var out: std.ArrayList(Message) = .empty;
     var results: std.ArrayList(Block) = .empty;
     var content: std.ArrayList(Block) = .empty;
@@ -248,6 +378,8 @@ const Calls = struct {
     used: std.StringHashMapUnmanaged(u32) = .empty,
     /// The calls of the last answer by the ids they arrived with.
     last: std.StringHashMapUnmanaged(Call) = .empty,
+    /// Outbound tool-name sanitizer shared across the normalized history.
+    names: ToolNameSanitizer,
 
     const Call = struct { id: []const u8, answered: bool = false };
 
@@ -263,7 +395,7 @@ const Calls = struct {
                 if (slot.found_existing) continue;
                 t.id = try s.unique(t.id);
                 slot.value_ptr.* = .{ .id = t.id };
-                if (std.mem.trim(u8, t.name, " \t\r\n").len == 0) t.name = missing_name;
+                t.name = if (isBlankToolName(t.name)) missing_name else try s.names.sanitize(t.name);
             }
             n += 1;
         }
@@ -738,4 +870,155 @@ test "wire history: limitImages placeholders, tool results, and cache-stable pre
     try std.testing.expectEqual(@as(usize, 3), empty_id_got[0].blocks.len);
     try std.testing.expectEqualStrings("https://example.test/img-0.png", empty_id_got[0].blocks[1].image.url);
     try std.testing.expectEqualStrings("https://example.test/img-1.png", empty_id_got[0].blocks[2].image.url);
+}
+
+fn isValidWireToolName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_tool_name_length) return false;
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return false;
+    return true;
+}
+
+test "wire history: ToolNameSanitizer matches QC vectors, lengths, Unicode, and collisions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long64 = &@as([64]u8, @splat('a'));
+    const long65 = &@as([65]u8, @splat('a'));
+    const long200 = &@as([200]u8, @splat('a'));
+    const emoji_boundary_56 = @as([56]u8, @splat('x')) ++ "🚀".*;
+    const emoji_boundary_57 = @as([57]u8, @splat('x')) ++ "🚀".*;
+
+    const vectors = [_]struct { input: []const u8, want: []const u8 }{
+        // Exact QC outputs verified against packages/core/src/utils/tool-name-utils.ts
+        .{ .input = "functions.my tool", .want = "functions_my_tool_vme3lz" },
+        .{ .input = "a b", .want = "a_b_0020rn" },
+        .{ .input = "a.b", .want = "a_b_00213p" },
+        .{ .input = "a/b", .want = "a_b_00214k" },
+        .{ .input = "工具", .want = "___00gf1u" },
+        .{ .input = "🚀", .want = "___01202r" },
+        .{ .input = "tool🚀", .want = "tool___ebrmo5" },
+        .{ .input = "a🚀b", .want = "a__b_0yg066" },
+        .{ .input = &emoji_boundary_56, .want = &(@as([56]u8, @splat('x')) ++ "__ikpejn".*) },
+        .{ .input = &emoji_boundary_57, .want = &(@as([57]u8, @splat('x')) ++ "_6pdhsr".*) },
+        .{ .input = "\x00polygenelubricants", .want = "_polygenelubricants_zik0zk" }, // i32 min hash (-2147483648)
+        .{ .input = long64, .want = long64 },
+        .{ .input = long65, .want = &(@as([57]u8, @splat('a')) ++ "_6jqaov".*) },
+        .{ .input = long200, .want = &(@as([57]u8, @splat('a')) ++ "_7rhocg".*) },
+        // Real built-in and MCP names stay unchanged
+        .{ .input = "Read", .want = "Read" },
+        .{ .input = "Bash", .want = "Bash" },
+        .{ .input = "mcp__my-server__my_tool-1", .want = "mcp__my-server__my_tool-1" },
+        .{ .input = "mcp__u_abcdef123456__greet", .want = "mcp__u_abcdef123456__greet" },
+    };
+    for (vectors) |v| {
+        var s: ToolNameSanitizer = .{ .arena = a };
+        const got = try s.sanitize(v.input);
+        try std.testing.expectEqualStrings(v.want, got);
+        try std.testing.expect(isValidWireToolName(got));
+        // Repeated lookup returns the same sanitized name.
+        try std.testing.expectEqualStrings(got, try s.sanitize(v.input));
+    }
+
+    // Two names that become equal after character replacement stay distinct via hash.
+    {
+        var s: ToolNameSanitizer = .{ .arena = a };
+        const s1 = try s.sanitize("a.b");
+        const s2 = try s.sanitize("a b");
+        const s3 = try s.sanitize("a/b");
+        try std.testing.expect(!std.mem.eql(u8, s1, s2));
+        try std.testing.expect(!std.mem.eql(u8, s1, s3));
+        try std.testing.expect(!std.mem.eql(u8, s2, s3));
+
+        const prefix = @as([80]u8, @splat('x'));
+        const long_a = try s.sanitize(&(prefix ++ "_aaa".*));
+        const long_b = try s.sanitize(&(prefix ++ "_bbb".*));
+        try std.testing.expect(!std.mem.eql(u8, long_a, long_b));
+        try std.testing.expectEqual(@as(usize, 64), long_a.len);
+        try std.testing.expectEqual(@as(usize, 64), long_b.len);
+    }
+
+    // Exact hash + cleaned-prefix collision disambiguated with counter tiebreaker.
+    {
+        var s: ToolNameSanitizer = .{ .arena = a };
+        try std.testing.expectEqualStrings("___0000tb", try s.sanitize(" ?"));
+        try std.testing.expectEqualStrings("___0000tb1", try s.sanitize("! "));
+        // Re-fetching returns the cached disambiguated names.
+        try std.testing.expectEqualStrings("___0000tb", try s.sanitize(" ?"));
+        try std.testing.expectEqualStrings("___0000tb1", try s.sanitize("! "));
+    }
+
+    // Identity path does not clobber a prior hash-suffixed reverse mapping.
+    {
+        var s: ToolNameSanitizer = .{ .arena = a };
+        const hashed = try s.sanitize("functions.my tool");
+        try std.testing.expectEqualStrings("functions_my_tool_vme3lz", hashed);
+        const literal = try s.sanitize(hashed);
+        try std.testing.expectEqualStrings("functions_my_tool_vme3lz_ubl4tx", literal);
+        try std.testing.expect(!std.mem.eql(u8, hashed, literal));
+    }
+
+    // Many long names sharing a long prefix stay distinct and <= 64 chars.
+    {
+        var s: ToolNameSanitizer = .{ .arena = a };
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (0..50) |i| {
+            const name = try std.fmt.allocPrint(a, "very_long_mcp_server_tool_name_that_exceeds_sixty_four_characters_{d}", .{i});
+            const got = try s.sanitize(name);
+            try std.testing.expect(isValidWireToolName(got));
+            try std.testing.expect(!(try seen.getOrPut(a, got)).found_existing);
+        }
+    }
+}
+
+test "wire history: normalize sanitizes invalid tool names without mutating input" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long300 = &@as([300]u8, @splat('z'));
+    const calls = [_]Block{
+        .{ .tool_use = .{ .id = "c1", .name = "functions.my tool", .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "c2", .name = "a/b", .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "c3", .name = "a b", .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "c4", .name = "工具🚀", .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "c5", .name = long300, .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "c6", .name = "   \u{3000}", .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "c7", .name = "mcp__my-server__my_tool", .input = json.emptyObject() } },
+    };
+    const results = [_]Block{
+        .{ .tool_result = .{ .tool_use_id = "c1", .content = .{ .string = "e1" }, .is_error = true } },
+        .{ .tool_result = .{ .tool_use_id = "c2", .content = .{ .string = "e2" }, .is_error = true } },
+        .{ .tool_result = .{ .tool_use_id = "c3", .content = .{ .string = "e3" }, .is_error = true } },
+        .{ .tool_result = .{ .tool_use_id = "c4", .content = .{ .string = "e4" }, .is_error = true } },
+        .{ .tool_result = .{ .tool_use_id = "c5", .content = .{ .string = "e5" }, .is_error = true } },
+        .{ .tool_result = .{ .tool_use_id = "c6", .content = .{ .string = "e6" }, .is_error = true } },
+        .{ .tool_result = .{ .tool_use_id = "c7", .content = .{ .string = "ok" } } },
+    };
+    const input = [_]Message{
+        .{ .role = .user, .blocks = &.{textBlock("hi")} },
+        .{ .role = .assistant, .blocks = &calls },
+        .{ .role = .user, .blocks = &results },
+    };
+
+    const got = try normalize(a, &input, "p");
+    const got_calls = got[1].blocks;
+    try std.testing.expectEqualStrings("functions_my_tool_vme3lz", got_calls[0].tool_use.name);
+    try std.testing.expectEqualStrings("a_b_00214k", got_calls[1].tool_use.name);
+    try std.testing.expectEqualStrings("a_b_0020rn", got_calls[2].tool_use.name);
+    try std.testing.expect(isValidWireToolName(got_calls[3].tool_use.name));
+    try std.testing.expectEqual(@as(usize, 64), got_calls[4].tool_use.name.len);
+    try std.testing.expect(isValidWireToolName(got_calls[4].tool_use.name));
+    try std.testing.expectEqualStrings("tool_name_missing", got_calls[5].tool_use.name);
+    try std.testing.expectEqualStrings("mcp__my-server__my_tool", got_calls[6].tool_use.name);
+
+    // Input history is never mutated (transcript/frames keep original names).
+    try std.testing.expectEqualStrings("functions.my tool", input[1].blocks[0].tool_use.name);
+    try std.testing.expectEqualStrings("工具🚀", input[1].blocks[3].tool_use.name);
+
+    // Normalizing again (as compaction does) is idempotent.
+    const again = try normalize(a, got, "p");
+    for (got_calls, again[1].blocks) |first, second| {
+        try std.testing.expectEqualStrings(first.tool_use.name, second.tool_use.name);
+    }
 }
