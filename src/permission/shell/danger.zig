@@ -126,8 +126,15 @@ fn sql(text: []const u8) ?[]const u8 {
 /// same destructive command shapes as `check` so unparsed syntax cannot bypass
 /// dangerous-command confirmation under a broad Bash allow rule.
 pub fn checkUnparsed(command: []const u8) ?[]const u8 {
-    var i: usize = 0;
     var has_sql_host = false;
+    if (checkUnparsedDepth(command, 0, &has_sql_host)) |warning| return warning;
+    if (has_sql_host) if (sql(command)) |warning| return warning;
+    return null;
+}
+
+fn checkUnparsedDepth(command: []const u8, depth: u8, has_sql_host: *bool) ?[]const u8 {
+    if (depth > 8) return null;
+    var i: usize = 0;
     while (i < command.len) {
         const clause_start = i;
         var in_single = false;
@@ -149,10 +156,9 @@ pub fn checkUnparsed(command: []const u8) ?[]const u8 {
             if (!in_single and !in_double and (ch == ';' or ch == '\n' or ch == '|' or ch == '&')) break;
         }
         const clause = command[clause_start..i];
-        if (scanClause(clause, &has_sql_host)) |warning| return warning;
+        if (scanClause(clause, depth, has_sql_host)) |warning| return warning;
         if (i < command.len) i += 1;
     }
-    if (has_sql_host) if (sql(command)) |warning| return warning;
     return null;
 }
 
@@ -160,113 +166,193 @@ const sql_hosts = [_][]const u8{ "mysql", "mariadb", "psql", "sqlite3", "sqlcmd"
 
 const script_runners = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "watch", "parallel", "trap", "xargs" };
 
-fn clauseHasScriptRunner(tokens: []const []const u8) bool {
-    for (tokens) |raw| if (analyze.oneOf(&script_runners, analyze.baseName(raw))) return true;
-    return false;
-}
-
-fn scanClause(clause: []const u8, has_sql_host: *bool) ?[]const u8 {
-    var tokens: [64][]const u8 = undefined;
-    var count: usize = 0;
-    var quoted_payloads: [16][]const u8 = undefined;
-    var quoted_count: usize = 0;
-    var i: usize = 0;
+fn clauseToken(clause: []const u8, pos: *usize) ?struct { text: []const u8, quoted: u8 } {
+    var i = pos.*;
     while (i < clause.len) {
-        while (i < clause.len and std.mem.findScalar(u8, " \t\r()", clause[i]) != null) i += 1;
-        if (i >= clause.len) break;
         const ch = clause[i];
-        if (ch == '\'' or ch == '"') {
-            const q = ch;
-            const start = i + 1;
+        if (std.mem.findScalar(u8, " \t\r(){}!`", ch) != null) {
             i += 1;
-            while (i < clause.len) : (i += 1) {
-                if (q == '"' and clause[i] == '\\' and i + 1 < clause.len) {
-                    i += 1;
-                    continue;
-                }
-                if (clause[i] == q) break;
-            }
-            const inner = clause[start..i];
-            if (i < clause.len) i += 1;
-            if ((count == 0 or !isGitMessageFlag(tokens[count - 1])) and quoted_count < quoted_payloads.len) {
-                quoted_payloads[quoted_count] = inner;
-                quoted_count += 1;
-            }
-            if (count < tokens.len) {
-                tokens[count] = inner;
-                count += 1;
-            }
             continue;
         }
-        const start = i;
-        while (i < clause.len and std.mem.findScalar(u8, " \t\r()'\"", clause[i]) == null) : (i += 1) {
+        if (ch == '$' and i + 1 < clause.len and clause[i + 1] == '(') {
+            i += 2;
+            continue;
+        }
+        if (ch == '#') {
+            pos.* = clause.len;
+            return null;
+        }
+        break;
+    }
+    if (i >= clause.len) {
+        pos.* = clause.len;
+        return null;
+    }
+    const ch = clause[i];
+    if (ch == '\'' or ch == '"') {
+        const q = ch;
+        const start = i + 1;
+        i += 1;
+        while (i < clause.len) : (i += 1) {
+            if (q == '"' and clause[i] == '\\' and i + 1 < clause.len) {
+                i += 1;
+                continue;
+            }
+            if (clause[i] == q) break;
+        }
+        const inner = clause[start..i];
+        if (i < clause.len) i += 1;
+        pos.* = i;
+        return .{ .text = inner, .quoted = q };
+    }
+    const start = i;
+    while (i < clause.len and std.mem.findScalar(u8, " \t\r(){}!`$'\"", clause[i]) == null) : (i += 1) {
+        if (clause[i] == '\\' and i + 1 < clause.len) i += 1;
+    }
+    if (i == start) {
+        // Standalone `$` not followed by `(`.
+        i += 1;
+        while (i < clause.len and std.mem.findScalar(u8, " \t\r(){}!`'\"", clause[i]) == null) : (i += 1) {
             if (clause[i] == '\\' and i + 1 < clause.len) i += 1;
         }
-        const tok = clause[start..i];
-        if (count < tokens.len) {
-            tokens[count] = tok;
-            count += 1;
-        }
     }
-    if (evalClauseTokens(tokens[0..count], has_sql_host)) |w| return w;
-    if (quoted_count > 0 and clauseHasScriptRunner(tokens[0..count])) {
-        for (quoted_payloads[0..quoted_count]) |inner| {
-            if (scanQuotedSubcommand(inner, has_sql_host)) |w| return w;
+    pos.* = i;
+    return .{ .text = clause[start..i], .quoted = 0 };
+}
+
+fn scanSubstitutionsInDoubleQuote(text: []const u8, depth: u8, has_sql_host: *bool) ?[]const u8 {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch == '\\' and i + 1 < text.len) {
+            i += 1;
+            continue;
+        }
+        if (ch == '$' and i + 1 < text.len and text[i + 1] == '(') {
+            const start = i + 2;
+            var p_depth: usize = 0;
+            var j = start;
+            while (j < text.len) : (j += 1) {
+                if (text[j] == '\\' and j + 1 < text.len) {
+                    j += 1;
+                    continue;
+                }
+                if (text[j] == '(') {
+                    p_depth += 1;
+                } else if (text[j] == ')') {
+                    if (p_depth == 0) break;
+                    p_depth -= 1;
+                }
+            }
+            if (checkUnparsedDepth(text[start..j], depth + 1, has_sql_host)) |w| return w;
+            i = j;
+            continue;
+        }
+        if (ch == '`') {
+            const start = i + 1;
+            var j = start;
+            while (j < text.len) : (j += 1) {
+                if (text[j] == '\\' and j + 1 < text.len) {
+                    j += 1;
+                    continue;
+                }
+                if (text[j] == '`') break;
+            }
+            if (checkUnparsedDepth(text[start..j], depth + 1, has_sql_host)) |w| return w;
+            i = j;
         }
     }
     return null;
 }
 
-fn scanQuotedSubcommand(text: []const u8, has_sql_host: *bool) ?[]const u8 {
-    var it = std.mem.tokenizeAny(u8, text, ";\n|&");
-    while (it.next()) |part| {
-        var tokens: [32][]const u8 = undefined;
-        var count: usize = 0;
-        var wt = std.mem.tokenizeAny(u8, part, " \t\r()'\"");
-        while (wt.next()) |w| {
-            if (count < tokens.len) {
-                tokens[count] = w;
-                count += 1;
+fn scanClause(clause: []const u8, depth: u8, has_sql_host: *bool) ?[]const u8 {
+    var has_script_runner = false;
+    var quoted_payloads: [16][]const u8 = undefined;
+    var quoted_count: usize = 0;
+    var prev_tok: []const u8 = "";
+    var pos: usize = 0;
+    while (clauseToken(clause, &pos)) |tok| {
+        if (tok.quoted == '"') {
+            if (scanSubstitutionsInDoubleQuote(tok.text, depth, has_sql_host)) |w| return w;
+        }
+        if (tok.quoted != 0) {
+            if (!isGitMessageFlag(prev_tok) and quoted_count < quoted_payloads.len) {
+                quoted_payloads[quoted_count] = tok.text;
+                quoted_count += 1;
+            }
+        } else {
+            const base = analyze.baseName(tok.text);
+            if (analyze.oneOf(&sql_hosts, base)) has_sql_host.* = true;
+            if (analyze.oneOf(&script_runners, base)) has_script_runner = true;
+            if (isWatchedDangerousCommand(base)) {
+                var rest_buf: [64][]const u8 = undefined;
+                var rest_n: usize = 0;
+                var look = pos;
+                while (rest_n < rest_buf.len) {
+                    const next = clauseToken(clause, &look) orelse break;
+                    rest_buf[rest_n] = next.text;
+                    rest_n += 1;
+                }
+                if (evalWatchedCommand(base, rest_buf[0..rest_n])) |w| return w;
             }
         }
-        if (evalClauseTokens(tokens[0..count], has_sql_host)) |w| return w;
+        prev_tok = tok.text;
+    }
+    if (has_script_runner) {
+        for (quoted_payloads[0..quoted_count]) |inner| {
+            if (checkUnparsedDepth(inner, depth + 1, has_sql_host)) |w| return w;
+        }
     }
     return null;
+}
+
+fn isWatchedDangerousCommand(base: []const u8) bool {
+    return analyze.oneOf(&.{ "rm", "kubectl", "terraform", "git" }, base);
 }
 
 fn isGitMessageFlag(tok: []const u8) bool {
     return analyze.oneOf(&.{ "-m", "--message", "-F", "--file", "--author", "--date" }, tok);
 }
 
-fn evalClauseTokens(tokens: []const []const u8, has_sql_host: *bool) ?[]const u8 {
-    for (tokens, 0..) |raw, idx| {
-        const base = analyze.baseName(raw);
-        if (analyze.oneOf(&sql_hosts, base)) has_sql_host.* = true;
-        const rest = tokens[idx + 1 ..];
-        if (std.mem.eql(u8, base, "rm")) {
-            var recursive = false;
-            var force = false;
-            for (rest) |arg| {
-                if (std.mem.eql(u8, arg, "--")) break;
-                if (std.mem.eql(u8, arg, "--recursive")) recursive = true;
-                if (std.mem.eql(u8, arg, "--force")) force = true;
-                if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') {
-                    if (std.mem.findAny(u8, arg[1..], "rR") != null) recursive = true;
-                    if (std.mem.findScalar(u8, arg[1..], 'f') != null) force = true;
-                }
+fn evalWatchedCommand(base: []const u8, rest: []const []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, base, "rm")) {
+        var recursive = false;
+        var force = false;
+        for (rest) |arg| {
+            if (std.mem.eql(u8, arg, "--")) break;
+            if (std.mem.eql(u8, arg, "--recursive")) recursive = true;
+            if (std.mem.eql(u8, arg, "--force")) force = true;
+            if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') {
+                if (std.mem.findAny(u8, arg[1..], "rR") != null) recursive = true;
+                if (std.mem.findScalar(u8, arg[1..], 'f') != null) force = true;
             }
-            if (recursive and force) return "may recursively force-remove files";
-            if (recursive) return "may recursively remove files";
-            if (force) return "may force-remove files";
-        } else if (std.mem.eql(u8, base, "kubectl")) {
-            for (rest) |arg| if (std.mem.eql(u8, arg, "delete")) return "may delete Kubernetes resources";
-        } else if (std.mem.eql(u8, base, "terraform")) {
-            for (rest) |arg| if (std.mem.eql(u8, arg, "destroy") or std.mem.eql(u8, arg, "-destroy")) return "may destroy Terraform infrastructure";
-        } else if (std.mem.eql(u8, base, "git")) {
-            if (evalGitTokens(rest)) |warning| return warning;
         }
+        if (recursive and force) return "may recursively force-remove files";
+        if (recursive) return "may recursively remove files";
+        if (force) return "may force-remove files";
+    } else if (std.mem.eql(u8, base, "kubectl")) {
+        for (rest) |arg| if (std.mem.eql(u8, arg, "delete")) return "may delete Kubernetes resources";
+    } else if (std.mem.eql(u8, base, "terraform")) {
+        for (rest) |arg| if (std.mem.eql(u8, arg, "destroy") or std.mem.eql(u8, arg, "-destroy")) return "may destroy Terraform infrastructure";
+    } else if (std.mem.eql(u8, base, "git")) {
+        return evalGitTokens(rest);
     }
     return null;
+}
+
+fn isRedirectToken(tok: []const u8) bool {
+    if (tok.len == 0) return false;
+    var i: usize = 0;
+    while (i < tok.len and std.ascii.isDigit(tok[i])) i += 1;
+    return i < tok.len and (tok[i] == '>' or tok[i] == '<');
+}
+
+fn isBareRedirectOp(tok: []const u8) bool {
+    if (tok.len == 0) return false;
+    var i: usize = 0;
+    while (i < tok.len and std.ascii.isDigit(tok[i])) i += 1;
+    const op = tok[i..];
+    return analyze.oneOf(&.{ ">", ">>", ">|", "<", "<<", "<<-", "<<<", "<>", ">&", "<&" }, op);
 }
 
 fn evalGitTokens(args: []const []const u8) ?[]const u8 {
@@ -296,9 +382,26 @@ fn evalGitTokens(args: []const []const u8) ?[]const u8 {
             }
             if (force and !dry) return "may permanently delete untracked files";
         },
-        .checkout, .restore => if (rest.len > 0) {
-            const last = rest[rest.len - 1];
-            if (std.mem.eql(u8, last, ".") or std.mem.eql(u8, last, ":/")) return "may discard all working tree changes";
+        .checkout, .restore => {
+            var last_arg: ?[]const u8 = null;
+            var after_dash = false;
+            var k: usize = 0;
+            while (k < rest.len) : (k += 1) {
+                const w = rest[k];
+                if (isRedirectToken(w)) {
+                    if (isBareRedirectOp(w)) k += 1;
+                    continue;
+                }
+                if (!after_dash and std.mem.eql(u8, w, "--")) {
+                    after_dash = true;
+                    continue;
+                }
+                if (after_dash and (std.mem.eql(u8, w, ".") or std.mem.eql(u8, w, ":/")))
+                    return "may discard all working tree changes";
+                last_arg = w;
+            }
+            if (last_arg) |last| if (std.mem.eql(u8, last, ".") or std.mem.eql(u8, last, ":/"))
+                return "may discard all working tree changes";
         },
         .stash => if (rest.len > 0 and (std.mem.eql(u8, rest[0], "drop") or std.mem.eql(u8, rest[0], "clear"))) return "may permanently remove stashed changes",
         .branch => {
@@ -358,6 +461,14 @@ test "shell_permission danger unparsed fallback" {
         "if [[ -f a ]]; then git -C repo push --force-with-lease; fi",
         "case x in x) git clean -fd;; esac",
         "echo $((1+2)); git checkout -- .",
+        "if [[ -f a ]]; then git checkout . 2>&1; fi",
+        "if [[ -f a ]]; then git checkout -- . > /dev/null; fi",
+        "if [[ -f a ]]; then git restore . # comment\nfi",
+        "if [[ -f a ]]; then echo $(git reset --hard); fi",
+        "if [[ -f a ]]; then echo `git reset --hard`; fi",
+        "if [[ -f a ]]; then echo \"$(git reset --hard)\"; fi",
+        "if [[ -f a ]]; then echo \"$(psql -c 'DROP TABLE x')\"; fi",
+        "if [[ -f a ]]; then {git reset --hard;}; fi",
         "f() { git stash drop; }; f",
         "a=(1 2); git branch -D old",
         "if [[ -f a ]]; then git commit --amend -m x; fi",

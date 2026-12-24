@@ -181,7 +181,7 @@ fn isWordChar(ch: u8) bool {
 }
 
 fn isTokenDelim(ch: u8) bool {
-    return std.mem.findScalar(u8, " \t\r\n;&|()<>", ch) != null;
+    return std.mem.findScalar(u8, " \t\r\n;&|()<>`{}!", ch) != null;
 }
 
 fn matchesRemovalWord(s: []const u8, at: usize) bool {
@@ -199,6 +199,7 @@ fn obfuscatedRemovalToken(tok: []const u8) bool {
     // Strip quotes and backslashes, then compare the basename after `/`.
     var buf: [16]u8 = undefined;
     var n: usize = 0;
+    var overflow = false;
     var k: usize = 0;
     while (k < tok.len) : (k += 1) {
         const ch = tok[k];
@@ -208,22 +209,29 @@ fn obfuscatedRemovalToken(tok: []const u8) bool {
                 k += 1;
                 if (tok[k] == '/') {
                     n = 0;
+                    overflow = false;
                 } else if (n < buf.len) {
                     buf[n] = tok[k];
                     n += 1;
-                } else return false;
+                } else {
+                    overflow = true;
+                }
             }
             continue;
         }
         if (ch == '/') {
             n = 0;
+            overflow = false;
             continue;
         }
         if (n < buf.len) {
             buf[n] = ch;
             n += 1;
-        } else return false;
+        } else {
+            overflow = true;
+        }
     }
+    if (overflow) return false;
     const base = buf[0..n];
     return std.ascii.eqlIgnoreCase(base, "rm") or std.ascii.eqlIgnoreCase(base, "rmdir");
 }
@@ -255,6 +263,9 @@ test "shell_permission unparsed removal fallback" {
     for ([_][]const u8{
         "if [[ -f a ]]; then rm -rf /; fi",
         "if [[ -f a ]]; then /bin/rm -rf /; fi",
+        "if [[ -f a ]]; then /directory_longer_than_sixteen/r\\m -rf /; fi",
+        "if [[ -f a ]]; then echo `r\\m -rf /`; fi",
+        "if [[ -f a ]]; then {r\\m -rf /;}; fi",
         "case x in x) rmdir /ws;; esac",
         "f() { bash -c 'rm -rf /'; }; f",
         "echo $((1+2)); r\\m -rf /",

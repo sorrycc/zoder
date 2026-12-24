@@ -951,10 +951,15 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
         // allowed in bypass_permissions, matching QC).
         for ([_][]const u8{
             "if [[ -f a ]]; then git reset --hard; fi",
+            "if [[ -f a ]]; then echo $(git reset --hard); fi",
+            "if [[ -f a ]]; then echo \"$(git reset --hard)\"; fi",
+            "if [[ -f a ]]; then git checkout . 2>&1; fi",
             "if [[ -f a ]]; then kubectl delete pod x; fi",
             "if [[ -f a ]]; then terraform destroy; fi",
             "if [[ -f a ]]; then psql -c 'DROP TABLE x'; fi",
             "if [[ -f a ]]; then echo hi > .git/hooks/pre-commit; fi",
+            "echo ok > ok.txt; if [[ -f a ]]; then echo pwn > .git/hooks/pre-commit; fi",
+            "echo $((echo hi > .git/hooks/pre-commit; echo '))'); echo ok)",
             "if [[ -f a ]]; then echo hi > ../outside.txt; fi",
             "if [[ -f a ]]; then echo hi > ok.txt; fi",
             "if [[ -f a ]]; then echo \"$(echo hi > ok.txt)\"; fi",

@@ -177,7 +177,7 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     }
     if (try readonly.check(a, x)) |v| return readOnly(a, in, v);
     if (dangerous) |d| return d;
-    if (try redirections(a, in, x)) |d| if (d != .allow) return bashAsk(a, in, x, d);
+    if (try redirections(a, in, x)) |d| if (d == .deny or !d.ask.fillable) return d;
     if (x.incomplete != null and hasUnparsedWriteRedirect(in.command))
         return .{ .ask = .{
             .reason = .{
@@ -372,7 +372,7 @@ fn matchingBacktick(cmd: []const u8, start: usize) ?usize {
 }
 
 fn isRedirectDelim(ch: u8) bool {
-    return std.mem.findScalar(u8, " \t\r\n;&|()<>", ch) != null;
+    return std.mem.findScalar(u8, " \t\r\n;&|()<>`}", ch) != null;
 }
 
 fn skipDevNull(cmd: []const u8, at: usize) ?usize {
@@ -390,18 +390,26 @@ fn skipPlainArithmetic(cmd: []const u8, body_start: usize) ?usize {
     var depth: usize = 0;
     while (i < cmd.len) : (i += 1) {
         const ch = cmd[i];
-        if (ch == '`' or (ch == '$' and i + 1 < cmd.len and cmd[i + 1] == '(')) return null;
         if (ch == '(') {
             depth += 1;
-        } else if (ch == ')') {
+            continue;
+        }
+        if (ch == ')') {
             if (depth == 0) {
                 if (i + 1 < cmd.len and cmd[i + 1] == ')') return i + 2;
                 return null;
             }
             depth -= 1;
+            continue;
         }
+        if (ch == '$' and i + 1 < cmd.len and cmd[i + 1] == '(') return null;
+        if (!isPlainArithChar(ch)) return null;
     }
     return null;
+}
+
+fn isPlainArithChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or std.mem.findScalar(u8, "_ \t\r+-*/%<>=!&|^~?:,$#.", ch) != null;
 }
 
 fn resolve(a: Allocator, in: Input, path: []const u8) Allocator.Error!paths.Facts {
@@ -707,6 +715,8 @@ test "shell_permission unparsed write redirect scan" {
         "if [[ -f a ]]; then echo hi | tee >(cat > out.txt); fi",
         "if [[ -f a ]]; then echo \"$(echo hi > out.txt)\"; fi",
         "if [[ -f a ]]; then echo \"`echo hi > out.txt`\"; fi",
+        "echo $((echo hi > .git/hooks/pre-commit; echo '))'); echo ok)",
+        "((echo hi > .git/hooks/pre-commit; echo '))'); echo ok)",
     }) |s| try std.testing.expect(hasUnparsedWriteRedirect(s));
 
     for ([_][]const u8{
@@ -716,6 +726,8 @@ test "shell_permission unparsed write redirect scan" {
         "if [[ -f a ]]; then echo hi 2>&-; fi",
         "if [[ -f a ]]; then echo \"a > b\"; fi",
         "if [[ -f a ]]; then echo 'a > b'; fi",
+        "if [[ -f a ]]; then echo `echo ok > /dev/null`; fi",
+        "if [[ -f a ]]; then { echo ok > /dev/null;}; fi",
         "echo $((8 >> 1))",
         "echo \"$((2 > 1))\"",
         "if (( 2 > 1 )); then echo ok; fi",
