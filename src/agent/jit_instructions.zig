@@ -63,8 +63,10 @@ const max_omitted_hints_per_kind: usize = 8;
 pub const Tracker = struct {
     gpa: Allocator,
     io: Io,
-    /// Owns stored path strings for the session.
+    /// Owns stored path strings for on-demand items for the session.
     arena: std.heap.ArenaAllocator,
+    /// Owns canonical path strings for `startup_seen`, reset on `replaceStartup`.
+    startup_arena: std.heap.ArenaAllocator,
     opts: Options,
     /// Canonical paths loaded at startup (AGENTS.md, always-on rules, @imports).
     startup_seen: std.StringHashMapUnmanaged(void) = .empty,
@@ -92,6 +94,7 @@ pub const Tracker = struct {
             .gpa = gpa,
             .io = io,
             .arena = .init(gpa),
+            .startup_arena = .init(gpa),
             .opts = opts,
         };
     }
@@ -101,6 +104,7 @@ pub const Tracker = struct {
         t.loaded.deinit(t.gpa);
         t.loaded_set.deinit(t.gpa);
         t.pending.deinit(t.gpa);
+        t.startup_arena.deinit();
         t.arena.deinit();
     }
 
@@ -112,7 +116,7 @@ pub const Tracker = struct {
         rule_bytes_used: usize,
         agents_md_bytes_used: usize,
     ) Allocator.Error!void {
-        const a = t.arena.allocator();
+        const a = t.startup_arena.allocator();
         for (loaded_paths) |p| {
             const owned = try a.dupe(u8, p);
             try t.startup_seen.put(t.gpa, owned, {});
@@ -133,7 +137,8 @@ pub const Tracker = struct {
         agents_md_bytes_used: usize,
     ) Allocator.Error!void {
         t.startup_seen.clearRetainingCapacity();
-        const a = t.arena.allocator();
+        _ = t.startup_arena.reset(.retain_capacity);
+        const a = t.startup_arena.allocator();
         for (loaded_paths) |p| {
             const owned = try a.dupe(u8, p);
             try t.startup_seen.put(t.gpa, owned, {});
@@ -318,7 +323,7 @@ pub const Tracker = struct {
                     else => sec.path,
                 };
                 if (!t.startup_seen.contains(real)) {
-                    const owned_real = try t.arena.allocator().dupe(u8, real);
+                    const owned_real = try t.startup_arena.allocator().dupe(u8, real);
                     try t.startup_seen.put(t.gpa, owned_real, {});
                     const kind = classifyPath(t.opts, sec.path);
                     if (kind == .rule) {
@@ -338,7 +343,7 @@ pub const Tracker = struct {
                                 else => imp,
                             };
                             if (!t.startup_seen.contains(imp_real)) {
-                                const owned_imp = try t.arena.allocator().dupe(u8, imp_real);
+                                const owned_imp = try t.startup_arena.allocator().dupe(u8, imp_real);
                                 try t.startup_seen.put(t.gpa, owned_imp, {});
                             }
                         }
@@ -351,7 +356,7 @@ pub const Tracker = struct {
                     else => omitted_path,
                 };
                 if (!t.startup_seen.contains(real)) {
-                    const owned_real = try t.arena.allocator().dupe(u8, real);
+                    const owned_real = try t.startup_arena.allocator().dupe(u8, real);
                     try t.startup_seen.put(t.gpa, owned_real, {});
                 }
             }
@@ -377,13 +382,13 @@ pub const Tracker = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => p,
             };
-            if (t.startup_seen.contains(real) or t.loaded_set.contains(real)) continue;
+            if (t.loaded_set.contains(real)) continue;
             const kind = classifyPath(t.opts, p);
             const owned_real = try t.arena.allocator().dupe(u8, real);
             const owned_path = try t.arena.allocator().dupe(u8, p);
             try t.loaded_set.put(t.gpa, owned_real, {});
             try t.loaded.append(t.gpa, .{ .path = owned_path, .real_path = owned_real, .kind = kind });
-            if (readUtf8(a, t.io, p)) |raw| {
+            if (!t.startup_seen.contains(real)) if (readUtf8(a, t.io, p)) |raw| {
                 switch (kind) {
                     .rule => {
                         const body = instructions.stripRuleFrontmatter(raw);
@@ -394,7 +399,7 @@ pub const Tracker = struct {
                     },
                     .agents_local_md => {},
                 }
-            } else |_| {}
+            } else |_| {};
         }
     }
 
@@ -1445,4 +1450,21 @@ test "jit_instructions: replaceStartup updates startup set and prevents losing o
     const reemitted = (try tracker.reconcileAfterCompact(a, &summary_only)).?;
     try std.testing.expect(std.mem.find(u8, reemitted, "SUB-99") == null);
     try std.testing.expect(std.mem.find(u8, reemitted, "OTHER-77") != null);
+
+    // If a legacy transcript had the same path in both entries[0]'s stale startup
+    // block and a later Memory: entry, and replaceStartup removes it from startup,
+    // it must remain tracked in loaded_set (not doubled on access, not lost on compact).
+    var tracker2: Tracker = .init(std.testing.allocator, std.testing.io, .{ .user_root = user_root });
+    defer tracker2.deinit();
+    const other_mem = try std.fmt.allocPrint(a, "<system-reminder>\nMemory: {s}:\n\nOTHER-77\n</system-reminder>", .{other_agents});
+    const overlap_entries = [_]c.Entry{
+        entries[0],
+        .{ .uuid = "11111111-2222-4333-8444-555555555553".*, .parent = entries[0].uuid, .timestamp_ms = 2, .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = other_mem } }} }, .meta = .{ .synthetic = true } },
+    };
+    try tracker2.restoreFromEntries(&overlap_entries);
+    try tracker2.replaceStartup(current.loaded_paths, current.rule_bytes_used, current.agents_md_bytes_used);
+    try tracker2.noteAccess(try e.pathOf("repo/other/f.txt"), &.{repo});
+    try std.testing.expect((try tracker2.drain(a)) == null);
+    const reemitted2 = (try tracker2.reconcileAfterCompact(a, &summary_only)).?;
+    try std.testing.expect(std.mem.find(u8, reemitted2, "OTHER-77") != null);
 }

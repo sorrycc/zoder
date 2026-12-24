@@ -126,15 +126,33 @@ fn rounds(a: Allocator, messages: []const Message) Allocator.Error![]const usize
 
 /// How many of the oldest rounds to leave out, or 0 when that is impossible.
 fn roundsToDrop(messages: []const Message, starts: []const usize, gap: ?u64) usize {
+    return roundsToDropExcluding(messages, starts, gap, 0);
+}
+
+fn roundsToDropExcluding(messages: []const Message, starts: []const usize, gap: ?u64, preserved_round0_tokens: u64) usize {
     if (starts.len < 2) return 0;
     const most = starts.len - 1;
     const missing = gap orelse return @min(most, @max(1, starts.len / 5));
     var sum: u64 = 0;
     for (1..most + 1) |n| {
-        sum += tokens.messages(messages[starts[n - 1]..starts[n]]);
+        const round_tokens = tokens.messages(messages[starts[n - 1]..starts[n]]);
+        sum += if (n == 1) round_tokens -| preserved_round0_tokens else round_tokens;
         if (sum >= missing) return n;
     }
     return most;
+}
+
+/// Counts rounds to drop from `all` starting at `dropped`, excluding context
+/// blocks from round 0 that `dropRounds` preserves verbatim.
+fn roundsToDropAfterPreserved(a: Allocator, all: []const Message, dropped: usize, gap: ?u64) Allocator.Error!usize {
+    const starts = try rounds(a, all);
+    if (dropped >= starts.len) return 0;
+    const rest = all[starts[dropped]..];
+    const preserved: u64 = if (dropped == 0) blk: {
+        const ctx = try contextBlocks(a, all, true);
+        break :blk if (ctx.len > 0) tokens.messages(&.{.{ .role = .user, .blocks = ctx }}) else 0;
+    } else 0;
+    return roundsToDropExcluding(rest, try rounds(a, rest), gap, preserved);
 }
 
 /// `messages` without its first `n` rounds, starting with a user message.
@@ -439,10 +457,7 @@ pub const Compactor = struct {
         const dropped = scope.compaction.dropped_rounds;
         const provider = if (scope.selection) |s| s.provider.id else std.mem.sliceTo(scope.model_key, '/');
         const all = try m.project(a, try history.normalize(a, try m.log.messagesFor(a, null, scope.recovery), provider));
-        const starts = try rounds(a, all);
-        if (dropped >= starts.len) return 0;
-        const rest = all[starts[dropped]..];
-        return roundsToDrop(rest, try rounds(a, rest), tokenGap(e.provider_message orelse e.message));
+        return roundsToDropAfterPreserved(a, all, dropped, tokenGap(e.provider_message orelse e.message));
     }
 
     /// `/compact`. The scope must be idle.
@@ -532,14 +547,19 @@ const Job = struct {
         j.announce(!nothing or j.trigger == .manual);
         if (nothing) return j.finish(.nothing);
         if (j.trigger == .reactive) j.count = j.scope.compaction.request_tokens;
-        if (j.trigger == .manual) j.count = tokens.request(&.{
-            .session_id = "",
-            .request_id = "",
-            .system = j.m.system,
-            .messages = try j.m.project(a, j.all),
-            .tools = try j.scope.tools.specs(j.m.svc.registry, a),
-            .cancel = &j.scope.cancel,
-        });
+        if (j.trigger == .manual) {
+            const tools = try j.scope.tools.specs(j.m.svc.registry, a);
+            const provider = if (j.scope.selection) |s| s.provider.id else std.mem.sliceTo(j.scope.model_key, '/');
+            const norm = try history.normalizeWithTools(a, j.all, provider, tools);
+            j.count = tokens.request(&.{
+                .session_id = "",
+                .request_id = "",
+                .system = j.m.system,
+                .messages = try j.m.project(a, norm),
+                .tools = tools,
+                .cancel = &j.scope.cancel,
+            });
+        }
         j.parts = split(j.all, j.trigger);
         const input = try json.object(a, .{ .trigger = j.triggerName(), .custom_instructions = j.extra });
         j.fire(.PreCompact, input, afterPreHook);
@@ -677,10 +697,8 @@ const Job = struct {
             }
             if (j.truncations == max_truncations) return j.fail(e.message);
             j.truncations += 1;
-            const all = try history.normalize(a, j.parts.old, j.selection.provider.id);
-            const starts = try rounds(a, all);
-            const rest = if (j.dropped < starts.len) all[starts[j.dropped]..] else return j.fail(e.message);
-            const n = roundsToDrop(rest, try rounds(a, rest), tokenGap(e.provider_message orelse e.message));
+            const all = try j.m.project(a, try history.normalize(a, j.parts.old, j.selection.provider.id));
+            const n = try roundsToDropAfterPreserved(a, all, j.dropped, tokenGap(e.provider_message orelse e.message));
             if (n == 0) return j.fail(e.message);
             j.dropped += n;
             return j.ask();
@@ -1122,6 +1140,32 @@ test "compact: contextBlocks skips per-turn @ attachments and keeps bypass remin
     try std.testing.expect(std.mem.startsWith(u8, without_startup[1].text.text, "<system-reminder>\nToday's date"));
     const with_kept = try contextBlocks(arena.allocator(), &legacy_msgs, true);
     try expectEqual(4, with_kept.len);
+}
+
+test "compact: roundsToDropAfterPreserved excludes preserved startup context from round 0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big_inst = try a.alloc(u8, 8_000);
+    @memset(big_inst, 'a');
+    const inst_block = try std.fmt.allocPrint(a, "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\n{s}\n</system-reminder>\n", .{big_inst});
+    const pad = try a.alloc(u8, 400);
+    @memset(pad, 'b');
+    const msgs = [_]Message{
+        .{ .role = .user, .blocks = &.{
+            .{ .text = .{ .text = "<system-reminder>\n# Environment\n</system-reminder>\n" } },
+            .{ .text = .{ .text = inst_block } },
+            .{ .text = .{ .text = "hi" } },
+        } },
+        .{ .role = .assistant, .blocks = &.{.{ .text = .{ .text = pad } }} },
+        .{ .role = .user, .blocks = &.{.{ .text = .{ .text = pad } }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = .{ .text = pad } }} },
+        .{ .role = .user, .blocks = &.{.{ .text = .{ .text = pad } }} },
+    };
+    // Gap is 150 tokens: round 0 alone frees only "hi" (~1 token) because
+    // contextBlocks (including big_inst) is kept verbatim by dropRounds, so
+    // more than 1 round must be dropped.
+    try expectEqual(@as(usize, 2), try roundsToDropAfterPreserved(a, &msgs, 0, 150));
 }
 
 test "compact: inline images are stripped for the summary request" {

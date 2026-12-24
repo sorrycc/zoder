@@ -58,7 +58,8 @@ fn isPrePrefixAfterEnvironment(text: []const u8) bool {
         std.mem.startsWith(u8, text, "<system-reminder>\nAvailable agent types for the Agent tool:\n") or
         std.mem.startsWith(u8, text, "<system-reminder>\nNew agent types available:") or
         std.mem.startsWith(u8, text, "<system-reminder>\nAgent types no longer available:") or
-        std.mem.startsWith(u8, text, "<system-reminder>\nThe following skills are available for use with the Skill tool:") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nThe following skills are available for use with the Skill tool") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nThe following skills are no longer available for use with the Skill tool.") or
         std.mem.startsWith(u8, text, "<system-reminder>\n# MCP Server Instructions\n") or
         std.mem.startsWith(u8, text, "<system-reminder>\nThe following MCP servers have disconnected.") or
         std.mem.startsWith(u8, text, "<system-reminder>\nMCP lazy-loading is active.") or
@@ -1516,4 +1517,14 @@ test "instructions: projectMessages slot order, legacy stripping and QC transcri
     const p_lone = try projectMessages(a, &lone_user, .{});
     try std.testing.expectEqual(@as(usize, 1), p_lone[0].blocks.len);
     try std.testing.expectEqualStrings(old_inst, p_lone[0].blocks[0].text.text);
+
+    // 7. Updated and removal-only skills reminders stay ahead of startup instructions and legacy blocks after them are stripped.
+    const skills_upd = "<system-reminder>\nThe following skills are available for use with the Skill tool. For a skill listed again, use its latest description.\n\n- s: d\n</system-reminder>\n";
+    const skills_gone = "<system-reminder>\nThe following skills are no longer available for use with the Skill tool. Follow the latest availability update for each skill.\n\n- old\n</system-reminder>\n";
+    const legacy_skills = [_]types.Message{.{ .role = .user, .blocks = &.{ txt(env), txt(model), txt(skills_upd), txt(skills_gone), txt(old_inst), txt(date_b), txt("first") } }};
+    const p_skills = try projectMessages(a, &legacy_skills, .{ .instructions = new_inst });
+    try std.testing.expectEqual(@as(usize, 7), p_skills[0].blocks.len);
+    try std.testing.expectEqualStrings(skills_gone, p_skills[0].blocks[3].text.text);
+    try std.testing.expectEqualStrings(new_inst, p_skills[0].blocks[4].text.text);
+    try std.testing.expectEqualStrings(date_b, p_skills[0].blocks[5].text.text);
 }

@@ -514,10 +514,16 @@ pub const Session = struct {
         return instructions.projectMessages(a, messages, s.startup_instructions);
     }
 
+    fn reuseOrDupe(a: Allocator, existing: ?[]const u8, next: ?[]const u8) Allocator.Error!?[]const u8 {
+        const text = next orelse return null;
+        if (existing) |cur| if (std.mem.eql(u8, cur, text)) return cur;
+        return try a.dupe(u8, text);
+    }
+
     fn applyCollectedInstructions(s: *Session, collected: instructions.Collected) Allocator.Error!void {
         const a = s.arena.allocator();
-        const inst = if (collected.instructions) |text| try a.dupe(u8, text) else null;
-        const rules = if (collected.model_decision_rules) |text| try a.dupe(u8, text) else null;
+        const inst = try reuseOrDupe(a, s.startup_instructions.instructions, collected.instructions);
+        const rules = try reuseOrDupe(a, s.startup_instructions.model_decision_rules, collected.model_decision_rules);
         s.startup_instructions = .{ .instructions = inst, .model_decision_rules = rules };
         s.o.agents.shareInstructions(inst);
         try s.jit_rules.replaceStartup(collected.loaded_paths, collected.rule_bytes_used, collected.agents_md_bytes_used);
