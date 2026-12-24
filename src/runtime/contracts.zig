@@ -738,6 +738,8 @@ pub const HookOutcome = struct {
     hook_command: []const u8 = "",
     stop: bool = false,
     stop_reason: []const u8 = "",
+    /// Set when an unsupported `type: "agent"` hook failed closed.
+    unsupported_agent: bool = false,
     updated_input: ?json.Value = null,
     updated_output: ?json.Value = null,
     updated_mcp_output: ?json.Value = null,

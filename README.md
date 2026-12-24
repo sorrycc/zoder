@@ -104,7 +104,10 @@ Hooks of these events run: SessionStart, SessionEnd, UserPromptSubmit,
 PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification,
 PreCompact, PostCompact, Stop, StopFailure, SubagentStart, SubagentStop,
 TaskCreated and TaskCompleted. A hook is a command, an HTTP request, a prompt
-or, in an SDK program, a callback.
+or, in an SDK program, a callback. Hooks of `type: "agent"` are not implemented
+yet: every unloadable hook is reported on stderr with its event, layer or file,
+and reason, and while hooks are enabled a matching synchronous `type: "agent"`
+hook fails closed on blocking events instead of letting guarded calls through.
 
 A skill with `context: fork` runs in an agent of its own, and only its answer
 comes back. When you start it with `/name`, that answer is the result.

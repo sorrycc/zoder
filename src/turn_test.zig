@@ -1041,3 +1041,40 @@ test "turn: canceling the parent ends every child" {
         try std.testing.expectEqual(c.Outcome.aborted, k.result.outcome);
     }
 }
+
+test "turn: unsupported Stop agent hook fails the turn once without looping" {
+    const AgentStop = struct {
+        fired: u32 = 0,
+        fn hooks(s: *@This()) c.Hooks {
+            return .{ .ptr = s, .fire = fire };
+        }
+        fn fire(ptr: *anyopaque, _: *c.Scope, event: c.HookEvent, _: json.Value, cont: c.HookCont) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (event == .Stop) {
+                s.fired += 1;
+                const o: c.HookOutcome = .{
+                    .ran = true,
+                    .decision = .deny,
+                    .unsupported_agent = true,
+                    .reason = "Stop agent hook (matcher \"*\") refused: Agent hooks are not supported by qodercli-zig yet.",
+                };
+                return cont.func(cont.ctx, undefined, &o);
+            }
+            const empty: c.HookOutcome = .{};
+            cont.func(cont.ctx, undefined, &empty);
+        }
+    };
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var h: AgentStop = .{};
+    w.svc.hooks = h.hooks();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &.{text("done")} } }, .{ .say = .{ .blocks = &.{text("should never run")} } } }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.err, r.outcome);
+    try std.testing.expectEqual(1, h.fired);
+    try std.testing.expectEqual(1, k.script.sent.items.len);
+    try std.testing.expect(std.mem.find(u8, r.err.?.message, "Stop agent hook") != null);
+}

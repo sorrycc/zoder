@@ -443,6 +443,10 @@ fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
     const reason = t.last_stop;
     if (o.stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .terminal = "hook_stopped" });
     if (o.decision != .deny or t.canceled()) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason });
+    if (o.unsupported_agent) {
+        const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by qodercli-zig yet.");
+        return t.fail(.{ .kind = .unknown, .message = msg });
+    }
     if (t.continuations >= max_stop_continuations) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .note = "Stop hooks asked for more too often; the session went on without them." });
     t.continuations += 1;
     try t.addSyntheticUser(if (o.reason.len > 0) o.reason else "A Stop hook asked to continue.", true);

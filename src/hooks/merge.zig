@@ -54,6 +54,7 @@ pub fn merge(a: Allocator, event: c.HookEvent, tool_name: []const u8, list: []co
             out.stop = true;
             if (x.stop_reason.len > 0) try stops.append(a, x.stop_reason);
         }
+        if (x.unsupported_agent) out.unsupported_agent = true;
         if (x.updated_input) |v| out.updated_input = v;
         if (x.updated_output) |v| out.updated_output = v;
         if (x.updated_mcp_output) |v| out.updated_mcp_output = v;
@@ -138,4 +139,12 @@ test "hooks merge" {
     try testing.expectEqualStrings("<system-reminder>\n hook success: said\n</system-reminder>\n", long.outcome.reminders[0]);
     try testing.expect(std.mem.endsWith(u8, long.outcome.reminders[1], "Full output saved to: /tmp/x]\n</system-reminder>\n"));
     try testing.expectEqual(1, long.overflow.len);
+
+    const agent = try merge(a, .PreToolUse, "Bash", &.{
+        .{ .outcome = .{ .ran = true, .decision = .allow } },
+        .{ .outcome = .{ .ran = true, .decision = .deny, .unsupported_agent = true, .reason = "agent refused" } },
+    }, files);
+    try testing.expectEqual(.deny, agent.outcome.decision);
+    try testing.expect(agent.outcome.unsupported_agent);
+    try testing.expectEqualStrings("agent refused", try agent.outcome.blockedBy(a));
 }

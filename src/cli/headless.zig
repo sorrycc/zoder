@@ -1026,7 +1026,7 @@ pub const Session = struct {
             fn copy(w: *@This(), o: *const c.HookOutcome) Allocator.Error!c.HookOutcome {
                 const list = try w.a.alloc([]const u8, o.reminders.len);
                 for (list, o.reminders) |*x, text| x.* = try w.a.dupe(u8, text);
-                return .{ .ran = o.ran, .decision = o.decision, .stop = o.stop, .reason = try w.a.dupe(u8, o.reason), .stop_reason = try w.a.dupe(u8, o.stop_reason), .reminders = list, .updated_input = if (o.updated_input) |x| try json.clone(w.a, x) else null };
+                return .{ .ran = o.ran, .decision = o.decision, .stop = o.stop, .unsupported_agent = o.unsupported_agent, .reason = try w.a.dupe(u8, o.reason), .stop_reason = try w.a.dupe(u8, o.stop_reason), .reminders = list, .updated_input = if (o.updated_input) |x| try json.clone(w.a, x) else null };
             }
         };
         var wait: Wait = .{ .a = a };
@@ -1087,7 +1087,7 @@ pub const Session = struct {
             .refused = true,
             .numeric_code = hook_blocked_code,
             .terminal = if (o.stop) "hook_stopped" else null,
-            .err = .{ .kind = .invalid_request, .message = if (o.stop) try std.fmt.allocPrint(a, "Operation stopped by hook: {s}", .{why}) else "Agent execution blocked by hook" },
+            .err = .{ .kind = .invalid_request, .message = if (o.stop) try std.fmt.allocPrint(a, "Operation stopped by hook: {s}", .{why}) else if (o.unsupported_agent) why else "Agent execution blocked by hook" },
         });
         s.failed = true;
     }

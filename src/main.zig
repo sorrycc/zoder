@@ -1024,20 +1024,42 @@ const App = struct {
         var loaded: q.hook_config.Loaded = .{};
         for ([_]q.settings.Layer{ .project, .local, .user, .flag }, [_]q.hook_types.Source{ .project, .local, .user, .flag }) |layer, source| {
             const before = loaded.hooks.items.len;
+            const diag_before = loaded.diagnostics.items.len;
+            const late_before = loaded.late.items.len;
             try q.hook_config.read(a, &loaded, q.json.get(s.layers.get(layer), "hooks") orelse .null, source);
-            const n = loaded.hooks.items.len - before;
-            if (n > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ n, if (n == 1) "" else "s", layer });
+            const origin = try hookOrigin(a, layer, s.layer_files.get(layer));
+            for (loaded.diagnostics.items[diag_before..]) |*d| d.origin = origin;
+            for (loaded.late.items[late_before..]) |*d| d.origin = origin;
+            var runnable: usize = 0;
+            for (loaded.hooks.items[before..]) |h| if (h.action != .agent) {
+                runnable += 1;
+            };
+            if (runnable > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ runnable, if (runnable == 1) "" else "s", layer });
         }
         try hooks.add(loaded.hooks.items);
         if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] qodercli-zig never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
-        const n = loaded.diagnostics.items.len;
-        if (n > 0) app.warn("{d} error{s} loading hook configs.", .{ n, if (n == 1) "" else "s" });
+        for (loaded.diagnostics.items) |d| app.warnHookDiagnostic(d);
+        for (loaded.late.items) |d| app.warnHookDiagnostic(d);
         for (loaded.hooks.items) |h| {
             const m = try q.hook_matcher.matches(a, h.event, h.matcher, "x");
             if (m.unsupported) try loaded.diagnostics.append(a, .{ .event = @tagName(h.event), .field = "matcher", .message = "The pattern uses features this program does not support; the hook runs for every tool." });
         }
         try loaded.diagnostics.appendSlice(a, loaded.late.items);
         return loaded.diagnostics.items;
+    }
+
+    fn hookOrigin(a: Allocator, layer: q.settings.Layer, file: ?[]const u8) Error![]const u8 {
+        if (file) |path| {
+            if (std.mem.eql(u8, path, "--settings")) return "--settings";
+            return std.fmt.allocPrint(a, "{t} settings ({s})", .{ layer, path });
+        }
+        return std.fmt.allocPrint(a, "{t} settings", .{layer});
+    }
+
+    fn warnHookDiagnostic(app: *App, d: q.hook_types.Diagnostic) void {
+        const event = d.event orelse if (d.field) |f| (if (std.mem.startsWith(u8, f, "hooks.")) f["hooks.".len..] else f) else "unknown";
+        const where = d.origin orelse "settings";
+        app.warn("[hooks] Failed to load {s} hook from {s}: {s}", .{ event, where, d.message });
     }
 
     fn truthy(s: []const u8) bool {

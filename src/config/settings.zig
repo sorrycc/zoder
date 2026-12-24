@@ -22,6 +22,8 @@ pub const Settings = struct {
     layers: std.EnumArray(Layer, Value),
     /// The same, with environment variables expanded like in `merged`.
     expanded: std.EnumArray(Layer, Value) = .initFill(json.emptyObject()),
+    /// File path (or `"--settings"` for inline flag JSON) for each loaded layer.
+    layer_files: std.EnumArray(Layer, ?[]const u8) = .initFill(null),
     warnings: []const []const u8,
 
     pub fn get(s: Settings, keys: []const []const u8) ?Value {
@@ -91,22 +93,34 @@ pub const LoadError = error{ OutOfMemory, InvalidFlag };
 pub fn load(arena: Allocator, io: Io, opts: LoadOptions) LoadError!Settings {
     var warnings: std.ArrayList([]const u8) = .empty;
     var layers: std.EnumArray(Layer, Value) = .initFill(json.emptyObject());
+    var layer_files: std.EnumArray(Layer, ?[]const u8) = .initFill(null);
     layers.set(.defaults, try defaults(arena));
 
     const user_file = try path.join(arena, &.{ opts.user_root, "settings.json" });
-    if (enabled(opts, .user)) layers.set(.user, try readLayer(arena, io, user_file, &warnings));
+    if (enabled(opts, .user)) {
+        layer_files.set(.user, user_file);
+        layers.set(.user, try readLayer(arena, io, user_file, &warnings));
+    }
     // In the home directory the project files are the user's own.
     const project_file = try path.join(arena, &.{ opts.project_dir, "settings.json" });
     if (!try ownsProject(arena, io, .{ .cwd = opts.cwd, .home = opts.home, .project_dir = opts.project_dir, .user_root = opts.user_root })) {
-        if (enabled(opts, .project)) layers.set(.project, try readLayer(arena, io, project_file, &warnings));
+        if (enabled(opts, .project)) {
+            layer_files.set(.project, project_file);
+            layers.set(.project, try readLayer(arena, io, project_file, &warnings));
+        }
         if (enabled(opts, .local)) {
             const local = try path.join(arena, &.{ opts.project_dir, "settings.local.json" });
+            layer_files.set(.local, local);
             layers.set(.local, try readLayer(arena, io, local, &warnings));
         }
     }
-    if (opts.flag) |f| layers.set(.flag, try readFlag(arena, io, f, opts));
+    if (opts.flag) |f| {
+        var flag_source: ?[]const u8 = null;
+        layers.set(.flag, try readFlag(arena, io, f, opts, &flag_source));
+        layer_files.set(.flag, flag_source);
+    }
 
-    var out: Settings = .{ .merged = json.emptyObject(), .layers = layers, .warnings = warnings.items };
+    var out: Settings = .{ .merged = json.emptyObject(), .layers = layers, .layer_files = layer_files, .warnings = warnings.items };
     // A project must not be able to pass the keys of providers on.
     var project_env = try opts.env.clone(arena);
     for (try out.secretNames(arena)) |name| _ = project_env.swapRemove(name);
@@ -162,11 +176,15 @@ fn readLayer(arena: Allocator, io: Io, file: []const u8, warnings: *std.ArrayLis
     return json.emptyObject();
 }
 
-fn readFlag(arena: Allocator, io: Io, flag: []const u8, opts: LoadOptions) LoadError!Value {
+fn readFlag(arena: Allocator, io: Io, flag: []const u8, opts: LoadOptions, source_out: *?[]const u8) LoadError!Value {
     const trimmed = util.trimSpace(flag);
     const inline_json = trimmed.len > 1 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
-    const text = if (inline_json) trimmed else blk: {
+    const text = if (inline_json) blk: {
+        source_out.* = "--settings";
+        break :blk trimmed;
+    } else blk: {
         const file = try path.resolve(arena, &.{ opts.process_cwd, flag });
+        source_out.* = file;
         break :blk Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(max_file_bytes)) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound, error.NotDir => return failFlag(arena, opts, "Error: Settings file not found: {s}", .{file}),
@@ -398,4 +416,23 @@ test "settings: tools.exclude unions across layers and resists empty or invalid 
     const list2 = s2.get(&.{ "tools", "exclude" }).?.array.items;
     try std.testing.expectEqual(1, list2.len);
     try std.testing.expectEqualStrings("Bash", list2[0].string);
+}
+
+test "settings: layer_files records file paths and inline --settings" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("home/.qoder/settings.json", "{}");
+    try f.write("ws/.qoder/settings.json", "{}");
+    try f.write("ws/.qoder/settings.local.json", "{}");
+    try f.write("flag.json", "{}");
+
+    const with_inline = try f.load(null, "{}");
+    try std.testing.expect(std.mem.endsWith(u8, with_inline.layer_files.get(.user).?, "/home/.qoder/settings.json"));
+    try std.testing.expect(std.mem.endsWith(u8, with_inline.layer_files.get(.project).?, "/ws/.qoder/settings.json"));
+    try std.testing.expect(std.mem.endsWith(u8, with_inline.layer_files.get(.local).?, "/ws/.qoder/settings.local.json"));
+    try std.testing.expectEqualStrings("--settings", with_inline.layer_files.get(.flag).?);
+
+    const with_file = try f.load(&.{.user}, "flag.json");
+    try std.testing.expect(with_file.layer_files.get(.project) == null);
+    try std.testing.expect(std.mem.endsWith(u8, with_file.layer_files.get(.flag).?, "/flag.json"));
 }

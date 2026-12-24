@@ -26,11 +26,13 @@ pub const Http = struct {
     allowed_env: ?[]const []const u8 = null,
 };
 pub const Prompt = struct { prompt: []const u8, model: ?[]const u8 = null };
+pub const Agent = struct { prompt: []const u8 };
 
 pub const Action = union(enum) {
     command: Command,
     http: Http,
     prompt: Prompt,
+    agent: Agent,
     /// The id of a callback in the SDK host.
     callback: []const u8,
 };
@@ -67,6 +69,7 @@ pub const Hook = struct {
             } else std.fmt.allocPrint(a, "command\x00{t}\x00{s}\x00{s}", .{ x.shell, x.command, condition }),
             .http => |x| std.fmt.allocPrint(a, "http\x00{s}\x00{s}", .{ x.url, condition }),
             .prompt => |x| std.fmt.allocPrint(a, "prompt\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
+            .agent => |x| std.fmt.allocPrint(a, "agent\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
             .callback => std.fmt.allocPrint(a, "runtime\x00{s}", .{h.name}),
         };
     }
@@ -78,6 +81,8 @@ pub const Diagnostic = struct {
     field: ?[]const u8 = null,
     hook_ref: ?[]const u8 = null,
     message: []const u8,
+    /// Where the hook came from (for stderr; omitted from hook_diagnostics frames).
+    origin: ?[]const u8 = null,
 };
 
 /// How one hook ended. Valid until its continuation returns.

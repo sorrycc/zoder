@@ -36,6 +36,8 @@ request; anything not listed here is a failure.
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
+| `hooks_agent-pretool`, `hooks_agent-prompt-blocked` | `stdout` (extra `hook_diagnostics` entry and refusal text) and `request` (no hook-agent model call) | `type: "agent"` hooks are not executed yet; qodercli-zig fails closed immediately with a message naming the event, matcher, and reason |
+| `hooks_agent-off-disable-all`, `hooks_agent-off-config`, `hooks_agent-off-fast` | `stdout` (extra `hook_diagnostics` entry) | Valid `type: "agent"` hooks still emit a `hook_diagnostics` entry on startup, while disabled hooks refuse nothing and match QC's model requests |
 | `mcp_stdio-broken` | The tools of a server that died are removed, and the error says how it ended | QC keeps offering them |
 | `mcp_prompt`, `mcp_prompt-args` | Prompt text is sent unquoted | QC wraps `prompts/get` text with `JSON.stringify` |
 | `skills-slash-builtin` | Variables in the text of the skill are filled in | QC run from source leaves them; a release does not |
@@ -116,6 +118,8 @@ request; anything not listed here is a failure.
 | A hook that prints broken JSON fails with another parser message | Different JSON parser |
 | What a PostCompact hook adds is also kept after `/compact` | QC loses it there |
 | Hook failures are on stderr only with text output | The frames have them |
+| Hooks that cannot be loaded print the event, layer/file, and reason on stderr without `--debug` | QC prints only a count and points to `/hooks`, which does not exist in headless mode; `hook_diagnostics` frames are still emitted |
+| `type: "agent"` hooks are not executed yet; when hooks are enabled, matching synchronous hooks fail closed on `PreToolUse`, `UserPromptSubmit`, `PreCompact`, `TaskCreated`, `TaskCompleted`, `PermissionRequest`, `Stop`, `SubagentStop` (failing the turn once instead of looping), and report blocking feedback on `PostToolUse` and `PostToolUseFailure` | Running an agent hook is separate work; silently dropping a guarding hook would let blocked calls through, whereas QC runs a verification subagent (and QC's `PermissionRequest` bridge ignores top-level `decision: 'deny'`) |
 | At most 50 continuations in a row by Stop hooks | A hook that always refuses would never end |
 | HTTP hooks do not follow redirects | The list of allowed addresses would be worth nothing |
 | At most 4 MiB of output per hook | Memory |
