@@ -109,7 +109,7 @@ const Run = struct {
         const provider = r.sel.provider;
         const url = try wire.url(a, r.sel);
         const headers = try wire.headers(a, r.sel, r.req.session_id);
-        const body = wire.encode(a, r.sel, r.req.*) catch |e| switch (e) {
+        const body = wire.encodeWithLimits(a, r.sel, r.req.*, .fromEnv(r.http.env)) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => return r.stream.push(.{ .failed = .{
                 .kind = .invalid_request,
@@ -316,6 +316,8 @@ const MockServer = struct {
     replies: []const Reply,
     hits: std.atomic.Value(u32) = .init(0),
     group: Io.Group = .init,
+    last_body: ?[]u8 = null,
+    gpa: ?Allocator = null,
 
     const Reply = struct { status: []const u8 = "200 OK", headers: []const u8 = "", body: []const u8 = "", hang: bool = false };
 
@@ -328,6 +330,7 @@ const MockServer = struct {
     fn stop(m: *MockServer) void {
         m.group.cancel(m.io);
         m.server.deinit(m.io);
+        if (m.last_body) |b| if (m.gpa) |g| g.free(b);
     }
 
     fn serve(m: *MockServer) Io.Cancelable!void {
@@ -356,7 +359,15 @@ const MockServer = struct {
             if (std.ascii.startsWithIgnoreCase(line, "content-length:"))
                 length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " \r\n"), 10);
         }
-        try reader.interface.discardAll(length);
+        if (m.gpa) |g| {
+            const buf = try g.alloc(u8, length);
+            errdefer g.free(buf);
+            try reader.interface.readSliceAll(buf);
+            if (m.last_body) |old| g.free(old);
+            m.last_body = buf;
+        } else {
+            try reader.interface.discardAll(length);
+        }
         const i = m.hits.fetchAdd(1, .monotonic);
         const reply = m.replies[@min(i, m.replies.len - 1)];
         var out_buf: [1024]u8 = undefined;
@@ -658,4 +669,54 @@ test "provider: tool_calls stop without content bypasses empty-completion retrie
     const r = (try h.run(0, 0)).message_complete;
     try std.testing.expectEqual(types.StopReason.tool_use, r.stop_reason.?);
     try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
+}
+
+test "provider: request image limits honor env variables without mutating request" {
+    var h: Harness = undefined;
+    try h.init(&.{.{ .body = ok_body }});
+    defer h.deinit();
+    h.mock.gpa = std.testing.allocator;
+    try h.t.env.put("QODER_MAX_REQUEST_IMAGES", "3");
+    try h.t.env.put("QODER_REQUEST_IMAGE_HEADROOM_RATIO", "0.4");
+    h.custom.deinit();
+    h.custom.init(h.t.rt, h.t.env, .{ .catalog = .{} });
+
+    const a = h.arena.allocator();
+    const p: providers.ProviderConfig = .{
+        .id = "p",
+        .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{h.mock.server.socket.address.getPort()}),
+        .api_key = "KEY",
+        .protocol = .chat,
+        .auth = .bearer,
+        .default_model = "m",
+        .models = &.{},
+    };
+    const model: providers.ModelInfo = .{ .id = "m", .key = "p/m", .display_name = "m", .vision = true };
+    const msgs = [_]types.Message{.{ .role = .user, .blocks = &.{
+        .{ .text = .{ .text = "inspect" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA0" } } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA1" } } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA2" } } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "AAA3" } } },
+    } }};
+    const req: types.Request = .{
+        .session_id = "s",
+        .request_id = "r",
+        .system = &.{},
+        .messages = &msgs,
+        .tools = &.{},
+        .cancel = &h.cancel,
+    };
+    const provider = h.custom.provider();
+    try provider.vtable.inference(provider.ptr, h.t.rt, a, .{ .provider = &p, .model = &model, .params = .{} }, &req, .{ .ctx = &h, .func = Harness.on });
+    h.t.rt.pumpUntil(&h.done);
+    while (h.t.rt.inflight > 0) h.t.rt.pumpOnce();
+    try std.testing.expect(h.events.items[h.events.items.len - 1] == .message_complete);
+    const body = h.mock.last_body.?;
+    try std.testing.expect(std.mem.find(u8, body, "AAA0") == null);
+    try std.testing.expect(std.mem.find(u8, body, "AAA1") == null);
+    try std.testing.expect(std.mem.find(u8, body, "AAA2") != null);
+    try std.testing.expect(std.mem.find(u8, body, "AAA3") != null);
+    // Stored request messages keep all 4 images.
+    try std.testing.expectEqual(@as(usize, 5), msgs[0].blocks.len);
 }

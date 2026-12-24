@@ -116,6 +116,17 @@ const writeSizedPng = (name: string, size: number) =>
   `python3 -c "import base64, struct, zlib; raw = base64.b64decode('${png16}'); pad = ${size} - len(raw) - 14; data = b'k\\x00' + b'A' * pad; chunk = struct.pack('>I', len(data)) + b'tEXt' + data + struct.pack('>I', zlib.crc32(b'tEXt' + data) & 0xffffffff); out = raw[:-12] + chunk + raw[-12:]; assert len(out) == ${size}; open('${name}', 'wb').write(out)"`;
 const visionModel = { models: [{ model: 'm1', capabilities: { vision: true } }] };
 const imgBlock = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png16 } };
+const taggedPngBase64 = (tag: string) => {
+  const raw = Buffer.from(png16, 'base64');
+  const body = Buffer.from(`tEXtk\0${tag}`, 'ascii');
+  const chunk = Buffer.alloc(4 + body.length + 4);
+  chunk.writeUInt32BE(body.length - 4, 0);
+  body.copy(chunk, 4);
+  chunk.writeUInt32BE(Bun.hash.crc32(body) >>> 0, 4 + body.length);
+  return Buffer.concat([raw.subarray(0, raw.length - 12), chunk, raw.subarray(raw.length - 12)]).toString('base64');
+};
+const taggedImg = (i: number) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: taggedPngBase64(`img-${i}`) } });
+const taggedImgs = (n: number, from = 0) => Array.from({ length: n }, (_, i) => taggedImg(from + i));
 const exactLimitImgBlock = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: sizedPngBase64(imageMaxRawBytes) } };
 const event = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
 const piece = (index: number, id: string | undefined, name: string | undefined, args: string) => chat.delta({ tool_calls: [{ index, id, function: { name, arguments: args } }] });
@@ -1040,6 +1051,78 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     replies: [refusedImage400(), hello, say('third')],
     exit: 0, zigExit: 0, differs: ['opening', 'stdout', 'stderr', 'request'],
     zigCheck: checkOmittedRecovery(3, { placeholderReqIndices: [1, 2], noImageReqIndices: [1, 2] }) },
+  // ---- request image limit (I4)
+  { name: 'image-limit-50-51-52', provider: visionModel, args: streamIn,
+    stdin: user([...taggedImgs(50), { type: 'text', text: 'batch 50' }]) + user([taggedImg(50)]) + user([taggedImg(51)]),
+    replies: [say('saw 50'), say('saw 51'), say('saw 52')], exit: 0, requests: 3 },
+  { name: 'image-limit-tool-and-user', provider: visionModel, setup: writePng('pic.png'),
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+    args: streamIn,
+    stdin: user('start') + user([taggedImg(0)]) + user(taggedImgs(2, 1)),
+    replies: [say('ready'), use(['Read', { file_path: '<ws>/pic.png' }]), say('after read'), say('after two more')], exit: 0, requests: 4 },
+  { name: 'image-limit-ratio-zero', provider: visionModel,
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0' },
+    args: streamIn,
+    stdin: user([...taggedImgs(5), { type: 'text', text: 'five' }]),
+    replies: [hello], exit: 0, requests: 1 },
+  { name: 'image-limit-env-invalid', provider: visionModel,
+    env: { QODER_MAX_REQUEST_IMAGES: '0', QODER_REQUEST_IMAGE_HEADROOM_RATIO: 'invalid' },
+    args: streamIn,
+    stdin: user([...taggedImgs(51), { type: 'text', text: 'fifty-one' }]),
+    replies: [hello], exit: 0, requests: 1 },
+  { name: 'image-limit-anthropic', provider: { ...claude, ...visionModel }, setup: writePng('pic.png'),
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+    args: streamIn,
+    stdin: user('start') + user([taggedImg(0)]) + user(taggedImgs(2, 1)),
+    replies: [
+      helloClaude,
+      { body: messages.start() + messages.tool(0, 'toolu_1', 'Read', '{"file_path":"<ws>/pic.png"}') + messages.end('tool_use') },
+      helloClaude,
+      helloClaude,
+    ], exit: 0, requests: 4 },
+  { name: 'image-limit-responses', provider: { ...gpt, ...visionModel }, setup: writePng('pic.png'),
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+    args: streamIn,
+    stdin: user('start') + user([taggedImg(0)]) + user(taggedImgs(2, 1)),
+    replies: [
+      helloResponses,
+      { body: responses.start() + responses.tool(0, 'call_1', 'Read', '{"file_path":"<ws>/pic.png"}') + responses.end() },
+      helloResponses,
+      helloResponses,
+    ], exit: 0, requests: 4 },
+  { name: 'image-limit-gemini', provider: { ...google, ...visionModel },
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+    args: streamIn,
+    stdin: user('start') + user(taggedImgs(2, 0)) + user(taggedImgs(2, 2)),
+    replies: [helloGoogle, helloGoogle, helloGoogle], exit: 0, requests: 3 },
+  { name: 'image-limit-no-vision',
+    args: streamIn,
+    stdin: user([...taggedImgs(51), { type: 'text', text: 'fifty-one' }]),
+    replies: [hello], exit: 0, requests: 1 },
+  { name: 'image-limit-subagent', provider: visionModel,
+    setup: `${writePng('a.png')} && ${writePng('b.png')} && ${writePng('c.png')} && ${writePng('d.png')}`,
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+    args: ['-p', 'check images'],
+    replies: [use(agent('read four images')), say('all done')],
+    agents: {
+      'read four images': [
+        use(['Read', { file_path: '<ws>/a.png' }]),
+        use(['Read', { file_path: '<ws>/b.png' }]),
+        use(['Read', { file_path: '<ws>/c.png' }]),
+        use(['Read', { file_path: '<ws>/d.png' }]),
+        say('subagent done'),
+      ],
+    }, exit: 0, requests: 7 },
+  { name: 'image-limit-compact', provider: visionModel,
+    setup: `${writePng('a.png')} && ${writePng('b.png')} && ${writePng('c.png')} && ${writePng('d.png')}`,
+    env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+    differs: [...counts(9), 'stdout[13].usage.input_tokens', 'stdout[13].usage.output_tokens'],
+    args: ['-p', 'first', '--attachment', 'a.png', '--attachment', 'b.png', '--session-id', sessionId],
+    then: [
+      ['-p', 'second', '--attachment', 'c.png', '--attachment', 'd.png', '--resume', sessionId],
+      ['-p', '/compact', '--resume', sessionId],
+    ],
+    replies: [say('one'), say('two'), say('<summary>four images</summary>')], exit: 0, requests: 3 },
   // ---- Task list tools (TaskCreate, TaskGet, TaskList, TaskUpdate)
   { name: 'task-list-basic', args: ['-p', 'create tasks'],
     replies: [

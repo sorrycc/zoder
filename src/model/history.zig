@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
 const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 const Block = types.Block;
@@ -15,6 +16,174 @@ const reminder_tag = "<system-reminder>";
 
 /// Every protocol refuses an empty name.
 const missing_name = "tool_name_missing";
+
+pub const default_max_request_images: usize = 50;
+pub const default_request_image_headroom_ratio: f64 = 0.4;
+pub const removed_image_placeholder = "[media removed: request limit]";
+pub const max_request_images_env = "QODER_MAX_REQUEST_IMAGES";
+pub const request_image_headroom_ratio_env = "QODER_REQUEST_IMAGE_HEADROOM_RATIO";
+
+const max_safe_integer_f64: f64 = @floatFromInt(std.math.maxInt(u53));
+
+/// Controls how many images one wire request may carry before older images are
+/// dropped in chunks to keep the request prefix stable for prompt caching.
+pub const ImageLimits = struct {
+    max_images: usize = default_max_request_images,
+    headroom_ratio: f64 = default_request_image_headroom_ratio,
+
+    pub fn fromEnv(env: *const std.process.Environ.Map) ImageLimits {
+        return .{
+            .max_images = parseMaxRequestImages(util.getenv(env, max_request_images_env)),
+            .headroom_ratio = parseHeadroomRatio(util.getenv(env, request_image_headroom_ratio_env)),
+        };
+    }
+
+    pub fn effectiveMax(l: ImageLimits) usize {
+        return if (l.max_images > 0) l.max_images else default_max_request_images;
+    }
+
+    pub fn effectiveRatio(l: ImageLimits) f64 {
+        return if (!std.math.isNan(l.headroom_ratio) and !std.math.isInf(l.headroom_ratio) and l.headroom_ratio >= 0.0 and l.headroom_ratio < 1.0)
+            (if (l.headroom_ratio == 0.0) 0.0 else l.headroom_ratio)
+        else
+            default_request_image_headroom_ratio;
+    }
+
+    pub fn trimTarget(l: ImageLimits) usize {
+        const max_images = l.effectiveMax();
+        const drop: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(max_images)) * l.effectiveRatio()));
+        return max_images - @min(drop, max_images - 1);
+    }
+};
+
+fn parseDecimalFloat(raw: []const u8) ?f64 {
+    const trimmed = util.trimSpace(raw);
+    if (trimmed.len == 0) return null;
+    if (std.mem.findScalar(u8, trimmed, '_') != null) return null;
+    const unsigned = if (trimmed[0] == '+' or trimmed[0] == '-') trimmed[1..] else trimmed;
+    if (unsigned.len >= 2 and unsigned[0] == '0' and (unsigned[1] == 'x' or unsigned[1] == 'X')) return null;
+    const v = std.fmt.parseFloat(f64, trimmed) catch return null;
+    if (std.math.isNan(v) or std.math.isInf(v)) return null;
+    return v;
+}
+
+fn parseMaxRequestImages(raw: []const u8) usize {
+    const v = parseDecimalFloat(raw) orelse return default_max_request_images;
+    if (v < 1.0 or v > max_safe_integer_f64 or @trunc(v) != v) return default_max_request_images;
+    const n: u64 = @intFromFloat(v);
+    return std.math.cast(usize, n) orelse std.math.maxInt(usize);
+}
+
+fn parseHeadroomRatio(raw: []const u8) f64 {
+    const v = parseDecimalFloat(raw) orelse return default_request_image_headroom_ratio;
+    if (v < 0.0 or v >= 1.0) return default_request_image_headroom_ratio;
+    return if (v == 0.0) 0.0 else v;
+}
+
+/// Drops the oldest images once a request exceeds `limits.max_images`, trimming
+/// down to `limits.trimTarget()` and letting the count grow again so the prefix
+/// stays stable across subsequent turns for prompt caching. Matches QC
+/// `limitImagesForAPI` in `protocol/provider/request-converter.ts`.
+///
+/// Never mutates `messages` or stored history.
+pub fn limitImages(arena: Allocator, messages: []const Message, limits: ImageLimits) Allocator.Error![]const Message {
+    const max_images = limits.effectiveMax();
+    const trim_target = limits.trimTarget();
+
+    var retained: usize = 0;
+    var to_remove: usize = 0;
+    for (messages) |m| {
+        if (m.role != .user) continue;
+        for (m.blocks) |b| switch (b) {
+            .image => {
+                retained += 1;
+                if (retained > max_images) {
+                    to_remove += retained - trim_target;
+                    retained = trim_target;
+                }
+            },
+            .tool_result => |r| {
+                if (r.content != .array) continue;
+                for (r.content.array.items) |item| {
+                    if (!types.isImage(item)) continue;
+                    retained += 1;
+                    if (retained > max_images) {
+                        to_remove += retained - trim_target;
+                        retained = trim_target;
+                    }
+                }
+            },
+            else => {},
+        };
+    }
+    if (to_remove == 0) return messages;
+
+    const out = try arena.alloc(Message, messages.len);
+    var remaining = to_remove;
+    for (messages, 0..) |m, mi| {
+        if (remaining == 0 or m.role != .user) {
+            out[mi] = m;
+            continue;
+        }
+        var new_blocks: std.ArrayList(Block) = .empty;
+        var had_user_content = false;
+        var kept_user_content = false;
+        var changed = false;
+        for (m.blocks) |b| switch (b) {
+            .tool_result => |r| {
+                if (remaining > 0 and r.content == .array) {
+                    const has_img = for (r.content.array.items) |item| {
+                        if (types.isImage(item)) break true;
+                    } else false;
+                    if (has_img) {
+                        var list = json.emptyArray(arena);
+                        for (r.content.array.items) |item| {
+                            if (remaining > 0 and types.isImage(item)) {
+                                remaining -= 1;
+                                changed = true;
+                                try json.push(&list, try json.object(arena, .{ .type = "text", .text = removed_image_placeholder }));
+                            } else {
+                                try json.push(&list, item);
+                            }
+                        }
+                        var copy = r;
+                        copy.content = list;
+                        try new_blocks.append(arena, .{ .tool_result = copy });
+                        continue;
+                    }
+                }
+                try new_blocks.append(arena, b);
+            },
+            .image => {
+                had_user_content = true;
+                if (remaining > 0) {
+                    remaining -= 1;
+                    changed = true;
+                } else {
+                    kept_user_content = true;
+                    try new_blocks.append(arena, b);
+                }
+            },
+            else => {
+                had_user_content = true;
+                kept_user_content = true;
+                try new_blocks.append(arena, b);
+            },
+        };
+        if (had_user_content and !kept_user_content) {
+            try new_blocks.append(arena, textBlock(removed_image_placeholder));
+            changed = true;
+        }
+        if (changed) {
+            var copy = m;
+            copy.blocks = new_blocks.items;
+            out[mi] = copy;
+        } else {
+            out[mi] = m;
+        }
+    }
+    return out;
+}
 
 /// `provider` is the id of the one that receives the request. The result
 /// shares memory with `messages`.
@@ -304,4 +473,256 @@ test "wire history: reasoning of another provider" {
     try std.testing.expectEqualStrings("hmm", other[0].text.text);
     // Sessions written before the provider was recorded.
     try std.testing.expectEqual(3, (try normalize(a, &.{.{ .role = .assistant, .blocks = &blocks }}, "q"))[0].blocks.len);
+}
+
+fn testUrlImage(a: Allocator, index: usize) !Block {
+    return .{ .image = .{ .url = try std.fmt.allocPrint(a, "https://example.test/img-{d}.png", .{index}) } };
+}
+
+fn testToolImage(a: Allocator, index: usize) !json.Value {
+    return json.object(a, .{
+        .type = "image",
+        .source = .{ .type = "url", .url = try std.fmt.allocPrint(a, "https://example.test/img-{d}.png", .{index}) },
+    });
+}
+
+fn collectImageUrls(a: Allocator, messages: []const Message) ![]const []const u8 {
+    var urls: std.ArrayList([]const u8) = .empty;
+    for (messages) |m| {
+        if (m.role != .user) continue;
+        for (m.blocks) |b| switch (b) {
+            .image => |img| switch (img) {
+                .url => |u| try urls.append(a, u),
+                .base64 => |x| try urls.append(a, x.data),
+            },
+            .tool_result => |r| if (r.content == .array) for (r.content.array.items) |item| {
+                if (!types.isImage(item)) continue;
+                const src = json.get(item, "source") orelse .null;
+                try urls.append(a, if (std.mem.eql(u8, json.str(src, "type"), "url")) json.str(src, "url") else json.str(src, "data"));
+            },
+            else => {},
+        };
+    }
+    return urls.items;
+}
+
+test "wire history: image limit env parsing and invalid values" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env = std.process.Environ.Map.init(a);
+    const defaults = ImageLimits.fromEnv(&env);
+    try std.testing.expectEqual(@as(usize, 50), defaults.max_images);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4), defaults.headroom_ratio, 1e-12);
+    try std.testing.expectEqual(@as(usize, 30), defaults.trimTarget());
+
+    const valid_max = [_]struct { raw: []const u8, want: usize }{
+        .{ .raw = "1", .want = 1 },
+        .{ .raw = "7", .want = 7 },
+        .{ .raw = " 100 ", .want = 100 },
+        .{ .raw = "+12", .want = 12 },
+        .{ .raw = "5.0", .want = 5 },
+        .{ .raw = "1e2", .want = 100 },
+        .{ .raw = "9007199254740991", .want = 9_007_199_254_740_991 },
+    };
+    for (valid_max) |c| {
+        try env.put(max_request_images_env, c.raw);
+        try std.testing.expectEqual(c.want, ImageLimits.fromEnv(&env).max_images);
+    }
+
+    const invalid_max = [_][]const u8{ "", " ", "0", "-1", "1.5", "50junk", "invalid", "NaN", "Infinity", "9007199254740992", "0x10", "5_0" };
+    for (invalid_max) |raw| {
+        try env.put(max_request_images_env, raw);
+        try std.testing.expectEqual(@as(usize, 50), ImageLimits.fromEnv(&env).max_images);
+    }
+
+    const valid_ratio = [_]struct { raw: []const u8, want: f64 }{
+        .{ .raw = "0", .want = 0.0 },
+        .{ .raw = "-0.0", .want = 0.0 },
+        .{ .raw = "0.2", .want = 0.2 },
+        .{ .raw = " 0.4 ", .want = 0.4 },
+        .{ .raw = "0.5", .want = 0.5 },
+    };
+    for (valid_ratio) |c| {
+        try env.put(request_image_headroom_ratio_env, c.raw);
+        try std.testing.expectApproxEqAbs(c.want, ImageLimits.fromEnv(&env).headroom_ratio, 1e-12);
+    }
+
+    const invalid_ratio = [_][]const u8{ "", " ", "invalid", "-0.1", "1", "1.5", "Infinity", "-Infinity", "NaN", "0x1p-1", "0_4" };
+    for (invalid_ratio) |raw| {
+        try env.put(request_image_headroom_ratio_env, raw);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.4), ImageLimits.fromEnv(&env).headroom_ratio, 1e-12);
+    }
+}
+
+test "wire history: limitImages counts, headroom ratios, and ratio 0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Default 50 / 0.4 -> trimTarget 30.
+    const default_cases = [_][2]usize{
+        .{ 0, 0 },   .{ 1, 1 },   .{ 49, 49 }, .{ 50, 50 },
+        .{ 51, 30 }, .{ 52, 31 }, .{ 71, 50 }, .{ 72, 30 },
+        .{ 101, 38 },
+    };
+    for (default_cases) |case| {
+        var blocks: std.ArrayList(Block) = .empty;
+        try blocks.append(a, textBlock("Inspect these pages"));
+        for (0..case[0]) |i| try blocks.append(a, try testUrlImage(a, i));
+        const input = [_]Message{.{ .role = .user, .blocks = blocks.items }};
+        const got = try limitImages(a, &input, .{});
+        const urls = try collectImageUrls(a, got);
+        try std.testing.expectEqual(case[1], urls.len);
+        const start = case[0] - case[1];
+        for (urls, 0..) |u, idx| {
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "https://example.test/img-{d}.png", .{start + idx}), u);
+        }
+        try std.testing.expectEqualStrings("Inspect these pages", got[0].blocks[0].text.text);
+        // Stored input is unchanged.
+        try std.testing.expectEqual(case[0] + 1, input[0].blocks.len);
+    }
+
+    // Custom limits and ratio 0 / 0.2 / 0.5.
+    const ratio_cases = [_]struct { max: usize, ratio: f64, count: usize, want: usize }{
+        .{ .max = 100, .ratio = 0.0, .count = 0, .want = 0 },
+        .{ .max = 100, .ratio = 0.0, .count = 100, .want = 100 },
+        .{ .max = 100, .ratio = 0.0, .count = 101, .want = 100 },
+        .{ .max = 100, .ratio = 0.0, .count = 142, .want = 100 },
+        .{ .max = 100, .ratio = 0.0, .count = 201, .want = 100 },
+        .{ .max = 100, .ratio = 0.2, .count = 101, .want = 80 },
+        .{ .max = 100, .ratio = 0.4, .count = 101, .want = 60 },
+        .{ .max = 100, .ratio = 0.4, .count = 141, .want = 100 },
+        .{ .max = 100, .ratio = 0.4, .count = 142, .want = 60 },
+        .{ .max = 100, .ratio = 0.5, .count = 101, .want = 50 },
+        .{ .max = 3, .ratio = 0.4, .count = 4, .want = 2 },
+        .{ .max = 1, .ratio = 0.4, .count = 2, .want = 1 },
+    };
+    for (ratio_cases) |c| {
+        var blocks: std.ArrayList(Block) = .empty;
+        for (0..c.count) |i| try blocks.append(a, try testUrlImage(a, i));
+        const input = [_]Message{.{ .role = .user, .blocks = blocks.items }};
+        const got = try limitImages(a, &input, .{ .max_images = c.max, .headroom_ratio = c.ratio });
+        const urls = try collectImageUrls(a, got);
+        try std.testing.expectEqual(c.want, urls.len);
+        const start = c.count - c.want;
+        for (urls, 0..) |u, idx| {
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "https://example.test/img-{d}.png", .{start + idx}), u);
+        }
+    }
+}
+
+test "wire history: limitImages placeholders, tool results, and cache-stable prefixes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Image-only user turn becomes a single placeholder; later turn keeps its 30 images.
+    var first_imgs: std.ArrayList(Block) = .empty;
+    for (0..21) |i| try first_imgs.append(a, try testUrlImage(a, i));
+    var second_imgs: std.ArrayList(Block) = .empty;
+    for (21..51) |i| try second_imgs.append(a, try testUrlImage(a, i));
+    const user_only_input = [_]Message{
+        .{ .role = .user, .blocks = first_imgs.items },
+        .{ .role = .assistant, .blocks = &.{textBlock("Continue")} },
+        .{ .role = .user, .blocks = second_imgs.items },
+    };
+    const user_only_got = try limitImages(a, &user_only_input, .{});
+    try std.testing.expectEqual(@as(usize, 1), user_only_got[0].blocks.len);
+    try std.testing.expectEqualStrings(removed_image_placeholder, user_only_got[0].blocks[0].text.text);
+    try std.testing.expectEqual(@as(usize, 30), (try collectImageUrls(a, user_only_got)).len);
+
+    // 2. Combined tool_result + image-only user blocks in the same Message:
+    // removing the user image inserts one user placeholder after the tool_result.
+    var tool_only_arr = json.emptyArray(a);
+    try json.push(&tool_only_arr, try testToolImage(a, 0));
+    var tool_mixed_arr = json.emptyArray(a);
+    try json.push(&tool_mixed_arr, try json.object(a, .{ .type = "text", .text = "pages" }));
+    try json.push(&tool_mixed_arr, try testToolImage(a, 2));
+    try json.push(&tool_mixed_arr, try testToolImage(a, 3));
+    const combined_input = [_]Message{
+        .{ .role = .assistant, .blocks = &.{
+            .{ .thinking = .{ .text = "reason", .signature = "sig" } },
+            .{ .redacted_thinking = .{ .data = "enc" } },
+            .{ .tool_use = .{ .id = "t1", .name = "Read", .input = json.emptyObject() } },
+        } },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .tool_use_id = "t1", .content = tool_only_arr } },
+            try testUrlImage(a, 1),
+        } },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_use = .{ .id = "t2", .name = "Read", .input = json.emptyObject() } },
+        } },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .tool_use_id = "t2", .content = tool_mixed_arr } },
+            try testUrlImage(a, 4),
+        } },
+    };
+    // max=3, ratio=0.4 -> trimTarget=2. 5 images -> triggers at #4 (+2 -> 2), #5 -> retained=3, to_remove=2.
+    const combined_got = try limitImages(a, &combined_input, .{ .max_images = 3, .headroom_ratio = 0.4 });
+    // Assistant thinking/redacted_thinking/tool_use untouched.
+    try std.testing.expectEqual(@as(usize, 3), combined_got[0].blocks.len);
+    // Message 1: tool_result image[0] replaced with placeholder; user image[1] dropped -> user placeholder appended.
+    try std.testing.expectEqual(@as(usize, 2), combined_got[1].blocks.len);
+    const r1_items = json.items(combined_got[1].blocks[0].tool_result.content);
+    try std.testing.expectEqual(@as(usize, 1), r1_items.len);
+    try std.testing.expectEqualStrings("text", json.str(r1_items[0], "type"));
+    try std.testing.expectEqualStrings(removed_image_placeholder, json.str(r1_items[0], "text"));
+    try std.testing.expectEqualStrings(removed_image_placeholder, combined_got[1].blocks[1].text.text);
+    // Message 3: images 2, 3, 4 all retained.
+    const kept_urls = try collectImageUrls(a, combined_got);
+    try std.testing.expectEqual(@as(usize, 3), kept_urls.len);
+    try std.testing.expectEqualStrings("https://example.test/img-2.png", kept_urls[0]);
+    try std.testing.expectEqualStrings("https://example.test/img-3.png", kept_urls[1]);
+    try std.testing.expectEqualStrings("https://example.test/img-4.png", kept_urls[2]);
+    // Original tool_result JSON array was not mutated.
+    try std.testing.expect(types.isImage(json.items(combined_input[1].blocks[0].tool_result.content)[0]));
+
+    // 3. Partial removal inside a tool_result replaces only removed images in-place.
+    var partial_arr = json.emptyArray(a);
+    try json.push(&partial_arr, try json.object(a, .{ .type = "text", .text = "pages" }));
+    for (0..4) |i| try json.push(&partial_arr, try testToolImage(a, i));
+    const partial_input = [_]Message{.{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "t", .content = partial_arr } }} }};
+    // max=3, ratio=0.4 -> trimTarget=2; 4 images -> removes 2, keeps 2.
+    const partial_got = try limitImages(a, &partial_input, .{ .max_images = 3, .headroom_ratio = 0.4 });
+    const p_items = json.items(partial_got[0].blocks[0].tool_result.content);
+    try std.testing.expectEqual(@as(usize, 5), p_items.len);
+    try std.testing.expectEqualStrings("pages", json.str(p_items[0], "text"));
+    try std.testing.expectEqualStrings(removed_image_placeholder, json.str(p_items[1], "text"));
+    try std.testing.expectEqualStrings(removed_image_placeholder, json.str(p_items[2], "text"));
+    try std.testing.expect(types.isImage(p_items[3]));
+    try std.testing.expect(types.isImage(p_items[4]));
+
+    // 4. Prefix stability between consecutive requests (51 -> 52 images):
+    // both remove the first 21 images, so the first 51 turns are identical.
+    var turns51: std.ArrayList(Message) = .empty;
+    for (0..51) |i| {
+        const id = try std.fmt.allocPrint(a, "read-{d}", .{i});
+        try turns51.append(a, .{ .role = .assistant, .blocks = try a.dupe(Block, &.{
+            .{ .tool_use = .{ .id = id, .name = "Read", .input = json.emptyObject() } },
+        }) });
+        var arr = json.emptyArray(a);
+        try json.push(&arr, try testToolImage(a, i));
+        try turns51.append(a, .{ .role = .user, .blocks = try a.dupe(Block, &.{
+            .{ .tool_result = .{ .tool_use_id = id, .content = arr } },
+        }) });
+    }
+    var turns52: std.ArrayList(Message) = .empty;
+    try turns52.appendSlice(a, turns51.items);
+    try turns52.append(a, .{ .role = .assistant, .blocks = &.{.{ .tool_use = .{ .id = "read-51", .name = "Read", .input = json.emptyObject() } }} });
+    var arr51 = json.emptyArray(a);
+    try json.push(&arr51, try testToolImage(a, 51));
+    try turns52.append(a, .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "read-51", .content = arr51 } }} });
+
+    const lim51 = try limitImages(a, turns51.items, .{});
+    const lim52 = try limitImages(a, turns52.items, .{});
+    try std.testing.expectEqual(@as(usize, 30), (try collectImageUrls(a, lim51)).len);
+    try std.testing.expectEqual(@as(usize, 31), (try collectImageUrls(a, lim52)).len);
+    for (0..lim51.len) |i| {
+        if (lim51[i].role != .user) continue;
+        const s1 = try json.stringify(a, lim51[i].blocks[0].tool_result.content);
+        const s2 = try json.stringify(a, lim52[i].blocks[0].tool_result.content);
+        try std.testing.expectEqualStrings(s1, s2);
+    }
 }
