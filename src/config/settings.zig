@@ -274,9 +274,9 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
                 if (strategy != .union_list) break :blk try json.clone(arena, value);
                 var merged = json.emptyArray(arena);
                 if (previous != null and previous.? == .array) {
-                    for (previous.?.array.items) |x| if (!contains(merged.array.items, x)) try merged.array.append(x);
+                    for (previous.?.array.items) |x| if (x == .string and !contains(merged.array.items, x)) try merged.array.append(x);
                 }
-                for (xs.items) |x| if (!contains(merged.array.items, x)) try merged.array.append(try json.clone(arena, x));
+                for (xs.items) |x| if (x == .string and !contains(merged.array.items, x)) try merged.array.append(try json.clone(arena, x));
                 break :blk merged;
             },
             else => if (preserve_parent) previous.? else value,
@@ -557,5 +557,22 @@ test "settings: allowedHttpHookUrls unions across layers in order without duplic
         const lower = s_lower.get(&.{"allowedHttpHookUrls"}).?.array.items;
         try std.testing.expectEqual(1, lower.len);
         try std.testing.expectEqualStrings("https://user.example/*", lower[0].string);
+    }
+
+    // Non-string items inside arrays are pruned, matching QC's recoverable validation.
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[123,null]}");
+        const s_only_bad = try f.load(null, null);
+        try std.testing.expectEqual(0, s_only_bad.get(&.{"allowedHttpHookUrls"}).?.array.items.len);
+
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://a.example/*\",123]}");
+        try f.write("ws/.qoder/settings.json", "{\"allowedHttpHookUrls\":[123,\"https://b.example/*\"]}");
+        const s_mixed = try f.load(null, null);
+        const mixed = s_mixed.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(2, mixed.len);
+        try std.testing.expectEqualStrings("https://a.example/*", mixed[0].string);
+        try std.testing.expectEqualStrings("https://b.example/*", mixed[1].string);
     }
 }
