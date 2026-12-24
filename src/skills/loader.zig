@@ -92,7 +92,8 @@ const State = struct {
                 break;
             }
             x.entries += 1;
-            if (std.mem.eql(u8, e.name, "node_modules") or std.mem.eql(u8, e.name, ".git")) continue;
+            // Deleted skills are kept in `.trash`.
+            if (std.mem.eql(u8, e.name, "node_modules") or std.mem.eql(u8, e.name, ".git") or std.mem.eql(u8, e.name, ".trash")) continue;
             const name = try a.dupe(u8, e.name);
             var kind = e.kind;
             if (kind == .sym_link or kind == .unknown) kind = (Io.Dir.cwd().statFile(x.s.io, try std.fs.path.join(a, &.{ dir_path, name }), .{}) catch continue).kind;
@@ -438,7 +439,8 @@ test "skills loader: directories" {
         .{ "s/node_modules/n/SKILL.md", "no" },  .{ "s/one/deeper/SKILL.md", "hidden" }, .{ "s/file.md", "no" },
         .{ "s/empty/SKILL.md", " \n" },          .{ "c/top.md", "Top" },                 .{ "c/git/commit.MD", "Commit" },
         .{ "c/git/push.md", "Push" },            .{ "c/pack/SKILL.md", "Pack" },         .{ "c/pack/note.md", "no" },
-        .{ "s/1/2/3/4/5/SKILL.md", "too deep" },
+        .{ "s/1/2/3/4/5/SKILL.md", "too deep" }, .{ "s/.trash/old/SKILL.md", "no" },     .{ "s/cat/.trash/old/SKILL.md", "no" },
+        .{ "c/.trash/old.md", "no" },
     }) |f| try util.writeFile(io, try std.fs.path.join(a, &.{ root, f[0] }), f[1]);
     try tmp.dir.symLink(io, "../s", "s/loop", .{});
     var s: Scan = .{ .a = a, .io = io };

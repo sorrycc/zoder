@@ -139,6 +139,7 @@ request; anything not listed here is a failure.
 | Using a skill again sends its text again | It may have been compacted away |
 | Built-in skills are only `agent-creator`, `skill-creator` and `hook-config` | The others need tools that do not exist here |
 | Skills in subdirectories are not found while working there; usage does not change the order | Not planned |
+| Directories named `.trash` are skipped, for skills and commands | They hold deleted skills; QC leaves out only `node_modules` and `.git`, and loads them |
 | No line about an activated skill on stdout | It is not part of the answer |
 | Commands inside a skill raise no PermissionRequest hook | They are checked like other commands, and refused when a question would be needed |
 | Hooks in a skill with `context: fork` run in its agent | QC registers them under a name that it never looks up, so a restriction gets lost |

@@ -476,6 +476,7 @@ const App = struct {
         const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk));
         defer if (!app.leave_now) skills.destroy();
         for (skills.warnings) |w| app.warn("[skills] {s}", .{w});
+        if (args.debug) for (skills.replaced) |w| app.warn("[skills] {s}", .{w});
         const no_shell = plan.settings.get(&.{ "skills", "disableShellExecution" });
         var skill_body: q.skill_body.Host = .{
             .rt = rt,
@@ -1024,7 +1025,7 @@ const App = struct {
             if (n > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ n, if (n == 1) "" else "s", layer });
         }
         try hooks.add(loaded.hooks.items);
-        if (loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] qodercli-zig never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
+        if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] qodercli-zig never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
         const n = loaded.diagnostics.items.len;
         if (n > 0) app.warn("{d} error{s} loading hook configs.", .{ n, if (n == 1) "" else "s" });
         for (loaded.hooks.items) |h| {

@@ -78,6 +78,8 @@ skills: []const Skill = &.{},
 states: []Override = &.{},
 /// For stderr.
 warnings: []const []const u8 = &.{},
+/// Skills that lost to another of the same name; for `--debug`.
+replaced: []const []const u8 = &.{},
 /// Set by the SDK: what the main conversation may use.
 allowlist: ?[]const []const u8 = null,
 /// Skills with `paths` that were touched.
@@ -121,18 +123,20 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
 
     var files: std.StringHashMapUnmanaged(void) = .empty;
     var by_name: std.StringArrayHashMapUnmanaged(Skill) = .empty;
+    var replaced: std.ArrayList([]const u8) = .empty;
     for (s.skills.items) |x| {
         const seen = try files.getOrPut(a, x.real_path);
         if (seen.found_existing) continue;
         const slot = try by_name.getOrPut(a, x.name);
         if (slot.found_existing and slot.value_ptr.source != .builtin)
-            try s.warnings.append(a, try std.fmt.allocPrint(a, "Skill \"{s}\" from {s} replaces the one from {s}.", .{ x.name, x.location, slot.value_ptr.location }));
+            try replaced.append(a, try std.fmt.allocPrint(a, "Skill \"{s}\" from {s} replaces the one from {s}.", .{ x.name, x.location, slot.value_ptr.location }));
         slot.value_ptr.* = x;
     }
     const all = by_name.values();
     std.mem.sort(Skill, all, {}, before);
     c.skills = all;
     c.warnings = s.warnings.items;
+    c.replaced = replaced.items;
     c.states = try a.alloc(Override, all.len);
     for (c.states, all) |*s_, *x| s_.* = stateOf(x, o.overrides);
     c.awake = try a.alloc(bool, all.len);
@@ -481,7 +485,8 @@ test "skills catalog: precedence, visibility and overrides" {
     defer c.destroy();
     try testing.expectEqualStrings("user", c.get("BOTH").?.body);
     try testing.expectEqualStrings("added,both,mine,quiet,skill-creator,ts", try std.mem.join(a, ",", try c.names(a)));
-    try testing.expectEqual(4, c.warnings.len); // three replaced ones and one unknown
+    try testing.expectEqual(1, c.warnings.len); // the unknown one
+    try testing.expectEqual(3, c.replaced.len);
 
     const list = struct {
         fn list(al: Allocator, items: []const *const Skill) ![]const u8 {
