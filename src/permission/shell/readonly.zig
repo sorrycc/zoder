@@ -6,6 +6,7 @@ const std = @import("std");
 const json = @import("../../base/json.zig");
 const git = @import("../../base/git.zig");
 const Cancel = @import("../../runtime/Cancel.zig");
+const paths = @import("../paths.zig");
 const analyze = @import("analyze.zig");
 const Allocator = std.mem.Allocator;
 const Word = analyze.Word;
@@ -695,7 +696,7 @@ fn plantedRepository(a: Allocator, io: std.Io, cwd: []const u8) Allocator.Error!
                     target = std.mem.trimEnd(u8, text[8..], "\r\n");
                 }
                 const real = dir_api.realPathFileAlloc(io, try std.fs.path.resolve(a, &.{ dir, target }), a) catch return true;
-                const inside = std.mem.startsWith(u8, real, start) and (real.len == start.len or real[start.len] == '/');
+                const inside = paths.below(start, real) != null;
                 return inside or std.mem.find(u8, real, "/.git") == null;
             }
         } else |e| if (e != error.FileNotFound and e != error.NotDir) return true;

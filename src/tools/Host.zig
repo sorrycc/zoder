@@ -4,9 +4,12 @@
 const Host = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const json = @import("../base/json.zig");
+const nfc = @import("../base/unicode_nfc.zig");
 const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
+const paths = @import("../permission/paths.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const Allocator = std.mem.Allocator;
 
@@ -44,6 +47,14 @@ pub fn absolute(h: *const Host, a: Allocator, cwd: []const u8, path: []const u8)
     return std.fs.path.resolve(a, &.{ cwd, path });
 }
 
+/// Like `absolute`, and normalizes to Unicode NFC on macOS (matching QC
+/// `expandPath` for Read, Edit, Glob and Grep while keeping Linux paths
+/// byte-exact so NFD files on normalization-sensitive file systems still open).
+pub fn absoluteNormalized(h: *const Host, a: Allocator, cwd: []const u8, path: []const u8) Allocator.Error![]const u8 {
+    const full = try h.absolute(a, cwd, path);
+    return if (builtin.os.tag.isDarwin()) nfc.normalize(a, full) else full;
+}
+
 /// Writes the absolute form of `key` back into the input, so that permission
 /// checks and the tool see the same file.
 pub fn pinPath(h: *const Host, call: *c.ToolCall, key: []const u8) void {
@@ -52,8 +63,24 @@ pub fn pinPath(h: *const Host, call: *c.ToolCall, key: []const u8) void {
     json.put(call.arena, &call.input, key, .{ .string = full }) catch {};
 }
 
+/// Like `pinPath`, normalizing to NFC on macOS.
+pub fn pinPathNormalized(h: *const Host, call: *c.ToolCall, key: []const u8) void {
+    const path = json.str(call.input, key);
+    const full = h.absoluteNormalized(call.arena, call.scope.cwd, path) catch return;
+    json.put(call.arena, &call.input, key, .{ .string = full }) catch {};
+}
+
 /// Relative to the workspace, with `..` for files outside.
 pub fn relative(a: Allocator, scope: *const c.Scope, path: []const u8) Allocator.Error![]const u8 {
+    if (builtin.os.tag.isDarwin()) {
+        if (paths.below(scope.workspace.root, path)) |rel| {
+            return if (rel.len == 0) "." else rel;
+        }
+        const norm_root = try nfc.normalize(a, scope.workspace.root);
+        const norm_path = try nfc.normalize(a, path);
+        const out = std.fs.path.relative(a, "/", null, norm_root, norm_path) catch return path;
+        return if (out.len == 0) "." else out;
+    }
     const out = std.fs.path.relative(a, "/", null, scope.workspace.root, path) catch return path;
     return if (out.len == 0) "." else out;
 }
@@ -113,4 +140,22 @@ test "tools: every definition is complete" {
         // These features do not exist here.
         for ([_][]const u8{ "Monitor", "agent-team" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
     }
+}
+
+test "Host.relative: matches NFD workspace root against NFC paths on macOS" {
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scope: c.Scope = undefined;
+    scope.workspace = .{
+        .root = "/tmp/cafe\u{0301}",
+        .project_root = "/tmp/cafe\u{0301}",
+        .write_roots = &.{"/tmp/cafe\u{0301}"},
+        .read_roots = &.{"/tmp/cafe\u{0301}"},
+    };
+    try std.testing.expectEqualStrings("a.txt", try relative(a, &scope, "/tmp/caf\u{00e9}/a.txt"));
+    try std.testing.expectEqualStrings("sub/e\u{0301}.txt", try relative(a, &scope, "/tmp/caf\u{00e9}/sub/e\u{0301}.txt"));
+    try std.testing.expectEqualStrings(".", try relative(a, &scope, "/tmp/caf\u{00e9}"));
+    try std.testing.expectEqualStrings("../other.txt", try relative(a, &scope, "/tmp/other.txt"));
 }

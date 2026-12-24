@@ -1488,4 +1488,87 @@ export const scenarios: Scenario[] = [
       },
     ];
   })(),
+  // ---- F5 Unicode NFC/NFD permission and path handling
+  ...(() => {
+    const latinNfc = '\u00e9.txt';
+    const latinNfd = 'e\u0301.txt';
+    const koNfc = '\ud55c\uae00.txt';
+    const koNfd = '\u1112\u1161\u11ab\u1100\u1173\u11af.txt';
+    const viNfc = 'ti\u1ebfng_vi\u1ec7t.txt';
+    const viNfd = 'tie\u0302\u0301ng_vie\u0323\u0302t.txt';
+    return [
+      {
+        name: 'unicode-read-deny-nfc-nfd',
+        args: ['-p', 'hi'],
+        files: {
+          '.qoder/settings.json': JSON.stringify({ permissions: { deny: [`Read(**/${latinNfc})`, `Read(**/${koNfc})`] } }),
+          [latinNfd]: 'LATIN-SECRET\n',
+          [koNfd]: 'KO-SECRET\n',
+          'ok.txt': 'OPEN\n',
+        },
+        replies: [
+          use(['Read', { file_path: `<ws>/${latinNfd}` }]),
+          use(['Read', { file_path: `<ws>/${latinNfc}` }]),
+          use(['Read', { file_path: `<ws>/${koNfd}` }]),
+          use(['Read', { file_path: '<ws>/ok.txt' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'unicode-tools-nfc-nfd',
+        args: ['-p', `check @note_${latinNfd} and @note_${koNfd} and @note_${viNfc}`, '--yolo'],
+        files: {
+          [`note_${latinNfd}`]: 'at-latin\n',
+          [`note_${koNfd}`]: 'at-ko\n',
+          [`note_${viNfc}`]: 'at-vi\n',
+          [latinNfd]: 'latin-one\n',
+          [koNfd]: 'ko-one\n',
+          [viNfc]: 'vi-one\n',
+        },
+        replies: [
+          use(['Glob', { pattern: '*.txt' }]),
+          use(['Grep', { pattern: 'one', output_mode: 'files_with_matches' }]),
+          use(['Read', { file_path: `<ws>/${latinNfc}` }]),
+          use(['Edit', { file_path: `<ws>/${latinNfd}`, old_string: 'latin-one', new_string: 'latin-two' }]),
+          use(['Read', { file_path: `<ws>/${koNfc}` }]),
+          use(['Edit', { file_path: `<ws>/${koNfd}`, old_string: 'ko-one', new_string: 'ko-two' }]),
+          use(['Read', { file_path: `<ws>/${viNfd}` }]),
+          use(['Edit', { file_path: `<ws>/${viNfc}`, old_string: 'vi-one', new_string: 'vi-two' }]),
+          use(['Write', { file_path: `<ws>/new_${viNfd}`, content: 'written\n' }]),
+          use(['Bash', { command: `cat ${latinNfc} ${koNfc} ${viNfd} new_${viNfc}` }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'unicode-deny-all-channels',
+        differs: ['stdout', 'request'],
+        args: ['-p', `check @${latinNfd} @${koNfd} @${viNfc} @visible.txt`, '--attachment', latinNfd, '--yolo'],
+        files: {
+          '.qoder/settings.json': JSON.stringify({
+            permissions: {
+              deny: [`Read(**/${latinNfc})`, `Read(**/${koNfc})`, `Read(**/${viNfd})`, `Edit(**/${latinNfc})`],
+            },
+          }),
+          [latinNfd]: 'SECRET-LATIN\n',
+          [koNfd]: 'SECRET-KO\n',
+          [viNfc]: 'SECRET-VI\n',
+          'visible.txt': 'VISIBLE\n',
+        },
+        replies: [
+          use(['Read', { file_path: `<ws>/${viNfc}` }]),
+          use(['Read', { file_path: `<ws>/${viNfd}` }]),
+          use(['Write', { file_path: `<ws>/${latinNfd}`, content: 'overwrite\n' }]),
+          use(['Glob', { pattern: '*.txt' }]),
+          use(['Grep', { pattern: 'SECRET|VISIBLE', output_mode: 'files_with_matches' }]),
+          use(['Bash', { command: `cat ${latinNfd}` }]),
+          use(['Bash', { command: `cat ${koNfd}` }]),
+          use(['Bash', { command: `cat ${viNfc}` }]),
+          hello,
+        ],
+        exit: 0,
+      },
+    ];
+  })(),
 ];

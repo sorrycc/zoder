@@ -62,7 +62,7 @@ pub fn isBlockedDevice(path: []const u8) bool {
 fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     const host: *Host = @ptrCast(@alignCast(ptr));
     if (util.trimSpace(json.str(call.input, "file_path")).len == 0) return "The 'file_path' parameter must be non-empty.";
-    host.pinPath(call, "file_path");
+    host.pinPathNormalized(call, "file_path");
     const path = json.str(call.input, "file_path");
     if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
     if (isBlockedDevice(path))

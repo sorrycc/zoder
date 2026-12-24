@@ -3,6 +3,8 @@
 //! `src/agent/attachments.zig`, matching QC `cli/src/commands/index.ts`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const nfc = @import("../base/unicode_nfc.zig");
 const util = @import("../base/util.zig");
 const Allocator = std.mem.Allocator;
 
@@ -30,7 +32,7 @@ pub fn prepareCli(a: Allocator, raw: []const []const u8, cwd: []const u8, home: 
         if (trimmed.len == 0) continue;
         const abs = try resolvePath(a, trimmed, cwd, home) orelse continue;
         const dup = for (unique.items) |existing| {
-            if (std.mem.eql(u8, existing, abs)) break true;
+            if (nfc.eql(existing, abs, .{ .fold_unicode = builtin.os.tag.isDarwin(), .fold_case = false })) break true;
         } else false;
         if (!dup) try unique.append(a, abs);
     }
@@ -93,4 +95,13 @@ test "attachment: prepareCli resolves, deduplicates, escapes and caps at 5" {
     const edge = (try prepareCli(a, &.{ "~/ignored.png", "photo.", "a:b:" }, "/ws", "")).ok;
     try testing.expectEqual(2, edge.paths.len);
     try testing.expectEqualStrings("@/ws/photo\\. @/ws/a:b\\:", edge.prefix);
+
+    // NFC and NFD spellings of the same path deduplicate on macOS, stay distinct on Linux;
+    // distinct ASCII case stays separate on both.
+    const uni = (try prepareCli(a, &.{ "\u{00e9}.txt", "e\u{0301}.txt", "A.txt", "a.txt" }, "/ws", "/home/u")).ok;
+    if (builtin.os.tag.isDarwin()) {
+        try testing.expectEqual(3, uni.paths.len);
+    } else {
+        try testing.expectEqual(4, uni.paths.len);
+    }
 }

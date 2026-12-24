@@ -5,8 +5,10 @@
 //! `Read` permission policy on every referenced path.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("../runtime/contracts.zig");
 const image_mod = @import("../base/image.zig");
+const nfc = @import("../base/unicode_nfc.zig");
 const util = @import("../base/util.zig");
 const types = @import("../model/types.zig");
 const tokens = @import("../model/tokens.zig");
@@ -118,7 +120,7 @@ fn containsName(list: []const []const u8, name: []const u8) bool {
 
 fn hasDuplicate(list: []const Mention, item: Mention) bool {
     for (list) |x| {
-        if (!std.mem.eql(u8, x.path, item.path)) continue;
+        if (!nfc.eql(x.path, item.path, .{ .fold_unicode = builtin.os.tag.isDarwin(), .fold_case = false })) continue;
         if (x.range == null and item.range == null) return true;
         if (x.range) |xr| if (item.range) |ir| if (xr.offset == ir.offset and xr.limit == ir.limit) return true;
     }
@@ -342,7 +344,8 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         if (st.kind != .file) continue;
 
         const mtime_ms = st.mtime.toMilliseconds();
-        const prior = newly_full.get(m.path) orelse opts.already_read[idx];
+        const state_key = if (builtin.os.tag.isDarwin()) try nfc.normalize(a, m.path) else m.path;
+        const prior = newly_full.get(state_key) orelse opts.already_read[idx];
         if (prior) |known_mtime| if (mtime_ms <= known_mtime) {
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             continue;
@@ -393,7 +396,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                     .full = true,
                 },
             });
-            try newly_full.put(a, m.path, timestamp);
+            try newly_full.put(a, state_key, timestamp);
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             continue;
         }
@@ -432,7 +435,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                             .full = !r.truncated,
                         },
                     });
-                    if (!r.truncated) try newly_full.put(a, m.path, timestamp);
+                    if (!r.truncated) try newly_full.put(a, state_key, timestamp);
                 },
                 .err => |e| {
                     const msg = try std.fmt.allocPrint(a, "Failed to read PDF: {s}", .{e.message});
@@ -483,7 +486,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                     .full = true,
                 },
             });
-            try newly_full.put(a, m.path, timestamp);
+            try newly_full.put(a, state_key, timestamp);
             continue;
         }
 
@@ -510,7 +513,7 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                 .full = !truncated,
             },
         });
-        if (!truncated) try newly_full.put(a, m.path, timestamp);
+        if (!truncated) try newly_full.put(a, state_key, timestamp);
     }
 
     return .{ .blocks = blocks.items, .reads = reads.items, .mentioned_paths = mentioned_paths.items };
@@ -522,7 +525,8 @@ fn recordMentionedPath(
     out: *std.ArrayList([]const u8),
     file_path: []const u8,
 ) Allocator.Error!void {
-    if ((try seen.getOrPut(a, file_path)).found_existing) return;
+    const key = if (builtin.os.tag.isDarwin()) try nfc.normalize(a, file_path) else file_path;
+    if ((try seen.getOrPut(a, key)).found_existing) return;
     try out.append(a, file_path);
 }
 
@@ -532,6 +536,15 @@ fn textBlock(text: []const u8) types.Block {
 
 fn relativePath(a: Allocator, cwd: []const u8, abs_path: []const u8) []const u8 {
     if (cwd.len == 0) return abs_path;
+    if (builtin.os.tag.isDarwin()) {
+        if (paths.below(cwd, abs_path)) |rel| {
+            return if (rel.len == 0) "." else rel;
+        }
+        const norm_cwd = nfc.normalize(a, cwd) catch cwd;
+        const norm_abs = nfc.normalize(a, abs_path) catch abs_path;
+        const rel = std.fs.path.relative(a, "/", null, norm_cwd, norm_abs) catch return abs_path;
+        return if (rel.len == 0) "." else rel;
+    }
     const rel = std.fs.path.relative(a, "/", null, cwd, abs_path) catch return abs_path;
     return if (rel.len == 0) "." else rel;
 }
@@ -1021,6 +1034,32 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try std.testing.expectEqual(2, mixed.mentioned_paths.len);
     try std.testing.expect(std.mem.endsWith(u8, mixed.mentioned_paths[0], "/docs"));
     try std.testing.expect(std.mem.endsWith(u8, mixed.mentioned_paths[1], "/docs/other.txt"));
+
+    // Unicode NFC/NFD: denied @files and directory entries stay hidden across forms on macOS,
+    // and mentioning both forms deduplicates to a single attachment.
+    if (builtin.os.tag.isDarwin()) {
+        try tmp.dir.createDirPath(io, "ws/uni");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/uni/e\u{0301}.txt", .data = "NFD-SECRET" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/uni/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt", .data = "KO-SECRET" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/uni/tie\u{0302}\u{0301}ng_vie\u{0323}\u{0302}t.txt", .data = "VI-OPEN" });
+
+        const uni_deny = try Engine.init(t.rt, .{
+            .settings = empty_settings,
+            .home = home,
+            .data = data,
+            .config_dir_name = ".qoder",
+            .disallowed = &.{ "Read(**/*\u{00e9}.txt)", "Read(**/*\u{d55c}\u{ae00}.txt)" },
+        });
+        defer uni_deny.deinit();
+
+        const denied_res = try runOne(a, io, uni_deny, scope, home, "@uni/e\u{0301}.txt @uni/\u{00e9}.txt @uni/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt @uni/ti\u{1ebf}ng_vi\u{1ec7}t.txt @uni/tie\u{0302}\u{0301}ng_vie\u{0323}\u{0302}t.txt");
+        try std.testing.expectEqual(1, denied_res.blocks.len);
+        try std.testing.expect(std.mem.find(u8, denied_res.blocks[0].text.text, "VI-OPEN") != null);
+
+        const dir_res = try runOne(a, io, uni_deny, scope, home, "@uni");
+        try std.testing.expectEqual(1, dir_res.blocks.len);
+        try std.testing.expect(std.mem.find(u8, dir_res.blocks[0].text.text, "total 1") != null);
+    }
 }
 
 test "fuzz attachments parseMentions" {

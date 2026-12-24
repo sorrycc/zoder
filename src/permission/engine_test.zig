@@ -823,3 +823,80 @@ test "tools.exclude: hides tools, honors aliases and case, blocks allow and yolo
     try std.testing.expect((try all_agent_engine.hiddenTools(a, &.{"Agent"})).len == 1);
     try std.testing.expect((try all_agent_engine.deniedAgents(a)).all);
 }
+
+test "permission engine: unicode NFC/NFD across Read, Edit, and Bash on macOS" {
+    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    const names = [_][2][]const u8{
+        .{ "\u{00e9}.txt", "e\u{0301}.txt" },
+        .{ "\u{d55c}\u{ae00}.txt", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt" },
+        .{ "ti\u{1ebf}ng_vi\u{1ec7}t.txt", "tie\u{0302}\u{0301}ng_vie\u{0323}\u{0302}t.txt" },
+    };
+
+    for (names) |pair| {
+        for (pair) |rule_form| {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const r_deny = try std.fmt.allocPrint(a, "Read(**/{s})", .{rule_form});
+            const e_deny = try std.fmt.allocPrint(a, "Edit(**/{s})", .{rule_form});
+            const b_deny = try std.fmt.allocPrint(a, "Bash(echo {s})", .{rule_form});
+            const b_allow = try std.fmt.allocPrint(a, "Bash(printf {s})", .{rule_form});
+            const r_allow_out = try std.fmt.allocPrint(a, "Read(/<T>/outside/{s})", .{rule_form});
+
+            var w: World = undefined;
+            try w.init(.{
+                .allow = &.{ b_allow, r_allow_out },
+                .deny = &.{ e_deny, b_deny },
+            });
+            defer w.deinit();
+            try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{r_deny}, .behavior = .deny, .destination = .session } }});
+
+            // Create files on disk in NFD form.
+            try w.tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(a, "P/{s}", .{pair[1]}), .data = "secret\n" });
+            try w.tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(a, "outside/{s}", .{pair[1]}), .data = "ok\n" });
+
+            for (pair) |call_form| {
+                const ws_path = try std.fs.path.join(a, &.{ w.ws, call_form });
+                const out_path = try w.text(try std.fmt.allocPrint(a, "<T>/outside/{s}", .{call_form}));
+
+                // Read and Edit deny hold in both NFC and NFD.
+                try std.testing.expectEqualStrings("deny", try w.decide(.bypass_permissions, .{ .tool = "Read", .kind = .{ .read_path = ws_path } }, .none, false));
+                try std.testing.expectEqualStrings("deny", try w.decide(.bypass_permissions, .{ .tool = "Edit", .kind = .{ .write_path = ws_path } }, .none, false));
+
+                // Bash read target and write redirection honor Read/Edit deny rules in both forms.
+                const cat_cmd = try std.fmt.allocPrint(a, "cat {s}", .{call_form});
+                try std.testing.expectEqualStrings("deny", try w.decide(.bypass_permissions, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = cat_cmd, .cwd = w.ws } } }, .none, false));
+                const redir_cmd = try std.fmt.allocPrint(a, "echo hi > {s}", .{call_form});
+                try std.testing.expectEqualStrings("deny", try w.decide(.bypass_permissions, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = redir_cmd, .cwd = w.ws } } }, .none, false));
+
+                // Bash(...) content deny and allow rules match across NFC and NFD.
+                const echo_cmd = try std.fmt.allocPrint(a, "echo {s}", .{call_form});
+                try std.testing.expectEqualStrings("deny", try w.decide(.bypass_permissions, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = echo_cmd, .cwd = w.ws } } }, .none, false));
+                const printf_cmd = try std.fmt.allocPrint(a, "printf {s}", .{call_form});
+                try std.testing.expectEqualStrings("allow", try w.decide(.default, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = printf_cmd, .cwd = w.ws } } }, .none, false));
+
+                // Without the rootless Read deny, Read allow rule outside workspace matches across NFC and NFD.
+                try w.engine.applyUpdates(&.{.{ .replace_rules = .{ .rules = &.{}, .behavior = .deny, .destination = .session } }});
+                try std.testing.expectEqualStrings("allow", try w.decide(.default, .{ .tool = "Read", .kind = .{ .read_path = out_path } }, .none, false));
+                const cat_out = try std.fmt.allocPrint(a, "cat {s}", .{out_path});
+                try std.testing.expectEqualStrings("allow", try w.decide(.default, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = cat_out, .cwd = w.ws } } }, .none, false));
+                // Restore Read deny rule for the second call_form iteration.
+                try w.engine.applyUpdates(&.{.{ .replace_rules = .{ .rules = &.{r_deny}, .behavior = .deny, .destination = .session } }});
+            }
+        }
+    }
+
+    // Adding a directory in NFC and removing it in NFD removes the entry on macOS.
+    {
+        var w: World = undefined;
+        try w.init(.{});
+        defer w.deinit();
+        const a = w.arena.allocator();
+        const nfc_dir = try std.fs.path.join(a, &.{ w.root, "missing_caf\u{00e9}" });
+        const nfd_dir = try std.fs.path.join(a, &.{ w.root, "missing_cafe\u{0301}" });
+        try w.engine.applyUpdates(&.{.{ .add_directories = .{ .directories = &.{nfc_dir}, .destination = .session } }});
+        try std.testing.expectEqual(1, w.engine.directories.len);
+        try w.engine.applyUpdates(&.{.{ .remove_directories = .{ .directories = &.{nfd_dir}, .destination = .session } }});
+        try std.testing.expectEqual(0, w.engine.directories.len);
+    }
+}

@@ -3,6 +3,8 @@
 //! Worker threads only, because it resolves paths.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const nfc = @import("../../base/unicode_nfc.zig");
 const c = @import("../../runtime/contracts.zig");
 const rules = @import("../rules.zig");
 const paths = @import("../paths.zig");
@@ -14,6 +16,8 @@ const danger = @import("danger.zig");
 const removal = @import("removal.zig");
 const Allocator = std.mem.Allocator;
 const Word = analyze.Word;
+
+const fold_unicode = builtin.os.tag.isDarwin();
 
 pub const Input = struct {
     command: []const u8,
@@ -154,7 +158,7 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
         .kind = .safety_check,
         .message = try std.fmt.allocPrint(a, "This command {s}.", .{warning}),
     } } } else null;
-    switch (allowedBy(in.s, x, in.command)) {
+    switch (try allowedBy(a, in.s, x, in.command)) {
         // The rule names the redirections as well.
         .exact => return dangerous orelse .{ .allow = .{ .explicit = true } },
         .pattern => {
@@ -270,9 +274,16 @@ fn matching(a: Allocator, in: Input, x: analyze.Analysis, behavior: c.RuleBehavi
     for (in.s.list(behavior)) |r| {
         const pattern = r.content orelse continue;
         if (!std.mem.eql(u8, r.tool, "Bash")) continue;
-        for (candidates.items) |text| if (rules.matchContent(pattern, text, .{})) return r;
+        for (candidates.items) |text| if (try matchBashContent(a, pattern, text)) return r;
     }
     return null;
+}
+
+fn matchBashContent(a: Allocator, pattern: []const u8, value: []const u8) Allocator.Error!bool {
+    if (!fold_unicode or (nfc.isAscii(pattern) and nfc.isAscii(value))) {
+        return rules.matchContent(pattern, value, .{});
+    }
+    return rules.matchContent(try nfc.normalize(a, pattern), try nfc.normalize(a, value), .{});
 }
 
 /// Assignments that cannot change which program runs or what it does.
@@ -280,22 +291,22 @@ const safe_variables = [_][]const u8{ "NODE_ENV", "CI", "DEBUG", "VERBOSE", "LAN
 
 const Grant = enum { none, pattern, exact };
 
-fn allowedBy(s: *const Snapshot, x: analyze.Analysis, command: []const u8) Grant {
+fn allowedBy(a: Allocator, s: *const Snapshot, x: analyze.Analysis, command: []const u8) Allocator.Error!Grant {
     if (s.allow.len == 0) return .none;
     const trimmed = std.mem.trim(u8, command, " \t\r\n");
     for (s.allow) |r| {
         const pattern = r.content orelse continue;
-        if (std.mem.eql(u8, r.tool, "Bash") and rules.kind(pattern) == .exact and std.mem.eql(u8, pattern, trimmed)) return .exact;
+        if (std.mem.eql(u8, r.tool, "Bash") and rules.kind(pattern) == .exact and try matchBashContent(a, pattern, trimmed)) return .exact;
     }
     if (x.incomplete != null or x.base.background or x.base.segments.len == 0 or x.base.hidden()) return .none;
     for (x.base.segments) |seg| {
         const cmd = x.base.commands[seg.command orelse return .none];
-        if (!segmentAllowed(s, seg.text, cmd)) return .none;
+        if (!try segmentAllowed(a, s, seg.text, cmd)) return .none;
     }
     return .pattern;
 }
 
-fn segmentAllowed(s: *const Snapshot, text: []const u8, cmd: analyze.Simple) bool {
+fn segmentAllowed(a: Allocator, s: *const Snapshot, text: []const u8, cmd: analyze.Simple) Allocator.Error!bool {
     for (cmd.assigns) |w| {
         const name = std.mem.trimEnd(u8, w.raw[0..std.mem.findScalar(u8, w.raw, '=').?], "+");
         if (!w.literal() or !analyze.oneOf(&safe_variables, name)) return false;
@@ -308,10 +319,10 @@ fn segmentAllowed(s: *const Snapshot, text: []const u8, cmd: analyze.Simple) boo
     for (s.allow) |r| {
         const pattern = r.content orelse continue;
         if (!std.mem.eql(u8, r.tool, "Bash")) continue;
-        if (rules.matchContent(pattern, text, .{})) return true;
-        if (rules.matchContent(pattern, from(cmd, 0), .{}) or rules.matchContent(pattern, from(cmd, stripped), .{})) return true;
+        if (try matchBashContent(a, pattern, text)) return true;
+        if (try matchBashContent(a, pattern, from(cmd, 0)) or try matchBashContent(a, pattern, from(cmd, stripped))) return true;
         // xargs only appends arguments, which such a rule allows anyway.
-        if (inner) |i| if (rules.kind(pattern) != .exact and rules.matchContent(pattern, from(cmd, i), .{})) return true;
+        if (inner) |i| if (rules.kind(pattern) != .exact and try matchBashContent(a, pattern, from(cmd, i))) return true;
     }
     return false;
 }

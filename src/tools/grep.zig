@@ -57,7 +57,7 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
 fn permissionTarget(ptr: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
     const host: *Host = @ptrCast(@alignCast(ptr));
     const path = json.str(call.input, "path");
-    return .{ .tool = "Grep", .kind = .{ .read_path = host.absolute(call.arena, call.scope.cwd, if (path.len > 0) path else ".") catch path } };
+    return .{ .tool = "Grep", .kind = .{ .read_path = host.absoluteNormalized(call.arena, call.scope.cwd, if (path.len > 0) path else ".") catch path } };
 }
 
 pub const Mode = enum { content, files_with_matches, count };
@@ -117,7 +117,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     defer s.access.deinit();
     const path = json.str(s.call.input, "path");
-    const root = try s.host.absolute(a, s.call.scope.cwd, if (path.len > 0) path else ".");
+    const root = try s.host.absoluteNormalized(a, s.call.scope.cwd, if (path.len > 0) path else ".");
     const p = Params.from(s.call, root) catch
         return Host.failure(a, "Error during grep search operation: Search failed: ripgrep rejected the search input.\nrg: error parsing the number of context lines: value is not a valid number", false);
     var problem: []const u8 = "";

@@ -34,7 +34,7 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (util.trimSpace(path).len == 0) return "The 'file_path' parameter must be non-empty.";
     if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
     if (std.mem.eql(u8, json.str(call.input, "old_string"), json.str(call.input, "new_string"))) return "No changes to make: old_string and new_string are exactly the same.";
-    host.pinPath(call, "file_path");
+    host.pinPathNormalized(call, "file_path");
     if (std.mem.eql(u8, std.fs.path.extension(json.str(call.input, "file_path")), ".ipynb")) {
         return "File must be a Jupyter notebook (.ipynb file). Use the NotebookEdit tool to edit notebook files.";
     }

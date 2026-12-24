@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const json = @import("../base/json.zig");
 const glob = @import("../base/glob.zig");
 const util = @import("../base/util.zig");
+const permission_paths = @import("../permission/paths.zig");
 const skills_fm = @import("../skills/frontmatter.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -642,9 +643,7 @@ fn relativeForMatch(a: Allocator, base_dir: []const u8, target_path: []const u8)
         return rel;
     }
     if (builtin.os.tag.isDarwin()) {
-        const base = std.mem.trimEnd(u8, base_dir, "/");
-        if (target_path.len > base.len and std.ascii.startsWithIgnoreCase(target_path, base) and target_path[base.len] == '/') {
-            const sub = target_path[base.len + 1 ..];
+        if (permission_paths.below(base_dir, target_path)) |sub| {
             if (sub.len > 0) return sub;
         }
     }
@@ -1352,4 +1351,7 @@ test "instructions: comments and unreadable files" {
     try f.write("AGENTS.md", "\xff\xfe");
     try std.testing.expectEqualStrings("", try f.collectText("", false, true));
     try std.testing.expectEqual(1, f.warnings.items.len);
+    if (builtin.os.tag.isDarwin()) {
+        try std.testing.expectEqualStrings("src/a.ts", (try relativeForMatch(a, "/tmp/cafe\u{0301}", "/tmp/caf\u{00e9}/src/a.ts")).?);
+    }
 }

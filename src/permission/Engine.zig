@@ -480,10 +480,15 @@ fn withDirectories(e: *Engine, old: []const []const u8, given: []const []const u
         const path = try std.fs.path.resolve(a, &.{raw});
         try named.append(a, path);
         const real = std.Io.Dir.cwd().realPathFileAlloc(e.rt.io, path, a) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else continue;
-        if (!std.mem.eql(u8, real, path)) try named.append(a, real);
+        if (!paths.same(real, path)) try named.append(a, real);
     }
     var out: std.ArrayList([]const u8) = .empty;
-    for (old) |d| if (!analyze.oneOf(named.items, d)) try out.append(a, d);
+    for (old) |d| {
+        const matched = for (named.items) |n| {
+            if (paths.same(n, d)) break true;
+        } else false;
+        if (!matched) try out.append(a, d);
+    }
     if (add) try out.appendSlice(a, named.items);
     return out.items;
 }

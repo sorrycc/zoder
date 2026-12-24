@@ -2,8 +2,10 @@
 //! `model/types.zig` and the runtime primitives, never an implementation.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
+const nfc = @import("../base/unicode_nfc.zig");
 const types = @import("../model/types.zig");
 const registry = @import("registry.zig");
 const Allocator = std.mem.Allocator;
@@ -212,8 +214,20 @@ pub const FileState = struct {
         f.map.clearRetainingCapacity();
     }
 
+    const fold_unicode = builtin.os.tag.isDarwin();
+
+    fn lookupKey(f: *const FileState, path: []const u8, buf: *[1024]u8) struct { key: []const u8, owned: bool } {
+        if (!fold_unicode or nfc.isAscii(path)) return .{ .key = path, .owned = false };
+        if (nfc.normalizeBuf(path, buf)) |k| return .{ .key = k, .owned = false };
+        const norm = nfc.normalize(f.gpa, path) catch return .{ .key = path, .owned = false };
+        return .{ .key = norm, .owned = norm.ptr != path.ptr };
+    }
+
     pub fn get(f: *FileState, path: []const u8) ?State {
-        const slot = f.map.getPtr(path) orelse return null;
+        var buf: [1024]u8 = undefined;
+        const k = f.lookupKey(path, &buf);
+        defer if (k.owned) f.gpa.free(k.key);
+        const slot = f.map.getPtr(k.key) orelse return null;
         f.clock += 1;
         slot.used = f.clock;
         return slot.state;
@@ -221,18 +235,25 @@ pub const FileState = struct {
 
     pub fn put(f: *FileState, path: []const u8, state: State) error{OutOfMemory}!void {
         f.clock += 1;
-        if (f.map.getPtr(path)) |slot| {
+        const norm = if (fold_unicode) try nfc.normalize(f.gpa, path) else path;
+        const norm_owned = norm.ptr != path.ptr;
+        if (f.map.getPtr(norm)) |slot| {
+            if (norm_owned) f.gpa.free(norm);
             slot.* = .{ .state = state, .used = f.clock };
             return;
         }
+        errdefer if (norm_owned) f.gpa.free(norm);
         if (f.map.count() >= max_entries) f.evict();
-        const key = try f.gpa.dupe(u8, path);
-        errdefer f.gpa.free(key);
+        const key = if (norm_owned) norm else try f.gpa.dupe(u8, norm);
+        errdefer if (!norm_owned) f.gpa.free(key);
         try f.map.put(f.gpa, key, .{ .state = state, .used = f.clock });
     }
 
     pub fn remove(f: *FileState, path: []const u8) void {
-        const e = f.map.fetchRemove(path) orelse return;
+        var buf: [1024]u8 = undefined;
+        const k = f.lookupKey(path, &buf);
+        defer if (k.owned) f.gpa.free(k.key);
+        const e = f.map.fetchRemove(k.key) orelse return;
         f.gpa.free(e.key);
     }
 

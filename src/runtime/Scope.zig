@@ -104,6 +104,12 @@ test "runtime scope: file state forgets the least recently used" {
     try std.testing.expect(f.get("/1") == null and f.get("/0") != null and f.get("/new") != null);
     f.remove("/new");
     try std.testing.expect(f.get("/new") == null);
+    if (@import("builtin").os.tag.isDarwin()) {
+        try f.put("/ws/\u{00e9}.txt", s);
+        try std.testing.expect(f.get("/ws/e\u{0301}.txt") != null);
+        f.remove("/ws/e\u{0301}.txt");
+        try std.testing.expect(f.get("/ws/\u{00e9}.txt") == null);
+    }
 }
 
 test "runtime scope: references and cancellation" {
