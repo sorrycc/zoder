@@ -322,8 +322,9 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
 
     var collector = TextCollector.init(pages.first, pages.last, opts.max_tokens);
     var has_text = false;
-    var page: u32 = pages.first;
-    while (page <= pages.last) : (page += 1) {
+    const total_pages: u32 = pages.last - pages.first + 1;
+    for (0..total_pages) |offset| {
+        const page: u32 = pages.first + @as(u32, @intCast(offset));
         var page_buf: [16]u8 = undefined;
         const page_str = std.fmt.bufPrint(&page_buf, "{d}", .{page}) catch unreachable;
         const page_res = try runCommand(a, io, &clean_env, &.{ pdftotext_path, "-enc", "UTF-8", "-f", page_str, "-l", page_str, "--", path, "-" }, .{
@@ -348,7 +349,7 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
         else
             try std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf8(raw)});
         const text = stripTrailingFormFeed(decoded);
-        if (util.trimSpace(text).len > 0) has_text = true;
+        if (std.mem.trim(u8, text, " \t\r\n\x0b\x0c").len > 0) has_text = true;
         if (!try collector.add(a, page, text, !out.stdout_truncated)) break;
     }
 
@@ -437,11 +438,16 @@ fn probeTool(a: Allocator, io: Io, env: *const Environ.Map, program: []const u8,
 }
 
 fn hasPopplerVersion(stderr: []const u8) bool {
-    const idx = std.ascii.findIgnoreCase(stderr, "version") orelse return false;
-    var i = idx + "version".len;
-    if (i >= stderr.len or !isAsciiSpace(stderr[i])) return false;
-    while (i < stderr.len and isAsciiSpace(stderr[i])) i += 1;
-    return i < stderr.len and std.ascii.isDigit(stderr[i]);
+    var rest = stderr;
+    while (std.ascii.findIgnoreCase(rest, "version")) |idx| {
+        var i = idx + "version".len;
+        if (i < rest.len and isAsciiSpace(rest[i])) {
+            while (i < rest.len and isAsciiSpace(rest[i])) i += 1;
+            if (i < rest.len and std.ascii.isDigit(rest[i])) return true;
+        }
+        rest = rest[idx + 1 ..];
+    }
+    return false;
 }
 
 const RunOptions = struct {
@@ -497,7 +503,8 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
         const ready = child.wait(&ch, false, wait_ms);
 
         if (ready.stdout) {
-            while (ch.stdout >= 0) {
+            var reads: usize = 0;
+            while (ch.stdout >= 0 and reads < 16) : (reads += 1) {
                 switch (child.read(ch.stdout, &buf)) {
                     .bytes => |n| {
                         const room = (opts.stdout_limit + 1) -| stdout.items.len;
@@ -525,7 +532,8 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
             }
         }
         if (ready.stderr) {
-            while (ch.stderr >= 0) {
+            var reads: usize = 0;
+            while (ch.stderr >= 0 and reads < 16) : (reads += 1) {
                 switch (child.read(ch.stderr, &buf)) {
                     .bytes => |n| {
                         if (stderr.items.len < max_stderr_bytes) {
@@ -545,6 +553,8 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
         if (util.monoMs(io) >= opts.deadline_ms) return .timed_out;
         Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
     }
+    // Terminate any lingering helpers in the child's process group before reaping releases the PGID.
+    _ = std.c.kill(-ch.pid, .KILL);
     const status = child.reap(ch.pid);
     reaped = true;
     return .{ .exited = .{
@@ -583,11 +593,13 @@ fn parsePageCount(stdout: []const u8) ?u32 {
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (!std.mem.startsWith(u8, line, "Pages:")) continue;
-        const rest = util.trimSpace(line["Pages:".len..]);
+        const after = line["Pages:".len..];
+        if (after.len == 0 or (after[0] != ' ' and after[0] != '\t')) continue;
+        const rest = util.trimSpace(after);
         var end: usize = 0;
         while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
-        if (end == 0) return null;
-        return std.fmt.parseInt(u32, rest[0..end], 10) catch null;
+        if (end == 0) continue;
+        return std.fmt.parseInt(u32, rest[0..end], 10) catch continue;
     }
     return null;
 }
@@ -840,6 +852,57 @@ test "pdf: stand-in poppler covers success, ranges, errors, security, timeout, a
     const miss = (try read(a, io, &empty_env, one, .{ .cancel = &f.cancel })).err;
     try std.testing.expectEqual(ErrorKind.unavailable, miss.kind);
     try std.testing.expect(std.mem.find(u8, miss.message, "poppler-utils") != null);
+
+    // Continuous stderr flood still obeys timeout instead of starving deadline checks.
+    try f.writeTool("pdftotext",
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && { printf 'wrapper version info\npdftotext version 26.0.0\n' >&2; exit 99; }
+        \\exec yes "Syntax Error: flood" >&2
+        \\
+    );
+    const t_flood = util.monoMs(io);
+    const flood_err = (try read(a, io, &f.env, one, .{ .timeout_ms = 120, .cancel = &f.cancel })).err;
+    try std.testing.expectEqual(ErrorKind.timed_out, flood_err.kind);
+    try std.testing.expect(util.monoMs(io) - t_flood < 2000);
+
+    // Background helper spawned by pdftotext is killed when the leader exits.
+    const helper_pid_file = try std.fs.path.join(a, &.{ f.dir, "helper.pid" });
+    try f.writeTool("pdftotext", try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\sleep 30 </dev/null >/dev/null 2>&1 &
+        \\printf '%d\n' "$!" > "{s}"
+        \\printf 'OK\n\f'
+        \\
+    , .{helper_pid_file}));
+    const with_helper = (try read(a, io, &f.env, one, .{ .cancel = &f.cancel })).text;
+    try std.testing.expect(std.mem.find(u8, with_helper.content, "OK") != null);
+    const pid_txt = util.trimSpace(util.readFile(a, io, helper_pid_file, 64).?);
+    const helper_pid = try std.fmt.parseInt(child.Pid, pid_txt, 10);
+    // Give the kernel a brief moment to deliver SIGKILL to the background helper.
+    const wait_dead = util.monoMs(io) + 500;
+    while (std.c.kill(helper_pid, @fromBackingInt(@intCast(0))) == 0 and util.monoMs(io) < wait_dead) {
+        Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(std.c.kill(helper_pid, @fromBackingInt(@intCast(0))) != 0);
+
+    // maxInt(u32) page number, multi-form-feed blank page, and Pages: metadata lines.
+    try std.testing.expectEqual(@as(?u32, 7), parsePageCount("Pages: unknown\nPages:no-space\nPages:   7\n"));
+    try std.testing.expect(hasPopplerVersion("wrapper version info\npdftotext version 24.02.0\n"));
+    try f.writeTool("pdfinfo",
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\printf 'Pages: 4294967295\n'
+        \\
+    );
+    try f.writeTool("pdftotext",
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\printf '\f\f'
+        \\
+    );
+    const max_p = (try read(a, io, &f.env, one, .{ .range = .{ .first = std.math.maxInt(u32), .last = std.math.maxInt(u32) }, .cancel = &f.cancel })).text;
+    try std.testing.expect(std.mem.startsWith(u8, max_p.content, "No text was extracted from this PDF."));
 }
 
 test "pdf: real poppler integration (skipped if missing)" {
