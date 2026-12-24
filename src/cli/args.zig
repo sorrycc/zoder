@@ -4,6 +4,7 @@
 const std = @import("std");
 const settings = @import("../config/settings.zig");
 const providers = @import("../config/providers.zig");
+const retry = @import("../model/retry.zig");
 const util = @import("../base/util.zig");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
@@ -46,6 +47,8 @@ pub const Args = struct {
     settings: ?[]const u8 = null,
     setting_sources: ?[]const settings.Source = null,
     max_turns: ?u32 = null,
+    /// Normalized retry count from `--max-model-request-retries` (0 disables retries).
+    max_model_request_retries: ?u64 = null,
     overrides: providers.Overrides = .{},
     /// Canonical name of a mode, from the command line or the environment.
     permission_mode: ?[]const u8 = null,
@@ -60,6 +63,11 @@ pub const Args = struct {
     resume_id: ?[]const u8 = null,
     fork_session: bool = false,
     list_sessions: bool = false,
+    list_models: bool = false,
+    /// Trimmed display name from `-n`/`--name`; null if omitted or blank.
+    name: ?[]const u8 = null,
+    /// Identifier from `--delete-session` ("" when passed as empty string).
+    delete_session: ?[]const u8 = null,
     no_session_persistence: bool = false,
     include_partial_messages: bool = false,
     replay_user_messages: bool = false,
@@ -93,12 +101,12 @@ const Id = enum {
     // zig fmt: off
     print, prompt, model, cwd, workspace, config_dir, output_format, output_format_alias, input_format,
     system_prompt, system_prompt_file, append_system_prompt, append_system_prompt_file, output_style, settings,
-    setting_sources, max_turns, max_output_tokens, reasoning_effort, thinking, thinking_budget,
-    context_window, session_id, include_partial_messages, replay_user_messages, forward_subagent_text, fake_responses,
+    setting_sources, max_turns, max_model_request_retries, max_output_tokens, reasoning_effort, thinking, thinking_budget,
+    context_window, list_models, session_id, include_partial_messages, replay_user_messages, forward_subagent_text, fake_responses,
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
     add_dir, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
     permission_prompt_tool, mcp_config, allowed_mcp_server_names,
-    no_session_persistence, continue_latest, resume_session, fork_session, list_sessions, agent, agents,
+    no_session_persistence, continue_latest, resume_session, fork_session, list_sessions, name, delete_session, agent, agents,
     ignored, later, unsupported,
     // zig fmt: on
 };
@@ -122,11 +130,13 @@ const options = [_]Option{
     .{ .long = "settings", .arity = .value, .id = .settings },
     .{ .long = "setting-sources", .arity = .value, .id = .setting_sources },
     .{ .long = "max-turns", .arity = .value, .id = .max_turns },
+    .{ .long = "max-model-request-retries", .arity = .value, .id = .max_model_request_retries },
     .{ .long = "max-output-tokens", .arity = .value, .id = .max_output_tokens },
     .{ .long = "reasoning-effort", .arity = .value, .id = .reasoning_effort },
     .{ .long = "thinking", .arity = .value, .id = .thinking },
     .{ .long = "thinking-budget", .arity = .value, .id = .thinking_budget },
     .{ .long = "context-window", .arity = .value, .id = .context_window },
+    .{ .long = "list-models", .id = .list_models },
     .{ .long = "session-id", .arity = .value, .id = .session_id },
     .{ .long = "include-partial-messages", .id = .include_partial_messages },
     .{ .long = "replay-user-messages", .id = .replay_user_messages },
@@ -141,6 +151,8 @@ const options = [_]Option{
     .{ .long = "resume", .short = 'r', .arity = .optional, .id = .resume_session },
     .{ .long = "fork-session", .id = .fork_session },
     .{ .long = "list-sessions", .id = .list_sessions },
+    .{ .long = "name", .short = 'n', .arity = .value, .id = .name },
+    .{ .long = "delete-session", .arity = .value, .id = .delete_session },
     .{ .long = "no-session-persistence", .id = .no_session_persistence },
     .{ .long = "permission-mode", .arity = .value, .id = .permission_mode },
     .{ .long = "dangerously-skip-permissions", .id = .bypass },
@@ -164,8 +176,6 @@ const options = [_]Option{
     // Planned for later phases.
     .{ .long = "resume-session-at", .arity = .value, .id = .later },
     .{ .long = "resume-drops-turn", .arity = .value, .id = .later },
-    .{ .long = "name", .short = 'n', .arity = .value, .id = .later },
-    .{ .long = "delete-session", .arity = .value, .id = .later },
     // No effect without a terminal UI.
     .{ .long = "quiet", .short = 'q', .id = .ignored },
     .{ .long = "screen-reader", .id = .ignored },
@@ -187,8 +197,6 @@ const options = [_]Option{
     .{ .long = "list-extensions", .short = 'l', .id = .unsupported },
     .{ .long = "record-responses", .arity = .value, .id = .unsupported },
     .{ .long = "messaging-socket-path", .arity = .value, .id = .unsupported },
-    .{ .long = "list-models", .id = .unsupported },
-    .{ .long = "max-model-request-retries", .arity = .value, .id = .unsupported },
     .{ .long = "remote", .arity = .optional, .id = .unsupported },
     .{ .long = "remote-session", .arity = .value, .id = .unsupported },
 };
@@ -251,6 +259,7 @@ const Parser = struct {
     thinking: ?[]const u8 = null,
     thinking_budget: ?[]const u8 = null,
     context_window: ?[]const u8 = null,
+    max_model_request_retries: ?[]const u8 = null,
     later: ?[]const u8 = null,
     unsupported: ?[]const u8 = null,
 
@@ -361,11 +370,13 @@ const Parser = struct {
                 const n = if (allDigits(digits)) std.fmt.parseInt(u32, digits, 10) catch null else null;
                 o.max_turns = n orelse return p.fail("error: option '--max-turns <count>' argument '{s}' is invalid. --max-turns must be a non-negative integer (0 disables the limit)", .{v});
             },
+            .max_model_request_retries => p.max_model_request_retries = v,
             .max_output_tokens => p.max_output_tokens = v,
             .reasoning_effort => p.effort = v,
             .thinking => p.thinking = v,
             .thinking_budget => p.thinking_budget = v,
             .context_window => p.context_window = v,
+            .list_models => o.list_models = true,
             .session_id => o.session_id = v,
             .include_partial_messages => o.include_partial_messages = true,
             .replay_user_messages => o.replay_user_messages = true,
@@ -407,6 +418,11 @@ const Parser = struct {
             .resume_session => o.resume_id = v,
             .fork_session => o.fork_session = true,
             .list_sessions => o.list_sessions = true,
+            .name => {
+                const trimmed = util.trimSpace(v);
+                o.name = if (trimmed.len > 0) trimmed else null;
+            },
+            .delete_session => o.delete_session = v,
             .ignored => try p.ignored.append(p.arena, try p.display(opt)),
             .later => if (p.later == null) {
                 p.later = try p.display(opt);
@@ -454,10 +470,12 @@ const Parser = struct {
         if (p.later) |name| return p.fail("Error: {s} is not supported yet by qodercli-zig.", .{name});
         for ([_][]const u8{ "auto", "plan" }) |mode| if (o.permission_mode) |m| if (eql(u8, m, mode))
             return p.fail("Permission mode \"{s}\" is not supported by qodercli-zig", .{mode});
-        if (!o.print and p.prompt_flag == null and o.input_format != .@"stream-json" and !o.list_sessions)
+        if (!o.print and p.prompt_flag == null and o.input_format != .@"stream-json" and !o.list_sessions and !o.list_models and o.delete_session == null)
             return p.fail("qodercli-zig only supports non-interactive mode. Use -p/--print.", .{});
 
         try p.modelOverrides();
+        if (p.max_model_request_retries) |raw| o.max_model_request_retries = retry.parseRetries(raw) orelse
+            return p.fail("Error: Invalid max model request retries: {s}. Must be a finite number.", .{raw});
         if (o.cwd == null) o.cwd = p.workspace orelse envValue(env, "QODER_WORKING_DIR");
         if (o.model == null) o.model = envValue(env, "QODER_MODEL");
         if (o.session_id == null) o.session_id = envValue(env, "QODER_SESSION_ID");
@@ -582,6 +600,7 @@ pub const usage =
     \\Options:
     \\  -p, --print                       Print the response and exit (required)
     \\  -m, --model <provider/model>      Model for this session
+    \\      --list-models                 List configured models and exit
     \\  -w, --cwd <dir>                   Working directory
     \\      --config-dir <dir>            User configuration root (default ~/.qoder)
     \\  -o, --output-format <format>      text, json, or stream-json
@@ -596,6 +615,8 @@ pub const usage =
     \\      --settings <json|file>        Additional settings
     \\      --setting-sources <list>      user, project, local
     \\      --max-turns <count>           Model requests per prompt (0 = no limit)
+    \\      --max-model-request-retries <count>
+    \\                                    Maximum retries for model requests (0 disables)
     \\      --max-output-tokens <size>    16k or 32k
     \\      --reasoning-effort <level>    auto, none, low, medium, high, xhigh, max
     \\      --thinking <mode>             auto, adaptive, enabled, or disabled
@@ -621,8 +642,10 @@ pub const usage =
     \\  -c, --continue                    Continue the latest session here
     \\  -r, --resume <id>                 Continue a session by id or list number
     \\      --fork-session                Continue in a copy of the session
+    \\  -n, --name <name>                 Set a display name for this session
     \\      --session-id <id>             Id of the new session, a UUID
     \\      --list-sessions               List the sessions of this directory
+    \\      --delete-session <index>      Delete a session by list number or id
     \\      --no-session-persistence      Do not write the session to disk
     \\      --fake-responses <file>       Replay recorded model responses (testing)
     \\  -d, --debug                       Diagnostics on stderr
@@ -689,6 +712,14 @@ test "args: sessions and rules" {
     try std.testing.expectEqualStrings("Bash(git log, x)", a.allowed_tools[0]);
     try std.testing.expectEqual(0, a.tools.?.len);
     try std.testing.expect((try t.ok(&.{"--list-sessions"})).list_sessions);
+    try std.testing.expect((try t.ok(&.{"--list-models"})).list_models);
+    try std.testing.expectEqualStrings("1", (try t.ok(&.{ "--delete-session", "1" })).delete_session.?);
+    try std.testing.expectEqualStrings("", (try t.ok(&.{ "--delete-session", "" })).delete_session.?);
+    try std.testing.expectEqualStrings("Fix login", (try t.ok(&.{ "-p", "-n", "  Fix login  " })).name.?);
+    try std.testing.expect((try t.ok(&.{ "-p", "--name", "   " })).name == null);
+    try std.testing.expectEqual(@as(u64, 0), (try t.ok(&.{ "-p", "--max-model-request-retries", "0" })).max_model_request_retries.?);
+    try std.testing.expectEqual(@as(u64, 0), (try t.ok(&.{ "-p", "--max-model-request-retries", "-2" })).max_model_request_retries.?);
+    try std.testing.expectEqual(@as(u64, 3), (try t.ok(&.{ "-p", "--max-model-request-retries", "3.9" })).max_model_request_retries.?);
     try std.testing.expectEqualStrings("7", (try t.ok(&.{ "-p", "-r", "7", "go" })).resume_id.?);
     try std.testing.expect((try t.ok(&.{"-p"})).tools == null);
 }
@@ -698,6 +729,11 @@ test "args: messages" {
     defer t.arena.deinit();
     try t.fails(&.{ "-p", "x", "-f", "xml" }, "Invalid values:\n  Argument: output-format, Given: \"xml\", Choices: \"text\", \"json\", \"stream-json\"");
     try t.fails(&.{ "-p", "--max-turns", "-1" }, "error: option '--max-turns <count>' argument '-1' is invalid. --max-turns must be a non-negative integer (0 disables the limit)");
+    try t.fails(&.{ "-p", "--max-model-request-retries", "nope" }, "Error: Invalid max model request retries: nope. Must be a finite number.");
+    try t.fails(&.{ "-p", "--max-model-request-retries", "Infinity" }, "Error: Invalid max model request retries: Infinity. Must be a finite number.");
+    try t.fails(&.{ "-p", "--max-model-request-retries", "   " }, "Error: Invalid max model request retries:    . Must be a finite number.");
+    try t.fails(&.{"--delete-session"}, "error: option '--delete-session' argument missing");
+    try t.fails(&.{ "-p", "-n" }, "error: option '--name' argument missing");
     try t.fails(&.{ "-p", "-c", "-r" }, "Cannot combine --continue, --resume, --remote, and --remote-session.");
     try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported by qodercli-zig.");
     try t.fails(&.{ "-p", "--permission-mode", "plan" }, "Permission mode \"plan\" is not supported by qodercli-zig");

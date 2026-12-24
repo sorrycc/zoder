@@ -91,6 +91,10 @@ pub const DataPaths = struct {
         return std.fmt.allocPrint(a, "{s}/{s}.lock", .{ p.project, session_id });
     }
 
+    pub fn sessionDir(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/{s}", .{ p.project, session_id });
+    }
+
     pub fn toolResults(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(a, "{s}/{s}/tool-results", .{ p.project, session_id });
     }
@@ -99,9 +103,19 @@ pub const DataPaths = struct {
         return std.fmt.allocPrint(a, "{s}/{s}/subagents", .{ p.project, session_id });
     }
 
+    /// Per-session temp directory (`tasks/` and hook overflow files).
+    pub fn tmpDir(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/tmp/{s}", .{ p.root, session_id });
+    }
+
     /// Output of background commands.
     pub fn tasks(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(a, "{s}/tmp/{s}/tasks", .{ p.root, session_id });
+    }
+
+    /// Per-session hook environment scripts.
+    pub fn sessionEnvDir(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/session-env/{s}", .{ p.root, session_id });
     }
 
     pub fn permissions(p: DataPaths, a: Allocator, scope: enum { user, project }) Allocator.Error![]const u8 {

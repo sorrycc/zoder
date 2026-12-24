@@ -86,13 +86,128 @@ pub fn listing(a: Allocator, io: Io, data: DataPaths, cwd: []const u8) Allocator
     try out.print(a, "\nAvailable sessions for this project ({d}):\n", .{sessions.len});
     const now = Io.Clock.real.now(io).toMilliseconds();
     for (sessions, 1..) |s, i| {
-        const title = if (util.utf16Len(s.title) > max_title) try std.fmt.allocPrint(a, "{s}...", .{util.truncateUtf16(s.title, max_title - 3)}) else s.title;
         try out.print(a, "  {d}. ", .{i});
-        // One line per session.
-        for (title) |ch| try out.append(a, if (ch < ' ') ' ' else ch);
+        try appendTitle(a, &out, s.title);
         try out.print(a, " ({s}) [{s}]\n", .{ try age(a, now - s.mtime_ms), s.id });
     }
     return out.items;
+}
+
+pub const DeleteResult = union(enum) {
+    /// Text for stdout (`Deleted session N: <title> (<age>)`).
+    deleted: []const u8,
+    /// QC-compatible stderr message for empty list or unknown identifier.
+    not_found: []const u8,
+    /// Another process holds the session lock.
+    busy: []const u8,
+    /// Filesystem failure while deleting.
+    failed: []const u8,
+};
+
+/// Deletes one session of `cwd` by 1-based list index or exact UUID, removing
+/// everything belonging to it below `data.root` and nothing else. Refuses a
+/// session currently held by another process.
+pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wanted: []const u8) Allocator.Error!DeleteResult {
+    const trimmed = util.trimSpace(wanted);
+    const sessions = try resume_mod.list(a, io, data, cwd);
+    if (sessions.len == 0) return .{ .not_found = "No previous sessions found for this project." };
+
+    var target: ?resume_mod.Session = null;
+    var index: usize = 0;
+    for (sessions, 1..) |s, i| {
+        if (std.mem.eql(u8, s.id, trimmed)) {
+            target = s;
+            index = i;
+            break;
+        }
+    }
+    if (target == null) {
+        if (parseStrictPositiveIndex(trimmed)) |n| {
+            if (n <= sessions.len) {
+                target = sessions[n - 1];
+                index = n;
+            }
+        }
+    }
+    const chosen = target orelse return .{ .not_found = try std.fmt.allocPrint(
+        a,
+        "Invalid session identifier \"{s}\".\n  Searched for sessions in {s}.\n  Use --list-sessions to see available sessions, then use --continue to load the most recent conversation saved under the current project directory, or use --resume {{number}} / --resume {{uuid}} to load a specific conversation.",
+        .{ trimmed, cwd },
+    ) };
+
+    if (!ids.isUuid(chosen.id) or !withinRoot(data.project, data.root)) {
+        return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: invalid session path for {s}", .{chosen.id}) };
+    }
+
+    const lock_path = try data.lock(a, chosen.id);
+    const lock_file = store.takeLock(io, lock_path) catch |e| switch (e) {
+        error.Busy => return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli-zig process.", .{chosen.id}) },
+        error.Failed => return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: could not lock session {s}", .{chosen.id}) },
+    };
+    defer lock_file.close(io);
+
+    const transcript_path = try data.transcript(a, chosen.id);
+    Io.Dir.cwd().deleteFile(io, transcript_path) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {t}", .{e}) },
+    };
+
+    const extra_paths = [_][]const u8{
+        try data.sessionDir(a, chosen.id),
+        try data.tmpDir(a, chosen.id),
+        try data.sessionEnvDir(a, chosen.id),
+    };
+    for (extra_paths) |p| {
+        removeOwnedPath(io, p) catch |e| return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {t}", .{e}) };
+    }
+
+    // Remove the lock file while still holding it, after the transcript is gone.
+    Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+
+    var out: std.ArrayList(u8) = .empty;
+    const now = Io.Clock.real.now(io).toMilliseconds();
+    try out.print(a, "Deleted session {d}: ", .{index});
+    try appendTitle(a, &out, chosen.title);
+    try out.print(a, " ({s})", .{try age(a, now - chosen.mtime_ms)});
+    return .{ .deleted = out.items };
+}
+
+fn withinRoot(path: []const u8, root: []const u8) bool {
+    if (root.len == 0) return false;
+    if (std.mem.eql(u8, path, root)) return true;
+    return std.mem.startsWith(u8, path, root) and path[root.len] == '/';
+}
+
+fn parseStrictPositiveIndex(s: []const u8) ?usize {
+    if (s.len == 0 or s[0] == '0') return null;
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(usize, s, 10) catch null;
+}
+
+/// Deletes a session-owned file or directory without following a top-level symlink.
+fn removeOwnedPath(io: Io, path: []const u8) !void {
+    const dir = Io.Dir.cwd();
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (dir.readLink(io, path, &link_buf)) |_| {
+        dir.deleteFile(io, path) catch |e| switch (e) {
+            error.FileNotFound => {},
+            else => return e,
+        };
+        return;
+    } else |_| {}
+    dir.deleteTree(io, path) catch |e| switch (e) {
+        error.NotDir => dir.deleteFile(io, path) catch |e2| switch (e2) {
+            error.FileNotFound => {},
+            else => return e2,
+        },
+        else => return e,
+    };
+}
+
+fn appendTitle(a: Allocator, out: *std.ArrayList(u8), raw: []const u8) Allocator.Error!void {
+    const title = if (util.utf16Len(raw) > max_title) try std.fmt.allocPrint(a, "{s}...", .{util.truncateUtf16(raw, max_title - 3)}) else raw;
+    // One line per session.
+    for (title) |ch| try out.append(a, if (ch < ' ') ' ' else ch);
 }
 
 const max_title = 100;
@@ -148,4 +263,100 @@ test "resume: ages" {
     const T = struct { i64, []const u8 };
     for ([_]T{ .{ -5, "Just now" }, .{ 59_999, "Just now" }, .{ 60_000, "1 minute ago" }, .{ 7_200_000, "2 hours ago" }, .{ 90_000_000, "1 day ago" } }) |x|
         try std.testing.expectEqualStrings(x[1], try age(arena.allocator(), x[0]));
+}
+
+test "delete-session: removes only the target session and refuses open sessions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const data: DataPaths = .{
+        .root = try std.fs.path.join(a, &.{ root, "zig-home" }),
+        .project = try std.fs.path.join(a, &.{ root, "zig-home", "projects", "-w" }),
+    };
+    const one = "11111111-2222-4333-8444-555555555555";
+    const two = "21111111-2222-4333-8444-555555555555";
+    const three = "31111111-2222-4333-8444-555555555555";
+
+    // Empty project.
+    try std.testing.expectEqualStrings("No previous sessions found for this project.", (try deleteSession(a, io, data, "/w", "1")).not_found);
+
+    // Populate three sessions with transcripts, tool-results, subagents, tmp tasks, hook overflow, session-env, plus shared files.
+    const specs = [_]struct { id: []const u8, title: []const u8, mtime_s: i96 }{
+        .{ .id = one, .title = "older", .mtime_s = 100 },
+        .{ .id = two, .title = "middle", .mtime_s = 200 },
+        .{ .id = three, .title = "newest", .mtime_s = 300 },
+    };
+    for (specs) |sp| {
+        const line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"uuid\":\"41111111-2222-4333-8444-555555555555\",\"cwd\":\"/w\",\"message\":{{\"content\":\"{s}\"}}}}\n{{\"type\":\"custom-title\",\"sessionId\":\"{s}\",\"customTitle\":\"{s}\"}}\n", .{ sp.title, sp.id, sp.title });
+        const tr = try data.transcript(a, sp.id);
+        try util.writeFile(io, tr, line);
+        try Io.Dir.cwd().setTimestamps(io, tr, .{ .modify_timestamp = .init(.{ .nanoseconds = sp.mtime_s * std.time.ns_per_s }) });
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/out.txt", .{try data.toolResults(a, sp.id)}), "res");
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/agent-a0123456789abcdef.jsonl", .{try data.subagents(a, sp.id)}), "sub");
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/b1.output", .{try data.tasks(a, sp.id)}), "task");
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/hook.txt", .{try data.tmpDir(a, sp.id)}), "hook");
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/sessionstart-hook-0.sh", .{try data.sessionEnvDir(a, sp.id)}), "export A=1\n");
+    }
+    const shared_perm = try data.permissions(a, .user);
+    try util.writeFile(io, shared_perm, "{}");
+    const qoder_file = try std.fs.path.join(a, &.{ root, ".qoder", "settings.json" });
+    try util.writeFile(io, qoder_file, "{}");
+
+    // Wrong numbers and unknown identifiers leave everything untouched.
+    for ([_][]const u8{ "0", "01", "4", "-1", "newest", "not-a-uuid" }) |bad| {
+        const r = try deleteSession(a, io, data, "/w", bad);
+        try std.testing.expect(std.mem.startsWith(u8, r.not_found, "Invalid session identifier \""));
+    }
+
+    // Refuse a session that another process has open (lock held).
+    {
+        const held = try store.takeLock(io, try data.lock(a, three));
+        defer held.close(io);
+        const busy = try deleteSession(a, io, data, "/w", "1");
+        try std.testing.expectEqualStrings("Session " ++ three ++ " is in use by another qodercli-zig process.", busy.busy);
+        try std.testing.expect(util.exists(io, try data.transcript(a, three)));
+        try std.testing.expect(util.exists(io, try data.toolResults(a, three)));
+    }
+
+    // Delete session #2 ("middle") by index.
+    const del_idx = (try deleteSession(a, io, data, "/w", "2")).deleted;
+    try std.testing.expect(std.mem.startsWith(u8, del_idx, "Deleted session 2: middle ("));
+    try std.testing.expect(!util.exists(io, try data.transcript(a, two)));
+    try std.testing.expect(!util.exists(io, try data.lock(a, two)));
+    try std.testing.expect(!util.exists(io, try data.sessionDir(a, two)));
+    try std.testing.expect(!util.exists(io, try data.tmpDir(a, two)));
+    try std.testing.expect(!util.exists(io, try data.sessionEnvDir(a, two)));
+
+    // Other sessions and shared files are completely untouched.
+    for ([_][]const u8{ one, three }) |keep| {
+        try std.testing.expect(util.exists(io, try data.transcript(a, keep)));
+        try std.testing.expect(util.exists(io, try std.fmt.allocPrint(a, "{s}/out.txt", .{try data.toolResults(a, keep)})));
+        try std.testing.expect(util.exists(io, try std.fmt.allocPrint(a, "{s}/agent-a0123456789abcdef.jsonl", .{try data.subagents(a, keep)})));
+        try std.testing.expect(util.exists(io, try std.fmt.allocPrint(a, "{s}/b1.output", .{try data.tasks(a, keep)})));
+        try std.testing.expect(util.exists(io, try std.fmt.allocPrint(a, "{s}/hook.txt", .{try data.tmpDir(a, keep)})));
+        try std.testing.expect(util.exists(io, try std.fmt.allocPrint(a, "{s}/sessionstart-hook-0.sh", .{try data.sessionEnvDir(a, keep)})));
+    }
+    try std.testing.expect(util.exists(io, shared_perm));
+    try std.testing.expect(util.exists(io, qoder_file));
+
+    // Delete session "one" by UUID (now index 2 after "two" was deleted).
+    const del_uuid = (try deleteSession(a, io, data, "/w", one)).deleted;
+    try std.testing.expect(std.mem.startsWith(u8, del_uuid, "Deleted session 2: older ("));
+    try std.testing.expect(!util.exists(io, try data.transcript(a, one)));
+    try std.testing.expect(util.exists(io, try data.transcript(a, three)));
+
+    // Symlink guard: a symlinked tmp dir inside zig-home never deletes the external target.
+    const external = try std.fs.path.join(a, &.{ root, "outside" });
+    const sentinel = try std.fs.path.join(a, &.{ external, "keep.txt" });
+    try util.writeFile(io, sentinel, "precious");
+    try Io.Dir.cwd().deleteTree(io, try data.tmpDir(a, three));
+    try Io.Dir.cwd().symLink(io, external, try data.tmpDir(a, three), .{});
+    const del_sym = (try deleteSession(a, io, data, "/w", "1")).deleted;
+    try std.testing.expect(std.mem.startsWith(u8, del_sym, "Deleted session 1: newest ("));
+    try std.testing.expect(util.exists(io, sentinel));
+    try std.testing.expect(!util.exists(io, try data.transcript(a, three)));
 }

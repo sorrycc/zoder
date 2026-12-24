@@ -42,11 +42,11 @@ request; anything not listed here is a failure.
 | `skills-slash-builtin` | Variables in the text of the skill are filled in | QC run from source leaves them; a release does not |
 | `cut-complete-tool` | A finished tool call of a cut stream is not run, but recorded as not executed | Tools start only after the whole message arrived (01 §9.4) |
 | `conn-refused` | Wording after `ECONNREFUSED:` | QC repeats Bun's text |
-| `effort-invalid`, `thinking-no-budget` | No "unexpected critical error" prefix and stack trace | They are usage errors |
+| `effort-invalid`, `thinking-no-budget`, `max-retries-invalid` | No "unexpected critical error" prefix and stack trace | They are usage errors |
 | `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
-| `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
+| `resume-unknown`, `session-name-resume` | "Searched current project:" | Other worktrees of the repository are not searched |
 | `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
@@ -69,6 +69,9 @@ request; anything not listed here is a failure.
 | The `.env` of a project does not count in the `baseUrl` of providers from the user settings and `--settings` | A repository could send the user's keys to its own server |
 | Variables that hold provider keys stay unexpanded in the settings of a project | The same: `env` there could hand them to commands |
 | Two processes cannot continue the same session | QC lets both write |
+| `--delete-session` refuses to delete a session that another `qodercli-zig` process has open, and removes only the session's files below `~/.qodercli-zig` | QC has no cross-process session lock |
+| `--list-models` lists only models configured in `settings.providers` without network requests | There is no Qoder platform |
+| `--max-model-request-retries` and `general.maxAttempts` limit retries for all custom-provider model requests (including compaction) | QC's `customModelInference.ts` hardcodes 5 attempts and applies `maxAttempts` only to its Qoder provider |
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
 | In a small context window, automatic compaction reserves at most half of it for the summary, and a quarter of the rest as a buffer | QC's fixed reserves can leave nothing, so that it compacts before every request |
 | Images, PDF files and notebooks cannot be read | Out of scope; `@` references to them attach an unsupported notice instead of file content |

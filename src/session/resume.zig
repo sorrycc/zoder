@@ -23,6 +23,8 @@ pub const Loaded = struct {
     entries: []const c.Entry = &.{},
     /// Of the last `runtime-config` record.
     model: ?[]const u8 = null,
+    /// Of the last `custom-title` record.
+    custom_title: ?[]const u8 = null,
     /// Lines that could not be read.
     bad_lines: usize = 0,
     /// The chain ended at a missing or repeated message.
@@ -68,6 +70,11 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         }
         if (std.mem.eql(u8, kind, "runtime-config")) {
             if (json.str(v, "model").len > 0) out.model = json.str(v, "model");
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "custom-title")) {
+            const t = util.trimSpace(json.str(v, "customTitle"));
+            if (t.len > 0) out.custom_title = t;
             continue;
         }
         const r = try transcript.decode(a, v) orelse continue;
@@ -242,7 +249,7 @@ pub fn list(a: Allocator, io: Io, data: DataPaths, cwd: []const u8) Allocator.Er
         const file = dir.openFile(io, e.name, .{}) catch continue;
         defer file.close(io);
         const st = file.stat(io) catch continue;
-        const title = try titleOf(a, io, file, st.size, cwd) orelse continue;
+        const title = try titleOf(a, io, file, st.size, cwd, id) orelse continue;
         try out.append(a, .{ .id = try a.dupe(u8, id), .title = title, .mtime_ms = st.mtime.toMilliseconds() });
     }
     std.mem.sort(Session, out.items, {}, struct {
@@ -254,12 +261,13 @@ pub fn list(a: Allocator, io: Io, data: DataPaths, cwd: []const u8) Allocator.Er
     return out.items;
 }
 
-/// The last prompt; null when the session is empty or of another directory.
-fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8) Allocator.Error!?[]const u8 {
+/// The custom title or last prompt; null when the session is empty or of another directory.
+fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8, session_id: []const u8) Allocator.Error!?[]const u8 {
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const buf = try arena.allocator().alloc(u8, probe_bytes);
-    var title: ?[]const u8 = null;
+    var custom_title: ?[]const u8 = null;
+    var last_prompt: ?[]const u8 = null;
     var usable = false;
     for ([_]u64{ 0, size -| probe_bytes }, 0..) |from, round| {
         if (round == 1 and from == 0) break; // seen already
@@ -272,8 +280,15 @@ fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8) Allo
                 continue;
             };
             const kind = json.str(v, "type");
+            if (std.mem.eql(u8, kind, "custom-title")) {
+                const sid = json.str(v, "sessionId");
+                if (sid.len == 0 or std.mem.eql(u8, sid, session_id)) {
+                    if (try normalizeLabel(a, json.str(v, "customTitle"))) |label| custom_title = label;
+                }
+                continue;
+            }
             if (std.mem.eql(u8, kind, "last-prompt")) {
-                title = try a.dupe(u8, json.str(v, "lastPrompt"));
+                last_prompt = try a.dupe(u8, json.str(v, "lastPrompt"));
                 continue;
             }
             if (!std.mem.eql(u8, kind, "user") and !std.mem.eql(u8, kind, "assistant")) continue;
@@ -283,7 +298,48 @@ fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8) Allo
         }
     }
     if (!usable) return null;
-    return title orelse "(no prompt)";
+    return custom_title orelse last_prompt orelse "(no prompt)";
+}
+
+const max_label_codepoints = 400;
+
+/// Collapses runs of whitespace, trims ends, and caps at 400 code points like
+/// QC `normalizeCatalogLabel`.
+fn normalizeLabel(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+    var collapsed: std.ArrayList(u8) = .empty;
+    var in_space = true;
+    var codepoints: usize = 0;
+    var truncated = false;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+        const end = @min(i + len, raw.len);
+        const slice = raw[i..end];
+        i = end;
+        const is_ws = slice.len == 1 and std.ascii.isWhitespace(slice[0]);
+        if (is_ws) {
+            if (!in_space) in_space = true;
+            continue;
+        }
+        if (in_space and collapsed.items.len > 0) {
+            if (codepoints >= max_label_codepoints) {
+                truncated = true;
+                break;
+            }
+            try collapsed.append(a, ' ');
+            codepoints += 1;
+        }
+        in_space = false;
+        if (codepoints >= max_label_codepoints) {
+            truncated = true;
+            break;
+        }
+        try collapsed.appendSlice(a, slice);
+        codepoints += 1;
+    }
+    if (collapsed.items.len == 0) return null;
+    if (truncated) try collapsed.appendSlice(a, "…");
+    return collapsed.items;
 }
 
 /// A session id, or a number from the list.
@@ -464,4 +520,20 @@ test "resume: listing sessions" {
     try std.testing.expectEqualStrings(one, (try find(a, io, data, "/w", "2")).?);
     try std.testing.expectEqualStrings(one, (try find(a, io, data, "/w", one)).?);
     for ([_][]const u8{ "0", "3", "../../x", other, "" }) |s| try std.testing.expect(try find(a, io, data, "/w", s) == null);
+
+    // custom-title wins over last-prompt, preserves latest on rename, and allows duplicate names.
+    var named: Builder = .{ .a = a, .header = .{ .session_id = one, .cwd = "/w", .version = "0" } };
+    try transcript.record(a, try json.object(a, .{ .type = "custom-title", .sessionId = one, .customTitle = "  First\tName  " }), &named.out);
+    try named.say(.user, "prompt");
+    try transcript.record(a, try json.object(a, .{ .type = "last-prompt", .sessionId = one, .lastPrompt = "prompt" }), &named.out);
+    try transcript.record(a, try json.object(a, .{ .type = "custom-title", .sessionId = one, .customTitle = "Shared\nName" }), &named.out);
+    try tmp.dir.writeFile(io, .{ .sub_path = one ++ ".jsonl", .data = named.out.items });
+    try tmp.dir.setTimestamps(io, one ++ ".jsonl", .{ .modify_timestamp = .init(.{ .nanoseconds = 10 * std.time.ns_per_s }) });
+
+    const loaded = try load(a, io, try data.transcript(a, one));
+    try std.testing.expectEqualStrings("Shared\nName", loaded.custom_title.?);
+    const listed = try list(a, io, data, "/w");
+    try std.testing.expectEqualStrings("Shared Name", listed[0].title);
+    // Names are not accepted by find (--resume matches only UUID or list index).
+    try std.testing.expect(try find(a, io, data, "/w", "Shared Name") == null);
 }

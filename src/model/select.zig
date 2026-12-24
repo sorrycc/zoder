@@ -7,6 +7,7 @@ const types = @import("types.zig");
 const providers = @import("../config/providers.zig");
 const settings = @import("../config/settings.zig");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Selector = struct {
@@ -96,6 +97,29 @@ fn routed(r: providers.Routing, purpose: types.Purpose) ?[]const u8 {
         .title => r.session_title orelse r.utility,
         .web_fetch, .hook_prompt => r.utility,
     };
+}
+
+const max_list_key_width = 40;
+
+/// What `--list-models` prints, matching QC `cli/src/utils/modelList.ts`.
+/// Returns null when no models are configured.
+pub fn modelListText(arena: Allocator, catalog: providers.Catalog) Allocator.Error!?[]const u8 {
+    var count: usize = 0;
+    for (catalog.providers) |p| count += p.models.len;
+    if (count == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "MODEL\n");
+    for (catalog.providers) |p| for (p.models) |m| {
+        const name = if (m.display_name.len > 0) m.display_name else m.key;
+        if (std.mem.eql(u8, name, m.key)) {
+            try out.print(arena, "{s}\n", .{name});
+        } else if (util.utf16Len(m.key) <= max_list_key_width) {
+            try out.print(arena, "{s} ({s})\n", .{ name, m.key });
+        } else {
+            try out.print(arena, "{s} ({s}…)\n", .{ name, util.truncateUtf16(m.key, max_list_key_width - 1) });
+        }
+    };
+    return out.items;
 }
 
 /// What to print when no usable main model is configured.
@@ -201,4 +225,32 @@ test "providers select: subagent parameters" {
 
     const copy = try other.clone(a);
     try std.testing.expect(copy.model != other.model and copy.model == copy.provider.findModel("other").?);
+}
+
+test "providers select: modelListText formatting and truncation" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try modelListText(a, .{}) == null);
+
+    const long_key = "provider/very-long-model-identifier-exceeding-40-chars";
+    const models = [_]providers.ModelInfo{
+        .{ .id = "qwen4-max", .key = "bailian/qwen4-max", .display_name = "qwen4-max" },
+        .{ .id = "same", .key = "p/same", .display_name = "p/same" },
+        .{ .id = "long", .key = long_key, .display_name = "Long Model" },
+    };
+    const list = [_]providers.ProviderConfig{.{
+        .id = "bailian",
+        .base_url = "https://example.com",
+        .api_key = "k",
+        .protocol = .chat,
+        .auth = .bearer,
+        .default_model = "qwen4-max",
+        .models = &models,
+    }};
+    const got = (try modelListText(a, .{ .providers = &list })).?;
+    try std.testing.expectEqualStrings(
+        "MODEL\nqwen4-max (bailian/qwen4-max)\np/same\nLong Model (provider/very-long-model-identifier-exc…)\n",
+        got,
+    );
 }

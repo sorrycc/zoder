@@ -31,14 +31,19 @@ Models come from `settings.providers` in `~/.qoder/settings.json`:
 `anthropic` or `gemini`.
 
 ```sh
+qodercli-zig --list-models
 qodercli-zig -p "say hi" -m my/some-model
 git diff | qodercli-zig -p "review this" -m my/some-model -o json
 qodercli-zig -p --input-format stream-json -o stream-json -m my/some-model
 qodercli-zig -p "fix the failing test" --allowed-tools "Bash(npm test *)" --permission-mode accept_edits
-qodercli-zig -p "now commit it" --continue --yolo
+qodercli-zig -p "now commit it" --continue --yolo -n "release prep"
+qodercli-zig --list-sessions
+qodercli-zig --delete-session 1
 ```
 
-`--help` lists the options.
+`--help` lists the options, including `--list-models`,
+`--max-model-request-retries <count>` (or `general.maxAttempts` in settings),
+`-n`/`--name <name>`, and `--delete-session <index>`.
 
 Nobody can answer a permission question in this mode, so whatever would need
 one is denied: by default the agent can read the working directory and run

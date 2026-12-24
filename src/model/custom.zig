@@ -21,6 +21,8 @@ pub const CustomProvider = struct {
     policy: ?c.ModelPolicy = null,
     /// Divides the waits between attempts; tests raise it.
     backoff_divisor: u32 = 1,
+    /// Total attempts allowed per request, including the first (1 = no retries).
+    max_attempts: u64 = retry.default_max_attempts,
 
     /// `env` must outlive the provider.
     pub fn init(p: *CustomProvider, rt: *c.Runtime, env: *const std.process.Environ.Map, selector: Selector) void {
@@ -55,7 +57,7 @@ pub const CustomProvider = struct {
         const p: *CustomProvider = @ptrCast(@alignCast(ptr));
         const run = try rt.gpa.create(Run);
         errdefer rt.gpa.destroy(run);
-        run.* = .{ .http = &p.http, .backoff_divisor = p.backoff_divisor, .arena = arena, .sel = sel, .req = req, .stream = .init(rt, sink, req.cancel) };
+        run.* = .{ .http = &p.http, .backoff_divisor = p.backoff_divisor, .max_attempts = p.max_attempts, .arena = arena, .sel = sel, .req = req, .stream = .init(rt, sink, req.cancel) };
         try rt.spawn(.{ .ctx = run, .func = Run.destroy }, Run.main, run);
     }
 };
@@ -82,6 +84,7 @@ pub fn completeSelect(rt: *c.Runtime, arena: Allocator, cancel: *const c.Cancel,
 const Run = struct {
     http: *transport.HttpClient,
     backoff_divisor: u32,
+    max_attempts: u64,
     arena: Allocator,
     sel: c.Selection,
     req: *const types.Request,
@@ -114,7 +117,7 @@ const Run = struct {
             } }),
         };
         const rng: std.Random.IoSource = .{ .io = r.http.io };
-        var state: retry.AttemptState = .{};
+        var state: retry.AttemptState = .{ .max_attempts = r.max_attempts };
         while (true) : (state.attempt += 1) {
             var act: transport.Activity = .init(r.http.io);
             var attempt: Attempt = .{ .run = r, .act = &act, .g = .init(a, r.req.request_id), .decoder = undefined };
@@ -550,4 +553,47 @@ test "provider: refused connections are network errors" {
     const e = (try h.run(0, 0)).failed;
     try std.testing.expectEqual(types.ErrorKind.network, e.kind);
     try std.testing.expect(std.mem.startsWith(u8, e.message, "ECONNREFUSED: Unable to connect to http://127.0.0.1:"));
+}
+
+test "provider: max_attempts caps retries for main and compact requests" {
+    const Case = struct { max_attempts: u64, purpose: types.Purpose, want_hits: u32 };
+    for ([_]Case{
+        .{ .max_attempts = 1, .purpose = .main, .want_hits = 1 },
+        .{ .max_attempts = 2, .purpose = .main, .want_hits = 2 },
+        .{ .max_attempts = 1, .purpose = .compact, .want_hits = 1 },
+        .{ .max_attempts = 3, .purpose = .compact, .want_hits = 3 },
+    }) |case| {
+        var h: Harness = undefined;
+        try h.init(&.{.{ .status = "500 Boom", .body = "{\"error\":{\"message\":\"boom\"}}" }});
+        defer h.deinit();
+        h.custom.max_attempts = case.max_attempts;
+        const a = h.arena.allocator();
+        const p: providers.ProviderConfig = .{
+            .id = "p",
+            .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{h.mock.server.socket.address.getPort()}),
+            .api_key = "KEY",
+            .protocol = .chat,
+            .auth = .bearer,
+            .default_model = "m",
+            .models = &.{},
+            .first_payload_timeout_ms = 0,
+            .stream_idle_timeout_ms = 0,
+        };
+        const model: providers.ModelInfo = .{ .id = "m", .key = "p/m", .display_name = "m" };
+        const req: types.Request = .{
+            .purpose = case.purpose,
+            .session_id = "s",
+            .request_id = "r",
+            .system = &.{},
+            .messages = &.{.{ .role = .user, .blocks = &.{.{ .text = .{ .text = "hi" } }} }},
+            .tools = &.{},
+            .cancel = &h.cancel,
+        };
+        const provider = h.custom.provider();
+        try provider.vtable.inference(provider.ptr, h.t.rt, a, .{ .provider = &p, .model = &model, .params = .{} }, &req, .{ .ctx = &h, .func = Harness.on });
+        h.t.rt.pumpUntil(&h.done);
+        while (h.t.rt.inflight > 0) h.t.rt.pumpOnce();
+        try std.testing.expectEqual(types.ErrorKind.server, h.events.items[h.events.items.len - 1].failed.kind);
+        try std.testing.expectEqual(case.want_hits, h.mock.hits.load(.monotonic));
+    }
 }

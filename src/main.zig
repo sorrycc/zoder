@@ -110,6 +110,31 @@ const App = struct {
             app.stdout.writeAll(try q.choose.listing(a, app.io, data, cwd)) catch {};
             return exit_code.success;
         }
+        if (args.list_models) {
+            var warnings: std.ArrayList([]const u8) = .empty;
+            const catalog = try q.providers.load(a, app.env, &app.trusted_env, settings, &warnings);
+            if (args.debug) for (warnings.items) |w| app.warn("{s}", .{w});
+            if (try q.select.modelListText(a, catalog)) |text| {
+                app.stdout.writeAll(text) catch {};
+            } else {
+                app.stderr.writeAll("Warning: no models available.\n") catch {};
+            }
+            return exit_code.success;
+        }
+        if (args.delete_session) |wanted| {
+            if (wanted.len == 0) return app.fail(exit_code.input, "Error: --delete-session requires a session identifier.\n", .{});
+            switch (try q.choose.deleteSession(a, app.io, data, cwd, wanted)) {
+                .deleted => |msg| {
+                    app.stdout.writeAll(msg) catch {};
+                    return exit_code.success;
+                },
+                .not_found => |msg| {
+                    app.stderr.writeAll(msg) catch {};
+                    return exit_code.success;
+                },
+                .busy, .failed => |msg| return app.fail(exit_code.failure, "{s}\n", .{msg}),
+            }
+        }
 
         const format = args.output_format orelse blk: {
             const name = settings.string(&.{ "output", "format" }) orelse break :blk .text;
@@ -396,6 +421,10 @@ const App = struct {
                 wire_model = model_key;
             }
             custom.init(rt, app.env, .{ .catalog = catalog, .settings = plan.settings, .overrides = args.overrides });
+            custom.max_attempts = if (args.max_model_request_retries) |r|
+                r + 1
+            else
+                q.retry.normalizeMaxAttempts(plan.settings.get(&.{ "general", "maxAttempts" }));
             provider = custom.provider();
         }
         // For everything but the model.
@@ -714,6 +743,7 @@ const App = struct {
             .store = &store,
             .tasks = &tasks,
             .resumed = loaded.entries.len > 0,
+            .custom_title = args.name orelse loaded.custom_title,
             .mcp = mcp,
             .mcp_budget_ms = app.mcpBudget(),
             .registry = &registry,

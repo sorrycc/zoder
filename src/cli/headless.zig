@@ -87,6 +87,8 @@ pub const Options = struct {
     store: *Store,
     tasks: *Tasks,
     resumed: bool = false,
+    /// Custom display name from `-n`/`--name` or restored/inherited from the transcript.
+    custom_title: ?[]const u8 = null,
     /// For `init` frames.
     output_style: []const u8 = "default",
     capabilities: []const []const u8 = &.{},
@@ -162,6 +164,8 @@ pub const Session = struct {
     /// The start of the latest prompt, the title of the session.
     title_buf: [max_title_bytes]u8 = undefined,
     title_len: usize = 0,
+    /// User-supplied or inherited custom session title, re-emitted at tail.
+    custom_title: ?[]const u8 = null,
     turn_done: bool = false,
     failed: bool = false,
     /// Nothing that happens later can succeed, such as a wrong key.
@@ -208,6 +212,7 @@ pub const Session = struct {
                 .scope = scope,
             }),
             .first = !o.resumed,
+            .custom_title = o.custom_title,
             .queue = .init(rt.gpa),
             .result_arena = .init(rt.gpa),
             .agent_arena = .init(rt.gpa),
@@ -532,6 +537,9 @@ pub const Session = struct {
                 .generation = null,
                 .timestamp = Io.Clock.real.now(s.rt.io).toMilliseconds(),
             });
+            if (s.custom_title) |t| if (t.len > 0) {
+                try store.note(.{ .type = "custom-title", .sessionId = id, .customTitle = t });
+            };
         }
         if (prompt_text.len == 0) return;
         try store.note(.{ .type = "last-prompt", .sessionId = id, .lastPrompt = prompt_text });
@@ -540,11 +548,15 @@ pub const Session = struct {
         s.title_len = title.len;
     }
 
-    /// Writes the latest prompt again. `--list-sessions` reads only the end of
-    /// the file, and what followed the prompt can be longer than that.
+    /// Writes the latest prompt and custom title again. `--list-sessions` reads
+    /// only the end of the file, and what followed can be longer than that.
     fn repeatTitle(s: *Session) void {
-        if (s.title_len == 0) return;
-        s.o.store.note(.{ .type = "last-prompt", .sessionId = s.scope.session_id, .lastPrompt = s.title_buf[0..s.title_len] }) catch {};
+        if (s.title_len > 0) {
+            s.o.store.note(.{ .type = "last-prompt", .sessionId = s.scope.session_id, .lastPrompt = s.title_buf[0..s.title_len] }) catch {};
+        }
+        if (s.custom_title) |t| if (t.len > 0) {
+            s.o.store.note(.{ .type = "custom-title", .sessionId = s.scope.session_id, .customTitle = t }) catch {};
+        };
     }
 
     /// Runs one prompt to its result.
