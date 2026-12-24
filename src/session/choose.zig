@@ -140,6 +140,11 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
     }
 
     const lock_path = try data.lock(a, chosen.id);
+    // Refuse a symlinked lock file so takeLock never opens or creates a target outside data.root.
+    var lock_link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (Io.Dir.cwd().readLink(io, lock_path, &lock_link_buf)) |_| {
+        return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: invalid lock path for {s}", .{chosen.id}) };
+    } else |_| {}
     const lock_file = store.takeLock(io, lock_path) catch |e| switch (e) {
         error.Busy => return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli-zig process.", .{chosen.id}) },
         error.Failed => return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: could not lock session {s}", .{chosen.id}) },
@@ -148,7 +153,15 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
 
     const transcript_path = try data.transcript(a, chosen.id);
     Io.Dir.cwd().deleteFile(io, transcript_path) catch |e| switch (e) {
-        error.FileNotFound => {},
+        error.FileNotFound => {
+            // Another process already deleted this session between list() and takeLock().
+            Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+            return .{ .not_found = try std.fmt.allocPrint(
+                a,
+                "Invalid session identifier \"{s}\".\n  Searched for sessions in {s}.\n  Use --list-sessions to see available sessions, then use --continue to load the most recent conversation saved under the current project directory, or use --resume {{number}} / --resume {{uuid}} to load a specific conversation.",
+                .{ trimmed, cwd },
+            ) };
+        },
         else => return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {t}", .{e}) },
     };
 
@@ -157,12 +170,16 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
         try data.tmpDir(a, chosen.id),
         try data.sessionEnvDir(a, chosen.id),
     };
+    var first_err: ?anyerror = null;
     for (extra_paths) |p| {
-        removeOwnedPath(io, p) catch |e| return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {t}", .{e}) };
+        removeOwnedPath(io, p) catch |e| {
+            if (first_err == null) first_err = e;
+        };
     }
 
     // Remove the lock file while still holding it, after the transcript is gone.
     Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+    if (first_err) |e| return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {t}", .{e}) };
 
     var out: std.ArrayList(u8) = .empty;
     const now = Io.Clock.real.now(io).toMilliseconds();
@@ -175,6 +192,7 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
 fn withinRoot(path: []const u8, root: []const u8) bool {
     if (root.len == 0) return false;
     if (std.mem.eql(u8, path, root)) return true;
+    if (root[root.len - 1] == '/') return std.mem.startsWith(u8, path, root);
     return std.mem.startsWith(u8, path, root) and path[root.len] == '/';
 }
 
@@ -349,14 +367,27 @@ test "delete-session: removes only the target session and refuses open sessions"
     try std.testing.expect(!util.exists(io, try data.transcript(a, one)));
     try std.testing.expect(util.exists(io, try data.transcript(a, three)));
 
-    // Symlink guard: a symlinked tmp dir inside zig-home never deletes the external target.
+    // Symlink guard on lock file: refuses deletion without touching the external target.
     const external = try std.fs.path.join(a, &.{ root, "outside" });
     const sentinel = try std.fs.path.join(a, &.{ external, "keep.txt" });
     try util.writeFile(io, sentinel, "precious");
+    Io.Dir.cwd().deleteFile(io, try data.lock(a, three)) catch {};
+    try Io.Dir.cwd().symLink(io, sentinel, try data.lock(a, three), .{});
+    const bad_lock = try deleteSession(a, io, data, "/w", "1");
+    try std.testing.expect(std.mem.startsWith(u8, bad_lock.failed, "Failed to delete session: invalid lock path"));
+    try std.testing.expect(util.exists(io, try data.transcript(a, three)));
+    try Io.Dir.cwd().deleteFile(io, try data.lock(a, three));
+
+    // Symlink guard: a symlinked tmp dir inside zig-home never deletes the external target.
     try Io.Dir.cwd().deleteTree(io, try data.tmpDir(a, three));
     try Io.Dir.cwd().symLink(io, external, try data.tmpDir(a, three), .{});
     const del_sym = (try deleteSession(a, io, data, "/w", "1")).deleted;
     try std.testing.expect(std.mem.startsWith(u8, del_sym, "Deleted session 1: newest ("));
     try std.testing.expect(util.exists(io, sentinel));
     try std.testing.expect(!util.exists(io, try data.transcript(a, three)));
+
+    // withinRoot handles root "/" and trailing slashes.
+    try std.testing.expect(withinRoot("/projects/-w", "/"));
+    try std.testing.expect(withinRoot("/a/b", "/a/"));
+    try std.testing.expect(!withinRoot("/ab/c", "/a"));
 }

@@ -69,6 +69,12 @@ const App = struct {
         app.stderr.flush() catch {};
     }
 
+    fn writeStdout(app: *App, text: []const u8) u8 {
+        app.stdout.writeAll(text) catch return exit_code.failure;
+        app.stdout.flush() catch return exit_code.failure;
+        return exit_code.success;
+    }
+
     fn run(app: *App, argv: []const []const u8) Error!u8 {
         const a = app.arena;
         const process_cwd = std.process.currentPathAlloc(app.io, a) catch |e| return app.fail(1, "Error: cannot read the working directory: {t}\n", .{e});
@@ -102,32 +108,23 @@ const App = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidFlag => return app.fail(1, "{s}\n", .{diagnostic}),
         };
-        for (settings.warnings) |w| app.warn("{s}", .{w});
+        if (!args.list_models or args.debug) for (settings.warnings) |w| app.warn("{s}", .{w});
         const data: q.paths.DataPaths = try .init(a, app.env, process_cwd, cwd);
         if (args.proxy) |url| for ([_][]const u8{ "http_proxy", "https_proxy" }) |name| try app.env.put(name, url);
         if (app.mcp) |o| return app.runMcp(.{ .args = args, .settings = settings, .format = .text, .cwd = cwd, .paths = paths, .data = data }, o);
-        if (args.list_sessions) {
-            app.stdout.writeAll(try q.choose.listing(a, app.io, data, cwd)) catch {};
-            return exit_code.success;
-        }
+        if (args.list_sessions) return app.writeStdout(try q.choose.listing(a, app.io, data, cwd));
         if (args.list_models) {
             var warnings: std.ArrayList([]const u8) = .empty;
             const catalog = try q.providers.load(a, app.env, &app.trusted_env, settings, &warnings);
             if (args.debug) for (warnings.items) |w| app.warn("{s}", .{w});
-            if (try q.select.modelListText(a, catalog)) |text| {
-                app.stdout.writeAll(text) catch {};
-            } else {
-                app.stderr.writeAll("Warning: no models available.\n") catch {};
-            }
+            if (try q.select.modelListText(a, catalog)) |text| return app.writeStdout(text);
+            app.stderr.writeAll("Warning: no models available.\n") catch {};
             return exit_code.success;
         }
         if (args.delete_session) |wanted| {
             if (wanted.len == 0) return app.fail(exit_code.input, "Error: --delete-session requires a session identifier.\n", .{});
             switch (try q.choose.deleteSession(a, app.io, data, cwd, wanted)) {
-                .deleted => |msg| {
-                    app.stdout.writeAll(msg) catch {};
-                    return exit_code.success;
-                },
+                .deleted => |msg| return app.writeStdout(msg),
                 .not_found => |msg| {
                     app.stderr.writeAll(msg) catch {};
                     return exit_code.success;

@@ -83,7 +83,7 @@ fn parseJsNumber(raw: []const u8) ?f64 {
                 const d = std.fmt.charToDigit(ch, b) catch return null;
                 acc = acc * bf + @as(f64, @floatFromInt(d));
             }
-            return acc;
+            return if (std.math.isFinite(acc)) acc else null;
         }
     }
     // Reject signed hex/binary/octal prefixes such as "-0x1".
@@ -176,6 +176,10 @@ test "retry: parseRetries and normalizeMaxAttempts" {
     try std.testing.expectEqual(@as(?u64, 100), parseRetries("1e2"));
     try std.testing.expectEqual(@as(?u64, 16), parseRetries("0x10"));
     try std.testing.expectEqual(@as(?u64, max_safe_integer - 1), parseRetries("1e30"));
+    var big_hex: [302]u8 = @splat('f');
+    big_hex[0] = '0';
+    big_hex[1] = 'x';
+    try std.testing.expect(parseJsNumber(&big_hex) == null);
     for ([_][]const u8{ "", "   ", "abc", "NaN", "Infinity", "-Infinity", "1_000", "-0x1", "0x1p2", "2x" }) |bad| {
         try std.testing.expect(parseRetries(bad) == null);
     }
