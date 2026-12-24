@@ -196,7 +196,7 @@ request; anything not listed here is a failure.
 | `agents_failed` also says when the whole `agents` object cannot be read | QC only logs it |
 | A deny rule such as `Agent(plan)` refuses the type `Plan` before any hook runs, like `Agent(Plan)` | QC lets the call go as far as the permission check when only the case differs |
 | `Agent(<type>)` in `tools.exclude` matches agent types without regard to ASCII case, and `Agent(*)` hides the `Agent` tool and denies every agent type | QC matches `Agent(<type>)` case-sensitively and treats `*` literally, so a user writing `Agent(explore)` or `Agent(*)` would see those restrictions silently fail; here they fail closed |
-| Non-array `tools.exclude` in a higher settings layer prints a warning on stderr and preserves lower-layer exclusions | Prevents a malformed project, local, or `--settings` entry from silently dropping user exclusions |
+| Non-object `tools`, non-array `tools.exclude`, or non-string entries inside `tools.exclude` print a warning on stderr and preserve lower-layer exclusions | Prevents a malformed project, local, or `--settings` entry from silently dropping user exclusions |
 | Frames of an agent that another agent started name the call that started it, and there are frames about its task | In QC the agent in between takes these events: messages name the outermost call, and nothing tells about the task |
 | At most 10 other tools run at once; calls of the Agent tool do not count | QC has no such limit for tools; agents have one of their own on both sides |
 

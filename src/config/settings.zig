@@ -234,6 +234,13 @@ const strategies: std.StaticStringMap(Strategy) = .initComptime(.{
     .{ "mcp.disabledProjectMcpServers", .union_list },
 });
 
+fn hasUnionDescendant(field: []const u8) bool {
+    for (strategies.keys(), strategies.values()) |k, s| {
+        if (s == .union_list and k.len > field.len and std.mem.startsWith(u8, k, field) and k[field.len] == '.') return true;
+    }
+    return false;
+}
+
 fn skippedKey(key: []const u8) bool {
     for ([_][]const u8{ "__proto__", "constructor", "prototype" }) |k| if (std.mem.eql(u8, k, key)) return true;
     return false;
@@ -248,6 +255,7 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
         const field = if (prefix.len == 0) key else try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, key });
         const previous = target.object.get(key);
         const strategy = strategies.get(field);
+        const preserve_parent = previous != null and previous.? == .object and hasUnionDescendant(field);
         const next: Value = switch (value) {
             .object => |o| blk: {
                 if (strategy == .union_list and previous != null and previous.? == .array) break :blk previous.?;
@@ -261,6 +269,7 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
                 break :blk merged;
             },
             .array => |xs| blk: {
+                if (preserve_parent) break :blk previous.?;
                 if (strategy != .union_list or previous == null or previous.? != .array) break :blk try json.clone(arena, value);
                 var merged = json.emptyArray(arena);
                 for ([_][]Value{ previous.?.array.items, xs.items }) |list| {
@@ -268,7 +277,7 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
                 }
                 break :blk merged;
             },
-            else => if (strategy == .union_list and previous != null and previous.? == .array) previous.? else value,
+            else => if ((strategy == .union_list and previous != null and previous.? == .array) or preserve_parent) previous.? else value,
         };
         try target.object.put(arena, key, next);
     }
@@ -416,6 +425,14 @@ test "settings: tools.exclude unions across layers and resists empty or invalid 
     const list2 = s2.get(&.{ "tools", "exclude" }).?.array.items;
     try std.testing.expectEqual(1, list2.len);
     try std.testing.expectEqualStrings("Bash", list2[0].string);
+
+    // Replacing the whole `tools` object with null or a non-object must not erase lower-layer exclusions either.
+    try f.write("ws/.qoder/settings.json", "{\"tools\":null}");
+    try f.write("ws/.qoder/settings.local.json", "{\"tools\":\"none\"}");
+    const s3 = try f.load(null, "{\"tools\":[]}");
+    const list3 = s3.get(&.{ "tools", "exclude" }).?.array.items;
+    try std.testing.expectEqual(1, list3.len);
+    try std.testing.expectEqualStrings("Bash", list3[0].string);
 }
 
 test "settings: layer_files records file paths and inline --settings" {

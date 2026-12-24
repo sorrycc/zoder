@@ -946,23 +946,9 @@ test "subagent: tools.exclude removes tools, Agent(type), and private MCP tools"
     try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, ".qoder/agents/runner.md" }), "---\nname: runner\ndescription: Runner\ntools: Read, Bash\n---\nRun.\n");
     try w.registry.load(testing.io, .{ .project = try std.fs.path.join(a, &.{ ws, ".qoder/agents" }) });
 
-    // Verify private MCP filtering in toolsFor via subagent.zig.
+    // Verify private MCP filtering directly through Agents.toolsFor in subagent.zig.
     const runner = w.registry.get("runner").?;
-    const built = try @import("toolset.zig").build(a, .{
-        .definition = runner,
-        .parent = w.scope.tools,
-        .registry = &w.tools,
-        .depth = 1,
-        .max_depth = 1,
-        .background = false,
-        .private = blk: {
-            var kept: std.ArrayList([]const u8) = .empty;
-            for ([_][]const u8{ "mcp__priv__secret", "mcp__ok__tool" }) |n| {
-                if ((try w.engine.hiddenTools(a, &.{n})).len == 0) try kept.append(a, n);
-            }
-            break :blk kept.items;
-        },
-    });
+    const built = try w.agents.toolsFor(a, runner, w.scope, false, &.{ "mcp__priv__secret", "mcp__ok__tool" }, &.{});
     try testing.expect(built == .ok);
     try testing.expect(!built.ok.view.contains("Bash"));
     try testing.expect(!built.ok.view.contains("mcp__priv__secret"));

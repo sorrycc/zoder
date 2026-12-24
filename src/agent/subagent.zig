@@ -150,6 +150,29 @@ pub const Agents = struct {
         s.warned.put(gpa, text, {}) catch return gpa.free(text);
         s.warn.func(s.warn.ptr, text);
     }
+
+    /// From what the parent has now. `private` are tools of its own servers,
+    /// `named` the keys of servers of the session that it asked for.
+    pub fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool, private: []const []const u8, named: []const []const u8) Allocator.Error!toolset.Built {
+        var allowed_private: std.ArrayList([]const u8) = .empty;
+        for (private) |name| {
+            const lookup = if (s.tools.find(name)) |t| (if (mcp_tools.bound(t)) |x| x.qualified else name) else name;
+            if ((try s.engine.hiddenTools(a, &.{lookup})).len == 0) try allowed_private.append(a, name);
+        }
+        return toolset.build(a, .{
+            .private = allowed_private.items,
+            .servers = named,
+            .definition = d,
+            .parent = parent.tools,
+            .registry = s.tools,
+            .depth = parent.depth + 1,
+            .max_depth = s.limits.depth,
+            .background = background,
+        }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotPrivate => return .{ .bad = "The tools of its MCP servers belong to somebody else." },
+        };
+    }
 };
 
 // ---- the tool ---------------------------------------------------------------
@@ -516,7 +539,7 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
     }
     x.key = try std.fmt.allocPrint(a, "a-{s}", .{x.agent_id});
     x.svc.output = .{ .ptr = x, .emit = Child.emit };
-    const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try toolsFor(s, a, o.definition, o.parent, o.background, &.{}, &.{})) {
+    const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try s.toolsFor(a, o.definition, o.parent, o.background, &.{}, &.{})) {
         .ok => |b| b.view.names,
         .bad => null, // `begin` tells
     };
@@ -575,29 +598,6 @@ fn dupeAll(a: Allocator, list: []const []const u8) Allocator.Error![]const []con
     const out = try a.alloc([]const u8, list.len);
     for (out, list) |*x, s| x.* = try a.dupe(u8, s);
     return out;
-}
-
-/// From what the parent has now. `private` are tools of its own servers,
-/// `named` the keys of servers of the session that it asked for.
-fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool, private: []const []const u8, named: []const []const u8) Allocator.Error!toolset.Built {
-    var allowed_private: std.ArrayList([]const u8) = .empty;
-    for (private) |name| {
-        const lookup = if (s.tools.find(name)) |t| (if (mcp_tools.bound(t)) |x| x.qualified else name) else name;
-        if ((try s.engine.hiddenTools(a, &.{lookup})).len == 0) try allowed_private.append(a, name);
-    }
-    return toolset.build(a, .{
-        .private = allowed_private.items,
-        .servers = named,
-        .definition = d,
-        .parent = parent.tools,
-        .registry = s.tools,
-        .depth = parent.depth + 1,
-        .max_depth = s.limits.depth,
-        .background = background,
-    }) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotPrivate => return .{ .bad = "The tools of its MCP servers belong to somebody else." },
-    };
 }
 
 fn inBackground(scope: *const c.Scope) bool {
@@ -952,7 +952,7 @@ const Child = struct {
         const got: McpManager.Acquired = if (x.has_servers) try s.mcp.acquired(&x.agent_id, a) else .{};
         // Some of its servers can be the same as those of the session.
         const named = try std.mem.concat(a, []const u8, &.{ x.named_servers, got.session_servers });
-        const built = try toolsFor(s, a, x.d, x.parent, x.background, got.tool_names, named);
+        const built = try s.toolsFor(a, x.d, x.parent, x.background, got.tool_names, named);
         x.generation = s.tools.generation();
         x.parent_tools = x.parent.tools;
         return built;

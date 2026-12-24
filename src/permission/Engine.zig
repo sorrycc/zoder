@@ -268,6 +268,11 @@ fn excludeAgentTypes(entry: []const u8) ?[]const u8 {
     return if (inner.len == 0 or std.mem.findScalar(u8, inner, ')') != null) null else inner;
 }
 
+fn appendUnique(a: Allocator, list: *std.ArrayList([]const u8), item: []const u8) Allocator.Error!void {
+    for (list.items) |existing| if (std.mem.eql(u8, existing, item)) return;
+    try list.append(a, item);
+}
+
 fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Allocator.Error!void {
     var tools_out: std.ArrayList([]const u8) = .empty;
     var agent_types: std.ArrayList([]const u8) = .empty;
@@ -275,6 +280,12 @@ fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Alloc
 
     for ([_]settings_mod.Layer{ .user, .project, .local, .flag }) |layer| {
         const tools_sec = json.get(settings.expanded.get(layer), "tools") orelse continue;
+        if (tools_sec != .object) {
+            if (tools_sec != .null) {
+                try warns.append(a, try std.fmt.allocPrint(a, "Ignoring invalid tools in {s} settings: expected an object.", .{@tagName(layer)}));
+            }
+            continue;
+        }
         const raw_exc = json.get(tools_sec, "exclude") orelse continue;
         if (raw_exc != .array and raw_exc != .null) {
             try warns.append(a, try std.fmt.allocPrint(a, "Ignoring invalid tools.exclude in {s} settings: expected an array of tool names.", .{@tagName(layer)}));
@@ -290,8 +301,15 @@ fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Alloc
         return;
     }
 
+    var warned_non_string = false;
     for (merged.array.items) |item| {
-        if (item != .string) continue;
+        if (item != .string) {
+            if (!warned_non_string) {
+                warned_non_string = true;
+                try warns.append(a, "Ignoring non-string entry in tools.exclude: expected tool name strings.");
+            }
+            continue;
+        }
         const raw = item.string;
         if (raw.len == 0) continue;
         if (excludeAgentTypes(raw)) |list| {
@@ -303,9 +321,9 @@ fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Alloc
                 any = true;
                 if (std.mem.eql(u8, trimmed, "*")) {
                     e.excluded_all_agents = true;
-                    try tools_out.append(a, "Agent");
+                    try appendUnique(a, &tools_out, "Agent");
                 } else {
-                    try agent_types.append(a, try a.dupe(u8, trimmed));
+                    try appendUnique(a, &agent_types, try a.dupe(u8, trimmed));
                 }
             }
             if (!any) {
@@ -313,14 +331,14 @@ fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Alloc
             }
             continue;
         }
-        if (std.mem.findScalar(u8, raw, '(') != null and raw[raw.len - 1] == ')') {
+        if (std.mem.findAny(u8, raw, "()") != null) {
             try warns.append(a, try std.fmt.allocPrint(a, "tools.exclude entry \"{s}\" has no effect. Only tool names, MCP patterns, and Agent(<type>) are supported; use permissions.deny for conditional rules.", .{raw}));
             continue;
         }
         if (std.mem.startsWith(u8, raw, "mcp__")) {
-            try tools_out.append(a, try mcp_names.rule(a, try a.dupe(u8, raw)));
+            try appendUnique(a, &tools_out, try mcp_names.rule(a, try a.dupe(u8, raw)));
         } else {
-            try tools_out.append(a, try a.dupe(u8, canonicalExcludeName(raw)));
+            try appendUnique(a, &tools_out, try a.dupe(u8, canonicalExcludeName(raw)));
         }
     }
 

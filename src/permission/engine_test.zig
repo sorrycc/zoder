@@ -713,15 +713,16 @@ test "tools.exclude: hides tools, honors aliases and case, blocks allow and yolo
 
     const merged = try json.parse(a,
         \\{"tools":{"exclude":[
-        \\  "ShellTool","ReadFileTool","GrepTool","MCP CallTool",
+        \\  "ShellTool","Bash","ReadFileTool","GrepTool","MCP CallTool",
         \\  "bash","RipGrepTool","*","WebSearch",
-        \\  "Bash(rm *)","Write(*)","Glob()",
+        \\  "Bash(rm *)","Bash(rm *) ","Write(*)","Glob()",42,
         \\  "mcp__a__echo","mcp__b__*","mcp__c","mcp__搜索__x",
-        \\  "Agent(Explore, Plan)"
+        \\  "Agent(Explore, Plan)","Agent(Explore)"
         \\]}}
     );
     var expanded: std.EnumArray(settings_mod.Layer, json.Value) = .initFill(json.emptyObject());
     expanded.set(.project, try json.parse(a, "{\"tools\":{\"exclude\":\"Write\"}}"));
+    expanded.set(.local, try json.parse(a, "{\"tools\":\"bad\"}"));
     const settings: settings_mod.Settings = .{
         .merged = merged,
         .layers = .initFill(json.emptyObject()),
@@ -800,13 +801,16 @@ test "tools.exclude: hides tools, honors aliases and case, blocks allow and yolo
     try std.testing.expectEqualStrings("Explore", denied.types[0]);
     try std.testing.expectEqualStrings("Plan", denied.types[1]);
 
-    // Warnings report invalid layer type and ineffective Tool(...) entries, not unknown bare names.
+    // Warnings report invalid layer types, non-string entries, and ineffective Tool(...) entries (including trailing spaces), not unknown bare names.
     const warns = try engine.warnings(a, &all_names);
-    try std.testing.expectEqual(4, warns.len);
+    try std.testing.expectEqual(7, warns.len);
     try std.testing.expect(std.mem.find(u8, warns[0], "invalid tools.exclude") != null);
-    try std.testing.expect(std.mem.find(u8, warns[1], "Bash(rm *)") != null);
-    try std.testing.expect(std.mem.find(u8, warns[2], "Write(*)") != null);
-    try std.testing.expect(std.mem.find(u8, warns[3], "Glob()") != null);
+    try std.testing.expect(std.mem.find(u8, warns[1], "invalid tools in local") != null);
+    try std.testing.expect(std.mem.find(u8, warns[2], "Bash(rm *)") != null);
+    try std.testing.expect(std.mem.find(u8, warns[3], "Bash(rm *) ") != null);
+    try std.testing.expect(std.mem.find(u8, warns[4], "Write(*)") != null);
+    try std.testing.expect(std.mem.find(u8, warns[5], "Glob()") != null);
+    try std.testing.expect(std.mem.find(u8, warns[6], "non-string entry") != null);
 
     // Agent(*) excludes the whole Agent tool and denies all agent types.
     const all_agent_engine = try Engine.init(t.rt, .{

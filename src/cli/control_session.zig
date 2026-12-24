@@ -893,6 +893,10 @@ pub const ControlSession = struct {
         if (json.get(body, "agents")) |v| if (v == .object) try s.registerAgents(a, v);
         if (try s.becomeAgent(a)) |problem| return problem;
         s.o.prompt.tools = s.session.scope.tools;
+        s.o.prompt.explore = if (s.session.o.agents.registry.get("Explore")) |d|
+            (try agent_registry.refusal(a, d, s.session.scope.tools, try s.session.o.engine.deniedAgents(a))) == null
+        else
+            false;
         s.session.setSystem(try prompt.system(a, s.o.prompt));
         return null;
     }
