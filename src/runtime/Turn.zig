@@ -31,6 +31,7 @@ pub const Options = struct {
     /// The user chose the output limit, so it is never raised.
     fixed_output_limit: bool = false,
     drain_input: ?c.DrainInput = null,
+    project_messages: ?c.ProjectMessages = null,
     before_request: []const c.BeforeRequest = &.{},
     on_overflow: ?c.OnOverflow = null,
     /// Of a skill that the user started. Copied.
@@ -292,12 +293,14 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
     t.request_tip = t.log.vtable.tip(t.log.ptr);
     const active_recovery = recovery.merge(t.scope.recovery, t.pending_recovery);
     const tools = try t.scope.tools.specs(t.svc.registry, a);
+    const normalized = try history.normalizeWithTools(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id, tools);
+    const messages = if (t.opts.project_messages) |p| try p.func(p.ptr, a, normalized) else normalized;
     t.request = .{
         .purpose = if (t.scope.agent_id == null) .main else .subagent,
         .session_id = t.scope.session_id,
         .request_id = try a.dupe(u8, &request_id),
         .system = t.opts.system,
-        .messages = try history.normalizeWithTools(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id, tools),
+        .messages = messages,
         .tools = tools,
         .max_output_tokens = if (t.raised_output_limit) |x| (if (std.mem.eql(u8, x.model_key, t.selection.model.key)) x.limit else null) else null,
         .cancel = &t.scope.cancel,

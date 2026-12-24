@@ -160,6 +160,10 @@ pub const Session = struct {
     silenced: bool = false,
 
     context: Context = .{},
+    /// Ephemeral startup instructions projected onto outbound requests.
+    startup_instructions: instructions.StartupBlocks = .{},
+    /// True once the initial startup instructions have been collected and seeded.
+    startup_ready: bool = false,
     jit_rules: jit_instructions.Tracker,
     /// The next user message is the first one of the session.
     first: bool = true,
@@ -242,6 +246,7 @@ pub const Session = struct {
             .before_request = undefined,
         };
         s.before_request = .{s.compactor.beforeRequest()};
+        s.compactor.project_messages = .{ .ptr = s, .func = projectMessages };
         s.compactor.retell = .{ .ptr = s, .func = retell };
         if (o.plan != null) o.engine.on_mode_change = .{ .ptr = s, .func = onModeChange };
         o.tasks.main_input = s.queue.mainInput();
@@ -439,7 +444,7 @@ pub const Session = struct {
                 return false;
             },
             .user => |u| {
-                if (s.first) try s.context.start(s);
+                try s.context.start(s);
                 try s.submitWithImageMeta(u.blocks, u.image_metadata);
                 return !s.rt.root_cancel.requested();
             },
@@ -504,9 +509,58 @@ pub const Session = struct {
         return out;
     }
 
+    fn projectMessages(ptr: *anyopaque, a: Allocator, messages: []const types.Message) Allocator.Error![]const types.Message {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        return instructions.projectMessages(a, messages, s.startup_instructions);
+    }
+
+    fn applyCollectedInstructions(s: *Session, collected: instructions.Collected) Allocator.Error!void {
+        const a = s.arena.allocator();
+        const inst = if (collected.instructions) |text| try a.dupe(u8, text) else null;
+        const rules = if (collected.model_decision_rules) |text| try a.dupe(u8, text) else null;
+        s.startup_instructions = .{ .instructions = inst, .model_decision_rules = rules };
+        s.o.agents.shareInstructions(inst);
+        try s.jit_rules.replaceStartup(collected.loaded_paths, collected.rule_bytes_used, collected.agents_md_bytes_used);
+    }
+
+    /// Awaits startup instruction collection once, emits any warnings, seeds
+    /// JIT tracking and shares instructions with subagents.
+    fn ensureStartupInstructions(s: *Session) error{OutOfMemory}!void {
+        if (s.startup_ready) return;
+        try s.context.start(s);
+        s.rt.pumpUntil(&s.context.done);
+        for (s.context.warnings.items) |w| s.say("{s}", .{w});
+        try s.applyCollectedInstructions(s.context.collected);
+        s.startup_ready = true;
+    }
+
+    /// Re-reads startup instruction files from disk after compaction succeeds,
+    /// matching QC `MemoryContextManager.refresh('compact')`.
+    fn refreshStartupInstructions(s: *Session) Allocator.Error!void {
+        var scratch: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var warnings: std.ArrayList([]const u8) = .empty;
+        const sources = s.o.args.setting_sources;
+        const collected = instructions.collectDetailed(a, s.rt.io, .{
+            .user_root = s.o.user_root,
+            .cwd = s.o.cwd,
+            .config_dir_name = s.o.config_dir_name,
+            .user = hasSource(sources, .user),
+            .project = hasSource(sources, .project),
+            .warnings = &warnings,
+        }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        for (warnings.items) |w| s.say("{s}", .{w});
+        try s.applyCollectedInstructions(collected);
+        s.startup_ready = true;
+    }
+
     /// After compaction.
     fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
         const s: *Session = @ptrCast(@alignCast(ptr));
+        try s.refreshStartupInstructions();
         s.o.agents.registry.forget(null);
         s.o.mcp.forget(null);
         s.o.skills.forget(null);
@@ -592,9 +646,9 @@ pub const Session = struct {
         return out.items;
     }
 
-    /// Starts collecting the context of the first message.
+    /// Starts collecting startup instructions (and first-message context when new).
     pub fn prepare(s: *Session) error{OutOfMemory}!void {
-        if (s.first) try s.context.start(s);
+        try s.context.start(s);
     }
 
     /// Between Turns only: what the model sees from the next request on.
@@ -686,6 +740,7 @@ pub const Session = struct {
         for ([_][]const []const u8{ said.reminders, try s.o.hooks.drainAsync(a) }) |list| {
             for (list) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         }
+        try s.ensureStartupInstructions();
         const about = if (s.first) try s.context.wait(s, a) else &.{};
         s.first = false;
         const cut = @min(prompt.general_blocks, about.len);
@@ -1184,6 +1239,7 @@ pub const Session = struct {
             .include_partial = s.o.args.include_partial_messages,
             .fixed_output_limit = s.o.args.overrides.preferences.max_output_tokens != null,
             .drain_input = .{ .ptr = s, .func = drain },
+            .project_messages = .{ .ptr = s, .func = projectMessages },
             .before_request = &s.before_request,
             .on_overflow = s.compactor.onOverflow(),
             .overlay = overlay,
@@ -1281,6 +1337,7 @@ pub const Session = struct {
     // ---- /compact -----------------------------------------------------------
 
     fn compactNow(s: *Session, a: Allocator, extra: []const u8) error{OutOfMemory}!void {
+        try s.ensureStartupInstructions();
         try s.record("");
         s.turn_done = false;
         s.compacted = null;
@@ -1393,6 +1450,7 @@ pub const Session = struct {
         defer arena.deinit();
         const a = arena.allocator();
         s.announce();
+        try s.ensureStartupInstructions();
         s.answering = kindOf(item.input.origin.?);
         defer s.answering = null;
         const texts = try queue.merged(a, item);
@@ -1513,20 +1571,31 @@ const Context = struct {
         const a = x.arena.allocator(); // thread-safe, and the main thread stays out until `done`
         const io = s.rt.io;
         const sources = s.o.args.setting_sources;
-        if (instructions.gitRoot(a, io, s.o.cwd) catch null) |root| {
-            x.is_git = true;
-            x.is_worktree = instructions.isWorktree(a, io, root) catch false;
+        if (!s.o.resumed) {
+            if (instructions.gitRoot(a, io, s.o.cwd) catch null) |root| {
+                x.is_git = true;
+                x.is_worktree = instructions.isWorktree(a, io, root) catch false;
+            }
+            var status = io.async(git_context.collect, .{ a, io, s.o.env, s.o.cwd, &s.scope.cancel });
+            x.collected = instructions.collectDetailed(a, io, .{
+                .user_root = s.o.user_root,
+                .cwd = s.o.cwd,
+                .config_dir_name = s.o.config_dir_name,
+                .user = hasSource(sources, .user),
+                .project = hasSource(sources, .project),
+                .warnings = &x.warnings,
+            }) catch .{};
+            x.git_status = status.await(io);
+        } else {
+            x.collected = instructions.collectDetailed(a, io, .{
+                .user_root = s.o.user_root,
+                .cwd = s.o.cwd,
+                .config_dir_name = s.o.config_dir_name,
+                .user = hasSource(sources, .user),
+                .project = hasSource(sources, .project),
+                .warnings = &x.warnings,
+            }) catch .{};
         }
-        var status = io.async(git_context.collect, .{ a, io, s.o.env, s.o.cwd, &s.scope.cancel });
-        x.collected = instructions.collectDetailed(a, io, .{
-            .user_root = s.o.user_root,
-            .cwd = s.o.cwd,
-            .config_dir_name = s.o.config_dir_name,
-            .user = hasSource(sources, .user),
-            .project = hasSource(sources, .project),
-            .warnings = &x.warnings,
-        }) catch .{};
-        x.git_status = status.await(io);
         return .{};
     }
 
@@ -1537,9 +1606,6 @@ const Context = struct {
 
     fn wait(x: *Context, s: *Session, arena: Allocator) Allocator.Error![]const Block {
         s.rt.pumpUntil(&x.done);
-        for (x.warnings.items) |w| s.say("{s}", .{w});
-        try s.jit_rules.seedStartup(x.collected.loaded_paths, x.collected.rule_bytes_used, x.collected.agents_md_bytes_used);
-        s.o.agents.shareInstructions(x.collected.instructions);
         return prompt.context(arena, .{
             .cwd = s.o.cwd,
             .add_dirs = s.scope.workspace.write_roots[1..], // the first is `cwd`
@@ -1547,8 +1613,6 @@ const Context = struct {
             .is_worktree = x.is_worktree,
             .shell = util.getenv(s.o.env, "SHELL"),
             .model = s.o.model_wire,
-            .instructions = x.collected.instructions,
-            .model_decision_rules = x.collected.model_decision_rules,
             .git_status = x.git_status,
             .date = try prompt.localDate(arena, s.rt.io),
             .bypass = s.o.engine.effectiveMode(s.scope) == .bypass_permissions and s.scope.tools.contains("Bash"),

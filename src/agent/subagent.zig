@@ -100,7 +100,7 @@ pub const Agents = struct {
     /// `--forward-subagent-text`
     forward_text: bool = false,
     /// Where instructions are, for a session that did not load them.
-    instruction_files: struct { user_root: []const u8, cwd: []const u8, user: bool = true, project: bool = true },
+    instruction_files: struct { user_root: []const u8, cwd: []const u8, config_dir_name: []const u8 = ".qoder", user: bool = true, project: bool = true },
     /// AGENTS.md as the main conversation got it.
     shared_instructions: ?[]const u8 = null,
     has_instructions: bool = false,
@@ -678,6 +678,9 @@ const Child = struct {
     /// What the tools were made from.
     generation: u64 = 0,
     parent_tools: *const c.ToolView = undefined,
+    /// Snapshot of main-session instructions captured on the main thread before spawning `prepare`.
+    shared_has_instructions: bool = false,
+    shared_instructions: ?[]const u8 = null,
     ready: Ready = .{},
 
     timer: ?Runtime.TimerId = null,
@@ -914,6 +917,8 @@ const Child = struct {
         });
         if (x.home) |home| try home.follow(x.scope.?);
         if (x.background) x.keepTools();
+        x.shared_has_instructions = s.has_instructions;
+        x.shared_instructions = s.shared_instructions;
         try s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x);
     }
 
@@ -1026,12 +1031,12 @@ const Child = struct {
         // Collected anew: the session may be old, and the directory another.
         x.ready.git_status = git_context.collect(a, io, s.env, cwd, &x.scope.?.cancel);
         if (x.fork != null) return .{}; // as in QC, without AGENTS.md
-        if (s.has_instructions) {
-            x.ready.instructions = s.shared_instructions;
+        if (x.shared_has_instructions) {
+            x.ready.instructions = x.shared_instructions;
         } else {
             var ignored: std.ArrayList([]const u8) = .empty; // `--resume` said it when the session was new
             const f = s.instruction_files;
-            x.ready.instructions = instructions.collect(a, io, .{ .user_root = f.user_root, .cwd = f.cwd, .user = f.user, .project = f.project, .warnings = &ignored }) catch null;
+            x.ready.instructions = instructions.collect(a, io, .{ .user_root = f.user_root, .cwd = f.cwd, .config_dir_name = f.config_dir_name, .user = f.user, .project = f.project, .warnings = &ignored }) catch null;
         }
         return .{};
     }

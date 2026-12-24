@@ -877,6 +877,13 @@ pub const BeforeRequestCont = struct {
     ctx: *anyopaque,
     func: *const fn (*anyopaque, *Runtime, BeforeRequestOutcome) void,
 };
+/// Projects ephemeral request-time context (such as startup instructions) onto
+/// normalized conversation messages without modifying the stored transcript.
+pub const ProjectMessages = struct {
+    ptr: *anyopaque,
+    func: *const fn (*anyopaque, Allocator, []const Message) Allocator.Error![]const Message,
+};
+
 /// Runs before every model request; may finish later through the continuation.
 pub const BeforeRequest = struct {
     ptr: *anyopaque,

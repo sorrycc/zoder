@@ -16,6 +16,7 @@ const types = @import("../model/types.zig");
 const history = @import("../model/history.zig");
 const tokens = @import("../model/tokens.zig");
 const attachments = @import("attachments.zig");
+const instructions_mod = @import("instructions.zig");
 const jit_instructions = @import("jit_instructions.zig");
 const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
@@ -142,7 +143,7 @@ fn dropRounds(a: Allocator, messages: []const Message, n: usize) Allocator.Error
     if (n == 0 or starts.len < 2) return messages;
     const rest = messages[starts[@min(n, starts.len - 1)]..];
     // The agent still has to know where it is.
-    const first = try std.mem.concat(a, Block, &.{ try contextBlocks(a, messages), &.{.{ .text = .{ .text = truncated_text } }} });
+    const first = try std.mem.concat(a, Block, &.{ try contextBlocks(a, messages, true), &.{.{ .text = .{ .text = truncated_text } }} });
     return std.mem.concat(a, Message, &.{ &.{.{ .role = .user, .blocks = first }}, rest });
 }
 
@@ -282,14 +283,16 @@ fn summaryMessage(a: Allocator, summary: []const u8, transcript: ?[]const u8, go
 
 /// The blocks in front of the first prompt that describe the environment,
 /// skipping any per-turn `@` attachments (text, directory, or image) interleaved
-/// before `bypass_text`.
-fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]const Block {
+/// before `bypass_text`. When `keep_startup` is false, legacy embedded startup
+/// instruction blocks are omitted because request-time projection supplies them.
+fn contextBlocks(a: Allocator, messages: []const Message, keep_startup: bool) Allocator.Error![]const Block {
     if (messages.len == 0 or messages[0].role != .user) return &.{};
     const blocks = messages[0].blocks;
     var out: std.ArrayList(Block) = .empty;
     var i: usize = 0;
     while (i < blocks.len and blocks[i] == .text) : (i += 1) {
         const text = blocks[i].text.text;
+        if (!keep_startup and (instructions_mod.isStartupInstructionsBlock(text) or instructions_mod.isModelDecisionRulesBlock(text))) continue;
         if (std.mem.startsWith(u8, text, attachments.tool_pair_prefix)) {
             var saw_image = false;
             while (i + 1 < blocks.len and (blocks[i + 1] == .image or (blocks[i + 1] == .text and std.mem.eql(u8, blocks[i + 1].text.text, recovery.omitted_image_placeholder)))) {
@@ -363,8 +366,14 @@ pub const Compactor = struct {
     engine: ?*Engine = null,
     /// Where the summary sends the model for details.
     store: ?*const Store = null,
+    /// Ephemeral startup-instruction projection for outbound requests and counts.
+    project_messages: ?c.ProjectMessages = null,
     /// What the model has to hear again, because the summary does not say it.
     retell: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8 } = null,
+
+    fn project(m: *const Compactor, a: Allocator, messages: []const Message) Allocator.Error![]const Message {
+        return if (m.project_messages) |p| p.func(p.ptr, a, messages) else messages;
+    }
 
     pub fn beforeRequest(m: *Compactor) c.BeforeRequest {
         return .{ .ptr = m, .func = check };
@@ -429,7 +438,7 @@ pub const Compactor = struct {
     fn moreRounds(m: *Compactor, a: Allocator, scope: *const c.Scope, e: types.ModelError) Allocator.Error!usize {
         const dropped = scope.compaction.dropped_rounds;
         const provider = if (scope.selection) |s| s.provider.id else std.mem.sliceTo(scope.model_key, '/');
-        const all = try history.normalize(a, try m.log.messagesFor(a, null, scope.recovery), provider);
+        const all = try m.project(a, try history.normalize(a, try m.log.messagesFor(a, null, scope.recovery), provider));
         const starts = try rounds(a, all);
         if (dropped >= starts.len) return 0;
         const rest = all[starts[dropped]..];
@@ -527,7 +536,7 @@ const Job = struct {
             .session_id = "",
             .request_id = "",
             .system = j.m.system,
-            .messages = j.all,
+            .messages = try j.m.project(a, j.all),
             .tools = try j.scope.tools.specs(j.m.svc.registry, a),
             .cancel = &j.scope.cancel,
         });
@@ -607,7 +616,8 @@ const Job = struct {
         const base = j.all[0 .. j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0];
         const provider = j.selection.provider.id;
         const tools = try j.scope.tools.specs(j.m.svc.registry, a);
-        const base_kept = try dropRounds(a, try history.normalizeWithTools(a, base, provider, tools), j.dropped);
+        const base_norm = try j.m.project(a, try history.normalizeWithTools(a, base, provider, tools));
+        const base_kept = try dropRounds(a, base_norm, j.dropped);
         const kept = if (j.strip_images) try stripImages(a, base_kept) else base_kept;
         const request_id = ids.newUuid(j.m.rt.io);
         const last = try textMessage(a, try directiveText(a, j.selection.model.id, j.extra, j.retried));
@@ -697,7 +707,8 @@ const Job = struct {
         const a = j.arena.allocator();
         const transcript = if (j.m.store) |s| s.path() else null;
         var first: std.ArrayList(Block) = .empty;
-        try first.appendSlice(a, try contextBlocks(a, j.all));
+        const keep_startup = j.m.project_messages == null;
+        try first.appendSlice(a, try contextBlocks(a, j.all, keep_startup));
         if (first.items.len > 0) {
             const last = &first.items[first.items.len - 1];
             if (last.* == .text and std.mem.endsWith(u8, last.text.text, "\n</system-reminder>")) {
@@ -712,7 +723,7 @@ const Job = struct {
         try j.messages.append(a, .{ .role = .user, .blocks = first.items });
         try j.messages.appendSlice(a, j.parts.tail);
         try j.messages.appendSlice(a, j.parts.unanswered);
-        if (tokens.messages(j.messages.items) >= j.count) return j.fail("The summary is not shorter than the conversation.");
+        if (tokens.messages(try j.m.project(a, j.messages.items)) >= j.count) return j.fail("The summary is not shorter than the conversation.");
 
         // Files that the agent used last come back, unless it still sees them.
         j.shown = try shownFiles(a, j.parts.tail, j.scope.cwd);
@@ -780,7 +791,7 @@ const Job = struct {
         };
         if (restored.items.len > 0) {
             try j.messages.append(a, .{ .role = .user, .blocks = restored.items });
-            if (tokens.messages(j.messages.items) >= j.count) {
+            if (tokens.messages(try j.m.project(a, j.messages.items)) >= j.count) {
                 _ = j.messages.pop();
                 for (j.files) |*f| f.text = null;
             }
@@ -794,7 +805,7 @@ const Job = struct {
         const uuids = try a.alloc(c.Uuid, j.messages.items.len);
         for (uuids) |*u| u.* = ids.newUuid(j.m.rt.io);
         j.boundary = ids.newUuid(j.m.rt.io);
-        const after = tokens.messages(j.messages.items);
+        const after = tokens.messages(try j.m.project(a, j.messages.items));
         j.after = after;
         const summarized = j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0;
         const kept = j.parts.tail.len + j.parts.unanswered.len;
@@ -862,7 +873,8 @@ const Job = struct {
             }) });
         }
         const first = j.messages.items[0].blocks;
-        for (first[(try contextBlocks(a, j.all)).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
+        const keep_startup = j.m.project_messages == null;
+        for (first[(try contextBlocks(a, j.all, keep_startup)).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
         log.vtable.barrier(log.ptr, j.cont(written));
     }
 
@@ -1092,9 +1104,24 @@ test "compact: contextBlocks skips per-turn @ attachments and keeps bypass remin
         .{ .text = .{ .text = "check @a.txt @pic.png" } },
     };
     const msgs = [_]Message{.{ .role = .user, .blocks = &blocks }};
-    const kept = try contextBlocks(arena.allocator(), &msgs);
+    const kept = try contextBlocks(arena.allocator(), &msgs, false);
     try expectEqual(3, kept.len);
     try std.testing.expect(std.mem.startsWith(u8, kept[2].text.text, "<system-reminder>\nWhile bypass"));
+
+    // Legacy startup instruction blocks are omitted when keep_startup=false and preserved when keep_startup=true.
+    const with_startup = [_]Block{
+        .{ .text = .{ .text = "<system-reminder>\n# Environment\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nOLD\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# modelDecisionRules\n- /a: rule\n</system-reminder>\n\n" } },
+        .{ .text = .{ .text = "<system-reminder>\nToday's date is 2026-01-02.\n</system-reminder>\n" } },
+        .{ .text = .{ .text = "hi" } },
+    };
+    const legacy_msgs = [_]Message{.{ .role = .user, .blocks = &with_startup }};
+    const without_startup = try contextBlocks(arena.allocator(), &legacy_msgs, false);
+    try expectEqual(2, without_startup.len);
+    try std.testing.expect(std.mem.startsWith(u8, without_startup[1].text.text, "<system-reminder>\nToday's date"));
+    const with_kept = try contextBlocks(arena.allocator(), &legacy_msgs, true);
+    try expectEqual(4, with_kept.len);
 }
 
 test "compact: inline images are stripped for the summary request" {

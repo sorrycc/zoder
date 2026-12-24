@@ -123,6 +123,49 @@ pub const Tracker = struct {
         t.agents_md_bytes_used = t.startup_agents_md_bytes;
     }
 
+    /// Replaces startup-loaded canonical paths and startup instruction budgets
+    /// with the current on-disk startup set (on startup, resume, and after
+    /// compaction), recomputing used bytes across non-startup on-demand items.
+    pub fn replaceStartup(
+        t: *Tracker,
+        loaded_paths: []const []const u8,
+        rule_bytes_used: usize,
+        agents_md_bytes_used: usize,
+    ) Allocator.Error!void {
+        t.startup_seen.clearRetainingCapacity();
+        const a = t.arena.allocator();
+        for (loaded_paths) |p| {
+            const owned = try a.dupe(u8, p);
+            try t.startup_seen.put(t.gpa, owned, {});
+        }
+        t.startup_rule_bytes = @min(rule_bytes_used, instructions.rule_total_budget);
+        t.startup_agents_md_bytes = @min(agents_md_bytes_used, instructions.project_total_budget);
+
+        var used_rules = t.startup_rule_bytes;
+        var used_agents_md = t.startup_agents_md_bytes;
+        if (t.loaded.items.len > 0) {
+            var scratch: std.heap.ArenaAllocator = .init(t.gpa);
+            defer scratch.deinit();
+            const sa = scratch.allocator();
+            for (t.loaded.items) |item| {
+                if (t.startup_seen.contains(item.real_path)) continue;
+                const raw = readUtf8(sa, t.io, item.path) catch continue;
+                switch (item.kind) {
+                    .rule => {
+                        const body = instructions.stripRuleFrontmatter(raw);
+                        used_rules = @min(instructions.rule_total_budget, used_rules + @min(body.len, instructions.rule_file_budget));
+                    },
+                    .agents_md => {
+                        used_agents_md = @min(instructions.project_total_budget, used_agents_md + @min(raw.len, instructions.project_file_budget));
+                    },
+                    .agents_local_md => {},
+                }
+            }
+        }
+        t.rule_bytes_used = used_rules;
+        t.agents_md_bytes_used = used_agents_md;
+    }
+
     /// Inspects `accessed_path` (absolute) within `workspace_roots` and queues
     /// any newly matching on-demand instructions for the next `drain` call.
     pub fn noteAccess(t: *Tracker, accessed_path: []const u8, workspace_roots: []const []const u8) Allocator.Error!void {
@@ -382,6 +425,7 @@ pub const Tracker = struct {
         var used_rules = t.startup_rule_bytes;
         var used_agents_md = t.startup_agents_md_bytes;
         for (t.loaded.items) |item| {
+            if (t.startup_seen.contains(item.real_path)) continue;
             if (!surviving_set.contains(item.real_path)) continue;
             switch (item.kind) {
                 .rule => {
@@ -410,6 +454,7 @@ pub const Tracker = struct {
 
         var sections: std.ArrayList([]const u8) = .empty;
         for (t.loaded.items) |item| {
+            if (t.startup_seen.contains(item.real_path)) continue;
             if (surviving_set.contains(item.real_path)) continue;
             if (try t.isReadDenied(a, item.path)) continue;
             if (try t.renderItem(a, item, budgets)) |section| {
@@ -1340,4 +1385,64 @@ test "jit_instructions: review hardening (classifyPath aliases, omitted startup 
     try tracker.noteAccess(try e.pathOf("extra/pkg/f.txt"), eff_roots);
     const out_extra = (try tracker.drain(a)).?;
     try std.testing.expect(std.mem.find(u8, out_extra, "RUNTIME-EXTRA") != null);
+}
+
+test "jit_instructions: replaceStartup updates startup set and prevents losing or doubling subdir instructions" {
+    var e: TestEnv = try .init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+
+    try e.write("repo/.git/HEAD", "");
+    try e.write("repo/AGENTS.md", "ROOT-OLD\n");
+    try e.write("repo/sub/AGENTS.md", "SUB-99\n");
+    try e.write("repo/sub/a.txt", "a\n");
+    try e.write("repo/sub/b.txt", "b\n");
+    try e.write("repo/other/AGENTS.md", "OTHER-77\n");
+    try e.write("repo/other/f.txt", "f\n");
+
+    const repo = try e.pathOf("repo");
+    const user_root = try e.pathOf("home/.qoder");
+    const sub_agents = try e.pathOf("repo/sub/AGENTS.md");
+    const other_agents = try e.pathOf("repo/other/AGENTS.md");
+
+    // Simulate resuming a session where sub/AGENTS.md was previously loaded on demand
+    // and repo/AGENTS.md previously imported other/AGENTS.md at startup.
+    const old_startup_block = try std.fmt.allocPrint(
+        a,
+        "<system-reminder>\nContents of {s} (project instructions, checked into the codebase):\n\nROOT-OLD\n\nContents of {s} (project instructions, checked into the codebase):\n\nOTHER-77\n</system-reminder>\n",
+        .{ try e.pathOf("repo/AGENTS.md"), other_agents },
+    );
+    const sub_mem = try std.fmt.allocPrint(a, "<system-reminder>\nMemory: {s}:\n\nSUB-99\n</system-reminder>", .{sub_agents});
+    const entries = [_]c.Entry{
+        .{ .uuid = "11111111-2222-4333-8444-555555555551".*, .parent = null, .timestamp_ms = 1, .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = old_startup_block } }} } },
+        .{ .uuid = "11111111-2222-4333-8444-555555555552".*, .parent = "11111111-2222-4333-8444-555555555551".*, .timestamp_ms = 2, .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = sub_mem } }} }, .meta = .{ .synthetic = true } },
+    };
+
+    var tracker: Tracker = .init(std.testing.allocator, std.testing.io, .{ .user_root = user_root });
+    defer tracker.deinit();
+    try tracker.restoreFromEntries(&entries);
+
+    // Now replaceStartup with current startup set where other/AGENTS.md is no longer imported.
+    var warnings: std.ArrayList([]const u8) = .empty;
+    const current = try instructions.collectDetailed(a, std.testing.io, .{ .user_root = user_root, .cwd = repo, .warnings = &warnings });
+    try tracker.replaceStartup(current.loaded_paths, current.rule_bytes_used, current.agents_md_bytes_used);
+
+    // Accessing sub/b.txt does NOT double sub/AGENTS.md (still tracked in loaded_set).
+    try tracker.noteAccess(try e.pathOf("repo/sub/b.txt"), &.{repo});
+    try std.testing.expect((try tracker.drain(a)) == null);
+
+    // Accessing other/f.txt NOW loads other/AGENTS.md because old startup_seen was replaced.
+    try tracker.noteAccess(try e.pathOf("repo/other/f.txt"), &.{repo});
+    const loaded_other = (try tracker.drain(a)).?;
+    try std.testing.expect(std.mem.find(u8, loaded_other, "OTHER-77") != null);
+
+    // Now root AGENTS.md adds @sub/AGENTS.md before compaction: replaceStartup + reconcileAfterCompact
+    // must skip sub/AGENTS.md (not double it) while still re-emitting other/AGENTS.md.
+    try e.write("repo/AGENTS.md", "ROOT-NEW\n@sub/AGENTS.md\n");
+    const post = try instructions.collectDetailed(a, std.testing.io, .{ .user_root = user_root, .cwd = repo, .warnings = &warnings });
+    try tracker.replaceStartup(post.loaded_paths, post.rule_bytes_used, post.agents_md_bytes_used);
+    const summary_only = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = .{ .text = "Summary" } }} }};
+    const reemitted = (try tracker.reconcileAfterCompact(a, &summary_only)).?;
+    try std.testing.expect(std.mem.find(u8, reemitted, "SUB-99") == null);
+    try std.testing.expect(std.mem.find(u8, reemitted, "OTHER-77") != null);
 }

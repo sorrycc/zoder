@@ -734,6 +734,7 @@ const App = struct {
             .instruction_files = .{
                 .user_root = plan.paths.user_root,
                 .cwd = plan.cwd,
+                .config_dir_name = plan.paths.dir_name,
                 .user = readsFrom(args.setting_sources, .user),
                 .project = readsFrom(args.setting_sources, .project),
             },

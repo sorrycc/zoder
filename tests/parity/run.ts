@@ -83,8 +83,14 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   }
   // The runs of one scenario share their directories and the reply script.
   const outcomes: { exit: number | null; stdout: string; stderr: string }[] = [];
-  for (const run of [s.args, ...(s.then ?? [])]) {
-    const args = run.map((a) => fill(a.replaceAll('<ws>', paths.cwd)));
+  const runs = [s.args, ...(s.then ?? [])];
+  for (let i = 0; i < runs.length; i++) {
+    if (i > 0 && s.between?.[i - 1]) {
+      const step = fill(s.between[i - 1]!.replaceAll('<ws>', paths.cwd));
+      const r = Bun.spawnSync(['sh', '-c', step], { cwd: paths.cwd, env: { ...env, PATH: env.PATH ? `${env.PATH}:${baseEnv.PATH}` : baseEnv.PATH } });
+      if (r.exitCode !== 0) throw new Error(`${s.name}: between[${i - 1}] failed: ${r.stderr}`);
+    }
+    const args = runs[i].map((a) => fill(a.replaceAll('<ws>', paths.cwd)));
     if (s.model !== null && !args.includes('-m')) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
     if (!args.includes('-o') && s.format !== 'settings') args.push('--output-format', s.format ?? 'stream-json');
     const cmd = side === 'zig' ? [binary, ...args] : [process.execPath, join(qcDir, 'packages/cli/bin.ts'), ...args];

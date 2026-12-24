@@ -41,6 +41,8 @@ export interface Scenario {
   slow?: boolean;
   /** Arguments of further runs in the same directories; `exit` is that of the last. */
   then?: string[][];
+  /** Optional shell scripts run in the working directory before each `then[i]` run. */
+  between?: (string | undefined)[];
   /** Compare frames of background tasks without their position. */
   unordered?: boolean;
 }
@@ -2803,4 +2805,304 @@ PY`;
       },
     ];
   })(),
+  // ---- C3: resumed and compacted sessions use current AGENTS.md and rules
+  {
+    name: 'agents-md-resume-changed',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: {
+      '~/.qoder/AGENTS.md': 'USER_OLD\n',
+      '~/.qoder/rules/u.md': 'USER_RULE_OLD\n',
+      'AGENTS.md': 'PROJ_OLD\n@docs/imp.md\n',
+      'docs/imp.md': 'IMP_OLD\n',
+      'AGENTS.local.md': 'LOCAL_OLD\n',
+      '.qoder/rules/a.md': 'PROJ_RULE_OLD\n',
+      '.qoder/rules/m.md': md('trigger: model_decision\ndescription: OLD_DESC', 'BODY_OLD'),
+    },
+    replies: [say('one'), say('two')],
+    between: [
+      `printf 'USER_NEW\\n' > "$HOME/.qoder/AGENTS.md" && ` +
+        `printf 'USER_RULE_NEW\\n' > "$HOME/.qoder/rules/u.md" && ` +
+        `printf 'PROJ_NEW\\n@docs/imp.md\\n' > AGENTS.md && ` +
+        `printf 'IMP_NEW\\n' > docs/imp.md && ` +
+        `printf 'LOCAL_NEW\\n' > AGENTS.local.md && ` +
+        `printf 'PROJ_RULE_NEW\\n' > .qoder/rules/a.md && ` +
+        `printf -- '---\\ntrigger: model_decision\\ndescription: NEW_DESC\\n---\\nBODY_NEW\\n' > .qoder/rules/m.md`,
+    ],
+    then: [['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'agents-md-resume-continue',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: {
+      'AGENTS.md': 'ROOT\n@docs/imp.md\n',
+      'docs/imp.md': 'IMPORT_V1\n',
+    },
+    replies: [say('one'), say('two')],
+    between: [`printf 'IMPORT_V2\\n' > docs/imp.md`],
+    then: [['-p', 'second', '--continue']],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'agents-md-resume-added',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    replies: [say('one'), say('two')],
+    between: [
+      `mkdir -p .qoder/rules "$HOME/.qoder/rules" docs && ` +
+        `printf 'USER_ADDED\\n' > "$HOME/.qoder/AGENTS.md" && ` +
+        `printf 'IMP_ADDED\\n' > docs/imp.md && ` +
+        `printf 'PROJ_ADDED\\n@docs/imp.md\\n' > AGENTS.md && ` +
+        `printf 'LOCAL_ADDED\\n' > AGENTS.local.md && ` +
+        `printf 'RULE_ADDED\\n' > .qoder/rules/a.md && ` +
+        `printf -- '---\\ntrigger: model_decision\\ndescription: ADDED_DESC\\n---\\nBODY\\n' > .qoder/rules/m.md`,
+    ],
+    then: [['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'agents-md-resume-deleted',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: {
+      '~/.qoder/AGENTS.md': 'USER_GONE\n',
+      'AGENTS.md': 'PROJ_GONE\n',
+      'AGENTS.local.md': 'LOCAL_GONE\n',
+      '.qoder/rules/a.md': 'RULE_GONE\n',
+      '.qoder/rules/m.md': md('trigger: model_decision\ndescription: GONE_DESC', 'BODY'),
+    },
+    replies: [say('one'), say('two')],
+    between: [`rm -f "$HOME/.qoder/AGENTS.md" AGENTS.md AGENTS.local.md .qoder/rules/a.md .qoder/rules/m.md`],
+    then: [['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'agents-md-resume-emptied',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: { 'AGENTS.md': 'WAS_PRESENT\n' },
+    replies: [say('one'), say('two')],
+    between: [`printf '   \\n\\t\\n' > AGENTS.md`],
+    then: [['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'agents-md-resume-unchanged',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: {
+      '~/.qoder/AGENTS.md': 'STABLE_USER\n',
+      'AGENTS.md': 'STABLE_PROJ\n',
+      '.qoder/rules/a.md': 'STABLE_RULE\n',
+      '.qoder/rules/m.md': md('trigger: model_decision\ndescription: STABLE_DESC', 'BODY'),
+    },
+    replies: [say('one'), say('two')],
+    then: [['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 2,
+    zigCheck: (zig) => {
+      const m0 = JSON.stringify(zig.requests[0]?.body?.messages?.[1]);
+      const m1 = JSON.stringify(zig.requests[1]?.body?.messages?.[1]);
+      return m0 === m1 ? [] : ['first user message changed across unchanged resume (breaks prompt caching)'];
+    },
+  },
+  {
+    name: 'agents-md-resume-fork-and-cwd',
+    args: ['-p', 'first', '-w', 'sub', '--session-id', sessionId],
+    setup: 'mkdir -p .git sub',
+    files: { 'AGENTS.md': 'ROOT_V1\n', 'sub/AGENTS.md': 'SUB_V1\n' },
+    replies: [say('one'), say('two'), say('three')],
+    between: [
+      `printf 'ROOT_V2\\n' > AGENTS.md && printf 'SUB_V2\\n' > sub/AGENTS.md`,
+      `printf 'ROOT_V3\\n' > AGENTS.md && printf 'SUB_V3\\n' > sub/AGENTS.md`,
+    ],
+    then: [
+      ['-p', 'forked', '-w', 'sub', '--resume', sessionId, '--fork-session', '--session-id', otherId],
+      ['-p', 'orig', '-w', 'sub', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'agents-md-resume-subdir-jit',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: {
+      'AGENTS.md': 'ROOT_V1\n',
+      'sub/AGENTS.md': 'SUB_99\n',
+      'sub/file.txt': 'one\n',
+      'sub/other.txt': 'two\n',
+    },
+    replies: [
+      use(['Read', { file_path: '<ws>/sub/file.txt' }]),
+      say('one'),
+      use(['Read', { file_path: '<ws>/sub/other.txt' }]),
+      say('two'),
+    ],
+    between: [`printf 'ROOT_V2\\n' > AGENTS.md`],
+    then: [['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'agents-md-resume-legacy-transcript',
+    args: ['-p', 'first', '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: { 'AGENTS.md': 'INITIAL_AGENTS\n' },
+    replies: [say('one'), say('two'), say('three')],
+    between: [
+      `printf 'CURRENT_AGENTS\\n' > AGENTS.md && python3 - << 'PY'\n` +
+        `import json, os, re, pathlib\n` +
+        `cwd = os.getcwd()\n` +
+        `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qodercli-zig' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `if p.exists():\n` +
+        `    lines = p.read_text().splitlines()\n` +
+        `    old_i = {'type': 'text', 'text': '<system-reminder>\\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\\n\\nContents of ' + cwd + '/AGENTS.md (project instructions, checked into the codebase):\\n\\nLEGACY_STALE\\n</system-reminder>\\n'}\n` +
+        `    old_m = {'type': 'text', 'text': "<system-reminder>\\nAs you answer the user's questions, you can use the following context:\\n# modelDecisionRules\\n- /old: stale\\n</system-reminder>\\n\\n"}\n` +
+        `    out = []\n` +
+        `    injected = False\n` +
+        `    for l in lines:\n` +
+        `        o = json.loads(l)\n` +
+        `        if not injected and o.get('type') == 'user' and isinstance(o.get('message', {}).get('content'), list):\n` +
+        `            c = o['message']['content']\n` +
+        `            idx = next((i for i, b in enumerate(c) if isinstance(b, dict) and str(b.get('text', '')).startswith("<system-reminder>\\nToday's date is ")), len(c) - 1)\n` +
+        `            c[idx:idx] = [old_i, old_m]\n` +
+        `            injected = True\n` +
+        `        out.append(json.dumps(o))\n` +
+        `    p.write_text('\\n'.join(out) + '\\n')\n` +
+        `PY`,
+      // Verify resuming did not rewrite the old entry on disk.
+      `python3 - << 'PY'\n` +
+        `import os, re, pathlib, sys\n` +
+        `cwd = os.getcwd()\n` +
+        `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qodercli-zig' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `if p.exists() and 'LEGACY_STALE' not in p.read_text():\n` +
+        `    sys.exit('old transcript entry was rewritten')\n` +
+        `PY`,
+    ],
+    then: [
+      ['-p', 'second', '--resume', sessionId],
+      ['-p', 'third', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 3,
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      for (const idx of [1, 2]) {
+        const raw = JSON.stringify(zig.requests[idx]?.body?.messages?.[1]);
+        if (!raw.includes('CURRENT_AGENTS')) errs.push(`req[${idx}] missing CURRENT_AGENTS on legacy resume`);
+        if (raw.includes('LEGACY_STALE')) errs.push(`req[${idx}] stale LEGACY_STALE leaked on legacy resume`);
+        if (raw.includes('modelDecisionRules')) errs.push(`req[${idx}] stale modelDecisionRules leaked on legacy resume`);
+      }
+      return errs;
+    },
+  },
+  {
+    name: 'agents-md-auto-compact-refresh',
+    unordered: true,
+    differs: counts(5),
+    args: ['-p', 'hi', '--yolo'],
+    provider: small,
+    setup: 'mkdir -p .git',
+    settings: hooks({
+      PreCompact: [sh(`printf 'AFTER_AUTO_COMPACT\\n' > AGENTS.md && printf 'RULE_AFTER\\n' > .qoder/rules/a.md`)],
+    }),
+    files: {
+      'AGENTS.md': 'BEFORE_AUTO_COMPACT\n',
+      '.qoder/rules/a.md': 'RULE_BEFORE\n',
+      b1: 'one\n',
+      b2: 'two\n',
+      b3: 'three\n',
+    },
+    replies: [
+      use(['Read', { file_path: '<ws>/b1' }]),
+      sized(use(['Read', { file_path: '<ws>/b2' }]), 45_000),
+      say('<summary>SUM</summary>'),
+      use(['Read', { file_path: '<ws>/b3' }]),
+      say('fin'),
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'agents-md-overflow-compact-refresh',
+    unordered: true,
+    differs: counts(5),
+    args: ['-p', 'hi', '--yolo'],
+    setup: 'mkdir -p .git',
+    settings: hooks({
+      PreCompact: [sh(`printf 'AFTER_OVERFLOW_COMPACT\\n' > AGENTS.md`)],
+    }),
+    files: {
+      'AGENTS.md': 'BEFORE_OVERFLOW_COMPACT\n',
+      b1: 'one is long\n'.repeat(900),
+      b2: 'two\n',
+    },
+    replies: [
+      use(['Read', { file_path: '<ws>/b1' }]),
+      sized(use(['Read', { file_path: '<ws>/b2' }]), 15_000),
+      tooLong,
+      say('<summary>SUM</summary>'),
+      say('fin'),
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'agents-md-manual-compact-refresh',
+    differs: [...counts(6), 'stdout[9].usage.input_tokens', 'stdout[9].usage.output_tokens'],
+    args: [...streamIn, '--yolo'],
+    setup: 'mkdir -p .git',
+    settings: hooks({
+      PreCompact: [sh(`printf 'AFTER_MANUAL_COMPACT\\n' > AGENTS.md`)],
+    }),
+    files: { 'AGENTS.md': 'BEFORE_MANUAL_COMPACT\n' },
+    stdin: user('first ' + 'long '.repeat(400)) + user('/compact') + user('second'),
+    replies: [sized(say('one'), 5_000), say('<summary>S</summary>'), say('two')],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'agents-md-manual-compact-resume',
+    differs: [...counts(6), 'stdout[9].usage.input_tokens', 'stdout[9].usage.output_tokens'],
+    args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId],
+    setup: 'mkdir -p .git',
+    files: { 'AGENTS.md': 'MANUAL_V1\n' },
+    replies: [say('one'), say('<summary>S</summary>'), say('two')],
+    between: [
+      `printf 'MANUAL_V2\\n' > AGENTS.md`,
+      `printf 'MANUAL_V3\\n' > AGENTS.md`,
+    ],
+    then: [
+      ['-p', '/compact', '--resume', sessionId],
+      ['-p', 'second', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'agents-md-resume-subagent',
+    args: ['-p', 'first', '--session-id', sessionId, '--yolo'],
+    setup: 'mkdir -p .git',
+    files: { 'AGENTS.md': 'SUBAGENT_V1\n' },
+    replies: [
+      say('one'),
+      use(agent('check')),
+      say('done'),
+    ],
+    agents: { check: [say('sub ok')] },
+    between: [`printf 'SUBAGENT_V2\\n' > AGENTS.md`],
+    then: [['-p', 'second', '--resume', sessionId, '--yolo']],
+    exit: 0,
+    requests: 4,
+  },
 ];

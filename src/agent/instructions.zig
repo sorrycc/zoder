@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const types = @import("../model/types.zig");
 const json = @import("../base/json.zig");
 const glob = @import("../base/glob.zig");
 const util = @import("../base/util.zig");
@@ -28,6 +29,99 @@ pub const max_file_bytes = 4 << 20;
 const max_brace_expansions = 256;
 
 const header = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
+const startup_instructions_prefix = "<system-reminder>\n" ++ header;
+const model_decision_prefix =
+    "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# modelDecisionRules\n";
+const environment_prefix = "<system-reminder>\n# Environment\n";
+
+/// Ephemeral startup instruction blocks projected onto the leading user
+/// message of outbound model requests (never persisted to new transcripts).
+pub const StartupBlocks = struct {
+    instructions: ?[]const u8 = null,
+    model_decision_rules: ?[]const u8 = null,
+};
+
+pub fn isStartupInstructionsBlock(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, startup_instructions_prefix);
+}
+
+pub fn isModelDecisionRulesBlock(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, model_decision_prefix);
+}
+
+fn isLegacyStartupBlock(text: []const u8) bool {
+    return isStartupInstructionsBlock(text) or isModelDecisionRulesBlock(text);
+}
+
+fn isPrePrefixAfterEnvironment(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "<system-reminder>\nYou are powered by the model ") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nAvailable agent types for the Agent tool:\n") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nNew agent types available:") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nAgent types no longer available:") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nThe following skills are available for use with the Skill tool:") or
+        std.mem.startsWith(u8, text, "<system-reminder>\n# MCP Server Instructions\n") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nThe following MCP servers have disconnected.") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nMCP lazy-loading is active.") or
+        std.mem.startsWith(u8, text, "<system-reminder>\nMCP tool catalog update.");
+}
+
+/// Projects `startup` onto `messages[0]` at the stability-ordered slot used by
+/// QC (`reorderLeadingSegmentForAPI`), stripping any legacy embedded startup
+/// instruction blocks from older transcripts without mutating `messages`.
+pub fn projectMessages(a: Allocator, messages: []const types.Message, startup: StartupBlocks) Allocator.Error![]const types.Message {
+    if (messages.len == 0 or messages[0].role != .user) return messages;
+    const blocks = messages[0].blocks;
+
+    // Locate `# Environment` within the leading `<system-reminder>` prefix.
+    var env_idx: ?usize = null;
+    for (blocks, 0..) |b, idx| {
+        if (b != .text) break;
+        const t = b.text.text;
+        if (!std.mem.startsWith(u8, t, "<system-reminder>")) break;
+        if (std.mem.startsWith(u8, t, environment_prefix)) {
+            env_idx = idx;
+            break;
+        }
+        if (std.mem.startsWith(u8, t, "<system-reminder>\nToday's date is ") or
+            std.mem.startsWith(u8, t, "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\n") or
+            std.mem.startsWith(u8, t, "<system-reminder>\nMemory: ") or
+            std.mem.startsWith(u8, t, "<system-reminder>\n[tool_use: ") or
+            std.mem.startsWith(u8, t, "<system-reminder>\nWhile bypass permissions mode is active:\n"))
+        {
+            break;
+        }
+    }
+
+    var out_blocks: std.ArrayList(types.Block) = .empty;
+    var stripped = false;
+    var i: usize = 0;
+
+    if (env_idx) |e_idx| {
+        try out_blocks.appendSlice(a, blocks[0 .. e_idx + 1]);
+        i = e_idx + 1;
+        while (i < blocks.len and blocks[i] == .text and isPrePrefixAfterEnvironment(blocks[i].text.text)) : (i += 1) {
+            try out_blocks.append(a, blocks[i]);
+        }
+        while (i < blocks.len and blocks[i] == .text and isLegacyStartupBlock(blocks[i].text.text)) : (i += 1) {
+            stripped = true;
+        }
+    } else {
+        while (i + 1 < blocks.len and blocks[i] == .text and isLegacyStartupBlock(blocks[i].text.text)) : (i += 1) {
+            stripped = true;
+        }
+    }
+
+    const adding = startup.instructions != null or startup.model_decision_rules != null;
+    if (!stripped and !adding) return messages;
+
+    if (startup.instructions) |text| try out_blocks.append(a, .{ .text = .{ .text = text } });
+    if (startup.model_decision_rules) |text| try out_blocks.append(a, .{ .text = .{ .text = text } });
+    try out_blocks.appendSlice(a, blocks[i..]);
+
+    const out = try a.dupe(types.Message, messages);
+    out[0].blocks = out_blocks.items;
+    return out;
+}
 
 const Tier = enum {
     user,
@@ -1354,4 +1448,72 @@ test "instructions: comments and unreadable files" {
     if (builtin.os.tag.isDarwin()) {
         try std.testing.expectEqualStrings("src/a.ts", (try relativeForMatch(a, "/tmp/cafe\u{0301}", "/tmp/caf\u{00e9}/src/a.ts")).?);
     }
+}
+
+test "instructions: projectMessages slot order, legacy stripping and QC transcripts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const txt = struct {
+        fn b(s: []const u8) types.Block {
+            return .{ .text = .{ .text = s } };
+        }
+    }.b;
+
+    const hook = "<system-reminder>\nSessionStart hook additional context: hi\n</system-reminder>\n";
+    const env = "<system-reminder>\n# Environment\nYou have been invoked\n</system-reminder>\n";
+    const model = "<system-reminder>\nYou are powered by the model m1.\n</system-reminder>\n";
+    const agents_b = "<system-reminder>\nAvailable agent types for the Agent tool:\n- Explore\n</system-reminder>\n";
+    const skills_b = "<system-reminder>\nThe following skills are available for use with the Skill tool:\n</system-reminder>\n";
+    const mcp_b = "<system-reminder>\nMCP lazy-loading is active.\n</system-reminder>\n";
+    const old_inst = "<system-reminder>\n" ++ header ++ "\n\nOLD\n</system-reminder>\n";
+    const new_inst = "<system-reminder>\n" ++ header ++ "\n\nNEW\n</system-reminder>\n";
+    const old_md = model_decision_prefix ++ "- /a: old\n</system-reminder>\n\n";
+    const new_md = model_decision_prefix ++ "- /b: new\n</system-reminder>\n\n";
+    const git_b = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nmain\n</system-reminder>\n";
+    const date_b = "<system-reminder>\nToday's date is 2026-12-24.\n</system-reminder>\n";
+    const bypass_b = "<system-reminder>\nWhile bypass permissions mode is active:\n</system-reminder>\n";
+
+    // 1. Fresh/resumed new-format transcript inserts after MCP and before gitStatus/date.
+    const fresh = [_]types.Message{.{ .role = .user, .blocks = &.{ txt(hook), txt(env), txt(model), txt(agents_b), txt(skills_b), txt(mcp_b), txt(git_b), txt(date_b), txt(bypass_b), txt("hi") } }};
+    const p1 = try projectMessages(a, &fresh, .{ .instructions = new_inst, .model_decision_rules = new_md });
+    try std.testing.expectEqual(@as(usize, 12), p1[0].blocks.len);
+    try std.testing.expectEqualStrings(mcp_b, p1[0].blocks[5].text.text);
+    try std.testing.expectEqualStrings(new_inst, p1[0].blocks[6].text.text);
+    try std.testing.expectEqualStrings(new_md, p1[0].blocks[7].text.text);
+    try std.testing.expectEqualStrings(git_b, p1[0].blocks[8].text.text);
+
+    // 2. Legacy transcript with old embedded instructions + modelDecisionRules replaces them cleanly.
+    const legacy = [_]types.Message{.{ .role = .user, .blocks = &.{ txt(env), txt(model), txt(skills_b), txt(old_inst), txt(old_md), txt(date_b), txt("first") } }};
+    const p2 = try projectMessages(a, &legacy, .{ .instructions = new_inst, .model_decision_rules = new_md });
+    try std.testing.expectEqual(@as(usize, 7), p2[0].blocks.len);
+    try std.testing.expectEqualStrings(new_inst, p2[0].blocks[3].text.text);
+    try std.testing.expectEqualStrings(new_md, p2[0].blocks[4].text.text);
+    try std.testing.expectEqualStrings(date_b, p2[0].blocks[5].text.text);
+
+    // 3. Deleted/emptied files strip legacy blocks and insert nothing.
+    const p3 = try projectMessages(a, &legacy, .{});
+    try std.testing.expectEqual(@as(usize, 5), p3[0].blocks.len);
+    try std.testing.expectEqualStrings(skills_b, p3[0].blocks[2].text.text);
+    try std.testing.expectEqualStrings(date_b, p3[0].blocks[3].text.text);
+
+    // 4. Unchanged content produces byte-for-byte identical blocks between legacy and fresh formats.
+    const p_same = try projectMessages(a, &legacy, .{ .instructions = old_inst, .model_decision_rules = old_md });
+    try std.testing.expectEqual(legacy[0].blocks.len, p_same[0].blocks.len);
+    for (legacy[0].blocks, p_same[0].blocks) |want, got| {
+        try std.testing.expectEqualStrings(want.text.text, got.text.text);
+    }
+
+    // 5. QC-format transcript (no # Environment) prepends startup blocks at index 0.
+    const qc_msg = [_]types.Message{.{ .role = .user, .blocks = &.{txt("first")} }};
+    const p_qc = try projectMessages(a, &qc_msg, .{ .instructions = new_inst });
+    try std.testing.expectEqual(@as(usize, 2), p_qc[0].blocks.len);
+    try std.testing.expectEqualStrings(new_inst, p_qc[0].blocks[0].text.text);
+    try std.testing.expectEqualStrings("first", p_qc[0].blocks[1].text.text);
+
+    // 6. A lone user prompt matching the header is never stripped.
+    const lone_user = [_]types.Message{.{ .role = .user, .blocks = &.{txt(old_inst)} }};
+    const p_lone = try projectMessages(a, &lone_user, .{});
+    try std.testing.expectEqual(@as(usize, 1), p_lone[0].blocks.len);
+    try std.testing.expectEqualStrings(old_inst, p_lone[0].blocks[0].text.text);
 }
