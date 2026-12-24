@@ -15,7 +15,6 @@ const default_max_tokens = 25_000;
 const chars_per_token = 3;
 const preview_chars = 2000;
 const reflow_max = 4 << 20;
-const max_image_bytes = image_mod.max_bytes;
 const saved_mark = "[OUTPUT TRUNCATED - MCP tool";
 
 pub const Options = struct {
@@ -119,14 +118,11 @@ fn addBlock(a: Allocator, io: Io, o: Options, out: *Blocks, b: json.Value, index
 /// Pictures go to the model as they are; nothing here can scale them.
 fn image(a: Allocator, o: Options, data: []const u8, mime: []const u8, label: []const u8) Allocator.Error!json.Value {
     const known = image_mod.isKnownMediaType(mime);
-    const img = image_mod.fromBase64(a, data) catch |e| {
-        const why: []const u8 = switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidBase64 => if (known) "invalid base64 data" else "unsupported image type",
-            error.NotAnImage => if (known) "the data is not an image" else "unsupported image type",
-            error.TooLarge => "the image is larger than 5 MiB",
-        };
-        return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, why }));
+    const img = switch (try image_mod.fromBase64(a, data)) {
+        .ok => |v| v,
+        .invalid_base64 => return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, if (known) "invalid base64 data" else "unsupported image type" })),
+        .not_an_image => return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, if (known) "the data is not an image" else "unsupported image type" })),
+        .too_large => |size| return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, try image_mod.tooLargeDetail(a, size) })),
     };
     return image_mod.toJsonBlock(a, img);
 }
@@ -351,6 +347,50 @@ test "mcp result: pictures that a model would refuse" {
         };
         try testing.expectEqualStrings(x[2], got);
     }
+}
+
+test "mcp result: image size limit boundary for image and resource blocks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o: Options = .{ .server = "s", .tool = "shot", .file = null };
+
+    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
+    @memset(buf, 0);
+    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+
+    const b64_below = try image_mod.encodeBase64(a, buf[0 .. image_mod.max_raw_bytes - 1]);
+    const b64_exact = try image_mod.encodeBase64(a, buf[0..image_mod.max_raw_bytes]);
+    const b64_over = try image_mod.encodeBase64(a, buf);
+
+    for ([_][]const u8{ b64_below, b64_exact }) |d| {
+        const v = try json.object(a, .{ .content = .{.{ .type = "image", .data = d, .mimeType = "image/png" }} });
+        const r = try convert(a, testing.io, o, v);
+        try testing.expect(!r.is_error);
+        try testing.expect(r.content == .array);
+        try testing.expectEqual(@as(usize, 5 << 20), json.str(json.get(r.content.array.items[0], "source").?, "data").len);
+    }
+
+    const over_img = try json.object(a, .{ .content = .{.{ .type = "image", .data = b64_over, .mimeType = "image/png" }} });
+    const r_over = try convert(a, testing.io, o, over_img);
+    try testing.expect(!r_over.is_error);
+    try testing.expect(r_over.content == .string);
+    try testing.expect(std.mem.find(u8, r_over.content.string, "3,932,161 bytes") != null);
+    try testing.expect(std.mem.find(u8, r_over.content.string, "3,932,160 raw bytes") != null);
+    try testing.expect(std.mem.find(u8, r_over.content.string, "sips -Z 2000") != null);
+    try testing.expect(std.mem.find(u8, r_over.content.string, "ImageMagick") != null);
+
+    // Embedded image resource respects the same boundary.
+    const exact_res = try json.object(a, .{ .content = .{.{ .type = "resource", .resource = .{ .uri = "file:///a.png", .mimeType = "image/png", .blob = b64_exact } }} });
+    const r_exact_res = try convert(a, testing.io, o, exact_res);
+    try testing.expect(r_exact_res.content == .array);
+    try testing.expectEqual(@as(usize, 2), r_exact_res.content.array.items.len);
+
+    const over_res = try json.object(a, .{ .content = .{.{ .type = "resource", .resource = .{ .uri = "file:///b.png", .mimeType = "image/png", .blob = b64_over } }} });
+    const r_over_res = try convert(a, testing.io, o, over_res);
+    try testing.expect(r_over_res.content == .string);
+    try testing.expect(std.mem.find(u8, r_over_res.content.string, "resource image from tool 'shot'") != null);
+    try testing.expect(std.mem.find(u8, r_over_res.content.string, "3,932,161 bytes") != null);
 }
 
 test "mcp result: long text" {

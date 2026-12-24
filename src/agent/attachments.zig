@@ -351,17 +351,21 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         const ext = std.fs.path.extension(m.path);
         if (image_mod.isExtension(ext)) {
             if (image_count >= max_images_per_request) continue;
-            const img = image_mod.readFile(a, io, m.path) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.TooLarge, error.NotAnImage => {
-                    const reason: []const u8 = if (e == error.TooLarge)
-                        "image exceeds the 5 MiB size limit and cannot be scaled"
-                    else
-                        "file is not a valid PNG, JPEG, GIF, or WebP image";
+            const img = switch (try image_mod.readFile(a, io, m.path)) {
+                .ok => |v| v,
+                .too_large => |size| {
                     try blocks.append(a, textBlock(try std.fmt.allocPrint(
                         a,
-                        invalid_image_prefix ++ "{s}` was not attached because its pixel data could not be decoded completely. Ask the user to export the original image as a new JPEG or PNG file before trying again. Image processing error: {s}\n",
-                        .{ m.path, reason },
+                        invalid_image_prefix ++ "{s}` was not attached because it is too large: {s}\n",
+                        .{ m.path, try image_mod.tooLargeDetail(a, size) },
+                    )));
+                    continue;
+                },
+                .not_an_image => {
+                    try blocks.append(a, textBlock(try std.fmt.allocPrint(
+                        a,
+                        invalid_image_prefix ++ "{s}` was not attached because its pixel data could not be decoded completely. Ask the user to export the original image as a new JPEG or PNG file before trying again. Image processing error: file is not a valid PNG, JPEG, GIF, or WebP image\n",
+                        .{m.path},
                     )));
                     continue;
                 },
@@ -905,10 +909,30 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try std.testing.expect(std.mem.find(u8, img_res.blocks[0].text.text, "[tool_result: image attached below]") != null);
     try std.testing.expectEqualStrings("image/png", img_res.blocks[1].image.base64.media_type);
     try std.testing.expectEqualStrings("[Image: source: photo.png]\n", img_res.blocks[2].text.text);
-    try std.testing.expect(std.mem.find(u8, img_res.blocks[3].text.text, "was not attached") != null);
+    try std.testing.expect(std.mem.find(u8, img_res.blocks[3].text.text, "pixel data could not be decoded") != null);
     try std.testing.expectEqual(1, img_res.reads.len);
     for (img_res.reads) |r| try scope.read_state.put(r.path, r.state);
     try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@photo.png")).blocks.len);
+
+    // Image size boundary: max_raw_bytes - 1 and max_raw_bytes attach; max_raw_bytes + 1
+    // produces a too-large note (not a decode failure) starting with invalid_image_prefix.
+    const img_buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
+    @memset(img_buf, 0);
+    @memcpy(img_buf[0..8], "\x89PNG\r\n\x1a\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/below.png", .data = img_buf[0 .. image_mod.max_raw_bytes - 1] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/exact.png", .data = img_buf[0..image_mod.max_raw_bytes] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/over.png", .data = img_buf });
+    const sized_imgs = try runOne(a, io, engine, scope, home, "@below.png @exact.png @over.png");
+    try std.testing.expectEqual(5, sized_imgs.blocks.len);
+    try std.testing.expectEqualStrings("image/png", sized_imgs.blocks[1].image.base64.media_type);
+    try std.testing.expectEqual(@as(usize, 5 << 20), sized_imgs.blocks[3].image.base64.data.len);
+    const over_note = sized_imgs.blocks[4].text.text;
+    try std.testing.expect(std.mem.startsWith(u8, over_note, invalid_image_prefix));
+    try std.testing.expect(std.mem.find(u8, over_note, "pixel data could not be decoded") == null);
+    try std.testing.expect(std.mem.find(u8, over_note, "3,932,161 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, over_note, "3,932,160 raw bytes") != null);
+    try std.testing.expect(std.mem.find(u8, over_note, "sips -Z 2000") != null);
+    try std.testing.expect(std.mem.find(u8, over_note, "ImageMagick") != null);
 
     // PDF attaches extracted text (small), reference notice (>10 pages), or error note; notebooks attach content like QC.
     const pdf_and_nb = try runOne(a, io, engine, scope, home, "@spec.pdf @big.pdf @empty.pdf @nb.ipynb");

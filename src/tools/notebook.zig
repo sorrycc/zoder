@@ -342,15 +342,19 @@ pub fn renderContent(a: Allocator, cells: []const Cell, offset_or_limit: bool) A
             }
             for (outputs) |o| {
                 const raw_img = o.image orelse continue;
-                const validated = image_mod.fromBase64(a, raw_img.image_data) catch |e| switch (e) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.TooLarge => {
-                        const note = "\n[Image omitted: notebook image exceeds the 5 MiB size limit and cannot be scaled.]";
+                const validated = switch (try image_mod.fromBase64(a, raw_img.image_data)) {
+                    .ok => |v| v,
+                    .too_large => |size| {
+                        const note = try std.fmt.allocPrint(
+                            a,
+                            "\n[Image omitted: notebook image is too large: {s}]",
+                            .{try image_mod.tooLargeDetail(a, size)},
+                        );
                         try current.appendSlice(a, note);
                         has_current = true;
                         continue;
                     },
-                    error.InvalidBase64, error.NotAnImage => continue,
+                    .invalid_base64, .not_an_image => continue,
                 };
                 if (has_current) {
                     try text_parts.append(a, try current.toOwnedSlice(a));
@@ -590,6 +594,29 @@ test "notebook: image outputs validate through base/image.zig" {
     const src = json.get(content.array.items[1], "source").?;
     try testing.expectEqualStrings("image/png", json.str(src, "media_type"));
     try testing.expectEqualStrings(png16, json.str(src, "data"));
+
+    // Boundary sizes in renderContent: max_raw_bytes - 1 and max_raw_bytes pass; max_raw_bytes + 1 becomes a note.
+    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
+    @memset(buf, 0);
+    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+    for ([_][]const u8{ buf[0 .. image_mod.max_raw_bytes - 1], buf[0..image_mod.max_raw_bytes] }) |slice| {
+        const b64 = try image_mod.encodeBase64(a, slice);
+        const out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = b64, .media_type = "image/png" } }};
+        const cs = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &out }};
+        const rendered = try renderContent(a, &cs, false);
+        try testing.expect(rendered == .array);
+        try testing.expectEqual(@as(usize, 5 << 20), json.str(json.get(rendered.array.items[1], "source").?, "data").len);
+    }
+    const over_b64 = try image_mod.encodeBase64(a, buf);
+    const over_out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = over_b64, .media_type = "image/png" } }};
+    const over_cells = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &over_out }};
+    const over_rendered = try renderContent(a, &over_cells, false);
+    try testing.expect(over_rendered == .string);
+    try testing.expect(std.mem.find(u8, over_rendered.string, "notebook image is too large") != null);
+    try testing.expect(std.mem.find(u8, over_rendered.string, "3,932,161 bytes") != null);
+    try testing.expect(std.mem.find(u8, over_rendered.string, "3,932,160 raw bytes") != null);
+    try testing.expect(std.mem.find(u8, over_rendered.string, "sips -Z 2000") != null);
+    try testing.expect(std.mem.find(u8, over_rendered.string, "ImageMagick") != null);
 }
 
 test "notebook: detectFormat, parseCellId, and createPatchAndStat" {

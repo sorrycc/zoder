@@ -144,19 +144,19 @@ fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolRes
             .is_error = false,
         };
     }
-    const img = image_mod.readFile(a, io, s.path) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.NotFound, error.NotDirectory => .{
+    const img = switch (try image_mod.readFile(a, io, s.path)) {
+        .ok => |v| v,
+        .not_found, .not_directory => return .{
             .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
             .is_error = true,
             .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
         },
-        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        error.NotRegular => try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
-        error.TooLarge => try Host.failed(a, false, "Image file '{s}' exceeds the 5 MiB size limit and cannot be scaled.", .{s.path}),
-        error.NotAnImage => try Host.failed(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
-        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        .is_directory => return try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        .access_denied => return try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        .not_regular => return try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        .too_large => |size| return try Host.failed(a, false, "Image file '{s}' is too large: {s}", .{ s.path, try image_mod.tooLargeDetail(a, size) }),
+        .not_an_image => return try Host.failed(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
+        .failed => return try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
     };
     var blocks = json.emptyArray(a);
     try json.push(&blocks, try image_mod.toJsonBlock(a, img));
@@ -626,4 +626,48 @@ test "read: notebooks return formatted cells, outputs, images, and errors" {
     s.path = try std.fs.path.join(a, &.{ root, "broken.ipynb" });
     const r3 = (try work(&s, a)).?;
     try std.testing.expect(r3.is_error and r3.hard_failure);
+}
+
+test "read: image size limit boundary (below, exact, above)" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
+    @memset(buf, 0);
+    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = buf[0 .. image_mod.max_raw_bytes - 1] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = buf[0..image_mod.max_raw_bytes] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = buf });
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+    var s: State = .{ .host = &host, .call = &call, .path = "", .offset = 1, .limit = null, .vision = true, .before = null };
+
+    s.path = try std.fs.path.join(a, &.{ root, "below.png" });
+    const r_below = (try work(&s, a)).?;
+    try std.testing.expect(!r_below.is_error);
+    try std.testing.expectEqual(@as(usize, 1), r_below.content.array.items.len);
+
+    s.path = try std.fs.path.join(a, &.{ root, "exact.png" });
+    const r_exact = (try work(&s, a)).?;
+    try std.testing.expect(!r_exact.is_error);
+    try std.testing.expectEqual(@as(usize, 5 << 20), json.str(json.get(r_exact.content.array.items[0], "source").?, "data").len);
+
+    s.path = try std.fs.path.join(a, &.{ root, "over.png" });
+    const r_over = (try work(&s, a)).?;
+    try std.testing.expect(r_over.is_error and !r_over.hard_failure);
+    try std.testing.expect(std.mem.find(u8, r_over.content.string, "3,932,161 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, r_over.content.string, "3,932,160 raw bytes") != null);
+    try std.testing.expect(std.mem.find(u8, r_over.content.string, "sips -Z 2000") != null);
+    try std.testing.expect(std.mem.find(u8, r_over.content.string, "ImageMagick") != null);
 }

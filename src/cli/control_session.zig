@@ -318,7 +318,10 @@ pub const ControlSession = struct {
             .skip => return,
             .user => |blocks| m.blocks = blocks,
             .unsupported => |kind| m.problem = try std.fmt.allocPrint(a, "Unsupported content block type: {s}", .{util.cutUtf8(kind, 64)}),
-            .problem => |why| m.problem = why,
+            .image_error => |why| {
+                m.problem = why;
+                m.image_error = true;
+            },
         }
         const id = json.str(v, "uuid");
         if (ids.isUuid(id)) m.uuid = id;
@@ -377,7 +380,7 @@ pub const ControlSession = struct {
         if (m.uuid) |id| s.session.message_uuid = id[0..36].*;
         if (m.problem) |text| {
             if (m.uuid) |id| s.lifecycle(id, .started);
-            s.session.reject(text, null);
+            if (m.image_error) s.session.rejectImage(text) else s.session.reject(text, null);
         } else if (!m.should_query) {
             if (m.uuid) |id| s.lifecycle(id, .started);
             try s.keep(m);

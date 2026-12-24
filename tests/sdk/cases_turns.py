@@ -1,5 +1,6 @@
 """Queueing, interrupts, messages that join a running turn, exit codes."""
 
+import base64
 import json
 
 from harness import Session, check, equal, lifecycle, text, tools, uid
@@ -120,6 +121,64 @@ def test_repeated_message(model):
         s.exit(0)
         equal(len(s.requests()), 1)
         equal(lifecycle(s, uid(1)), ["queued", "started", "completed"])
+
+
+def test_oversized_image_keeps_session_alive(model):
+    limit = (5 * 1024 * 1024 * 3) // 4  # 3,932,160 raw bytes -> 5 MiB base64
+    png_header = b"\x89PNG\r\n\x1a\n"
+    below_b64 = base64.b64encode(png_header + b"\x00" * (limit - 1 - len(png_header))).decode("ascii")
+    exact_b64 = base64.b64encode(png_header + b"\x00" * (limit - len(png_header))).decode("ascii")
+    over_b64 = base64.b64encode(png_header + b"\x00" * (limit + 1 - len(png_header))).decode("ascii")
+    equal(len(below_b64), 5 * 1024 * 1024)
+    equal(len(exact_b64), 5 * 1024 * 1024)
+    check(len(over_b64) > 5 * 1024 * 1024, "oversized base64 must exceed 5 MiB")
+    with Session(model, [text("saw below"), text("saw exact"), text("still alive")]) as s:
+        s.init()
+        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": below_b64}},
+                {"type": "text", "text": "below"}], uuid=uid(1))
+        equal(s.result()["result"], "saw below")
+        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": exact_b64}},
+                {"type": "text", "text": "exact"}], uuid=uid(2))
+        equal(s.result()["result"], "saw exact")
+        before_inits = sum(1 for f in s.frames if f.get("type") == "system" and f.get("subtype") == "init")
+        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": over_b64}},
+                {"type": "text", "text": "too big"}], uuid=uid(3))
+        r = s.result()
+        equal((r["is_error"], r["terminal_reason"], r["error_code"]), (True, "image_processing_failed", "IMAGE_PROCESSING_FAILED"))
+        after_inits = sum(1 for f in s.frames if f.get("type") == "system" and f.get("subtype") == "init")
+        equal(after_inits, before_inits, "rejected image must not emit an extra system/init frame")
+        msg = " ".join(r["errors"])
+        for piece in ("3,932,161 bytes", "3,932,160 raw bytes", "5 MiB base64", "sips -Z 2000", "ImageMagick"):
+            check(piece in msg, "missing %r in %r" % (piece, msg))
+        # The SDK session must keep running and answer later messages.
+        s.user("after oversized", uuid=uid(4))
+        equal(s.result()["result"], "still alive")
+        s.end()
+        s.exit(0)
+        equal(lifecycle(s, uid(1)), ["queued", "started", "completed"])
+        equal(lifecycle(s, uid(2)), ["queued", "started", "completed"])
+        equal(lifecycle(s, uid(3)), ["queued", "started", "cancelled"])
+        equal(lifecycle(s, uid(4)), ["queued", "started", "completed"])
+        equal(len(s.requests()), 3)
+
+
+def test_stream_json_oversized_image_keeps_running(model):
+    limit = (5 * 1024 * 1024 * 3) // 4  # 3,932,160 raw bytes -> 5 MiB base64
+    png_header = b"\x89PNG\r\n\x1a\n"
+    over_b64 = base64.b64encode(png_header + b"\x00" * (limit + 1 - len(png_header))).decode("ascii")
+    with Session(model, [text("kept going")], sdk=False) as s:
+        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": over_b64}}])
+        r1 = s.result()
+        equal((r1["is_error"], r1["terminal_reason"], r1["error_code"]), (True, "image_processing_failed", "IMAGE_PROCESSING_FAILED"))
+        msg = " ".join(r1["errors"])
+        for piece in ("3,932,161 bytes", "3,932,160 raw bytes", "5 MiB base64", "sips -Z 2000", "ImageMagick"):
+            check(piece in msg, "missing %r in %r" % (piece, msg))
+        s.user("still here")
+        r2 = s.result()
+        equal((r2["is_error"], r2["result"]), (False, "kept going"))
+        s.end()
+        s.exit(1)
+        equal(len(s.requests()), 1)
 
 
 def test_join_a_running_turn(model):

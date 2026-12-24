@@ -401,13 +401,7 @@ pub const Session = struct {
             },
             .image_error => |why| {
                 s.announce();
-                s.finish(.{
-                    .outcome = .err,
-                    .not_started = true,
-                    .terminal = "image_processing_failed",
-                    .err = .{ .kind = .invalid_request, .code = "IMAGE_PROCESSING_FAILED", .message = why },
-                });
-                s.failed = true;
+                s.rejectImage(why);
                 return !s.rt.root_cancel.requested();
             },
             .rejected => |why| {
@@ -1200,6 +1194,17 @@ pub const Session = struct {
     /// Reports a failure of input that never reaches the model.
     pub fn reject(s: *Session, message: []const u8, code: ?u32) void {
         s.finish(.{ .outcome = .err, .not_started = true, .numeric_code = code, .err = .{ .kind = .invalid_request, .message = message } });
+        s.failed = true;
+    }
+
+    /// Reports a stream-json image validation failure without ending the run.
+    pub fn rejectImage(s: *Session, message: []const u8) void {
+        s.finish(.{
+            .outcome = .err,
+            .not_started = true,
+            .terminal = "image_processing_failed",
+            .err = .{ .kind = .invalid_request, .code = "IMAGE_PROCESSING_FAILED", .message = message },
+        });
         s.failed = true;
     }
 

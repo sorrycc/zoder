@@ -7,8 +7,16 @@ const json = @import("json.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Maximum decoded image size (5 MiB), shared with MCP tool images.
-pub const max_bytes: usize = 5 << 20;
+/// Maximum raw image size in bytes (3,932,160 = 3.75 MiB), derived from QC's
+/// 5 MiB (5,242,880-character) base64 payload limit: `(5 << 20) * 3 / 4`
+/// (`API_IMAGE_MAX_BASE64_SIZE` / `IMAGE_TARGET_RAW_SIZE`).
+pub const max_raw_bytes: usize = (5 << 20) * 3 / 4;
+
+comptime {
+    std.debug.assert(max_raw_bytes == 3_932_160);
+    std.debug.assert(std.base64.standard.Encoder.calcSize(max_raw_bytes) == 5 << 20);
+    std.debug.assert(std.base64.standard.Encoder.calcSize(max_raw_bytes + 1) > 5 << 20);
+}
 
 pub const Dimensions = struct { width: u32, height: u32 };
 
@@ -22,8 +30,55 @@ pub const Image = struct {
     dimensions: ?Dimensions = null,
 };
 
-pub const ValidateError = error{ OutOfMemory, InvalidBase64, NotAnImage, TooLarge };
-pub const ReadError = error{ OutOfMemory, NotFound, IsDirectory, NotRegular, TooLarge, AccessDenied, NotDirectory, NotAnImage, Failed };
+pub const Validated = union(enum) {
+    ok: Image,
+    invalid_base64,
+    not_an_image,
+    /// Raw image byte size that exceeded `max_raw_bytes`.
+    too_large: u64,
+};
+
+pub const ReadResult = union(enum) {
+    ok: Image,
+    not_found,
+    is_directory,
+    not_regular,
+    access_denied,
+    not_directory,
+    not_an_image,
+    /// Raw file size in bytes that exceeded `max_raw_bytes`, or null if the
+    /// file grew past the limit while reading and its size could not be read.
+    too_large: ?u64,
+    failed,
+};
+
+pub const resize_hint = "Resize or compress it first (for example, `sips -Z 2000 <file>` on macOS or ImageMagick `magick <file> -resize 2000x2000\\> <out>`).";
+
+/// Formats a byte count with MiB and exact grouped bytes, e.g.
+/// `4.51 MiB (4,727,753 bytes)`.
+pub fn formatBytes(a: Allocator, n: u64) Allocator.Error![]const u8 {
+    const mib = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(@as(u64, 1 << 20)));
+    const digits = try std.fmt.allocPrint(a, "{d}", .{n});
+    var grouped: std.ArrayList(u8) = try .initCapacity(a, digits.len + digits.len / 3);
+    for (digits, 0..) |ch, i| {
+        if (i > 0 and (digits.len - i) % 3 == 0) grouped.appendAssumeCapacity(',');
+        grouped.appendAssumeCapacity(ch);
+    }
+    return std.fmt.allocPrint(a, "{d:.2} MiB ({s} bytes)", .{ mib, grouped.items });
+}
+
+/// Shared explanation for images that exceed `max_raw_bytes`, naming the
+/// image's size, the limit (3.75 MiB raw / 5 MiB base64), and how to shrink it.
+pub fn tooLargeDetail(a: Allocator, size_bytes: ?u64) Allocator.Error![]const u8 {
+    if (size_bytes) |n| {
+        return std.fmt.allocPrint(
+            a,
+            "size is {s}, exceeding the 3.75 MiB (3,932,160 raw bytes, 5 MiB base64) limit; images are not scaled here. " ++ resize_hint,
+            .{try formatBytes(a, n)},
+        );
+    }
+    return "size exceeds the 3.75 MiB (3,932,160 raw bytes, 5 MiB base64) limit; images are not scaled here. " ++ resize_hint;
+}
 
 const extensions = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp" };
 
@@ -157,54 +212,144 @@ pub fn encodeBase64(a: Allocator, bytes: []const u8) Allocator.Error![]const u8 
 }
 
 /// Validates raw image bytes and encodes them as canonical base64.
-pub fn fromBytes(a: Allocator, bytes: []const u8) ValidateError!Image {
-    const kind = detect(bytes) orelse return error.NotAnImage;
-    if (bytes.len > max_bytes) return error.TooLarge;
-    return .{
+pub fn fromBytes(a: Allocator, bytes: []const u8) Allocator.Error!Validated {
+    const kind = detect(bytes) orelse return .not_an_image;
+    if (bytes.len > max_raw_bytes) return .{ .too_large = bytes.len };
+    return .{ .ok = .{
         .media_type = kind,
         .base64 = try encodeBase64(a, bytes),
         .bytes = bytes.len,
         .dimensions = probeDimensions(bytes, kind),
+    } };
+}
+
+/// Inspects `data` in O(1) memory to validate base64 syntax and reject
+/// oversized payloads before allocating a full decoded buffer.
+fn inspectOversizedBase64(data: []const u8) ?Validated {
+    var head: [16]u8 = undefined;
+    var tail: [4]u8 = undefined;
+    var bare_len: usize = 0;
+    var pad: usize = 0;
+    for (data) |raw_ch| switch (raw_ch) {
+        ' ', '\t', '\r', '\n' => {},
+        '=' => {
+            pad += 1;
+            if (pad > 2) return .invalid_base64;
+        },
+        else => {
+            if (pad > 0) return .invalid_base64;
+            const ch: u8 = switch (raw_ch) {
+                '-' => '+',
+                '_' => '/',
+                'A'...'Z', 'a'...'z', '0'...'9', '+', '/' => raw_ch,
+                else => return .invalid_base64,
+            };
+            if (bare_len < head.len) head[bare_len] = ch;
+            tail[bare_len & 3] = ch;
+            bare_len += 1;
+        },
     };
+    const total = bare_len + pad;
+    if (bare_len == 0) return .invalid_base64;
+    if (pad > 0 and total % 4 != 0) return .invalid_base64;
+    const rem = bare_len & 3;
+    if (rem == 1) return .invalid_base64;
+    const decoded_len: usize = (bare_len / 4) * 3 + switch (rem) {
+        0 => @as(usize, 0),
+        2 => 1,
+        3 => 2,
+        else => unreachable,
+    };
+    if (decoded_len <= max_raw_bytes) return null;
+
+    const decoder = std.base64.standard_no_pad.Decoder;
+    if (rem > 0) {
+        var rem_buf: [2]u8 = undefined;
+        decoder.decode(rem_buf[0 .. rem - 1], tail[0..rem]) catch return .invalid_base64;
+    }
+    var head_raw: [12]u8 = undefined;
+    decoder.decode(&head_raw, &head) catch return .invalid_base64;
+    if (detect(&head_raw) == null) return .not_an_image;
+    return .{ .too_large = decoded_len };
+}
+
+fn readHeader(io: Io, file: Io.File, buf: *[12]u8) anyerror![]const u8 {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = file.readStreaming(io, &.{buf[got..]}) catch |e| switch (e) {
+            error.EndOfStream => break,
+            else => return e,
+        };
+        if (n == 0) break;
+        got += n;
+    }
+    return buf[0..got];
 }
 
 /// Decodes and validates a base64 image payload.
-pub fn fromBase64(a: Allocator, data: []const u8) ValidateError!Image {
-    const bytes = try decodeBase64(a, data) orelse return error.InvalidBase64;
-    if (bytes.len == 0) return error.InvalidBase64;
+pub fn fromBase64(a: Allocator, data: []const u8) Allocator.Error!Validated {
+    if (inspectOversizedBase64(data)) |early| return early;
+    const bytes = try decodeBase64(a, data) orelse return .invalid_base64;
+    if (bytes.len == 0) return .invalid_base64;
     return fromBytes(a, bytes);
 }
 
 /// Reads and validates an image file without blocking on pipes or devices.
-pub fn readFile(a: Allocator, io: Io, path: []const u8) ReadError!Image {
+pub fn readFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!ReadResult {
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch |e| return openError(e);
     switch (st.kind) {
         .file => {},
-        .directory => return error.IsDirectory,
-        else => return error.NotRegular,
+        .directory => return .is_directory,
+        else => return .not_regular,
     }
-    if (st.size > max_bytes) return error.TooLarge;
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes + 1)) catch |e| return switch (e) {
+    if (st.size > max_raw_bytes) {
+        // Check magic bytes on the leading header without reading the whole file.
+        const file = Io.Dir.cwd().openFile(io, path, .{}) catch |e| return openError(e);
+        defer file.close(io);
+        const fst = file.stat(io) catch |e| return openError(e);
+        switch (fst.kind) {
+            .file => {},
+            .directory => return .is_directory,
+            else => return .not_regular,
+        }
+        if (fst.size > max_raw_bytes) {
+            var head_buf: [12]u8 = undefined;
+            const head = readHeader(io, file, &head_buf) catch |e| return openError(e);
+            if (detect(head) == null) return .not_an_image;
+            return .{ .too_large = fst.size };
+        }
+    }
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_raw_bytes + 1)) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => error.TooLarge,
+        error.StreamTooLong => blk: {
+            const file = Io.Dir.cwd().openFile(io, path, .{}) catch break :blk .{ .too_large = null };
+            defer file.close(io);
+            const fst = file.stat(io) catch break :blk .{ .too_large = null };
+            if (fst.kind == .directory) break :blk .is_directory;
+            if (fst.kind != .file) break :blk .not_regular;
+            var head_buf: [12]u8 = undefined;
+            const head = readHeader(io, file, &head_buf) catch break :blk .{ .too_large = if (fst.size > max_raw_bytes) fst.size else null };
+            if (detect(head) == null) break :blk .not_an_image;
+            break :blk .{ .too_large = if (fst.size > max_raw_bytes) fst.size else null };
+        },
         else => openError(e),
     };
-    var img = fromBytes(a, raw) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TooLarge => error.TooLarge,
-        error.NotAnImage, error.InvalidBase64 => error.NotAnImage,
+    var img = switch (try fromBytes(a, raw)) {
+        .ok => |v| v,
+        .too_large => |n| return .{ .too_large = n },
+        .not_an_image, .invalid_base64 => return .not_an_image,
     };
     img.mtime_ms = st.mtime.toMilliseconds();
-    return img;
+    return .{ .ok = img };
 }
 
-fn openError(e: anyerror) ReadError {
+fn openError(e: anyerror) ReadResult {
     return switch (e) {
-        error.FileNotFound => error.NotFound,
-        error.NotDir => error.NotDirectory,
-        error.IsDir => error.IsDirectory,
-        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
-        else => error.Failed,
+        error.FileNotFound => .not_found,
+        error.NotDir => .not_directory,
+        error.IsDir => .is_directory,
+        error.AccessDenied, error.PermissionDenied => .access_denied,
+        else => .failed,
     };
 }
 
@@ -270,22 +415,52 @@ test "image: base64 validation and size limit" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const img = try fromBase64(a, "iVBORw\r\n0KGgo");
+    const img = (try fromBase64(a, "iVBORw\r\n0KGgo")).ok;
     try testing.expectEqualStrings("image/png", img.media_type);
     try testing.expectEqualStrings("iVBORw0KGgo=", img.base64);
 
-    const jpeg = try fromBase64(a, "_9j_4A");
+    const jpeg = (try fromBase64(a, "_9j_4A")).ok;
     try testing.expectEqualStrings("image/jpeg", jpeg.media_type);
     try testing.expectEqualStrings("/9j/4A==", jpeg.base64);
 
-    try testing.expectError(error.InvalidBase64, fromBase64(a, ""));
-    try testing.expectError(error.InvalidBase64, fromBase64(a, "data:image/png;base64,iVBORw0KGgo="));
-    try testing.expectError(error.NotAnImage, fromBase64(a, "aGVsbG8="));
+    try testing.expect((try fromBase64(a, "")) == .invalid_base64);
+    try testing.expect((try fromBase64(a, "data:image/png;base64,iVBORw0KGgo=")) == .invalid_base64);
+    try testing.expect((try fromBase64(a, "aGVsbG8=")) == .not_an_image);
 
-    const big = try a.alloc(u8, max_bytes + 1);
-    @memset(big, 0);
-    @memcpy(big[0..8], "\x89PNG\r\n\x1a\n");
-    try testing.expectError(error.TooLarge, fromBytes(a, big));
+    // Exact boundary: max_raw_bytes - 1, max_raw_bytes, and max_raw_bytes + 1.
+    const buf = try a.alloc(u8, max_raw_bytes + 1);
+    @memset(buf, 0);
+    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+
+    const below = (try fromBytes(a, buf[0 .. max_raw_bytes - 1])).ok;
+    try testing.expectEqual(max_raw_bytes - 1, below.bytes);
+    try testing.expectEqual(@as(usize, 5 << 20), below.base64.len);
+    try testing.expectEqual(max_raw_bytes - 1, (try fromBase64(a, below.base64)).ok.bytes);
+
+    const exact = (try fromBytes(a, buf[0..max_raw_bytes])).ok;
+    try testing.expectEqual(max_raw_bytes, exact.bytes);
+    try testing.expectEqual(@as(usize, 5 << 20), exact.base64.len);
+    try testing.expectEqual(max_raw_bytes, (try fromBase64(a, exact.base64)).ok.bytes);
+
+    const over = try fromBytes(a, buf);
+    try testing.expectEqual(@as(u64, max_raw_bytes + 1), over.too_large);
+    const over_b64 = try encodeBase64(a, buf);
+    try testing.expect(over_b64.len > (5 << 20));
+    try testing.expectEqual(@as(u64, max_raw_bytes + 1), (try fromBase64(a, over_b64)).too_large);
+
+    // Oversized base64 fast path still distinguishes non-images and invalid base64.
+    @memset(buf[0..8], 'x');
+    const over_non_img = try encodeBase64(a, buf);
+    try testing.expect((try fromBase64(a, over_non_img)) == .not_an_image);
+    const bad_over = try std.fmt.allocPrint(a, "{s}!", .{over_b64});
+    try testing.expect((try fromBase64(a, bad_over)) == .invalid_base64);
+
+    const detail = try tooLargeDetail(a, max_raw_bytes + 1);
+    try testing.expect(std.mem.find(u8, detail, "3,932,161 bytes") != null);
+    try testing.expect(std.mem.find(u8, detail, "3,932,160 raw bytes") != null);
+    try testing.expect(std.mem.find(u8, detail, "5 MiB base64") != null);
+    try testing.expect(std.mem.find(u8, detail, "sips -Z 2000") != null);
+    try testing.expect(std.mem.find(u8, detail, "ImageMagick") != null);
 }
 
 test "image: readFile checks magic bytes, type and size" {
@@ -300,12 +475,27 @@ test "image: readFile checks magic bytes, type and size" {
     // JPEG bytes inside a .png file report image/jpeg.
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00\xff\xd9";
     try tmp.dir.writeFile(io, .{ .sub_path = "spoof.png", .data = jpeg });
-    const spoof = try readFile(a, io, try std.fs.path.join(a, &.{ root, "spoof.png" }));
+    const spoof = (try readFile(a, io, try std.fs.path.join(a, &.{ root, "spoof.png" }))).ok;
     try testing.expectEqualStrings("image/jpeg", spoof.media_type);
     try testing.expectEqual(@as(u32, 3), spoof.dimensions.?.width);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "fake.png", .data = "hello" });
-    try testing.expectError(error.NotAnImage, readFile(a, io, try std.fs.path.join(a, &.{ root, "fake.png" })));
-    try testing.expectError(error.IsDirectory, readFile(a, io, root));
-    try testing.expectError(error.NotFound, readFile(a, io, try std.fs.path.join(a, &.{ root, "missing.png" })));
+    try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "fake.png" }))) == .not_an_image);
+    try testing.expect((try readFile(a, io, root)) == .is_directory);
+    try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "missing.png" }))) == .not_found);
+
+    // Boundary sizes on disk: max_raw_bytes - 1, max_raw_bytes, max_raw_bytes + 1, and oversized non-image.
+    const buf = try a.alloc(u8, max_raw_bytes + 1);
+    @memset(buf, 0);
+    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = buf[0 .. max_raw_bytes - 1] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = buf[0..max_raw_bytes] });
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = buf });
+    try testing.expectEqual(max_raw_bytes - 1, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "below.png" }))).ok.bytes);
+    try testing.expectEqual(max_raw_bytes, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "exact.png" }))).ok.bytes);
+    try testing.expectEqual(@as(?u64, max_raw_bytes + 1), (try readFile(a, io, try std.fs.path.join(a, &.{ root, "over.png" }))).too_large);
+
+    @memset(buf[0..8], 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big_fake.png", .data = buf });
+    try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "big_fake.png" }))) == .not_an_image);
 }
