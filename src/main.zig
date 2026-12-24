@@ -251,7 +251,15 @@ const App = struct {
                 },
             };
             const dir = if (Io.Dir.cwd().statFile(app.io, real, .{})) |st| st.kind == .directory else |_| false;
-            if (dir) try out.append(app.arena, real) else app.warn("Skipping additional directory {s}: not a directory", .{full});
+            if (!dir) {
+                app.warn("Skipping additional directory {s}: not a directory", .{full});
+                continue;
+            }
+            if (q.permission_paths.same(real, plan.cwd)) continue;
+            const duplicate = for (out.items) |existing| {
+                if (q.permission_paths.same(real, existing)) break true;
+            } else false;
+            if (!duplicate) try out.append(app.arena, real);
         };
         return out.items;
     }

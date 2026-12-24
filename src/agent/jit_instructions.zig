@@ -184,19 +184,21 @@ pub const Tracker = struct {
         const ceiling = try instructions.gitRoot(a, t.io, best_root) orelse best_root;
 
         // Match QC's candidate order:
-        // 1. Project conditional rules at ceiling
+        // 1. Project rules at ceiling (always_on for added dirs whose ceiling
+        //    differs from primary cwd's ceiling, then conditional glob rules)
         // 2. Subdirectory AGENTS.md (shallowest -> deepest)
         // 3. Subdirectory AGENTS.local.md (shallowest -> deepest)
         // 4. User conditional rules
         var candidates: std.ArrayList(Candidate) = .empty;
         if (t.opts.project) {
             const proj_rules_dir = try fs_path.join(a, &.{ ceiling, t.opts.config_dir_name, instructions.rules_dir_name });
-            try collectConditionalRulesFromDir(a, t.io, proj_rules_dir, ceiling, accessed_path, &candidates);
+            const include_always_on = try isDifferentCeiling(a, t.io, workspace_roots, ceiling);
+            try collectRulesFromDir(a, t.io, proj_rules_dir, ceiling, accessed_path, include_always_on, &candidates);
             try t.collectSubdirAgentsMd(a, accessed_path, best_root, ceiling, &candidates);
         }
         if (t.opts.user) {
             const user_rules_dir = try fs_path.join(a, &.{ t.opts.user_root, instructions.rules_dir_name });
-            try collectConditionalRulesFromDir(a, t.io, user_rules_dir, best_root, accessed_path, &candidates);
+            try collectRulesFromDir(a, t.io, user_rules_dir, best_root, accessed_path, false, &candidates);
         }
 
         const ImportGate = struct {
@@ -610,21 +612,47 @@ fn inAnyRoot(roots: []const []const u8, file_path: []const u8) bool {
     return false;
 }
 
-fn collectConditionalRulesFromDir(
+fn isDifferentCeiling(
+    a: Allocator,
+    io: Io,
+    workspace_roots: []const []const u8,
+    ceiling: []const u8,
+) Allocator.Error!bool {
+    if (workspace_roots.len == 0) return false;
+    const primary = try instructions.gitRoot(a, io, workspace_roots[0]) orelse workspace_roots[0];
+    if (permission_paths.same(ceiling, primary)) return false;
+    const real_ceiling = Io.Dir.cwd().realPathFileAlloc(io, ceiling, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => ceiling,
+    };
+    const real_primary = Io.Dir.cwd().realPathFileAlloc(io, primary, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => primary,
+    };
+    return !permission_paths.same(real_ceiling, real_primary);
+}
+
+fn collectRulesFromDir(
     a: Allocator,
     io: Io,
     rules_dir: []const u8,
     glob_base_dir: []const u8,
     accessed_path: []const u8,
+    include_always_on: bool,
     out: *std.ArrayList(Candidate),
 ) Allocator.Error!void {
+    var conditional: std.ArrayList(Candidate) = .empty;
     for (try instructions.collectRuleFiles(a, io, rules_dir, null)) |rule_file| {
         const meta = try instructions.readRuleMeta(a, io, rule_file, null) orelse continue;
-        if (meta.trigger != .glob or meta.globs.len == 0) continue;
-        if (try instructions.globsMatchTarget(a, meta.globs, glob_base_dir, accessed_path)) {
-            try out.append(a, .{ .path = rule_file, .kind = .rule });
+        switch (meta.trigger) {
+            .always_on => if (include_always_on) try out.append(a, .{ .path = rule_file, .kind = .rule }),
+            .glob => if (meta.globs.len > 0 and try instructions.globsMatchTarget(a, meta.globs, glob_base_dir, accessed_path)) {
+                try conditional.append(a, .{ .path = rule_file, .kind = .rule });
+            },
+            .manual, .model_decision => {},
         }
     }
+    try out.appendSlice(a, conditional.items);
 }
 
 fn applyBudget(
@@ -1467,4 +1495,56 @@ test "jit_instructions: replaceStartup updates startup set and prevents losing o
     try std.testing.expect((try tracker2.drain(a)) == null);
     const reemitted2 = (try tracker2.reconcileAfterCompact(a, &summary_only)).?;
     try std.testing.expect(std.mem.find(u8, reemitted2, "OTHER-77") != null);
+}
+
+test "jit_instructions: add_dirs startup files are not doubled and extra rules load on demand" {
+    var e: TestEnv = try .init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+
+    try e.write("repo/.git/HEAD", "");
+    try e.write("repo/AGENTS.md", "MAIN_ROOT\n");
+    try e.write("extra/AGENTS.md", "EXTRA_ROOT\n@./inlined.md\n");
+    try e.write("extra/inlined.md", "EXTRA_INLINED\n");
+    try e.write("extra/AGENTS.local.md", "EXTRA_LOCAL\n");
+    try e.write("extra/.qoder/rules/always.md", "EXTRA_ALWAYS\n");
+    try e.write("extra/.qoder/rules/cond.md", "---\npaths: [\"sub/**\"]\n---\nEXTRA_COND\n");
+    try e.write("extra/sub/AGENTS.md", "EXTRA_SUB\n");
+    try e.write("extra/sub/file.txt", "hi\n");
+
+    const repo = try e.pathOf("repo");
+    const extra = try e.pathOf("extra");
+    const user_root = try e.pathOf("home/.qoder");
+    const roots = [_][]const u8{ repo, extra };
+
+    var warnings: std.ArrayList([]const u8) = .empty;
+    const startup = try instructions.collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = repo,
+        .add_dirs = &.{extra},
+        .warnings = &warnings,
+    });
+    try std.testing.expect(std.mem.find(u8, startup.instructions.?, "EXTRA_ROOT") != null);
+    try std.testing.expect(std.mem.find(u8, startup.instructions.?, "EXTRA_LOCAL") != null);
+    try std.testing.expect(std.mem.find(u8, startup.instructions.?, "EXTRA_ALWAYS") == null);
+
+    var tracker: Tracker = .init(std.testing.allocator, std.testing.io, .{ .user_root = user_root });
+    defer tracker.deinit();
+    try tracker.replaceStartup(startup.loaded_paths, startup.rule_bytes_used, startup.agents_md_bytes_used);
+
+    // Accessing extra/sub/file.txt loads extra/.qoder/rules/always.md, cond.md, and sub/AGENTS.md
+    // in QC order, without doubling extra/AGENTS.md or extra/AGENTS.local.md.
+    try tracker.noteAccess(try e.pathOf("extra/sub/file.txt"), &roots);
+    const out = (try tracker.drain(a)).?;
+    try std.testing.expect(std.mem.find(u8, out, "EXTRA_ROOT") == null);
+    try std.testing.expect(std.mem.find(u8, out, "EXTRA_LOCAL") == null);
+    try std.testing.expect(std.mem.find(u8, out, "EXTRA_INLINED") == null);
+    const idx_always = std.mem.find(u8, out, "EXTRA_ALWAYS").?;
+    const idx_cond = std.mem.find(u8, out, "EXTRA_COND").?;
+    const idx_sub = std.mem.find(u8, out, "EXTRA_SUB").?;
+    try std.testing.expect(idx_always < idx_cond and idx_cond < idx_sub);
+
+    // Second access produces nothing.
+    try tracker.noteAccess(try e.pathOf("extra/sub/file.txt"), &roots);
+    try std.testing.expect((try tracker.drain(a)) == null);
 }

@@ -3105,4 +3105,129 @@ PY`;
     exit: 0,
     requests: 4,
   },
+
+  // ---- C4: AGENTS.md and AGENTS.local.md in added directories --------------
+  {
+    name: 'agents-md-add-dir',
+    args: ['-p', 'hi', '--add-dir', '../extra'],
+    setup:
+      'mkdir -p .git .qoder/rules ../extra/.qoder/rules && ' +
+      'printf "MAIN_AGENTS\\n" > AGENTS.md && ' +
+      'printf "MAIN_LOCAL\\n" > AGENTS.local.md && ' +
+      'printf "MAIN_RULE\\n" > .qoder/rules/m.md && ' +
+      'printf "EXTRA_AGENTS\\n@./imp.md\\n" > ../extra/AGENTS.md && ' +
+      'printf "EXTRA_IMP\\n" > ../extra/imp.md && ' +
+      'printf "EXTRA_LOCAL\\n" > ../extra/AGENTS.local.md && ' +
+      'printf "EXTRA_RULE\\n" > ../extra/.qoder/rules/e.md && ' +
+      'printf -- "---\\ntrigger: model_decision\\ndescription: extra md\\n---\\nbody\\n" > ../extra/.qoder/rules/md.md',
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'agents-md-add-dir-jit-dedup',
+    args: ['-p', 'hi', '--add-dir', '../extra'],
+    setup:
+      'mkdir -p .git ../extra/.qoder/rules ../extra/sub && ' +
+      'printf "EXTRA_ROOT\\n" > ../extra/AGENTS.md && ' +
+      'printf "EXTRA_LOCAL\\n" > ../extra/AGENTS.local.md && ' +
+      'printf "EXTRA_ALWAYS\\n" > ../extra/.qoder/rules/always.md && ' +
+      'printf -- "---\\npaths: [\\"sub/**\\"]\\n---\\nEXTRA_COND\\n" > ../extra/.qoder/rules/cond.md && ' +
+      'printf "EXTRA_SUB\\n" > ../extra/sub/AGENTS.md && ' +
+      'printf "hello\\n" > ../extra/sub/file.txt',
+    replies: [use(['Read', { file_path: '<ws>/../extra/sub/file.txt' }]), hello],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'agents-md-add-dir-parent-git',
+    args: ['-p', 'hi', '--add-dir', '../repo2/sub'],
+    setup:
+      'mkdir -p .git ../repo2/.git ../repo2/sub ../repo2/.qoder/rules && ' +
+      'printf "ABOVE_GIT\\n" > ../AGENTS.md && ' +
+      'printf "REPO2_ROOT\\n" > ../repo2/AGENTS.md && ' +
+      'printf "REPO2_ROOT_LOCAL\\n" > ../repo2/AGENTS.local.md && ' +
+      'printf "REPO2_RULE\\n" > ../repo2/.qoder/rules/r2.md && ' +
+      'printf "REPO2_SUB\\n" > ../repo2/sub/AGENTS.md && ' +
+      'printf "REPO2_SUB_LOCAL\\n" > ../repo2/sub/AGENTS.local.md',
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'agents-md-add-dir-settings',
+    args: ['-p', 'hi'],
+    settings: { permissions: { additionalDirectories: ['../user-extra'] } },
+    setup:
+      'mkdir -p .git .qoder ../user-extra ../proj-extra && ' +
+      'printf "USER_EXTRA\\n" > ../user-extra/AGENTS.md && ' +
+      'printf "PROJ_EXTRA\\n" > ../proj-extra/AGENTS.md && ' +
+      'printf \'{"permissions":{"additionalDirectories":["../proj-extra"]}}\' > .qoder/settings.json',
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'agents-md-add-dir-sources-off',
+    args: ['-p', 'hi', '--add-dir', '../extra', '--setting-sources', 'user'],
+    files: { '~/.qoder/AGENTS.md': 'USER_AGENTS\n' },
+    setup:
+      'mkdir -p .git ../extra && ' +
+      'printf "WS_AGENTS\\n" > AGENTS.md && ' +
+      'printf "EXTRA_AGENTS\\n" > ../extra/AGENTS.md',
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'agents-md-add-dir-edge-cases',
+    differs: ['stderr'],
+    args: [
+      '-p', 'hi',
+      '--add-dir', 'child',
+      '--add-dir', '..',
+      '--add-dir', '../link-extra',
+      '--add-dir', '../real-extra',
+      '--add-dir', '.',
+      '--add-dir', '../does-not-exist',
+    ],
+    setup:
+      'mkdir -p .git child ../real-extra && ' +
+      'printf "PARENT_AGENTS\\n" > ../AGENTS.md && ' +
+      'printf "WS_AGENTS\\n" > AGENTS.md && ' +
+      'printf "CHILD_AGENTS\\n" > child/AGENTS.md && ' +
+      'printf "REAL_EXTRA\\n" > ../real-extra/AGENTS.md && ' +
+      'ln -s ../real-extra ../link-extra',
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'agents-md-add-dir-budget',
+    args: ['-p', 'hi', '-w', 'a/b', '--add-dir', '../../../e'],
+    setup:
+      'mkdir -p .git a/b ../e && ' +
+      'python3 -c \'open("../e/AGENTS.md","w").write("e"*20480); open("a/b/AGENTS.md","w").write("w"*20480)\'',
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'agents-md-add-dir-symlink-escape',
+    differs: ['request'],
+    args: ['-p', 'hi', '--add-dir', '../extra'],
+    setup:
+      'mkdir -p .git ../outside ../extra/sub && ' +
+      'printf "OUTSIDE_SECRET\\n" > ../outside/secret.md && ' +
+      'ln -s ../outside/secret.md ../extra/AGENTS.md && ' +
+      'ln -s ../../outside/secret.md ../extra/sub/AGENTS.md && ' +
+      'printf "hello\\n" > ../extra/sub/file.txt',
+    replies: [use(['Read', { file_path: '<ws>/../extra/sub/file.txt' }]), hello],
+    zigCheck: (zig) => {
+      const raw = JSON.stringify(zig.requests);
+      return raw.includes('OUTSIDE_SECRET') ? ['symlinked AGENTS.md leaked OUTSIDE_SECRET'] : [];
+    },
+    exit: 0,
+    requests: 2,
+  },
 ];

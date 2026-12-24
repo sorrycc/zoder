@@ -154,6 +154,8 @@ pub const Options = struct {
     user_root: []const u8,
     /// Absolute.
     cwd: []const u8,
+    /// Additional workspace directories (`--add-dir`, `permissions.additionalDirectories`).
+    add_dirs: []const []const u8 = &.{},
     /// Name of the project configuration directory (usually `.qoder`).
     config_dir_name: []const u8 = ".qoder",
     user: bool = true,
@@ -202,38 +204,86 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
     }
 
     if (o.project) {
-        const top = try gitRoot(arena, io, o.cwd) orelse o.cwd;
-        var dirs: std.ArrayList([]const u8) = .empty;
-        var dir: []const u8 = o.cwd;
-        var reached_top = false;
-        while (!std.mem.eql(u8, dir, o.user_root)) {
-            try dirs.append(arena, dir);
-            if (std.mem.eql(u8, dir, top)) {
-                reached_top = true;
-                break;
-            }
-            dir = path.dirname(dir) orelse break;
+        var workspace_dirs: std.ArrayList([]const u8) = .empty;
+        try workspace_dirs.append(arena, o.cwd);
+        const cwd_real = Io.Dir.cwd().realPathFileAlloc(io, o.cwd, arena) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => o.cwd,
+        };
+        for (o.add_dirs) |raw_dir| {
+            if (raw_dir.len == 0 or !path.isAbsolute(raw_dir)) continue;
+            const real = Io.Dir.cwd().realPathFileAlloc(io, raw_dir, arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const st = Io.Dir.cwd().statFile(io, real, .{}) catch continue;
+            if (st.kind != .directory) continue;
+            if (permission_paths.same(real, o.cwd) or permission_paths.same(real, cwd_real)) continue;
+            const dup = for (workspace_dirs.items) |existing| {
+                if (permission_paths.same(real, existing)) break true;
+            } else false;
+            if (!dup) try workspace_dirs.append(arena, real);
         }
-        // From the repository root down to the working directory.
-        std.mem.reverse([]const u8, dirs.items);
 
         const Candidate = struct { file: []const u8, is_rule: bool };
         var project_candidates: std.ArrayList(Candidate) = .empty;
-        for (dirs.items) |d| {
-            const candidate = try path.join(arena, &.{ d, file_name });
-            if (util.exists(io, candidate)) try project_candidates.append(arena, .{ .file = candidate, .is_rule = false });
-        }
-        if (reached_top) {
-            const proj_rules_dir = try path.join(arena, &.{ top, o.config_dir_name, rules_dir_name });
-            for (try collectRuleFiles(arena, io, proj_rules_dir, o.warnings)) |rule_file| {
-                const meta = try readRuleMeta(arena, io, rule_file, o.warnings) orelse continue;
-                switch (meta.trigger) {
-                    .always_on => try project_candidates.append(arena, .{ .file = rule_file, .is_rule = true }),
-                    .model_decision => if (meta.description.len > 0) try model_decisions.append(arena, .{ .path = rule_file, .description = meta.description }),
-                    .manual, .glob => {},
+        var local_candidates: std.ArrayList([]const u8) = .empty;
+        var allowed_roots: std.ArrayList([]const u8) = .empty;
+
+        for (workspace_dirs.items, 0..) |ws_dir, ws_idx| {
+            const top = try gitRoot(arena, io, ws_dir) orelse ws_dir;
+            try appendAllowedRoot(arena, io, &allowed_roots, ws_dir);
+            try appendAllowedRoot(arena, io, &allowed_roots, top);
+
+            var dirs: std.ArrayList([]const u8) = .empty;
+            var dir: []const u8 = ws_dir;
+            var reached_top = false;
+            while (!permission_paths.same(dir, o.user_root)) {
+                try dirs.append(arena, dir);
+                if (permission_paths.same(dir, top)) {
+                    reached_top = true;
+                    break;
+                }
+                const parent = path.dirname(dir) orelse break;
+                if (permission_paths.same(parent, dir)) break;
+                dir = parent;
+            }
+            // From the repository root down to the workspace directory.
+            std.mem.reverse([]const u8, dirs.items);
+
+            for (dirs.items) |d| {
+                const candidate = try path.join(arena, &.{ d, file_name });
+                if (util.exists(io, candidate)) {
+                    const dup = for (project_candidates.items) |c| {
+                        if (permission_paths.same(c.file, candidate)) break true;
+                    } else false;
+                    if (!dup) try project_candidates.append(arena, .{ .file = candidate, .is_rule = false });
+                }
+                const local_cand = try path.join(arena, &.{ d, local_file_name });
+                if (util.exists(io, local_cand)) {
+                    const dup = for (local_candidates.items) |c| {
+                        if (permission_paths.same(c, local_cand)) break true;
+                    } else false;
+                    if (!dup) try local_candidates.append(arena, local_cand);
+                }
+            }
+
+            // With default settings, QC loads startup `.qoder/rules` only from `cwd`'s root.
+            if (ws_idx == 0 and reached_top) {
+                const proj_rules_dir = try path.join(arena, &.{ top, o.config_dir_name, rules_dir_name });
+                for (try collectRuleFiles(arena, io, proj_rules_dir, o.warnings)) |rule_file| {
+                    const meta = try readRuleMeta(arena, io, rule_file, o.warnings) orelse continue;
+                    switch (meta.trigger) {
+                        .always_on => try project_candidates.append(arena, .{ .file = rule_file, .is_rule = true }),
+                        .model_decision => if (meta.description.len > 0) try model_decisions.append(arena, .{ .path = rule_file, .description = meta.description }),
+                        .manual, .glob => {},
+                    }
                 }
             }
         }
+
+        loader.allowed_roots = allowed_roots.items;
+
         // QC sorts all project paths lexicographically so `<root>/.qoder/rules/...` precedes `<root>/AGENTS.md`.
         std.mem.sort(Candidate, project_candidates.items, {}, struct {
             fn lt(_: void, x: Candidate, y: Candidate) bool {
@@ -242,11 +292,6 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
         }.lt);
         for (project_candidates.items) |cand| try loader.add(&files, cand.file, .project, cand.is_rule);
 
-        var local_candidates: std.ArrayList([]const u8) = .empty;
-        for (dirs.items) |d| {
-            const candidate = try path.join(arena, &.{ d, local_file_name });
-            if (util.exists(io, candidate)) try local_candidates.append(arena, candidate);
-        }
         std.mem.sort([]const u8, local_candidates.items, {}, lessStr);
         for (local_candidates.items) |cand| try loader.add(&files, cand, .local, false);
     }
@@ -865,15 +910,29 @@ const Loader = struct {
     io: Io,
     warnings: *std.ArrayList([]const u8),
     seen: *std.StringHashMapUnmanaged(void),
+    /// Allowed canonical roots for project and local `AGENTS.md` / `AGENTS.local.md` files.
+    allowed_roots: []const []const u8 = &.{},
 
     fn warn(l: Loader, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         try l.warnings.append(l.arena, try std.fmt.allocPrint(l.arena, fmt, args));
     }
 
-    /// Loads one file unless it is missing or was loaded under another name.
+    /// Loads one file unless it is missing, escapes allowed roots via symlink,
+    /// or was already loaded under another name.
     fn add(l: *Loader, files: *std.ArrayList(File), file: []const u8, tier: Tier, is_rule: bool) Allocator.Error!void {
         if (!util.exists(l.io, file)) return;
-        const real = Io.Dir.cwd().realPathFileAlloc(l.io, file, l.arena) catch file;
+        const real = blk: {
+            if (tier != .user and !is_rule) {
+                const facts = try permission_paths.resolve(l.arena, l.io, file);
+                const r = facts.real orelse return;
+                if (!inAnyRoot(l.allowed_roots, r)) return;
+                break :blk r;
+            }
+            break :blk Io.Dir.cwd().realPathFileAlloc(l.io, file, l.arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => file,
+            };
+        };
         if ((try l.seen.getOrPut(l.arena, real)).found_existing) return;
         const raw = try l.read(file) orelse return;
         const text = if (is_rule) stripRuleFrontmatter(raw) else raw;
@@ -931,7 +990,7 @@ const Loader = struct {
             last = end;
             const full = try path.resolve(a, &.{ dir, target });
             const url = std.mem.startsWith(u8, target, "file://") or std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://");
-            const outside = if (from.root) |r| !isBelow(r, full) else false;
+            const outside = if (from.root) |r| try importEscapesRoot(a, l.io, r, full) else false;
             if (url or outside) {
                 if (!url) try l.warn("Skipping import of {s} in {s}: outside the project", .{ target, from.file });
                 try out.print(a, "<!-- Import blocked: {s} - outside project root -->", .{target});
@@ -1012,7 +1071,7 @@ fn walkImports(
         if (!isImportPath(target) or inRegion(code, at)) continue;
         const full = try path.resolve(a, &.{ dir, target });
         const url = std.mem.startsWith(u8, target, "file://") or std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://");
-        const outside = if (from.root) |r| !isBelow(r, full) else false;
+        const outside = if (from.root) |r| try importEscapesRoot(a, io, r, full) else false;
         if (url or outside) continue;
         const again = for (from.stack) |s| {
             if (std.mem.eql(u8, s, full)) break true;
@@ -1037,6 +1096,41 @@ fn walkImports(
 
 fn isSpace(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r';
+}
+
+fn appendAllowedRoot(a: Allocator, io: Io, out: *std.ArrayList([]const u8), dir: []const u8) Allocator.Error!void {
+    if (!inAnyRootExact(out.items, dir)) try out.append(a, dir);
+    const real = Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (!inAnyRootExact(out.items, real)) try out.append(a, real);
+}
+
+fn inAnyRootExact(roots: []const []const u8, candidate: []const u8) bool {
+    for (roots) |r| if (permission_paths.same(r, candidate)) return true;
+    return false;
+}
+
+fn inAnyRoot(roots: []const []const u8, file_path: []const u8) bool {
+    for (roots) |r| if (permission_paths.below(r, file_path) != null) return true;
+    return false;
+}
+
+/// Checks both lexical containment under `root` and, when `full` resolves on
+/// disk, that its real path does not escape `root` (or `realpath(root)`) via symlink.
+fn importEscapesRoot(a: Allocator, io: Io, root: []const u8, full: []const u8) Allocator.Error!bool {
+    if (!isBelow(root, full)) return true;
+    const real_full = Io.Dir.cwd().realPathFileAlloc(io, full, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (permission_paths.below(root, real_full) != null) return false;
+    const real_root = Io.Dir.cwd().realPathFileAlloc(io, root, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    return permission_paths.below(real_root, real_full) == null;
 }
 
 fn isBelow(root: []const u8, file: []const u8) bool {
@@ -1527,4 +1621,224 @@ test "instructions: projectMessages slot order, legacy stripping and QC transcri
     try std.testing.expectEqualStrings(skills_gone, p_skills[0].blocks[3].text.text);
     try std.testing.expectEqualStrings(new_inst, p_skills[0].blocks[4].text.text);
     try std.testing.expectEqualStrings(date_b, p_skills[0].blocks[5].text.text);
+}
+
+test "instructions: add_dirs order, labels, local, rules exclusion, and parent git root" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    try f.write("AGENTS.md", "ABOVE_GIT\n");
+    try f.write("ws/.git/HEAD", "");
+    try f.write("ws/AGENTS.md", "MAIN_AGENTS\n");
+    try f.write("ws/AGENTS.local.md", "MAIN_LOCAL\n");
+    try f.write("ws/.qoder/rules/m.md", "MAIN_RULE\n");
+    try f.write("extra/AGENTS.md", "EXTRA_AGENTS\n@./imp.md\n@../ws/AGENTS.md\n");
+    try f.write("extra/imp.md", "EXTRA_IMP\n");
+    try f.write("extra/AGENTS.local.md", "EXTRA_LOCAL\n");
+    try f.write("extra/.qoder/rules/e.md", "EXTRA_RULE_SKIPPED\n");
+    try f.write("extra/.qoder/rules/md.md", "---\ntrigger: model_decision\ndescription: extra md\n---\nbody");
+    try f.write("repo2/.git/HEAD", "");
+    try f.write("repo2/AGENTS.md", "REPO2_ROOT\n");
+    try f.write("repo2/AGENTS.local.md", "REPO2_ROOT_LOCAL\n");
+    try f.write("repo2/.qoder/rules/r2.md", "REPO2_RULE_SKIPPED\n");
+    try f.write("repo2/sub/AGENTS.md", "REPO2_SUB\n");
+    try f.write("repo2/sub/AGENTS.local.md", "REPO2_SUB_LOCAL\n");
+
+    const add_dirs = [_][]const u8{
+        try path.join(a, &.{ f.root, "extra" }),
+        try path.join(a, &.{ f.root, "repo2/sub" }),
+    };
+    const collected = try collectDetailed(a, std.testing.io, .{
+        .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+        .cwd = try path.join(a, &.{ f.root, "ws" }),
+        .add_dirs = &add_dirs,
+        .warnings = &f.warnings,
+    });
+    const text = try std.mem.replaceOwned(u8, a, collected.instructions.?, f.root, "$");
+    try std.testing.expectEqualStrings("<system-reminder>\n" ++ header ++
+        \\
+        \\
+        \\Contents of $/extra/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\EXTRA_AGENTS
+        \\EXTRA_IMP
+        \\
+        \\Contents of $/repo2/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\REPO2_ROOT
+        \\
+        \\Contents of $/repo2/sub/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\REPO2_SUB
+        \\
+        \\Contents of $/ws/.qoder/rules/m.md (project instructions, checked into the codebase):
+        \\
+        \\MAIN_RULE
+        \\
+        \\Contents of $/ws/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\MAIN_AGENTS
+        \\
+        \\Contents of $/extra/AGENTS.local.md (user's private project instructions, not checked into the codebase):
+        \\
+        \\EXTRA_LOCAL
+        \\
+        \\Contents of $/repo2/AGENTS.local.md (user's private project instructions, not checked into the codebase):
+        \\
+        \\REPO2_ROOT_LOCAL
+        \\
+        \\Contents of $/repo2/sub/AGENTS.local.md (user's private project instructions, not checked into the codebase):
+        \\
+        \\REPO2_SUB_LOCAL
+        \\
+        \\Contents of $/ws/AGENTS.local.md (user's private project instructions, not checked into the codebase):
+        \\
+        \\MAIN_LOCAL
+        \\</system-reminder>
+        \\
+    , text);
+    try std.testing.expect(std.mem.find(u8, text, "ABOVE_GIT") == null);
+    try std.testing.expect(std.mem.find(u8, text, "EXTRA_RULE_SKIPPED") == null);
+    try std.testing.expect(std.mem.find(u8, text, "REPO2_RULE_SKIPPED") == null);
+    try std.testing.expect(collected.model_decision_rules == null);
+}
+
+test "instructions: add_dirs overlap, duplicates, symlinks, missing, user_root, budget, and sources off" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    try f.write("home/.qoder/AGENTS.md", "USER_ONLY\n");
+    try f.write("AGENTS.md", "PARENT_AGENTS\n");
+    try f.write("ws/.git/HEAD", "");
+    try f.write("ws/AGENTS.md", "WS_AGENTS\n");
+    try f.write("ws/child/AGENTS.md", "CHILD_AGENTS\n");
+    try f.write("real-extra/AGENTS.md", "REAL_EXTRA\n");
+    try f.write("plain-file.txt", "not a dir\n");
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "real-extra" }), try path.join(a, &.{ f.root, "link-extra" }), .{ .is_directory = true });
+
+    const user_root = try path.join(a, &.{ f.root, "home/.qoder" });
+    const ws = try path.join(a, &.{ f.root, "ws" });
+    const add_dirs = [_][]const u8{
+        try path.join(a, &.{ f.root, "ws/child" }),
+        f.root,
+        try path.join(a, &.{ f.root, "link-extra" }),
+        try path.join(a, &.{ f.root, "real-extra" }),
+        ws,
+        user_root,
+        try path.join(a, &.{ f.root, "does-not-exist" }),
+        try path.join(a, &.{ f.root, "plain-file.txt" }),
+    };
+
+    const collected = try collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = ws,
+        .add_dirs = &add_dirs,
+        .warnings = &f.warnings,
+    });
+    const text = try std.mem.replaceOwned(u8, a, collected.instructions.?, f.root, "$");
+    try std.testing.expectEqualStrings("<system-reminder>\n" ++ header ++
+        \\
+        \\
+        \\Contents of $/home/.qoder/AGENTS.md (user's private global instructions for all projects):
+        \\
+        \\USER_ONLY
+        \\
+        \\Contents of $/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\PARENT_AGENTS
+        \\
+        \\Contents of $/real-extra/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\REAL_EXTRA
+        \\
+        \\Contents of $/ws/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\WS_AGENTS
+        \\
+        \\Contents of $/ws/child/AGENTS.md (project instructions, checked into the codebase):
+        \\
+        \\CHILD_AGENTS
+        \\</system-reminder>
+        \\
+    , text);
+
+    // Project source disabled: neither cwd nor add_dirs load.
+    const user_only = try collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = ws,
+        .add_dirs = &add_dirs,
+        .user = true,
+        .project = false,
+        .warnings = &f.warnings,
+    });
+    const user_text = try std.mem.replaceOwned(u8, a, user_only.instructions.?, f.root, "$");
+    try std.testing.expect(std.mem.find(u8, user_text, "USER_ONLY") != null);
+    try std.testing.expect(std.mem.find(u8, user_text, "REAL_EXTRA") == null);
+    try std.testing.expect(std.mem.find(u8, user_text, "WS_AGENTS") == null);
+
+    // Shared 32 KiB budget across cwd (deeper) and add_dir (shallower): shallower wins full size.
+    const big_e = try a.alloc(u8, 20 * 1024);
+    @memset(big_e, 'e');
+    const big_w = try a.alloc(u8, 20 * 1024);
+    @memset(big_w, 'w');
+    try f.write("e/AGENTS.md", big_e);
+    try f.write("ws/a/b/AGENTS.md", big_w);
+    const budgeted = try collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = try path.join(a, &.{ f.root, "ws/a/b" }),
+        .add_dirs = &.{try path.join(a, &.{ f.root, "e" })},
+        .user = false,
+        .project = true,
+        .warnings = &f.warnings,
+    });
+    const btext = try std.mem.replaceOwned(u8, a, budgeted.instructions.?, f.root, "$");
+    try std.testing.expect(std.mem.find(u8, btext, "The instruction file \"$/e/AGENTS.md\" was truncated") == null);
+    try std.testing.expect(std.mem.find(u8, btext, "The instruction file \"$/ws/a/b/AGENTS.md\" was truncated") != null);
+    try std.testing.expectEqual(@as(usize, project_total_budget), budgeted.agents_md_bytes_used);
+}
+
+test "instructions: blocks symlink escapes in startup AGENTS.md and @import" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    try f.write("outside/secret.md", "OUTSIDE_SECRET\n");
+    try f.write("outside/secret-import.md", "OUTSIDE_IMPORT\n");
+    try f.write("ws/shared.md", "SHARED_INSIDE\n");
+    try f.write("extra/real-imp.md", "INSIDE_IMP\n");
+    try f.write("extra/AGENTS.md", "EXTRA_OK\n@./escape-imp.md\n@./inside-imp.md\n");
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "outside/secret-import.md" }), try path.join(a, &.{ f.root, "extra/escape-imp.md" }), .{});
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "extra/real-imp.md" }), try path.join(a, &.{ f.root, "extra/inside-imp.md" }), .{});
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "outside/secret.md" }), try path.join(a, &.{ f.root, "extra/AGENTS.local.md" }), .{});
+
+    try f.write("escaped/placeholder.txt", "x");
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "outside/secret.md" }), try path.join(a, &.{ f.root, "escaped/AGENTS.md" }), .{});
+
+    try f.write("linked-ok/placeholder.txt", "x");
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "ws/shared.md" }), try path.join(a, &.{ f.root, "linked-ok/AGENTS.md" }), .{});
+
+    const collected = try collectDetailed(a, std.testing.io, .{
+        .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+        .cwd = try path.join(a, &.{ f.root, "ws" }),
+        .add_dirs = &.{
+            try path.join(a, &.{ f.root, "extra" }),
+            try path.join(a, &.{ f.root, "escaped" }),
+            try path.join(a, &.{ f.root, "linked-ok" }),
+        },
+        .user = false,
+        .project = true,
+        .warnings = &f.warnings,
+    });
+    const text = collected.instructions.?;
+    try std.testing.expect(std.mem.find(u8, text, "EXTRA_OK") != null);
+    try std.testing.expect(std.mem.find(u8, text, "INSIDE_IMP") != null);
+    try std.testing.expect(std.mem.find(u8, text, "SHARED_INSIDE") != null);
+    try std.testing.expect(std.mem.find(u8, text, "OUTSIDE_SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, text, "OUTSIDE_IMPORT") == null);
+    // Escaping symlink target must not be seeded into loaded_paths.
+    for (collected.loaded_paths) |p| {
+        try std.testing.expect(std.mem.find(u8, p, "outside/secret") == null);
+    }
 }
