@@ -44,6 +44,8 @@ for (const pattern of ['\\{\\n', 'a.*?z', '#.*\\n\\n']) {
 
 const small: Record<string, string | Uint8Array> = {
   'crlf.txt': 'one\r\ntwo end\r\nend\r\n',
+  'mixed.txt': 'one\ntwo end\r\nend\n',
+  'lone-cr.txt': 'one\ntwo\rend\nend\r',
   'no-newline.txt': 'end',
   'empty.txt': '',
   'blank.txt': '\n\n',
@@ -84,6 +86,22 @@ for (const pattern of ['[^\\n]*end', '[\\n ]end', '[\\x09-\\x0b]']) {
     { pattern, mode: 'content', multiline: true },
   );
 }
+for (const pattern of ['\\r$', 'end\\r', '[\\r]', '[\\r ]', 'two\\rend']) {
+  smallRequests.push(
+    { pattern, mode: 'content' },
+    { pattern, mode: 'content', before: 1, after: 1 },
+    { pattern, mode: 'files_with_matches' },
+    { pattern, mode: 'count' },
+    { pattern, mode: 'content', only_matching: true },
+    { pattern, mode: 'content', multiline: true },
+    { pattern, mode: 'count', multiline: true },
+  );
+}
+smallRequests.push(
+  { pattern: 'two end\\r\\nend', mode: 'content', multiline: true },
+  { pattern: 'two end\\r\\nend', mode: 'content', multiline: true, only_matching: true },
+  { pattern: 'two end\\r\\nend', mode: 'count', multiline: true },
+);
 for (const glob of ['*.{txt}', '*.{txt,log}', '{dir}/**', '*a*i*n*.txt']) smallRequests.push({ pattern: 'end', mode: 'files_with_matches', glob });
 // After an empty match the search goes on behind a character, not inside it.
 smallRequests.push({ pattern: '\\W*', mode: 'content', only_matching: true, glob: 'cjk.txt' });
@@ -98,21 +116,29 @@ const accepted = (r: Request, file: string): boolean =>
 const utf16 = new Set<string>();
 
 async function rg(root: string, r: Request): Promise<Map<string, any>> {
-  const args = ['--crlf', '--hidden', '--max-columns', '500', '--no-messages'];
-  for (const d of ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl']) args.push('--glob', `!${d}`);
-  if (r.multiline) args.push('-U', '--multiline-dotall');
-  if (r.ignore_case) args.push('-i');
-  if (r.mode === 'files_with_matches') args.push('-l');
-  if (r.mode === 'count') args.push('-c', '-H');
-  if (r.mode === 'content') args.push('--json', '-n');
-  if (r.before) args.push('-B', String(r.before));
-  if (r.after) args.push('-A', String(r.after));
-  args.push('-e', r.pattern);
-  if (r.type) args.push('--type', r.type);
-  if (r.glob) args.push('--glob', r.glob);
-  const child = Bun.spawn(['rg', ...args, '--', '.'], { cwd: root, stdout: 'pipe', stderr: 'pipe', env: { ...process.env, RIPGREP_CONFIG_PATH: '' } });
-  const text = await new Response(child.stdout).text();
-  await child.exited;
+  const baseArgs = ['--hidden', '--max-columns', '500', '--no-messages'];
+  for (const d of ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl']) baseArgs.push('--glob', `!${d}`);
+  if (r.multiline) baseArgs.push('-U', '--multiline-dotall');
+  if (r.ignore_case) baseArgs.push('-i');
+  if (r.mode === 'files_with_matches') baseArgs.push('-l');
+  if (r.mode === 'count') baseArgs.push('-c', '-H');
+  if (r.mode === 'content') baseArgs.push('--json', '-n');
+  if (r.before) baseArgs.push('-B', String(r.before));
+  if (r.after) baseArgs.push('-A', String(r.after));
+  baseArgs.push('-e', r.pattern);
+  if (r.type) baseArgs.push('--type', r.type);
+  if (r.glob) baseArgs.push('--glob', r.glob);
+  const run = async (args: string[]) => {
+    const child = Bun.spawn(['rg', ...args, '--', '.'], { cwd: root, stdout: 'pipe', stderr: 'pipe', env: { ...process.env, RIPGREP_CONFIG_PATH: '' } });
+    const [text, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    const code = await child.exited;
+    return { code, text, err };
+  };
+  let res = await run(['--crlf', ...baseArgs]);
+  if (!r.multiline && res.code === 2 && /^(?:rg: )?the literal "\\r" is not allowed in a regex$/m.test(res.err)) {
+    res = await run(baseArgs);
+  }
+  const text = res.text;
   const out = new Map<string, any>();
   // `--crlf` also ends the lines of the output with CRLF.
   const clean = (p: string) => p.replace(/^\.\//, '').replace(/\r$/, '');
@@ -129,7 +155,16 @@ async function rg(root: string, r: Request): Promise<Map<string, any>> {
       const body = get(e.data.lines).replace(/\r?\n$/, '');
       const clip = (s: string) => (s.length > 500 ? `[Omitted long ${e.type === 'match' ? 'matching' : 'context'} line]` : s);
       if (r.only_matching && e.type === 'match') {
-        for (const m of e.data.submatches) if (get(m.match) !== '') list.push([e.data.line_number, 'match', clip(get(m.match))]);
+        const bytes = Buffer.from(body);
+        for (const m of e.data.submatches) {
+          const raw = get(m.match);
+          if (raw === '') continue;
+          const startLine = e.data.line_number + bytes.subarray(0, m.start).toString().split('\n').length - 1;
+          const parts = raw.split('\n');
+          parts.forEach((p: string, i: number) => {
+            if (p.length > 0) list.push([startLine + i, 'match', clip(p.replace(/\r$/, ''))]);
+          });
+        }
       } else body.split('\n').forEach((s: string, i: number) => list.push([e.data.line_number + i, e.type, clip(s.replace(/\r$/, ''))]));
     }
   }

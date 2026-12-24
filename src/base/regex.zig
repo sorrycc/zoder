@@ -33,8 +33,9 @@ pub const Options = struct {
     /// With `multiline`: a line can also end in `\r\n` or `\r`. Without
     /// `dot_all`, `.` does not match `\r` either.
     crlf: bool = false,
-    /// Reject patterns that require matching `\n`, and strip `\n` from
-    /// character classes and `.` (matching ripgrep's single-line mode).
+    /// Reject patterns that require matching `\n` (and `\r` when `crlf` is
+    /// also set), and strip them from character classes and `.` (matching
+    /// ripgrep's single-line mode).
     forbid_newline: bool = false,
 };
 
@@ -51,6 +52,8 @@ pub const Diagnostic = struct {
     pos: usize = 0,
     /// The pattern requires matching `\n` while `forbid_newline` is set.
     newline_not_allowed: bool = false,
+    /// The pattern requires matching `\r` while `forbid_newline` and `crlf` are set.
+    cr_not_allowed: bool = false,
 };
 
 /// Program size cap; counted repetition is expanded, so this bounds both
@@ -131,7 +134,7 @@ pub const Regex = struct {
         defer p.deinit();
         const root = try p.parseAlt();
         if (p.pos < pattern.len) return p.fail("unmatched ')'", p.pos);
-        if (opts.forbid_newline) try p.stripNewline(root);
+        if (opts.forbid_newline) try p.stripNewline(root, opts.crlf);
 
         var c: Compiler = .{ .gpa = gpa, .nodes = p.nodes.items, .kids = p.kids.items, .diag = diag };
         defer c.prog.deinit(gpa);
@@ -1234,66 +1237,84 @@ const Parser = struct {
         return @intCast(p.classes.items.len - 1);
     }
 
-    /// Enforces `forbid_newline` on the parsed AST: rejects literal `\n` and
-    /// classes that can only match `\n`, strips `\n` from wider classes, and
-    /// prevents `.` from matching `\n` even under `(?s)`.
-    fn stripNewline(p: *Parser, id: u32) Error!void {
+    /// Enforces `forbid_newline` on the parsed AST: when `crlf` is set, runs a
+    /// `\r`-stripping pass before the `\n`-stripping pass (mirroring ripgrep's
+    /// `strip_from_match`), so patterns such as `[\r\n]\r` fail with
+    /// `cr_not_allowed` while `[\r\n]` empties on the `\n` pass and fails with
+    /// `newline_not_allowed`.
+    fn stripNewline(p: *Parser, root: u32, crlf: bool) Error!void {
+        if (crlf) try p.stripTerminator(root, '\r');
+        try p.stripTerminator(root, '\n');
+    }
+
+    fn stripTerminator(p: *Parser, id: u32, ch: u7) Error!void {
         switch (p.nodes.items[id]) {
             .empty, .assert => {},
-            .lit => |l| if (l.cp == '\n') return p.failNewline(),
-            .dot => |*nl| nl.* = false,
-            .class => |k| try p.stripClassNewline(k),
-            .concat => |s| for (p.kids.items[s.off..][0..s.len]) |child| try p.stripNewline(child),
-            .alt => |s| for (p.kids.items[s.off..][0..s.len]) |child| try p.stripNewline(child),
-            .repeat => |q| if (q.max != 0) try p.stripNewline(q.sub),
+            .lit => |l| if (l.cp == ch) return p.failTerminator(ch),
+            .dot => |*nl| {
+                if (ch == '\r') {
+                    p.set.clearRetainingCapacity();
+                    try p.set.appendSlice(p.gpa, &.{ r('\n', '\n'), r('\r', '\r') });
+                    p.nodes.items[id] = .{ .class = try p.storeClass(true) };
+                } else {
+                    nl.* = false;
+                }
+            },
+            .class => |k| try p.stripClassChar(k, ch),
+            .concat => |s| for (p.kids.items[s.off..][0..s.len]) |child| try p.stripTerminator(child, ch),
+            .alt => |s| for (p.kids.items[s.off..][0..s.len]) |child| try p.stripTerminator(child, ch),
+            .repeat => |q| if (q.max != 0) try p.stripTerminator(q.sub, ch),
         }
     }
 
-    fn failNewline(p: *Parser) Error {
-        p.diag.* = .{ .msg = "the literal \"\\n\" is not allowed in a regex", .pos = 0, .newline_not_allowed = true };
+    fn failTerminator(p: *Parser, ch: u7) Error {
+        p.diag.* = if (ch == '\r')
+            .{ .msg = "the literal \"\\r\" is not allowed in a regex", .pos = 0, .cr_not_allowed = true }
+        else
+            .{ .msg = "the literal \"\\n\" is not allowed in a regex", .pos = 0, .newline_not_allowed = true };
         return error.InvalidPattern;
     }
 
-    fn stripClassNewline(p: *Parser, k: u32) Error!void {
-        const nl_bit: u128 = @as(u128, 1) << '\n';
+    fn stripClassChar(p: *Parser, k: u32, ch: u7) Error!void {
+        const bit: u128 = @as(u128, 1) << ch;
         const c = &p.classes.items[k];
-        if (c.ascii & nl_bit == 0) return;
+        if (c.ascii & bit == 0) return;
 
         const old_off = c.off;
         const old_len = c.len;
-        var other_scalar = (c.ascii & ~nl_bit) != 0;
+        var other_scalar = (c.ascii & ~bit) != 0;
         var hit: usize = 0;
         for (p.ranges.items[old_off..][0..old_len], 0..) |x, i| {
-            if (x.lo <= '\n' and '\n' <= x.hi) hit = i;
+            if (x.lo <= ch and ch <= x.hi) hit = i;
             if (!other_scalar and ((x.lo <= 0xD7FF and x.hi >= 128) or (x.lo <= 0x10FFFF and x.hi >= 0xE000))) {
                 other_scalar = true;
             }
         }
-        if (!other_scalar) return p.failNewline();
+        if (!other_scalar) return p.failTerminator(ch);
 
-        c.ascii &= ~nl_bit;
+        c.ascii &= ~bit;
         const x = p.ranges.items[old_off + hit];
-        if (x.lo == '\n' and x.hi == '\n') {
+        if (x.lo == ch and x.hi == ch) {
             const slice = p.ranges.items[old_off..][0..old_len];
             std.mem.copyForwards(Range, slice[hit .. old_len - 1], slice[hit + 1 .. old_len]);
             c.len = old_len - 1;
             if (old_off + old_len == p.ranges.items.len) p.ranges.items.len -= 1;
             return;
         }
-        if (x.lo == '\n') {
-            p.ranges.items[old_off + hit].lo = '\n' + 1;
+        if (x.lo == ch) {
+            p.ranges.items[old_off + hit].lo = ch + 1;
             return;
         }
-        if (x.hi == '\n') {
-            p.ranges.items[old_off + hit].hi = '\n' - 1;
+        if (x.hi == ch) {
+            p.ranges.items[old_off + hit].hi = ch - 1;
             return;
         }
         if (old_off + old_len == p.ranges.items.len) {
             try p.ranges.append(p.gpa, undefined);
             const tail = p.ranges.items[old_off..][0 .. old_len + 1];
             std.mem.copyBackwards(Range, tail[hit + 2 .. old_len + 1], tail[hit + 1 .. old_len]);
-            tail[hit] = r(x.lo, '\n' - 1);
-            tail[hit + 1] = r('\n' + 1, x.hi);
+            tail[hit] = r(x.lo, ch - 1);
+            tail[hit + 1] = r(ch + 1, x.hi);
             c.len = old_len + 1;
             return;
         }
@@ -1303,8 +1324,8 @@ const Parser = struct {
         for (0..old_len) |i| {
             const cur = p.ranges.items[old_off + i];
             if (i == hit) {
-                p.ranges.appendAssumeCapacity(r(cur.lo, '\n' - 1));
-                p.ranges.appendAssumeCapacity(r('\n' + 1, cur.hi));
+                p.ranges.appendAssumeCapacity(r(cur.lo, ch - 1));
+                p.ranges.appendAssumeCapacity(r(ch + 1, cur.hi));
             } else {
                 p.ranges.appendAssumeCapacity(cur);
             }
@@ -2071,6 +2092,106 @@ test "forbid_newline filters parsed AST" {
         try testing.expectError(error.InvalidPattern, Regex.compileDiag(gpa, tc[0], no_nl, &diag));
         try testing.expect(!diag.newline_not_allowed);
         try testing.expectEqualStrings(tc[1], diag.msg);
+    }
+}
+
+test "forbid_newline with crlf filters CR and flags CR-only patterns" {
+    const gpa = testing.allocator;
+    const crlf_no_nl: Options = .{ .multiline = true, .crlf = true, .forbid_newline = true };
+    const lf_no_nl: Options = .{ .multiline = true, .crlf = false, .forbid_newline = true };
+
+    // Under crlf + forbid_newline, wider classes and `.` (even with (?s)) strip both `\n` and `\r`.
+    try expectFindAt("[\\r ]", crlf_no_nl, "a\r\nb c", 0, .{ 4, 5 });
+    try expectFindAt("[\\r\\n ]", crlf_no_nl, "a\r\nb c", 0, .{ 4, 5 });
+    try expectFindAt("[\\t-\\r]", crlf_no_nl, "a\r\n\tb", 0, .{ 3, 4 });
+    try expectFindAt("[\\x0a-\\x0d]", crlf_no_nl, "a\r\n\x0bb", 0, .{ 3, 4 });
+    try expectFindAt("foo[^\\n]*", crlf_no_nl, "foo\r\nbar", 0, .{ 0, 3 });
+    try expectFindAt("foo\\s", crlf_no_nl, "foo\r\nfoo\rbar", 0, null);
+    try expectFindAt("foo.", crlf_no_nl, "foo\r\nfoo\rbar", 0, null);
+    try expectFindAt("(?s)foo.", crlf_no_nl, "foo\r\nfoo\rbar", 0, null);
+    try expectFindAt("foo$", crlf_no_nl, "foo\r\nbar", 0, .{ 0, 3 });
+    try expectFindAt("foo$", crlf_no_nl, "foo\rbar\n", 0, .{ 0, 3 });
+    try expectFindAt("^bar", crlf_no_nl, "foo\rbar\n", 0, .{ 4, 7 });
+    // Zero-count repetitions, escaped `\r`, and already-empty classes are accepted.
+    try expectFindAt("\\r{0}foo", crlf_no_nl, "foo\r\n", 0, .{ 0, 3 });
+    try expectFindAt("[\\r]{0}foo", crlf_no_nl, "foo\r\n", 0, .{ 0, 3 });
+    try expectFindAt("\\\\r", crlf_no_nl, "a\\rb", 0, .{ 1, 3 });
+    try expectFindAt("[a&&[\\r]]", crlf_no_nl, "a\r", 0, null);
+    try expectFindAt("[\\r--\\r]", crlf_no_nl, "\r", 0, null);
+
+    // First-byte accelerator omits `\r` after stripping.
+    {
+        var re = try Regex.compile(gpa, "[\\r ]foo", crlf_no_nl);
+        defer re.deinit(gpa);
+        try testing.expect(re.has_first and re.isFirst(' ') and !re.isFirst('\r'));
+    }
+
+    // Literal `\r` and CR-only classes fail with cr_not_allowed so grep can retry without crlf.
+    for ([_][]const u8{
+        "\\r",
+        "\r",
+        "\\r$",
+        "foo\\r",
+        "\\x0d",
+        "\\x0D",
+        "\\x{d}",
+        "\\u000d",
+        "\\u{d}",
+        "\\U0000000d",
+        "\\\\\\r",
+        "foo|\\r",
+        "\\r?",
+        "\\r*",
+        "[\\r]",
+        "[\\r\\r]",
+        "[\\r-\\r]",
+        "[\\x0d]",
+        "[[\\r]]",
+        "[[:space:]&&\\r]",
+        "[^\\x00-\\x0c\\x0e-\\U0010ffff]",
+        "[\\r\\n]\\r",
+        "foo\\r[\\r\\n]",
+    }) |pat| {
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.InvalidPattern, Regex.compileDiag(gpa, pat, crlf_no_nl, &diag));
+        try testing.expect(diag.cr_not_allowed);
+        try testing.expect(!diag.newline_not_allowed);
+    }
+
+    // Classes with only `\n` and `\r` fail with newline_not_allowed (not retried by QC).
+    for ([_][]const u8{
+        "[\\r\\n]",
+        "[\\n\\r]",
+        "[^\\x00-\\x09\\x0b-\\x0c\\x0e-\\U0010ffff]",
+    }) |pat| {
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.InvalidPattern, Regex.compileDiag(gpa, pat, crlf_no_nl, &diag));
+        try testing.expect(diag.newline_not_allowed);
+        try testing.expect(!diag.cr_not_allowed);
+    }
+
+    // Syntax errors take precedence over CR rejection.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "[\\r", "unclosed character class" },
+        .{ "(?=\\r)", "look-around is not supported" },
+    }) |tc| {
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.InvalidPattern, Regex.compileDiag(gpa, tc[0], crlf_no_nl, &diag));
+        try testing.expect(!diag.cr_not_allowed and !diag.newline_not_allowed);
+        try testing.expectEqualStrings(tc[1], diag.msg);
+    }
+
+    // On retry with crlf=false, `\r` is an ordinary character while `\n` stays forbidden.
+    try expectFindAt("\\r$", lf_no_nl, "foo\r\nbar\n", 0, .{ 3, 4 });
+    try expectFindAt("\\r$", lf_no_nl, "foo\rbar\nbaz\r", 0, .{ 11, 12 });
+    try expectFindAt("foo\\r", lf_no_nl, "foo\r\n", 0, .{ 0, 4 });
+    try expectFindAt("[\\r]", lf_no_nl, "foo\r\n", 0, .{ 3, 4 });
+    try expectFindAt("foo\\rbar", lf_no_nl, "foo\rbar\n", 0, .{ 0, 7 });
+    try expectFindAt("(?s)foo.", lf_no_nl, "foo\r\n", 0, .{ 0, 4 });
+    {
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.InvalidPattern, Regex.compileDiag(gpa, "foo\\r\\nbar", lf_no_nl, &diag));
+        try testing.expect(diag.newline_not_allowed);
     }
 }
 

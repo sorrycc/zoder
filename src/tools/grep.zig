@@ -232,14 +232,7 @@ const Search = struct {
             hits.binary_at = at;
             std.mem.replaceScalar(u8, raw, 0, '\n');
         }
-        var owned: ?[]u8 = null;
-        defer if (owned) |o| s.gpa.free(o);
         if (std.mem.startsWith(u8, raw, "\u{FEFF}")) text = raw[3..];
-        // In multi-line mode the pattern may mean `\r\n` itself.
-        if (!s.p.multiline and std.mem.find(u8, text, "\r\n") != null) {
-            owned = try std.mem.replaceOwned(u8, s.gpa, text, "\r\n", "\n");
-            text = owned.?;
-        }
 
         const m = try s.matcher();
         defer {
@@ -274,6 +267,7 @@ const Search = struct {
                 var n = x.line;
                 while (it.next()) |t| : (n += 1) if (t.len > 0) try s.add(&out, n, t, .match);
                 hits.count += 1;
+                if (s.collected.load(.monotonic) > max_collected_bytes) break;
             }
             hits.lines = out.items;
             return;
@@ -329,7 +323,7 @@ const Search = struct {
         const text = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
         const long = text.len > max_line_chars and util.utf16Len(text) > max_line_chars;
         const shown = if (!long) try s.a.dupe(u8, text) else if (kind == .match) "[Omitted long matching line]" else "[Omitted long context line]";
-        _ = s.collected.fetchAdd(shown.len, .monotonic);
+        _ = s.collected.fetchAdd(@max(shown.len, @sizeOf(FileHits.Line)), .monotonic);
         try out.append(s.a, .{ .number = number, .text = shown, .kind = kind });
     }
 };
@@ -345,30 +339,13 @@ fn fromUtf16(gpa: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
 
 /// `a` must be a thread-safe arena; `gpa` holds file contents for a moment.
 pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, problem: *[]const u8) Error!Found {
-    var diag: regex.Diagnostic = .{};
     var s: Search = .{
         .a = a,
         .gpa = gpa,
         .io = io,
         .p = p,
         .x = x,
-        .re = regex.Regex.compileDiag(a, p.pattern, .{
-            .case_insensitive = p.ignore_case,
-            .multiline = true,
-            .dot_all = p.multiline,
-            // Otherwise line ends are normalized before the search.
-            .crlf = p.multiline,
-            .forbid_newline = !p.multiline,
-        }, &diag) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidPattern => {
-                problem.* = if (diag.newline_not_allowed)
-                    "the literal \"\\n\" is not allowed in a regex\n\nSet multiline: true to match across lines."
-                else
-                    try patternProblem(a, p.pattern, diag);
-                return error.Rejected;
-            },
-        },
+        .re = try compilePattern(a, p, problem),
     };
 
     var globs: std.ArrayList(walk.Rule) = .empty;
@@ -416,6 +393,43 @@ pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, probl
     }.lt);
     const full = s.collected.load(.monotonic) > max_collected_bytes;
     return .{ .files = s.out.items, .outcome = if (full and outcome == .complete) .too_many else outcome, .single = false, .too_large = s.too_large.load(.monotonic) };
+}
+
+fn compilePattern(a: Allocator, p: Params, problem: *[]const u8) error{ OutOfMemory, Rejected }!regex.Regex {
+    var diag: regex.Diagnostic = .{};
+    const base: regex.Options = .{
+        .case_insensitive = p.ignore_case,
+        .multiline = true,
+        .dot_all = p.multiline,
+        .crlf = true,
+        .forbid_newline = !p.multiline,
+    };
+    return regex.Regex.compileDiag(a, p.pattern, base, &diag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidPattern => {
+            // Mirror QC's retry without `--crlf` when a single-line pattern needs a literal CR.
+            if (!p.multiline and diag.cr_not_allowed) {
+                var retry = base;
+                retry.crlf = false;
+                return regex.Regex.compileDiag(a, p.pattern, retry, &diag) catch |e2| switch (e2) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidPattern => {
+                        problem.* = try rejectPattern(a, p.pattern, diag);
+                        return error.Rejected;
+                    },
+                };
+            }
+            problem.* = try rejectPattern(a, p.pattern, diag);
+            return error.Rejected;
+        },
+    };
+}
+
+fn rejectPattern(a: Allocator, pattern: []const u8, diag: regex.Diagnostic) Allocator.Error![]const u8 {
+    return if (diag.newline_not_allowed)
+        "the literal \"\\n\" is not allowed in a regex\n\nSet multiline: true to match across lines."
+    else
+        try patternProblem(a, pattern, diag);
 }
 
 fn patternProblem(a: Allocator, pattern: []const u8, diag: regex.Diagnostic) Allocator.Error![]const u8 {
@@ -689,4 +703,143 @@ test "grep: newline in classes, escapes, alternations, and multiline" {
     try std.testing.expectEqual(1, ml_cls.files.len);
     try std.testing.expectEqual(2, ml_cls.files[0].lines[0].number);
     try std.testing.expectEqual(3, ml_cls.files[0].lines[1].number);
+}
+
+test "grep: CR patterns and CRLF, LF, mixed, and lone CR files" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "one\r\nfoo\r\nbar\r\ntwo\r\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lf.txt", .data = "one\nfoo\nbar\ntwo\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mixed.txt", .data = "one\nfoo\r\nbar\ntwo\r\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lone_cr.txt", .data = "one\nfoo\rbar\nbaz\r" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "only_cr.txt", .data = "foo\rbar\r" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf16_crlf.txt", .data = "\xff\xfef\x00o\x00o\x00\r\x00\n\x00b\x00a\x00r\x00\r\x00\n\x00" });
+    var exact500: [502]u8 = @splat('a');
+    exact500[500] = '\r';
+    exact500[501] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact500.txt", .data = &exact500 });
+
+    const cancel: c.Cancel = .{};
+    const x: Context = .{ .config_dir_name = ".qoder", .home = "/none", .cancel = &cancel };
+    var problem: []const u8 = "";
+
+    // `\r$` finds all files with CRLF or trailing lone CR, and skips LF-only files.
+    const cr_end_files = try search(a, std.testing.allocator, io, .{ .pattern = "\\r$", .root = root, .mode = .count }, x, &problem);
+    try std.testing.expectEqual(6, cr_end_files.files.len);
+    const want_cr_end_counts = [_]struct { []const u8, usize }{
+        .{ "crlf.txt", 4 },
+        .{ "exact500.txt", 1 },
+        .{ "lone_cr.txt", 1 },
+        .{ "mixed.txt", 2 },
+        .{ "only_cr.txt", 1 },
+        .{ "utf16_crlf.txt", 2 },
+    };
+    for (want_cr_end_counts, cr_end_files.files) |want, got| {
+        try std.testing.expectEqualStrings(want[0], got.rel);
+        try std.testing.expectEqual(want[1], got.count);
+    }
+
+    // `[\r]` finds internal lone CR too (line 2 and line 3 of lone_cr.txt).
+    const cr_cls_mixed = try search(a, std.testing.allocator, io, .{ .pattern = "[\\r]", .root = root, .glob = "lone_cr.txt", .mode = .content }, x, &problem);
+    try std.testing.expectEqual(1, cr_cls_mixed.files.len);
+    try std.testing.expectEqual(2, cr_cls_mixed.files[0].lines.len);
+    try std.testing.expectEqual(2, cr_cls_mixed.files[0].lines[0].number);
+    try std.testing.expectEqualStrings("foo\rbar", cr_cls_mixed.files[0].lines[0].text);
+    try std.testing.expectEqual(3, cr_cls_mixed.files[0].lines[1].number);
+    try std.testing.expectEqualStrings("baz", cr_cls_mixed.files[0].lines[1].text);
+
+    // `-o` with `[\r]` emits empty text per CR match (trailing CR stripped) and two hits on `only_cr.txt`.
+    const cr_cls_o = try search(a, std.testing.allocator, io, .{ .pattern = "[\\r]", .root = root, .glob = "only_cr.txt", .mode = .content, .only_matching = true }, x, &problem);
+    try std.testing.expectEqual(1, cr_cls_o.files.len);
+    try std.testing.expectEqual(2, cr_cls_o.files[0].lines.len);
+    try std.testing.expectEqualStrings("", cr_cls_o.files[0].lines[0].text);
+    try std.testing.expectEqualStrings("", cr_cls_o.files[0].lines[1].text);
+
+    // `foo\r` with context lines strips trailing CR on both match and context lines, and keeps internal CR.
+    const foo_cr_ctx = try search(a, std.testing.allocator, io, .{ .pattern = "foo\\r", .root = root, .glob = "crlf.txt", .mode = .content, .before = 1, .after = 1 }, x, &problem);
+    try std.testing.expectEqual(1, foo_cr_ctx.files.len);
+    try std.testing.expectEqual(3, foo_cr_ctx.files[0].lines.len);
+    try std.testing.expectEqualStrings("one", foo_cr_ctx.files[0].lines[0].text);
+    try std.testing.expectEqual(.context, foo_cr_ctx.files[0].lines[0].kind);
+    try std.testing.expectEqualStrings("foo", foo_cr_ctx.files[0].lines[1].text);
+    try std.testing.expectEqual(.match, foo_cr_ctx.files[0].lines[1].kind);
+    try std.testing.expectEqualStrings("bar", foo_cr_ctx.files[0].lines[2].text);
+    try std.testing.expectEqual(.context, foo_cr_ctx.files[0].lines[2].kind);
+
+    // `foo\r` with `-o` strips trailing CR; `foo\rbar` with `-o` preserves internal CR.
+    const foo_cr_o = try search(a, std.testing.allocator, io, .{ .pattern = "foo\\r", .root = root, .glob = "crlf.txt", .mode = .content, .only_matching = true }, x, &problem);
+    try std.testing.expectEqual(1, foo_cr_o.files.len);
+    try std.testing.expectEqualStrings("foo", foo_cr_o.files[0].lines[0].text);
+
+    const foo_cr_bar_o = try search(a, std.testing.allocator, io, .{ .pattern = "foo\\rbar", .root = root, .glob = "lone_cr.txt", .mode = .content, .only_matching = true }, x, &problem);
+    try std.testing.expectEqual(1, foo_cr_bar_o.files.len);
+    try std.testing.expectEqualStrings("foo\rbar", foo_cr_bar_o.files[0].lines[0].text);
+
+    // `\x0d` and `\u{d}` also trigger the non-CRLF fallback.
+    for ([_][]const u8{ "\\x0d", "\\u{d}" }) |pat| {
+        const hit = try search(a, std.testing.allocator, io, .{ .pattern = pat, .root = root, .glob = "crlf.txt", .mode = .count }, x, &problem);
+        try std.testing.expectEqual(1, hit.files.len);
+        try std.testing.expectEqual(4, hit.files[0].count);
+    }
+
+    // Patterns without CR keep working on CRLF, LF, mixed, and lone-CR files without showing CR.
+    const foo_end = try search(a, std.testing.allocator, io, .{ .pattern = "foo$", .root = root, .mode = .content }, x, &problem);
+    try std.testing.expectEqual(6, foo_end.files.len);
+    for (foo_end.files) |f| {
+        try std.testing.expectEqual(1, f.lines.len);
+        if (std.mem.eql(u8, f.rel, "lone_cr.txt") or std.mem.eql(u8, f.rel, "only_cr.txt")) {
+            try std.testing.expectEqualStrings("foo\rbar", f.lines[0].text);
+        } else {
+            try std.testing.expectEqualStrings("foo", f.lines[0].text);
+        }
+    }
+
+    // Non-CR patterns like `[\r ]`, `foo\s`, `foo.`, and `(?s)foo.` do not match CR in single-line mode.
+    for ([_][]const u8{ "[\\r ]", "foo\\s", "foo.", "(?s)foo." }) |pat| {
+        const none = try search(a, std.testing.allocator, io, .{ .pattern = pat, .root = root, .mode = .files_with_matches }, x, &problem);
+        try std.testing.expectEqual(0, none.files.len);
+    }
+
+    // A 500-char CRLF line is not omitted after trailing CR stripping.
+    for ([_][]const u8{ "^a+$", "^a+\\r$" }) |pat| {
+        const long_ok = try search(a, std.testing.allocator, io, .{ .pattern = pat, .root = root, .glob = "exact500.txt", .mode = .content }, x, &problem);
+        try std.testing.expectEqual(1, long_ok.files.len);
+        try std.testing.expectEqual(500, long_ok.files[0].lines[0].text.len);
+    }
+
+    // Single-line patterns requiring `\n` (including `[\r\n]` and `foo\r\nbar`) keep the `\n` error.
+    const nl_msg = "the literal \"\\n\" is not allowed in a regex\n\nSet multiline: true to match across lines.";
+    for ([_][]const u8{ "[\\r\\n]", "foo\\r\\nbar", "foo\\n\\rbar", "\\r|\\n", "\\n|\\r" }) |pat| {
+        problem = "";
+        try std.testing.expectError(error.Rejected, search(a, std.testing.allocator, io, .{ .pattern = pat, .root = root }, x, &problem));
+        try std.testing.expectEqualStrings(nl_msg, problem);
+    }
+
+    // Multiline mode matches `\r\n` across lines and keeps `--crlf` anchors for `\r$`.
+    const ml_crlf = try search(a, std.testing.allocator, io, .{ .pattern = "foo\\r\\nbar", .root = root, .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(3, ml_crlf.files.len);
+    try std.testing.expectEqualStrings("crlf.txt", ml_crlf.files[0].rel);
+    try std.testing.expectEqual(2, ml_crlf.files[0].lines.len);
+    try std.testing.expectEqualStrings("foo", ml_crlf.files[0].lines[0].text);
+    try std.testing.expectEqualStrings("bar", ml_crlf.files[0].lines[1].text);
+    try std.testing.expectEqualStrings("mixed.txt", ml_crlf.files[1].rel);
+    try std.testing.expectEqualStrings("utf16_crlf.txt", ml_crlf.files[2].rel);
+
+    const ml_cr_end = try search(a, std.testing.allocator, io, .{ .pattern = "\\r$", .root = root, .mode = .count, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(2, ml_cr_end.files.len);
+    try std.testing.expectEqualStrings("lone_cr.txt", ml_cr_end.files[0].rel);
+    try std.testing.expectEqual(1, ml_cr_end.files[0].count);
+    try std.testing.expectEqualStrings("only_cr.txt", ml_cr_end.files[1].rel);
+    try std.testing.expectEqual(1, ml_cr_end.files[1].count);
+
+    // `[\r\n]\r` triggers the CR retry just like `rg --crlf`, then strips `\n` to match `\r\r`.
+    try tmp.dir.writeFile(io, .{ .sub_path = "two_cr.txt", .data = "a\r\rb\n" });
+    const cls_cr = try search(a, std.testing.allocator, io, .{ .pattern = "[\\r\\n]\\r", .root = root, .glob = "two_cr.txt", .mode = .count }, x, &problem);
+    try std.testing.expectEqual(1, cls_cr.files.len);
+    try std.testing.expectEqual(1, cls_cr.files[0].count);
 }
