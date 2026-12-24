@@ -291,13 +291,14 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
     const request_id = ids.newUuid(t.rt.io);
     t.request_tip = t.log.vtable.tip(t.log.ptr);
     const active_recovery = recovery.merge(t.scope.recovery, t.pending_recovery);
+    const tools = try t.scope.tools.specs(t.svc.registry, a);
     t.request = .{
         .purpose = if (t.scope.agent_id == null) .main else .subagent,
         .session_id = t.scope.session_id,
         .request_id = try a.dupe(u8, &request_id),
         .system = t.opts.system,
-        .messages = try history.normalize(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id),
-        .tools = try t.scope.tools.specs(t.svc.registry, a),
+        .messages = try history.normalizeWithTools(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id, tools),
+        .tools = tools,
         .max_output_tokens = if (t.raised_output_limit) |x| (if (std.mem.eql(u8, x.model_key, t.selection.model.key)) x.limit else null) else null,
         .cancel = &t.scope.cancel,
         .selection = &t.selection,

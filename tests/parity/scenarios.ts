@@ -2511,6 +2511,27 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
         then: [['-p', 'second', '--resume', sessionId]],
         exit: 0,
         requests: 3,
+        zigCheck: (zig) => {
+          const errs: string[] = [];
+          const frameNames = zig.stdout
+            .filter((f: any) => f.type === 'assistant')
+            .flatMap((f: any) => f.message?.content ?? [])
+            .filter((b: any) => b.type === 'tool_use')
+            .map((b: any) => b.name);
+          if (JSON.stringify(frameNames) !== JSON.stringify(['functions.my tool', 'a/b', 'a b'])) {
+            errs.push(`unexpected frame tool_use names: ${JSON.stringify(frameNames)}`);
+          }
+          for (const idx of [1, 2]) {
+            const sentNames = (zig.requests[idx]?.body?.messages ?? [])
+              .filter((m: any) => m.role === 'assistant')
+              .flatMap((m: any) => m.tool_calls ?? [])
+              .map((tc: any) => tc.function?.name);
+            if (JSON.stringify(sentNames) !== JSON.stringify(['functions_my_tool_vme3lz', 'a_b_00214k', 'a_b_0020rn'])) {
+              errs.push(`request[${idx}] unexpected wire tool names: ${JSON.stringify(sentNames)}`);
+            }
+          }
+          return errs;
+        },
       },
       {
         name: 'tool-name-mcp-real',

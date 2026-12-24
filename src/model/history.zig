@@ -55,19 +55,44 @@ fn isBlankToolName(name: []const u8) bool {
     return true;
 }
 
+fn isIdentityToolName(name: []const u8) bool {
+    if (name.len > max_tool_name_length) return false;
+    for (name) |b| if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return false;
+    return true;
+}
+
 /// Sanitizes outbound tool names to `^[a-zA-Z0-9_-]{1,64}$`, matching QC
 /// `utils/tool-name-utils.ts` (`sanitizeToolName`) over UTF-16 code units.
+/// Callers map blank names to `missing_name` before invoking `sanitize`.
 pub const ToolNameSanitizer = struct {
     arena: Allocator,
     forward: std.StringHashMapUnmanaged([]const u8) = .empty,
     reverse: std.StringHashMapUnmanaged([]const u8) = .empty,
 
+    /// Reserves valid declared tool names before walking history so an earlier
+    /// colliding invalid name cannot claim a real tool's wire name.
+    pub fn reserve(s: *ToolNameSanitizer, tools: []const types.ToolSpec) Allocator.Error!void {
+        for (tools) |t| {
+            if (t.name.len == 0 or !isIdentityToolName(t.name)) continue;
+            try s.forward.put(s.arena, t.name, t.name);
+            try s.reverse.put(s.arena, t.name, t.name);
+        }
+    }
+
     pub fn sanitize(s: *ToolNameSanitizer, name: []const u8) Allocator.Error![]const u8 {
         if (s.forward.get(name)) |cached| return cached;
 
+        if (isIdentityToolName(name)) {
+            const owner = s.reverse.get(name);
+            if (owner == null or std.mem.eql(u8, owner.?, name)) {
+                try s.forward.put(s.arena, name, name);
+                try s.reverse.put(s.arena, name, name);
+                return name;
+            }
+        }
+
         var cleaned: std.ArrayList(u8) = .empty;
         try cleaned.ensureTotalCapacity(s.arena, name.len);
-        var unchanged = true;
         var hash: i32 = 0;
         var i: usize = 0;
         while (i < name.len) {
@@ -75,12 +100,10 @@ pub const ToolNameSanitizer = struct {
             if (b < 0x80) {
                 const valid = std.ascii.isAlphanumeric(b) or b == '_' or b == '-';
                 try cleaned.append(s.arena, if (valid) b else '_');
-                if (!valid) unchanged = false;
                 hash = (hash *% 31) +% @as(i32, b);
                 i += 1;
                 continue;
             }
-            unchanged = false;
             var cp: u21 = 0xFFFD;
             var step: usize = 1;
             if (std.unicode.utf8ByteSequenceLength(b)) |n| {
@@ -102,15 +125,6 @@ pub const ToolNameSanitizer = struct {
                 try cleaned.appendSlice(s.arena, "__");
                 hash = (hash *% 31) +% @as(i32, hi);
                 hash = (hash *% 31) +% @as(i32, lo);
-            }
-        }
-
-        if (unchanged and cleaned.items.len <= max_tool_name_length) {
-            const owner = s.reverse.get(name);
-            if (owner == null or std.mem.eql(u8, owner.?, name)) {
-                try s.forward.put(s.arena, name, name);
-                try s.reverse.put(s.arena, name, name);
-                return name;
             }
         }
 
@@ -318,7 +332,14 @@ pub fn limitImages(arena: Allocator, messages: []const Message, limits: ImageLim
 /// `provider` is the id of the one that receives the request. The result
 /// shares memory with `messages`.
 pub fn normalize(arena: Allocator, messages: []const Message, provider: []const u8) Allocator.Error![]const Message {
+    return normalizeWithTools(arena, messages, provider, &.{});
+}
+
+/// Like `normalize`, reserving declared `tools` so an earlier invalid tool name
+/// cannot collide with a real tool's wire name.
+pub fn normalizeWithTools(arena: Allocator, messages: []const Message, provider: []const u8, tools: []const types.ToolSpec) Allocator.Error![]const Message {
     var calls: Calls = .{ .arena = arena, .names = .{ .arena = arena } };
+    try calls.names.reserve(tools);
     var out: std.ArrayList(Message) = .empty;
     var results: std.ArrayList(Block) = .empty;
     var content: std.ArrayList(Block) = .empty;
@@ -1021,4 +1042,24 @@ test "wire history: normalize sanitizes invalid tool names without mutating inpu
     for (got_calls, again[1].blocks) |first, second| {
         try std.testing.expectEqualStrings(first.tool_use.name, second.tool_use.name);
     }
+
+    // Reserved declared tool names keep their exact wire name even when an earlier
+    // invalid call would hash to the same string.
+    const declared = [_]types.ToolSpec{
+        .{ .name = "functions_my_tool_vme3lz", .description = "real", .input_schema = json.emptyObject() },
+    };
+    const collision_input = [_]Message{
+        .{ .role = .user, .blocks = &.{textBlock("hi")} },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_use = .{ .id = "c1", .name = "functions.my tool", .input = json.emptyObject() } },
+            .{ .tool_use = .{ .id = "c2", .name = "functions_my_tool_vme3lz", .input = json.emptyObject() } },
+        } },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .tool_use_id = "c1", .content = .{ .string = "err" }, .is_error = true } },
+            .{ .tool_result = .{ .tool_use_id = "c2", .content = .{ .string = "ok" } } },
+        } },
+    };
+    const reserved_got = try normalizeWithTools(a, &collision_input, "p", &declared);
+    try std.testing.expectEqualStrings("functions_my_tool_vme3lz1", reserved_got[1].blocks[0].tool_use.name);
+    try std.testing.expectEqualStrings("functions_my_tool_vme3lz", reserved_got[1].blocks[1].tool_use.name);
 }
