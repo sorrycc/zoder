@@ -35,6 +35,8 @@ client: *fetch.HttpClient,
 cache: Cache = .{},
 /// Test-only: allows loopback connections and keeps http:// on loopback.
 allow_loopback: bool = false,
+/// Test-only: injected DNS resolver (defaults to system DNS).
+resolver: net_guard.Resolver = .{},
 fetch_timeout_ms: i64 = default_fetch_timeout_ms,
 total_timeout_ms: i64 = default_total_timeout_ms,
 max_content_bytes: usize = max_content_length,
@@ -336,7 +338,7 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
         const at = try url_mod.parse(a, current_url) orelse
             return .{ .failed = try std.fmt.allocPrint(a, "Invalid URL: {s}", .{current_url}) };
 
-        const places = switch (try net_guard.resolvePublic(wf.client, a, at.scheme, at.host, at.port, wf.allow_loopback)) {
+        const places = switch (try wf.resolveTarget(a, at)) {
             .refused => |why| return .{ .failed = why },
             .unresolved => return .{ .failed = try std.fmt.allocPrint(a, "Could not resolve host: {s}", .{at.hostName()}) },
             .places => |list| list,
@@ -424,6 +426,14 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
             },
         }
     }
+}
+
+fn resolveTarget(wf: *WebFetch, a: Allocator, at: url_mod.Parts) Allocator.Error!net_guard.PublicTarget {
+    return net_guard.resolvePublicWith(wf.client, a, at.scheme, at.host, at.port, .{
+        .allow_loopback = wf.allow_loopback,
+        .allow_dns_fake_ip = true,
+        .resolver = wf.resolver,
+    });
 }
 
 /// Validates URL length, absence of credentials, dotted host, and upgrades
@@ -927,4 +937,117 @@ test "web_fetch: unusable proxy blocks direct fetch and NO_PROXY allows bypass" 
     try testing.expect(!ok.is_error);
     try testing.expect(std.mem.find(u8, ok.content.string, "hello") != null);
     try testing.expectEqual(@as(usize, 1), srv.n);
+}
+
+const FakeWebFetchDns = struct {
+    ips: []const []const u8,
+    calls: usize = 0,
+
+    fn resolver(self: *FakeWebFetchDns) net_guard.Resolver {
+        return .{ .ctx = self, .func = lookupFn };
+    }
+
+    fn lookupFn(ctx: ?*anyopaque, _: Io, a: Allocator, _: []const u8, port: u16) Allocator.Error![]const Io.net.IpAddress {
+        const self: *FakeWebFetchDns = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        const out = try a.alloc(Io.net.IpAddress, self.ips.len);
+        for (out, self.ips) |*slot, text| {
+            slot.* = Io.net.IpAddress.parse(text, port) catch unreachable;
+        }
+        return out;
+    }
+};
+
+test "web_fetch: fake-IP literals, non-public DNS names, DNS error hints, and redirect hops" {
+    // 0. Public hostname resolving to 198.18.0.0/15 is allowed and pinned through WebFetch's target check.
+    {
+        const strict = try Harness.init(false);
+        defer strict.deinit();
+        const a = strict.arena.allocator();
+        var dns: FakeWebFetchDns = .{ .ips = &.{"198.18.12.6"} };
+        strict.wf.resolver = dns.resolver();
+
+        const target = try strict.wf.resolveTarget(a, (try url_mod.parse(a, "https://example.com/")).?);
+        try testing.expectEqual(@as(usize, 1), dns.calls);
+        try testing.expect(target == .places and target.places.len == 1);
+        try testing.expectEqualStrings("198.18.12.6", target.places[0].?);
+    }
+
+    // 1. Literal 198.18.0.0/15 in any spelling stays refused without DNS lookup or DNS hint.
+    {
+        const strict = try Harness.init(false);
+        defer strict.deinit();
+        var dns: FakeWebFetchDns = .{ .ips = &.{"93.184.216.34"} };
+        strict.wf.resolver = dns.resolver();
+        const never: c.Cancel = .{};
+
+        for ([_][]const u8{
+            "https://198.18.0.1/",
+            "https://198.19.255.254/",
+            "https://198.18.1/",
+            "https://0306.022.0.1/",
+            "https://198.18.0.1./",
+            "https://[::ffff:198.18.0.1]/",
+        }) |u| {
+            const res = try strict.call(u, "read", &never);
+            try testing.expect(res.is_error);
+            try testing.expect(std.mem.find(u8, res.content.string, "Access to reserved or non-public address is blocked") != null);
+            try testing.expect(std.mem.find(u8, res.content.string, "DNS for") == null);
+        }
+        try testing.expectEqual(@as(usize, 0), dns.calls);
+    }
+
+    // 2. DNS refusals (fc00::/7, 100.64.0.0/10, IPv4-mapped 198.18, private, and non-public names returning 198.18)
+    // report the hostname, returned address, and HTTPS_PROXY.
+    {
+        const strict = try Harness.init(false);
+        defer strict.deinit();
+        const never: c.Cancel = .{};
+
+        const Case = struct { url: []const u8, host: []const u8, ip: []const u8 };
+        for ([_]Case{
+            .{ .url = "https://example.com/a", .host = "example.com", .ip = "fc00::1" },
+            .{ .url = "https://example.com/b", .host = "example.com", .ip = "100.64.0.1" },
+            .{ .url = "https://example.com/c", .host = "example.com", .ip = "::ffff:198.18.0.1" },
+            .{ .url = "https://example.com/d", .host = "example.com", .ip = "10.0.0.1" },
+            .{ .url = "https://metadata.google.internal/x", .host = "metadata.google.internal", .ip = "198.18.0.5" },
+            .{ .url = "https://printer.local/x", .host = "printer.local", .ip = "198.18.0.5" },
+            .{ .url = "https://intranet./x", .host = "intranet.", .ip = "198.18.0.5" },
+        }) |tc| {
+            var dns: FakeWebFetchDns = .{ .ips = &.{tc.ip} };
+            strict.wf.resolver = dns.resolver();
+            const res = try strict.call(tc.url, "read", &never);
+            try testing.expect(res.is_error);
+            try testing.expectEqual(@as(usize, 1), dns.calls);
+            try testing.expect(std.mem.find(u8, res.content.string, tc.host) != null);
+            try testing.expect(std.mem.find(u8, res.content.string, tc.ip) != null);
+            try testing.expect(std.mem.find(u8, res.content.string, "HTTPS_PROXY") != null);
+        }
+    }
+
+    // 3. Same-origin redirect hop re-checks DNS and refuses blocked addresses on the redirected host.
+    {
+        const h = try Harness.init(true);
+        defer h.deinit();
+        const a = h.arena.allocator();
+        const never: c.Cancel = .{};
+
+        var srv: fetch.TestServer = try .init(h.threaded.io(), &.{});
+        defer srv.deinit();
+        const redirect_reply = try std.fmt.allocPrint(a, "HTTP/1.1 302 Found\r\nLocation: http://www.127.0.0.1:{d}/next\r\nContent-Length: 0\r\n\r\n", .{srv.port()});
+        srv.replies = &.{ redirect_reply, redirect_reply, redirect_reply };
+        try srv.start();
+
+        for ([_][]const u8{ "10.0.0.1", "198.18.0.5", "::ffff:198.18.0.1" }) |hop_ip| {
+            var dns: FakeWebFetchDns = .{ .ips = &.{hop_ip} };
+            h.wf.resolver = dns.resolver();
+            const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-{s}", .{ srv.port(), hop_ip });
+            const res = try h.call(url, "read", &never);
+            try testing.expect(res.is_error);
+            try testing.expectEqual(@as(usize, 1), dns.calls);
+            try testing.expect(std.mem.find(u8, res.content.string, "www.127.0.0.1") != null);
+            try testing.expect(std.mem.find(u8, res.content.string, hop_ip) != null);
+            try testing.expect(std.mem.find(u8, res.content.string, "HTTPS_PROXY") != null);
+        }
+    }
 }

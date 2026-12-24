@@ -195,6 +195,132 @@ pub fn blockedReason(kind: Kind) []const u8 {
     };
 }
 
+/// Formats an IP address for display in user-facing error messages (RFC 5952
+/// compressed IPv6 and `::ffff:a.b.c.d` for IPv4-mapped IPv6).
+pub fn formatDisplayIp(a: Allocator, ip: Io.net.IpAddress) Allocator.Error![]const u8 {
+    return switch (ip) {
+        .ip4 => |x| std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{ x.bytes[0], x.bytes[1], x.bytes[2], x.bytes[3] }),
+        .ip6 => |x| blk: {
+            const b = x.bytes;
+            if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) {
+                break :blk std.fmt.allocPrint(a, "::ffff:{d}.{d}.{d}.{d}", .{ b[12], b[13], b[14], b[15] });
+            }
+            var words: [8]u16 = undefined;
+            for (0..8) |i| words[i] = std.mem.readInt(u16, b[i * 2 ..][0..2], .big);
+            var best_start: usize = 0;
+            var best_len: usize = 0;
+            var i: usize = 0;
+            while (i < 8) {
+                if (words[i] != 0) {
+                    i += 1;
+                    continue;
+                }
+                const start = i;
+                while (i < 8 and words[i] == 0) i += 1;
+                const run = i - start;
+                if (run >= 2 and run > best_len) {
+                    best_start = start;
+                    best_len = run;
+                }
+            }
+            var out: std.ArrayList(u8) = .empty;
+            i = 0;
+            while (i < 8) {
+                if (best_len >= 2 and i == best_start) {
+                    try out.appendSlice(a, "::");
+                    i += best_len;
+                } else {
+                    if (out.items.len > 0 and out.items[out.items.len - 1] != ':') try out.append(a, ':');
+                    try out.print(a, "{x}", .{words[i]});
+                    i += 1;
+                }
+            }
+            break :blk out.items;
+        },
+    };
+}
+
+/// True when `host` looks like a multi-label public DNS name rather than an
+/// IP literal, loopback name, single label, or non-public/reserved suffix.
+pub fn isPublicDnsName(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (std.mem.findAny(u8, host, "[]:") != null) return false;
+    if (isLocalName(host)) return false;
+    if (parseIpLiteral(host, 0) != null) return false;
+
+    const name = if (host[host.len - 1] == '.') host[0 .. host.len - 1] else host;
+    if (name.len == 0) return false;
+
+    var label_count: usize = 0;
+    var last_label: []const u8 = "";
+    var it = std.mem.splitScalar(u8, name, '.');
+    while (it.next()) |label| {
+        if (label.len == 0) return false;
+        label_count += 1;
+        last_label = label;
+    }
+    if (label_count < 2) return false;
+
+    var all_digits = true;
+    for (last_label) |ch| {
+        if (!std.ascii.isDigit(ch)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) return false;
+
+    const non_public_tlds = [_][]const u8{
+        "localhost",
+        "local",
+        "localdomain",
+        "internal",
+        "arpa",
+        "lan",
+        "home",
+        "corp",
+        "mail",
+        "svc",
+        "intranet",
+        "private",
+        "localnet",
+        "invalid",
+        "test",
+        "example",
+        "alt",
+        "onion",
+    };
+    for (non_public_tlds) |tld| {
+        if (std.ascii.eqlIgnoreCase(last_label, tld)) return false;
+    }
+    return true;
+}
+
+/// True only for raw IPv4 addresses in RFC 2544 198.18.0.0/15 (never IPv4-mapped IPv6).
+fn isFakeIpRange(ip: Io.net.IpAddress) bool {
+    return switch (ip) {
+        .ip4 => |x| x.bytes[0] == 198 and (x.bytes[1] == 18 or x.bytes[1] == 19),
+        .ip6 => false,
+    };
+}
+
+pub const Resolver = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, io: Io, a: Allocator, host: []const u8, port: u16) Allocator.Error![]const Io.net.IpAddress = defaultLookup,
+
+    fn defaultLookup(_: ?*anyopaque, io: Io, a: Allocator, host: []const u8, port: u16) Allocator.Error![]const Io.net.IpAddress {
+        return lookup(io, a, host, port);
+    }
+};
+
+pub const PublicOptions = struct {
+    allow_loopback: bool = false,
+    /// Allow 198.18.0.0/15 only when returned by DNS for a public hostname
+    /// (for TUN fake-IP proxies such as Surge, Clash, and sing-box).
+    allow_dns_fake_ip: bool = false,
+    resolver: Resolver = .{},
+};
+
 pub const PublicTarget = union(enum) {
     /// Refused for security (loopback, link-local, private, or reserved).
     refused: []const u8,
@@ -216,13 +342,26 @@ pub fn resolvePublic(
     port: u16,
     allow_loopback: bool,
 ) Allocator.Error!PublicTarget {
+    return resolvePublicWith(hc, a, scheme, host, port, .{ .allow_loopback = allow_loopback });
+}
+
+/// Like `resolvePublic`, with explicit options for WebFetch DNS fake-IP
+/// handling and injected DNS lookup in tests.
+pub fn resolvePublicWith(
+    hc: *const fetch.HttpClient,
+    a: Allocator,
+    scheme: []const u8,
+    host: []const u8,
+    port: u16,
+    opts: PublicOptions,
+) Allocator.Error!PublicTarget {
     const bare = std.mem.trim(u8, host, "[]");
-    if (isLocalName(bare) and !allow_loopback) return .{ .refused = blockedReason(.loopback) };
+    if (isLocalName(bare) and !opts.allow_loopback) return .{ .refused = blockedReason(.loopback) };
 
     const proxy_state = try proxyState(hc, a, scheme, host, port);
     if (parseIpLiteral(bare, port)) |ip| {
         const kind = classify(ip);
-        if (!allowed(kind, allow_loopback)) return .{ .refused = blockedReason(kind) };
+        if (!allowed(kind, opts.allow_loopback)) return .{ .refused = blockedReason(kind) };
         return switch (proxy_state) {
             .invalid => |problem| .{ .refused = try problem.formatMessage(a) },
             .proxied => .{ .places = try a.dupe(?[]const u8, &.{null}) },
@@ -236,11 +375,19 @@ pub fn resolvePublic(
         .direct => {},
     }
 
-    const found = try lookup(hc.io, a, bare, port);
+    const found = try opts.resolver.func(opts.resolver.ctx, hc.io, a, bare, port);
     if (found.len == 0) return .unresolved;
+    const allow_fake = opts.allow_dns_fake_ip and isPublicDnsName(bare);
     for (found) |ip| {
         const kind = classify(ip);
-        if (!allowed(kind, allow_loopback)) return .{ .refused = blockedReason(kind) };
+        if (allowed(kind, opts.allow_loopback)) continue;
+        if (allow_fake and isFakeIpRange(ip)) continue;
+        const ip_text = try formatDisplayIp(a, ip);
+        return .{ .refused = try std.fmt.allocPrint(
+            a,
+            "{s} (DNS for \"{s}\" returned {s}). If you use a VPN or local proxy, set HTTPS_PROXY.",
+            .{ blockedReason(kind), bare, ip_text },
+        ) };
     }
 
     const out = try a.alloc(?[]const u8, found.len);
@@ -402,4 +549,272 @@ test "net_guard: unusable proxy fails closed before DNS and respects NO_PROXY" {
     const lb_ok = try resolvePublic(&bypassed, a, "https", "127.0.0.1", 443, true);
     try testing.expect(lb_ok == .places and lb_ok.places.len == 1);
     try testing.expectEqualStrings("127.0.0.1", lb_ok.places[0].?);
+}
+
+const FakeDns = struct {
+    ips: []const []const u8,
+    calls: usize = 0,
+    last_host: []const u8 = "",
+
+    fn resolver(self: *FakeDns) Resolver {
+        return .{ .ctx = self, .func = lookupFn };
+    }
+
+    fn lookupFn(ctx: ?*anyopaque, _: Io, a: Allocator, host: []const u8, port: u16) Allocator.Error![]const Io.net.IpAddress {
+        const self: *FakeDns = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.last_host = try a.dupe(u8, host);
+        const out = try a.alloc(Io.net.IpAddress, self.ips.len);
+        for (out, self.ips) |*slot, text| {
+            slot.* = Io.net.IpAddress.parse(text, port) catch unreachable;
+        }
+        return out;
+    }
+};
+
+test "net_guard: formatDisplayIp and isPublicDnsName" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const FmtCase = struct { []const u8, []const u8 };
+    for ([_]FmtCase{
+        .{ "198.18.0.5", "198.18.0.5" },
+        .{ "100.64.0.1", "100.64.0.1" },
+        .{ "::ffff:198.18.0.1", "::ffff:198.18.0.1" },
+        .{ "::ffff:127.0.0.1", "::ffff:127.0.0.1" },
+        .{ "fc00::1", "fc00::1" },
+        .{ "fd00:ec2::254", "fd00:ec2::254" },
+        .{ "::1", "::1" },
+        .{ "::", "::" },
+        .{ "2001:db8::", "2001:db8::" },
+        .{ "1:0:2:0:3:0:4:5", "1:0:2:0:3:0:4:5" },
+    }) |c| {
+        try testing.expectEqualStrings(c[1], try formatDisplayIp(a, try .parse(c[0], 0)));
+    }
+
+    for ([_][]const u8{
+        "example.com",
+        "Example.COM",
+        "example.com.",
+        "docs.python.org",
+        "123.example.com",
+        "mylocal.com",
+        "internal.example.com",
+        "foo.xn--p1ai",
+    }) |h| try testing.expect(isPublicDnsName(h));
+
+    for ([_][]const u8{
+        "",
+        ".",
+        "localhost",
+        "localhost.",
+        "a.localhost",
+        "intranet",
+        "intranet.",
+        ".example.com",
+        "a..b.com",
+        "example.com..",
+        "printer.local",
+        "printer.LOCAL.",
+        "metadata.google.internal",
+        "host.docker.internal",
+        "a.localdomain",
+        "router.home.arpa",
+        "1.0.0.127.in-addr.arpa",
+        "nas.lan",
+        "box.home",
+        "git.corp",
+        "intranet.mail",
+        "api.default.svc",
+        "wiki.intranet",
+        "db.private",
+        "svc.localnet",
+        "x.invalid",
+        "x.test",
+        "x.example",
+        "x.alt",
+        "x.onion",
+        "198.18.0.1",
+        "198.18.1",
+        "0306.022.0.1",
+        "198.18.0.1.",
+        "[::ffff:198.18.0.1]",
+        "::1",
+        "www.127.0.0.1",
+        "1.2.3.4.5",
+    }) |h| try testing.expect(!isPublicDnsName(h));
+}
+
+test "net_guard: DNS 198.18/15 fake-IP policy with injected resolver" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    var hc: fetch.HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+
+    // 1. Public hostname resolving to 198.18.0.0/15 is allowed and pinned when allow_dns_fake_ip is true.
+    {
+        var dns: FakeDns = .{ .ips = &.{ "198.18.12.6", "198.19.255.254" } };
+        const res = try resolvePublicWith(&hc, a, "https", "example.com", 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expectEqual(@as(usize, 1), dns.calls);
+        try testing.expect(res == .places and res.places.len == 2);
+        try testing.expectEqualStrings("198.18.12.6", res.places[0].?);
+        try testing.expectEqualStrings("198.19.255.254", res.places[1].?);
+    }
+
+    // Trailing-dot FQDN and mixed fake-IPv4 + public-IPv6 are allowed and pinned.
+    {
+        var dns: FakeDns = .{ .ips = &.{ "198.18.0.1", "2606:2800:220:1:248:1893:25c8:1946" } };
+        const res = try resolvePublicWith(&hc, a, "https", "example.com.", 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expect(res == .places and res.places.len == 2);
+        try testing.expectEqualStrings("198.18.0.1", res.places[0].?);
+    }
+
+    // 2. Without allow_dns_fake_ip, 198.18.0.0/15 from DNS stays refused and reports host, IP, and HTTPS_PROXY.
+    {
+        var dns: FakeDns = .{ .ips = &.{"198.18.12.6"} };
+        const res = try resolvePublicWith(&hc, a, "https", "example.com", 443, .{
+            .allow_dns_fake_ip = false,
+            .resolver = dns.resolver(),
+        });
+        try testing.expect(res == .refused);
+        try testing.expect(std.mem.find(u8, res.refused, blockedReason(.other)) != null);
+        try testing.expect(std.mem.find(u8, res.refused, "example.com") != null);
+        try testing.expect(std.mem.find(u8, res.refused, "198.18.12.6") != null);
+        try testing.expect(std.mem.find(u8, res.refused, "HTTPS_PROXY") != null);
+    }
+
+    // 3. Literal 198.18.0.0/15 in any spelling stays refused even when allow_dns_fake_ip is true (and never invokes DNS).
+    for ([_][]const u8{
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.18.1",
+        "198.1179649",
+        "3323068417",
+        "0xc6120001",
+        "0306.022.0.1",
+        "198.18.0.1.",
+        "[::ffff:198.18.0.1]",
+        "[::ffff:c612:1]",
+        "[64:ff9b::198.18.0.1]",
+        "[2002:c612:1::]",
+    }) |lit| {
+        var dns: FakeDns = .{ .ips = &.{"93.184.216.34"} };
+        const res = try resolvePublicWith(&hc, a, "https", lit, 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expectEqual(@as(usize, 0), dns.calls);
+        try testing.expect(res == .refused);
+        try testing.expectEqualStrings(blockedReason(.other), res.refused);
+    }
+
+    // 4. Non-public hostnames must not profit from 198.18.0.0/15.
+    for ([_][]const u8{
+        "printer.local",
+        "metadata.google.internal",
+        "host.docker.internal",
+        "intranet",
+        "intranet.",
+        "router.lan",
+        "nas.home",
+        "box.home.arpa",
+        "a.localdomain",
+        "x.corp",
+        "x.mail",
+        "api.default.svc",
+        "x.intranet",
+        "x.private",
+        "x.invalid",
+        "x.test",
+        "x.example",
+        "x.alt",
+        "x.onion",
+        "www.127.0.0.1",
+        "example.com..",
+    }) |host| {
+        var dns: FakeDns = .{ .ips = &.{"198.18.0.5"} };
+        const res = try resolvePublicWith(&hc, a, "https", host, 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expect(res == .refused);
+        try testing.expect(std.mem.find(u8, res.refused, host) != null);
+        try testing.expect(std.mem.find(u8, res.refused, "198.18.0.5") != null);
+        try testing.expect(std.mem.find(u8, res.refused, "HTTPS_PROXY") != null);
+    }
+
+    // localhost stays refused statically before DNS.
+    for ([_][]const u8{ "localhost", "localhost.", "a.localhost" }) |host| {
+        var dns: FakeDns = .{ .ips = &.{"198.18.0.5"} };
+        const res = try resolvePublicWith(&hc, a, "https", host, 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expectEqual(@as(usize, 0), dns.calls);
+        try testing.expectEqualStrings(blockedReason(.loopback), res.refused);
+    }
+
+    // 5. fc00::/7, 100.64.0.0/10, IPv4-mapped 198.18, loopback, private, link-local,
+    // and mixed answers stay refused and name the host, returned IP, and HTTPS_PROXY.
+    const BadDnsCase = struct { ips: []const []const u8, expect_ip: []const u8, expect_kind: Kind };
+    for ([_]BadDnsCase{
+        .{ .ips = &.{"fc00::1"}, .expect_ip = "fc00::1", .expect_kind = .private },
+        .{ .ips = &.{"fd00:ec2::254"}, .expect_ip = "fd00:ec2::254", .expect_kind = .private },
+        .{ .ips = &.{"100.64.0.1"}, .expect_ip = "100.64.0.1", .expect_kind = .private },
+        .{ .ips = &.{"100.100.100.200"}, .expect_ip = "100.100.100.200", .expect_kind = .private },
+        .{ .ips = &.{"::ffff:198.18.0.1"}, .expect_ip = "::ffff:198.18.0.1", .expect_kind = .other },
+        .{ .ips = &.{"64:ff9b::198.18.0.1"}, .expect_ip = "64:ff9b::c612:1", .expect_kind = .other },
+        .{ .ips = &.{"2002:c612:1::1"}, .expect_ip = "2002:c612:1::1", .expect_kind = .other },
+        .{ .ips = &.{"127.0.0.1"}, .expect_ip = "127.0.0.1", .expect_kind = .loopback },
+        .{ .ips = &.{"::ffff:127.0.0.1"}, .expect_ip = "::ffff:127.0.0.1", .expect_kind = .loopback },
+        .{ .ips = &.{"10.0.0.1"}, .expect_ip = "10.0.0.1", .expect_kind = .private },
+        .{ .ips = &.{"169.254.169.254"}, .expect_ip = "169.254.169.254", .expect_kind = .link_local },
+        .{ .ips = &.{ "198.18.12.6", "fc00::1" }, .expect_ip = "fc00::1", .expect_kind = .private },
+        .{ .ips = &.{ "198.18.12.6", "10.0.0.1" }, .expect_ip = "10.0.0.1", .expect_kind = .private },
+    }) |tc| {
+        var dns: FakeDns = .{ .ips = tc.ips };
+        const res = try resolvePublicWith(&hc, a, "https", "example.com", 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expect(res == .refused);
+        try testing.expect(std.mem.find(u8, res.refused, blockedReason(tc.expect_kind)) != null);
+        try testing.expect(std.mem.find(u8, res.refused, "example.com") != null);
+        try testing.expect(std.mem.find(u8, res.refused, tc.expect_ip) != null);
+        try testing.expect(std.mem.find(u8, res.refused, "HTTPS_PROXY") != null);
+    }
+
+    // 6. With HTTPS_PROXY set, literal 198.18.0.1 still stays refused, while public hostnames delegate to the proxy.
+    try env.put("HTTPS_PROXY", "http://127.0.0.1:8888");
+    var proxied_hc: fetch.HttpClient = undefined;
+    proxied_hc.init(testing.allocator, io, &env);
+    defer proxied_hc.deinit();
+    {
+        var dns: FakeDns = .{ .ips = &.{"93.184.216.34"} };
+        const lit = try resolvePublicWith(&proxied_hc, a, "https", "198.18.0.1", 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expect(lit == .refused);
+        try testing.expectEqualStrings(blockedReason(.other), lit.refused);
+        const prox = try resolvePublicWith(&proxied_hc, a, "https", "example.com", 443, .{
+            .allow_dns_fake_ip = true,
+            .resolver = dns.resolver(),
+        });
+        try testing.expect(prox == .places and prox.places.len == 1 and prox.places[0] == null);
+        try testing.expectEqual(@as(usize, 0), dns.calls);
+    }
 }
