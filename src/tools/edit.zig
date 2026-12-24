@@ -104,7 +104,10 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     const replacement = try std.mem.replaceOwned(u8, a, json.str(s.call.input, "new_string"), "\r\n", "\n");
     const all = json.boolean(s.call.input, "replace_all");
     const facts = try paths.resolve(a, io, s.path);
-    const real = facts.real orelse return problem(a, true, "ELOOP: too many symbolic links encountered, open '{s}'", .{s.path});
+    const real = facts.real orelse {
+        const r = text_file.resolveReason(facts.resolve_err);
+        return problem(a, true, "{s}: {s}, open '{s}'", .{ r.code, r.message, s.path });
+    };
     const answer = try s.access.read(a, facts);
     if (answer == .denied) return .{ .problem = .{
         .content = .{ .string = "<tool_use_error>File is covered by a Read deny rule in your permission settings and cannot be edited.</tool_use_error>" },

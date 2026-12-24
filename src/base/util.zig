@@ -57,6 +57,34 @@ pub fn cutUtf8(s: []const u8, max: usize) []const u8 {
     return s[0..cut];
 }
 
+/// Longest prefix of `s` that is valid UTF-8, contains no NUL or `/`, and fits
+/// in `max_bytes` bytes.
+pub fn validUtf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0 or s[i] == '/') break;
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch break;
+        if (i + n > s.len or i + n > max_bytes) break;
+        _ = std.unicode.utf8Decode(s[i..][0..n]) catch break;
+        i += n;
+    }
+    return s[0..i];
+}
+
+/// Sibling temporary file path for `target`. Always valid UTF-8 and at most
+/// 142 bytes (and 142 codepoints) for the filename, even when the target name
+/// is 255 bytes or contains multibyte or invalid UTF-8 bytes.
+pub fn tempPath(a: Allocator, target: []const u8, id: []const u8) Allocator.Error![]u8 {
+    const dir = dirname(target);
+    const prefix = validUtf8Prefix(basename(target), 100);
+    const sep = if (dir.len > 0 and dir[dir.len - 1] == '/') "" else "/";
+    const tag = if (id.len > 0) id[0..@min(id.len, 36)] else "0";
+    if (prefix.len == 0) {
+        return std.fmt.allocPrint(a, "{s}{s}.{s}.tmp", .{ dir, sep, tag });
+    }
+    return std.fmt.allocPrint(a, "{s}{s}.{s}.{s}.tmp", .{ dir, sep, prefix, tag });
+}
+
 /// Length in UTF-16 units, which is what QC calls characters. An invalid byte
 /// counts as one.
 pub fn utf16Len(s: []const u8) usize {
@@ -254,4 +282,53 @@ test humanDuration {
 /// Byte-order comparison for `std.mem.sort` over strings.
 pub fn lessThan(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.lessThan(u8, x, y);
+}
+
+test "util: tempPath and validUtf8Prefix" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rep = struct {
+        fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+            return comptime blk: {
+                var buf: [s.len * n]u8 = undefined;
+                for (0..n) |i| @memcpy(buf[i * s.len ..][0..s.len], s);
+                const out = buf;
+                break :blk &out;
+            };
+        }
+    }.rep;
+    const id = "12345678-1234-4321-8765-123456789abc";
+
+    const names = [_][]const u8{
+        rep("汉", 33) ++ ".txt",
+        rep("汉", 34) ++ ".txt",
+        rep("汉", 85),
+        rep("a", 251) ++ ".txt",
+        rep("a", 96) ++ "😀.txt",
+        rep("a", 97) ++ "😀.txt",
+        rep("a", 98) ++ "😀.txt",
+        rep("a", 99) ++ "😀.txt",
+        rep("a", 95) ++ "👨\u{200d}👩\u{200d}👧\u{200d}👦.txt",
+        rep("a", 97) ++ "👨\u{200d}👩\u{200d}👧\u{200d}👦.txt",
+        rep("a", 98) ++ "e\u{0301}.txt",
+        rep("a", 99) ++ "e\u{0301}.txt",
+        rep("e\u{0301}", 34) ++ ".txt",
+        "\xff\xfe.txt",
+        "abc\x80def.txt",
+    };
+    for (names) |name| {
+        const target = try std.fs.path.join(a, &.{ "/dir", name });
+        const tmp = try tempPath(a, target, id);
+        const base = basename(tmp);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(tmp));
+        try std.testing.expect(base.len <= 142);
+        try std.testing.expect(std.mem.startsWith(u8, base, "."));
+        try std.testing.expect(std.mem.endsWith(u8, base, ".tmp"));
+        try std.testing.expect(std.mem.startsWith(u8, tmp, "/dir/."));
+    }
+    // Leading invalid UTF-8 falls back cleanly to `.{id}.tmp` without `..`.
+    try std.testing.expectEqualStrings("/dir/.12345678-1234-4321-8765-123456789abc.tmp", try tempPath(a, "/dir/\xff\xfe", id));
+    // Root directory does not double the leading slash.
+    try std.testing.expectEqualStrings("/.a.txt.12345678-1234-4321-8765-123456789abc.tmp", try tempPath(a, "/a.txt", id));
 }

@@ -20,6 +20,8 @@ pub const Facts = struct {
     lexical: []const u8,
     /// null when it could not be determined.
     real: ?[]const u8,
+    /// Why `real` could not be determined, when known.
+    resolve_err: ?anyerror = null,
 
     /// One or two paths to check; both must be acceptable.
     fn both(f: *const Facts, out: *[2][]const u8) [][]const u8 {
@@ -46,16 +48,16 @@ pub fn resolve(a: Allocator, io: Io, path: []const u8) Allocator.Error!Facts {
                 var buf: [std.fs.max_path_bytes]u8 = undefined;
                 if (Io.Dir.cwd().readLink(io, head, &buf)) |n| {
                     links += 1;
-                    if (links > max_links) return .{ .lexical = lexical, .real = null };
+                    if (links > max_links) return .{ .lexical = lexical, .real = null, .resolve_err = error.SymLinkLoop };
                     head = try std.fs.path.resolve(a, &.{ std.fs.path.dirname(head) orelse "/", buf[0..n] });
                     continue;
                 } else |_| {}
-                const parent = std.fs.path.dirname(head) orelse return .{ .lexical = lexical, .real = null };
+                const parent = std.fs.path.dirname(head) orelse return .{ .lexical = lexical, .real = null, .resolve_err = e };
                 rest = try std.fs.path.join(a, &.{ std.fs.path.basename(head), rest });
                 head = parent;
                 continue;
             },
-            else => return .{ .lexical = lexical, .real = null },
+            else => return .{ .lexical = lexical, .real = null, .resolve_err = e },
         };
         const full = if (rest.len == 0) real else try std.fs.path.join(a, &.{ real, std.mem.trimEnd(u8, rest, "/") });
         return .{ .lexical = lexical, .real = full };

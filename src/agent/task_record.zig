@@ -99,14 +99,17 @@ pub fn replace(a: Allocator, io: Io, path: []const u8, text: []const u8) !void {
     const cwd = Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, util.dirname(path), .fromMode(0o700));
     const id = ids.newUuid(io);
-    const temporary = try std.fmt.allocPrint(a, "{s}.{s}.tmp", .{ path, id[0..8] });
-    errdefer cwd.deleteFile(io, temporary) catch {};
+    const temporary = try util.tempPath(a, path, &id);
+    var created = false;
+    defer if (created) cwd.deleteFile(io, temporary) catch {};
     {
         const file = try cwd.createFile(io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        created = true;
         defer file.close(io);
         try file.writeStreamingAll(io, text);
     }
     try Io.Dir.renameAbsolute(temporary, path, io);
+    created = false;
 }
 
 const gone_result = "The process that owned this subagent task is no longer running.";

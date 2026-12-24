@@ -264,7 +264,8 @@ pub const TaskStore = struct {
 
     fn writeFileAtomic(s: *const TaskStore, a: Allocator, file_path: []const u8, content: []const u8) Error!void {
         _ = Io.Dir.cwd().createDirPathStatus(s.io, s.dir, .fromMode(0o700)) catch return error.IoFailed;
-        const tmp_path = try std.fmt.allocPrint(a, "{s}.{d}.{s}.tmp", .{ file_path, std.c.getpid(), &ids.newUuid(s.io) });
+        const id = ids.newUuid(s.io);
+        const tmp_path = try util.tempPath(a, file_path, &id);
         const file = Io.Dir.cwd().createFile(s.io, tmp_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return error.IoFailed;
         errdefer Io.Dir.cwd().deleteFile(s.io, tmp_path) catch {};
         {
@@ -793,4 +794,16 @@ test "task store: per-task lease serializes same task, allows other tasks, and h
     // Another task can still be updated while t1 is leased.
     const upd2 = (try store.updateTask(a, t2.id, .{ .status = .in_progress }, null)).?;
     try testing.expectEqual(.in_progress, upd2.status);
+
+    // Atomic write for a long task filename succeeds without exceeding NAME_MAX or leaving tmp files.
+    const long_id = @import("../test_util.zig").repeat("t", 230);
+    const long_path = try store.taskPath(a, long_id);
+    try store.writeFileAtomic(a, long_path, "{}\n");
+    try testing.expectEqualStrings("{}\n", util.readFile(a, io, long_path, 64).?);
+    var dir = try Io.Dir.cwd().openDir(io, store.dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        try testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
+    }
 }

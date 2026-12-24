@@ -118,7 +118,10 @@ const AccessCheck = union(enum) { problem: c.ToolResult, real: []const u8 };
 fn checkAccess(s: *State, a: Allocator) Allocator.Error!AccessCheck {
     const io = s.host.rt.io;
     const facts = try paths.resolve(a, io, s.path);
-    const real = facts.real orelse return .{ .problem = try Host.failed(a, true, "ELOOP: too many symbolic links encountered, open '{s}'", .{s.path}) };
+    const real = facts.real orelse {
+        const r = text_file.resolveReason(facts.resolve_err);
+        return .{ .problem = try Host.failed(a, true, "{s}: {s}, open '{s}'", .{ r.code, r.message, s.path }) };
+    };
     if (try s.access.read(a, facts) == .denied) {
         return .{ .problem = Host.failure(a, "File is covered by a Read deny rule in your permission settings and cannot be edited.", false) };
     }
@@ -514,6 +517,25 @@ test "notebook_edit: replace, insert, delete, preservation, and staleness" {
     var ins_end = (try work(&s, a)).?;
     remember(&s, &ins_end);
     try testing.expect(!ins_end.is_error);
+
+    // 34-Chinese-char and 255-byte ASCII notebook names succeed without leftover temp files.
+    const repeat = @import("../test_util.zig").repeat;
+    for ([_][]const u8{ repeat("汉", 34) ++ ".ipynb", repeat("a", 249) ++ ".ipynb" }) |nb_name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = nb_name, .data = initial });
+        const long_nb = try std.fs.path.join(a, &.{ root, nb_name });
+        const st_nb = try tmp.dir.statFile(io, nb_name, .{});
+        try scope.read_state.put(long_nb, .{ .hash = text_file.hash(initial), .mtime_ms = st_nb.mtime.toMilliseconds(), .full = true });
+        call.input = try json.object(a, .{ .notebook_path = long_nb, .cell_id = "c1", .new_source = "print('ok')" });
+        s = state(&host, &call);
+        const res = (try work(&s, a)).?;
+        try testing.expect(!res.is_error);
+    }
+    var nb_dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer nb_dir.close(io);
+    var nb_it = nb_dir.iterate();
+    while (try nb_it.next(io)) |e| {
+        try testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
+    }
 
     // Read-denied notebook is rejected in preflight before permission prompt.
     const engine = try Engine.init(t.rt, .{

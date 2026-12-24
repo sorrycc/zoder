@@ -83,11 +83,19 @@ pub fn save(a: Allocator, io: Io, data: DataPaths, list: []const c.PermissionUpd
             try json.put(a, &section, @tagName(x.behavior), out);
         }
         try json.put(a, &root, @tagName(source), section);
+        const body = try json.stringifyOpts(a, root, .{ .pretty = true });
         const id = ids.newUuid(io);
-        const temporary = try std.fmt.allocPrint(a, "{s}.{s}.tmp", .{ name, id });
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = temporary, .data = try json.stringifyOpts(a, root, .{ .pretty = true }), .flags = .{ .permissions = .fromMode(0o600) } });
-        errdefer Io.Dir.cwd().deleteFile(io, temporary) catch {};
+        const temporary = try util.tempPath(a, name, &id);
+        var created = false;
+        defer if (created) Io.Dir.cwd().deleteFile(io, temporary) catch {};
+        {
+            const f = try Io.Dir.cwd().createFile(io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+            created = true;
+            defer f.close(io);
+            try f.writeStreamingAll(io, body);
+        }
         try Io.Dir.renameAbsolute(temporary, name, io);
+        created = false;
     }
 }
 
@@ -137,4 +145,25 @@ test "permission updates: a damaged file is kept" {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = damaged });
     try std.testing.expectError(error.Unreadable, @as(anyerror!void, save(a, io, data, &update)));
     try std.testing.expectEqualStrings(damaged, util.readFile(a, io, name, max_file_bytes).?);
+}
+
+test "permission updates: long encoded project name leaves no tmp file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const repeat = @import("../test_util.zig").repeat;
+    const encoded = try @import("../config/paths.zig").encodeProject(a, "/ws/" ++ repeat("abcd", 80));
+    const data: DataPaths = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ root, encoded }) };
+    try save(a, io, data, &.{.{ .add_rules = .{ .rules = &.{"Bash(ls)"}, .behavior = .allow, .destination = .project } }});
+    const perms_dir = try std.fmt.allocPrint(a, "{s}/permissions", .{root});
+    var dir = try Io.Dir.cwd().openDir(io, perms_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        try std.testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
+    }
 }

@@ -89,7 +89,10 @@ fn checkOnly(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
 fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     const io = s.host.rt.io;
     const facts = try paths.resolve(a, io, s.path);
-    const real = facts.real orelse return .{ .problem = try Host.failed(a, true, "Error accessing path properties for validation: {s}. Reason: ELOOP: too many symbolic links encountered, stat '{s}'", .{ s.path, s.path }) };
+    const real = facts.real orelse {
+        const r = text_file.resolveReason(facts.resolve_err);
+        return .{ .problem = try Host.failed(a, true, "Error accessing path properties for validation: {s}. Reason: {s}: {s}, stat '{s}'", .{ s.path, r.code, r.message, s.path }) };
+    };
     const answer = try s.access.read(a, facts);
     if (answer == .denied) return .{ .problem = Host.failure(a, "Read permission denied for this file.", true) };
     const old = text_file.read(a, io, s.path) catch |e| return switch (e) {
@@ -218,4 +221,29 @@ test "write: existing .ipynb requires prior read even when auto-allowed" {
     const stale = (try checkOnly(&s, a)).?;
     try std.testing.expect(stale.is_error);
     try std.testing.expect(std.mem.find(u8, stale.content.string, "File has been modified since it was last read") != null);
+
+    // 34-Chinese-char and 255-byte ASCII filenames succeed end-to-end through Write without leftover temp files.
+    const repeat = @import("../test_util.zig").repeat;
+    for ([_][]const u8{ repeat("汉", 34) ++ ".txt", repeat("a", 251) ++ ".txt" }) |name| {
+        const target = try std.fs.path.join(a, &.{ root, name });
+        call.input = try json.object(a, .{ .file_path = target, .content = "ok\n" });
+        s = state(&host, &call);
+        const res = (try work(&s, a)).?;
+        try std.testing.expect(!res.is_error);
+        try std.testing.expectEqualStrings("ok\n", (try text_file.read(a, io, target)).content);
+    }
+    // 256-byte filename reports ENAMETOOLONG (not ELOOP).
+    const overlong = try std.fs.path.join(a, &.{ root, repeat("a", 252) ++ ".txt" });
+    call.input = try json.object(a, .{ .file_path = overlong, .content = "x" });
+    s = state(&host, &call);
+    const too_long = (try checkOnly(&s, a)).?;
+    try std.testing.expect(too_long.is_error);
+    try std.testing.expect(std.mem.find(u8, too_long.content.string, "ENAMETOOLONG") != null);
+
+    var dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        try std.testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
+    }
 }

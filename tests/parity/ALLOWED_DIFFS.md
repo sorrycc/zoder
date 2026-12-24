@@ -52,6 +52,7 @@ request; anything not listed here is a failure.
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 | `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
+| `write-edit-ascii-255` | Tool results of `Write`, `Edit` and `NotebookEdit` on 255-byte ASCII file names (`stdout` and `request`) | Temporary file names are bounded to at most 142 bytes (valid UTF-8) instead of appending a suffix to the full target name; QC fails with `ENAMETOOLONG` because its `.tmp.<pid>.<ts>.<seq>` suffix pushes 255-byte names past the file system limit |
 
 ## Not covered by a scenario
 

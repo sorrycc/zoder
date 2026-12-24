@@ -27,17 +27,33 @@ pub fn replace(a: Allocator, io: Io, data: DataPaths, session_id: []const u8, to
     return persisted(a, text, file) catch null;
 }
 
-/// Where the output of one call goes.
+const max_stem_bytes = 200;
+
+/// Where the output of one call goes. Keeps the filename bounded well under
+/// 255 bytes even when callers strip `.txt` and append `-{index}.{ext}`.
 pub fn path(a: Allocator, paths: DataPaths, session_id: []const u8, tool: []const u8, call_id: []const u8) Allocator.Error![]const u8 {
     const dir = try paths.toolResults(a, session_id);
     const id = try safeName(a, call_id);
     const name = try safeName(a, tool);
-    if (std.mem.startsWith(u8, id, name)) return std.fmt.allocPrint(a, "{s}/{s}.txt", .{ dir, id });
-    return std.fmt.allocPrint(a, "{s}/{s}_{s}.txt", .{ dir, name, id });
+    const raw = if (std.mem.startsWith(u8, id, name))
+        id
+    else
+        try std.fmt.allocPrint(a, "{s}_{s}", .{ name, id });
+    const stem = if (raw.len <= max_stem_bytes) raw else blk: {
+        var h: std.crypto.hash.sha2.Sha256 = .init(.{});
+        h.update(tool);
+        h.update("\x00");
+        h.update(call_id);
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+        // `raw` is pure ASCII, so slicing at byte index is always valid UTF-8.
+        break :blk try std.fmt.allocPrint(a, "{s}_{x}", .{ raw[0 .. max_stem_bytes - 17], digest[0..8] });
+    };
+    return std.fmt.allocPrint(a, "{s}/{s}.txt", .{ dir, stem });
 }
 
 fn safeName(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-    const out = try a.dupe(u8, s[0..@min(s.len, 128)]);
+    const out = try a.dupe(u8, s[0..@min(s.len, max_stem_bytes + 1)]);
     for (out) |*ch| ch.* = if (std.ascii.isAlphanumeric(ch.*) or ch.* == '_' or ch.* == '-') std.ascii.toLower(ch.*) else '_';
     return out;
 }
@@ -140,4 +156,16 @@ test "executor spill: preview, permissions and fallback" {
     try std.testing.expect(std.mem.find(u8, lost, "could not be saved locally: ") != null and lost.len <= 50_000);
     try std.testing.expectEqualStrings("é😀", lastUtf16("aé😀", 3));
     try std.testing.expectEqualStrings("3 MB", try fileSize(a, 3 << 20));
+
+    // Long tool + call_id stays well under 255 bytes (even with MCP binary suffixes) and avoids collisions.
+    const repeat = @import("../test_util.zig").repeat;
+    const long_tool = "mcp__srv__" ++ repeat("t", 140);
+    const p1 = try path(a, paths, "s", long_tool, repeat("c", 140) ++ "1");
+    const p2 = try path(a, paths, "s", long_tool, repeat("c", 140) ++ "2");
+    try std.testing.expect(!std.mem.eql(u8, p1, p2));
+    try std.testing.expect(std.mem.startsWith(u8, util.basename(p1), "mcp__srv__"));
+    try std.testing.expect(util.basename(p1).len <= 204);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(p1));
+    try save(io, p1, "long-ok");
+    try std.testing.expectEqualStrings("long-ok", util.readFile(a, io, p1, 64).?);
 }
