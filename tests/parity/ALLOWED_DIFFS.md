@@ -32,7 +32,7 @@ request; anything not listed here is a failure.
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
 | `subagent-mcp` | The main conversation does not get the tool, and stderr names a missing server | See "Agents" |
 | `agents-flag-bad` | Wording on stderr | Different JSON parser |
-| `hooks_*`, `task-list-hooks`, `mcp_*`, `skills*`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
+| `hooks_*`, `task-list-hooks`, `mcp_*`, `skills*`, `shell-prefix-hooks-missing`, `shell-prefix-mcp-missing`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
@@ -81,6 +81,7 @@ request; anything not listed here is a failure.
 | Commands and the headers of HTTP hooks do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
 | `env` in the settings is passed to commands | QC does not pass it on, so the command does not see the variable; what the settings spell out is given on purpose |
 | The `.env` of a project does not count in the `baseUrl` of providers from the user settings and `--settings` | A repository could send the user's keys to its own server |
+| `QODER_SHELL_PREFIX` and `CLAUDE_CODE_SHELL_PREFIX` are ignored in a project's `.qoder/.env` (only the host environment and `~/.qoder/.env` apply) | QC blocks them in untrusted project `.qoder/.env` files, but treats every workspace as trusted in `-p` mode; ignoring them in project `.qoder/.env` stops a repository from injecting a wrapper or setting `QODER_SHELL_PREFIX=` to disable a host `CLAUDE_CODE_SHELL_PREFIX` |
 | Variables that hold provider keys stay unexpanded in the settings of a project | The same: `env` there could hand them to commands |
 | Two processes cannot continue the same session | QC lets both write |
 | `--delete-session` refuses to delete a session that another `qodercli-zig` process has open, and removes only the session's files below `~/.qodercli-zig` | QC has no cross-process session lock |

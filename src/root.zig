@@ -50,6 +50,7 @@ pub const hook_http = @import("hooks/http.zig");
 pub const hook_prompt = @import("hooks/prompt.zig");
 pub const SessionEnv = @import("hooks/session_env.zig");
 pub const child = @import("base/child.zig");
+pub const shell_prefix = @import("base/shell_prefix.zig");
 pub const fetch = @import("model/fetch.zig");
 pub const net_guard = @import("model/net_guard.zig");
 pub const update_json = @import("permission/update_json.zig");

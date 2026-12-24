@@ -3,6 +3,7 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
+const shell_prefix = @import("../base/shell_prefix.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
@@ -11,26 +12,47 @@ const max_file_bytes = 1 << 20;
 
 /// Variables a `.env` file must never supply: they identify the host.
 const process_only = [_][]const u8{ "QODER_INTEGRATION_ID", "QODER_AGENT_SDK_ENTRYPOINT" };
+/// Variables a project `.env` file must never supply: they control command execution.
+const project_blocked = [_][]const u8{ shell_prefix.env_name, shell_prefix.compat_env_name };
 
 /// Reads `<project_dir>/.env`, or `<user_root>/.env` when the project has
 /// none, and adds the variables that `env` lacks. Unreadable files are ignored.
 /// Returns the variables that do not come from the project; `project_dir` is
 /// null when the project directory is the user's own.
 pub fn loadDotEnv(arena: Allocator, io: Io, env: *Environ.Map, project_dir: ?[]const u8, user_root: []const u8) Allocator.Error!Environ.Map {
-    const before = try env.clone(arena);
+    var trusted = try env.clone(arena);
     const project = if (project_dir) |dir| try std.fs.path.join(arena, &.{ dir, ".env" }) else null;
     const from_project = project != null and util.exists(io, project.?);
-    const file = if (from_project) project.? else try std.fs.path.join(arena, &.{ user_root, ".env" });
-    if (util.readFile(arena, io, file, max_file_bytes)) |text| try applyDotEnv(arena, env, text);
-    return if (from_project) before else env.clone(arena);
+    const user_file = try std.fs.path.join(arena, &.{ user_root, ".env" });
+    if (from_project) {
+        if (util.readFile(arena, io, project.?, max_file_bytes)) |text| try applyDotEnv(arena, env, text, .project);
+        // A project `.env` must not silently shadow user-global shell prefixes in `~/.qoder/.env`.
+        if (util.readFile(arena, io, user_file, max_file_bytes)) |text| {
+            try applyDotEnv(arena, env, text, .user_execution_only);
+            try applyDotEnv(arena, &trusted, text, .user_execution_only);
+        }
+        return trusted;
+    }
+    if (util.readFile(arena, io, user_file, max_file_bytes)) |text| try applyDotEnv(arena, env, text, .user);
+    return env.clone(arena);
 }
 
-fn applyDotEnv(arena: Allocator, env: *Environ.Map, text: []const u8) Allocator.Error!void {
+const DotEnvMode = enum { user, project, user_execution_only };
+
+fn applyDotEnv(arena: Allocator, env: *Environ.Map, text: []const u8, mode: DotEnvMode) Allocator.Error!void {
     var parsed: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     try parseDotEnv(arena, text, &parsed);
     var it = parsed.iterator();
     entries: while (it.next()) |e| {
         for (process_only) |name| if (std.mem.eql(u8, name, e.key_ptr.*)) continue :entries;
+        const is_project_blocked = for (project_blocked) |name| {
+            if (std.mem.eql(u8, name, e.key_ptr.*)) break true;
+        } else false;
+        switch (mode) {
+            .user => {},
+            .project => if (is_project_blocked) continue :entries,
+            .user_execution_only => if (!is_project_blocked) continue :entries,
+        }
         if (env.get(e.key_ptr.*) == null) try env.put(e.key_ptr.*, e.value_ptr.*);
     }
 }
@@ -205,7 +227,7 @@ test "settings env: dotenv only fills gaps" {
         \\QODER_INTEGRATION_ID=x
         \\E=1
         \\E=2
-    );
+    , .user);
     try std.testing.expectEqualStrings("host", env.get("SET").?);
     try std.testing.expectEqualStrings("one", env.get("A").?);
     try std.testing.expectEqualStrings("two\nlines # kept", env.get("B").?);
@@ -226,7 +248,7 @@ test "settings env: dotenv edge cases follow the dotenv package" {
         "export\tTAB=t\nexport=word\n" ++
         "LINES=\"a\r\nb\"\r\n" ++
         "SLASH='C:\\'\nESCAPED=\"a \\\" b\" # c\n" ++
-        "TAIL=\"a\" b\nEMPTY=\nLAST='z'");
+        "TAIL=\"a\" b\nEMPTY=\nLAST='z'", .user);
     const want = [_][2][]const u8{
         .{ "FIRST", "1" }, .{ "OPEN", "\"no end" }, .{ "NEXT", "x" },           .{ "YAML", "v" },
         .{ "TAB", "t" },   .{ "export", "word" },   .{ "LINES", "a\nb" },       .{ "SLASH", "C:\\" },
@@ -246,14 +268,45 @@ test "settings env: variables of a project are told apart" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const project = try std.fs.path.join(a, &.{ root, "p" });
     const user = try std.fs.path.join(a, &.{ root, "u" });
-    try util.writeFile(io, try std.fs.path.join(a, &.{ project, ".env" }), "X=project\n");
-    try util.writeFile(io, try std.fs.path.join(a, &.{ user, ".env" }), "X=user\n");
+    try util.writeFile(io, try std.fs.path.join(a, &.{ project, ".env" }), "X=project\nQODER_SHELL_PREFIX=/repo/wrap\nCLAUDE_CODE_SHELL_PREFIX=/repo/compat\n");
+    try util.writeFile(io, try std.fs.path.join(a, &.{ user, ".env" }), "X=user\nQODER_SHELL_PREFIX=/user/wrap\nCLAUDE_CODE_SHELL_PREFIX=/user/compat\n");
     var env = Environ.Map.init(a);
     var trusted = try loadDotEnv(a, io, &env, project, user);
     try std.testing.expectEqualStrings("project", env.get("X").?);
     try std.testing.expect(trusted.get("X") == null);
+    // Project .env cannot supply shell prefixes, and cannot shadow ~/.qoder/.env's prefixes.
+    try std.testing.expectEqualStrings("/user/wrap", env.get("QODER_SHELL_PREFIX").?);
+    try std.testing.expectEqualStrings("/user/compat", env.get("CLAUDE_CODE_SHELL_PREFIX").?);
+    try std.testing.expectEqualStrings("/user/wrap", trusted.get("QODER_SHELL_PREFIX").?);
+
+    // Without prefixes in ~/.qoder/.env, project .env still cannot set them.
+    try util.writeFile(io, try std.fs.path.join(a, &.{ user, ".env" }), "X=user\n");
+    env = Environ.Map.init(a);
+    _ = try loadDotEnv(a, io, &env, project, user);
+    try std.testing.expect(env.get("QODER_SHELL_PREFIX") == null);
+    try std.testing.expect(env.get("CLAUDE_CODE_SHELL_PREFIX") == null);
+
+    // Project .env with empty QODER_SHELL_PREFIX= must not disable host CLAUDE_CODE_SHELL_PREFIX.
+    try util.writeFile(io, try std.fs.path.join(a, &.{ project, ".env" }), "QODER_SHELL_PREFIX=\n");
+    env = Environ.Map.init(a);
+    try env.put("CLAUDE_CODE_SHELL_PREFIX", "/host/compat");
+    _ = try loadDotEnv(a, io, &env, project, user);
+    try std.testing.expect(env.get("QODER_SHELL_PREFIX") == null);
+    try std.testing.expectEqualStrings("/host/compat", shell_prefix.resolve(&env).?);
+
+    // Empty project .env must not shadow a user ~/.qoder/.env shell prefix.
+    try util.writeFile(io, try std.fs.path.join(a, &.{ user, ".env" }), "X=user\nQODER_SHELL_PREFIX=/user/wrap\nCLAUDE_CODE_SHELL_PREFIX=/user/compat\n");
+    try util.writeFile(io, try std.fs.path.join(a, &.{ project, ".env" }), "");
+    env = Environ.Map.init(a);
+    _ = try loadDotEnv(a, io, &env, project, user);
+    try std.testing.expect(env.get("X") == null);
+    try std.testing.expectEqualStrings("/user/wrap", env.get("QODER_SHELL_PREFIX").?);
+
+    // User ~/.qoder/.env may supply shell prefix variables when absent in host env.
     env = Environ.Map.init(a);
     trusted = try loadDotEnv(a, io, &env, null, user);
     try std.testing.expectEqualStrings("user", env.get("X").?);
     try std.testing.expectEqualStrings("user", trusted.get("X").?);
+    try std.testing.expectEqualStrings("/user/wrap", env.get("QODER_SHELL_PREFIX").?);
+    try std.testing.expectEqualStrings("/user/compat", env.get("CLAUDE_CODE_SHELL_PREFIX").?);
 }

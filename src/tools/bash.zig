@@ -6,6 +6,7 @@ const std = @import("std");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const env_mod = @import("../base/env.zig");
+const shell_prefix = @import("../base/shell_prefix.zig");
 const c = @import("../runtime/contracts.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const paths = @import("../permission/paths.zig");
@@ -302,23 +303,39 @@ fn script(r: *Run) Allocator.Error![]const u8 {
 
 /// For `shell -c -l`. `cwd_file` gets the directory where the command ended.
 pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    // What the login files printed is not output of the command.
-    try out.print(a, ": >| {s}", .{try quoted(a, output)});
-    if (b.session_env) |s| if (s.script(s.ctx, scope.session_id)) |text| try out.print(a, " && {{ {s}\n}}", .{text});
+    const prefix = shell_prefix.resolve(scope.rt.env);
+    var inner: std.ArrayList(u8) = .empty;
+    if (b.session_env) |s| if (s.script(s.ctx, scope.session_id)) |text| try appendPart(a, &inner, try std.fmt.allocPrint(a, "{{ {s}\n}}", .{text}));
     if (scope.workspace.clean_git_env) {
         // After the parts above, which could have set them again.
-        try out.appendSlice(a, " && { unset");
-        for (@import("../base/git.zig").selector_vars) |v| try out.print(a, " {s}", .{v});
-        try out.appendSlice(a, "; true; }");
+        var unset_buf: std.ArrayList(u8) = .empty;
+        try unset_buf.appendSlice(a, "{ unset");
+        for (@import("../base/git.zig").selector_vars) |v| try unset_buf.print(a, " {s}", .{v});
+        try unset_buf.appendSlice(a, "; true; }");
+        try appendPart(a, &inner, unset_buf.items);
     }
-    const name = util.basename(shell);
-    if (std.mem.startsWith(u8, name, "zsh")) {
-        try out.appendSlice(a, " && { setopt NO_EXTENDED_GLOB 2>/dev/null || true; }");
-    } else if (std.mem.startsWith(u8, name, "bash")) try out.appendSlice(a, " && { shopt -u extglob 2>/dev/null || true; }");
-    try out.print(a, " && eval {s}", .{try quoted(a, command)});
-    if (cwd_file) |file| try out.print(a, " && pwd -P >| {s}", .{try quoted(a, file)});
-    return out.items;
+    if (prefix != null) {
+        try appendPart(a, &inner, "{ " ++ shell_prefix.agnostic_extglob_guard ++ "; }");
+    } else {
+        const name = util.basename(shell);
+        if (std.mem.startsWith(u8, name, "zsh")) {
+            try appendPart(a, &inner, "{ setopt NO_EXTENDED_GLOB 2>/dev/null || true; }");
+        } else if (std.mem.startsWith(u8, name, "bash")) {
+            try appendPart(a, &inner, "{ shopt -u extglob 2>/dev/null || true; }");
+        }
+    }
+    try appendPart(a, &inner, try std.fmt.allocPrint(a, "eval {s}", .{try quoted(a, command)}));
+    if (cwd_file) |file| try appendPart(a, &inner, try std.fmt.allocPrint(a, "pwd -P >| {s}", .{try quoted(a, file)}));
+
+    const body = if (prefix) |p| try shell_prefix.wrapPosixCommand(a, inner.items, p) else inner.items;
+    // What the login files printed is not output of the command. Keeping this
+    // outside the prefix also preserves any startup error from the prefix.
+    return std.fmt.allocPrint(a, ": >| {s} && {s}", .{ try quoted(a, output), body });
+}
+
+fn appendPart(a: Allocator, out: *std.ArrayList(u8), part_text: []const u8) Allocator.Error!void {
+    if (out.items.len > 0) try out.appendSlice(a, " && ");
+    try out.appendSlice(a, part_text);
 }
 
 /// The environment of a command.
@@ -1034,4 +1051,167 @@ test "bash: background output file endings and notification ordering" {
     try std.testing.expect(std.mem.find(u8, spill_body, "[exited with code") == null);
     try std.testing.expect(std.mem.find(u8, spill_body, "[killed]") == null);
     try std.testing.expect(std.mem.find(u8, json.str(persisted, "tailPreview"), "[exited with code") == null);
+}
+
+test "bash: shell prefix wraps commands, preserves cd/bg/exit/timeout, and fails closed" {
+    const Inbox = @import("../runtime/inbox.zig");
+    const Scope = @import("../runtime/Scope.zig");
+    const task_stop = @import("task_stop.zig");
+    const io = std.testing.io;
+
+    var env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "sub");
+    const sub = try std.fs.path.join(a, &.{ root, "sub" });
+
+    // Audit wrapper: logs invocation to a file and delegates to /bin/sh -c "$1".
+    const log_file = try std.fs.path.join(a, &.{ root, "prefix.log" });
+    const wrapper = try std.fs.path.join(a, &.{ root, "wrap" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "wrap",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf 'WRAPPED\\n' >> '{s}'\nexec /bin/sh -c \"$1\"\n", .{log_file}),
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    var inbox: Inbox = .init(std.testing.allocator);
+    defer inbox.deinit();
+    var view: c.ToolView = .{};
+    const scope = try Scope.create(env.rt, .{ .session_id = "s-prefix", .cwd = root, .tools = &view });
+    defer scope.release();
+
+    const State = struct {
+        done: bool = false,
+        res: c.ToolResult = .{ .content = .{ .string = "" } },
+        notified: bool = false,
+        fn ignore(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+        fn onNotify(ctx: *anyopaque, _: c.Item) error{ OutOfMemory, Full }!void {
+            @as(*@This(), @ptrCast(@alignCast(ctx))).notified = true;
+        }
+        fn onRes(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.res = r.?.*;
+            s.done = true;
+        }
+    };
+    var st: State = .{};
+    var tasks: Tasks = .{
+        .rt = env.rt,
+        .output = .{ .ptr = &st, .emit = State.ignore },
+        .inbox = &inbox,
+        .main_input = .{ .ptr = &st, .push = State.onNotify },
+    };
+    defer tasks.deinit();
+    var host: Host = .{
+        .rt = env.rt,
+        .data = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{root}) },
+        .home = root,
+        .config_dir_name = ".qoder",
+    };
+    var bash: Bash = .{ .host = &host, .tasks = &tasks };
+    const bash_tool = try bash.tool(a);
+    const stop_tool = try task_stop.tool(a, &tasks);
+
+    const runCmd = struct {
+        fn call(rt: *c.Runtime, s: *State, sc: *c.Scope, t: c.Tool, alloc: Allocator, input: json.Value) c.ToolResult {
+            var cancel: c.Cancel = .{};
+            var tc: c.ToolCall = .{
+                .id = "c1",
+                .name = t.spec.name,
+                .input = input,
+                .message_uuid = @splat('0'),
+                .scope = sc,
+                .arena = alloc,
+                .cancel = &cancel,
+            };
+            s.done = false;
+            t.vtable.run(t.ptr, &tc, .{ .ctx = s, .func = State.onRes });
+            rt.pumpUntil(&s.done);
+            return s.res;
+        }
+    }.call;
+
+    // 1. scriptFor uses shell-agnostic extglob guard and keeps `: >| output` outside prefix.
+    try env.env.put("QODER_SHELL_PREFIX", wrapper);
+    const built = try scriptFor(&bash, a, scope, "/bin/zsh", "echo hi", "/tmp/out", "/tmp/cwd");
+    try std.testing.expect(std.mem.startsWith(u8, built, ": >| '/tmp/out' && "));
+    try std.testing.expect(std.mem.find(u8, built, shell_prefix.agnostic_extglob_guard) != null);
+    try std.testing.expect(std.mem.find(u8, built, wrapper) != null);
+
+    // 2. Permission target and traits judge the original command, not the wrapped one.
+    var dummy_cancel: c.Cancel = .{};
+    const perm_call: c.ToolCall = .{
+        .id = "p1",
+        .name = "Bash",
+        .input = try json.object(a, .{ .command = "echo safe" }),
+        .message_uuid = @splat('0'),
+        .scope = scope,
+        .arena = a,
+        .cancel = &dummy_cancel,
+    };
+    const target = bash_tool.vtable.permission_target(bash_tool.ptr, &perm_call);
+    try std.testing.expectEqualStrings("echo safe", target.kind.shell.command);
+    try std.testing.expect(bash_tool.vtable.traits(bash_tool.ptr, &perm_call).read_only);
+
+    // 3. Foreground command, exit code, and `cd` tracking all work through the prefix.
+    const ok = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "cd sub && printf 'ok!'" }));
+    try std.testing.expect(!ok.is_error);
+    try std.testing.expectEqualStrings("ok!", ok.content.string);
+    try std.testing.expectEqualStrings(sub, scope.cwd);
+    try std.testing.expectEqualStrings("WRAPPED\n", util.readFile(a, io, log_file, 4096).?);
+
+    const fail_res = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "printf boom >&2; exit 7" }));
+    try std.testing.expect(fail_res.is_error);
+    try std.testing.expectEqual(7, json.int(fail_res.structured.?, "exitCode"));
+    try std.testing.expect(std.mem.find(u8, fail_res.content.string, "boom") != null);
+
+    // 4. Background command + TaskStop works through the prefix.
+    st.notified = false;
+    const bg = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "echo bg; sleep 10", .run_in_background = true }));
+    const task_id = json.str(bg.structured.?, "taskId");
+    const out_file = json.str(bg.structured.?, "outputFile");
+    const deadline = util.monoMs(io) + 5_000;
+    while (util.monoMs(io) < deadline) {
+        if (std.mem.eql(u8, util.readFile(a, io, out_file, 4096) orelse "", "bg\n")) break;
+        Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    const stopped = runCmd(env.rt, &st, scope, stop_tool, a, try json.object(a, .{ .task_id = task_id }));
+    try std.testing.expect(!stopped.is_error);
+    const bg_content = util.readFile(a, io, out_file, 4096).?;
+    try std.testing.expect(std.mem.startsWith(u8, bg_content, "bg\n"));
+    try std.testing.expect(std.mem.endsWith(u8, bg_content, "\n[killed]\n"));
+
+    // 4b. Foreground timeout moves to background and completes through the prefix.
+    st.notified = false;
+    const moved = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "echo first; sleep 1.2; echo second", .timeout = 500 }));
+    try std.testing.expectEqualStrings("backgrounded", json.str(moved.structured.?, "kind"));
+    while (!st.notified) env.rt.pumpOnce();
+    const moved_content = util.readFile(a, io, json.str(moved.structured.?, "outputFile"), 4096).?;
+    try std.testing.expectEqualStrings("first\nsecond\n\n[exited with code 0]\n", moved_content);
+
+    // 5. Missing prefix fails closed and never executes the original command.
+    const marker = try std.fs.path.join(a, &.{ root, "should-not-exist" });
+    try env.env.put("QODER_SHELL_PREFIX", try std.fs.path.join(a, &.{ root, "missing-prefix" }));
+    const missing = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = try std.fmt.allocPrint(a, "touch '{s}' && echo RAN", .{marker}) }));
+    try std.testing.expect(missing.is_error);
+    try std.testing.expect(json.int(missing.structured.?, "exitCode") == 127);
+    try std.testing.expect(!util.exists(io, marker));
+    try std.testing.expect(std.mem.find(u8, missing.content.string, "RAN") == null);
+
+    // 6. CLAUDE_CODE_SHELL_PREFIX works as fallback, and QODER_SHELL_PREFIX="" disables it.
+    _ = env.env.swapRemove("QODER_SHELL_PREFIX");
+    try env.env.put("CLAUDE_CODE_SHELL_PREFIX", try std.fs.path.join(a, &.{ root, "missing-compat" }));
+    const compat_missing = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = try std.fmt.allocPrint(a, "touch '{s}'", .{marker}) }));
+    try std.testing.expect(compat_missing.is_error);
+    try std.testing.expect(!util.exists(io, marker));
+
+    try env.env.put("QODER_SHELL_PREFIX", "");
+    const disabled = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "echo direct" }));
+    try std.testing.expect(!disabled.is_error);
+    try std.testing.expectEqualStrings("direct", disabled.content.string);
 }

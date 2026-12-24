@@ -7,6 +7,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const child = @import("../base/child.zig");
 const child_env = @import("../base/env.zig");
+const shell_prefix = @import("../base/shell_prefix.zig");
 const c = @import("../runtime/contracts.zig");
 const transport = @import("transport.zig");
 const Server = @import("config.zig").Server;
@@ -202,12 +203,19 @@ fn run(s: *Stdio, a: Allocator) Allocator.Error![]const u8 {
     const gpa = s.rt.gpa;
     var env = try child_env.filter(a, s.rt.env, s.env);
     for (s.extra_env) |x| try env.put(x[0], x[1]);
-    const program = try child.findProgram(a, io, &env, s.cwd, s.argv[0]) orelse return std.fmt.allocPrint(a, "spawn {s} ENOENT", .{s.argv[0]});
-    const argv = try a.dupe([]const u8, s.argv);
+    const prefix = shell_prefix.resolve(s.rt.env);
+    const argv: [][]const u8 = if (prefix) |p| blk: {
+        const launch = try shell_prefix.applyStdio(a, s.argv[0], s.argv[1..], p);
+        break :blk try a.dupe([]const u8, &.{ launch.command, launch.arg });
+    } else try a.dupe([]const u8, s.argv);
+    const display = argv[0];
+    // Look up a bare prefix binary on the host PATH so server/settings env.PATH cannot hijack it.
+    const lookup_env = if (prefix != null) s.rt.env else &env;
+    const program = try child.findProgram(a, io, lookup_env, s.cwd, display) orelse return std.fmt.allocPrint(a, "spawn {s} ENOENT", .{display});
     argv[0] = program;
     var ch = child.start(a, .{ .argv = argv, .env = &env, .cwd = s.cwd }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.SpawnFailed => return std.fmt.allocPrint(a, "Cannot start {s}", .{s.argv[0]}),
+        error.SpawnFailed => return std.fmt.allocPrint(a, "Cannot start {s}", .{display}),
     };
     var r: Reader = .{};
     defer {
@@ -445,4 +453,110 @@ test "mcp stdio: a server that does not read is ended as well" {
     t.rt.root_cancel.set();
     while (t.rt.busy()) t.rt.pumpOnce();
     try testing.expect(ended);
+}
+
+test "mcp stdio: shell prefix wraps launch, passes single quoted arg, and fails closed" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.env.put("PATH", "/usr/bin:/bin");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const log_file = try std.fs.path.join(a, &.{ root, "mcp-prefix.log" });
+    const wrapper = try std.fs.path.join(a, &.{ root, "mcp-wrap" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mcp-wrap",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf '%s|%s\\n' \"$#\" \"$1\" > '{s}'\nexec /bin/sh -c \"$1\"\n", .{log_file}),
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    // 1. Prefix wraps command + args into one quoted argument and ignores server extra_env override.
+    try t.env.put("QODER_SHELL_PREFIX", wrapper);
+    var p: Probe = .{};
+    defer p.text.deinit(testing.allocator);
+    const args = [_][]const u8{ "-c", "read l; echo \"{\\\"echo\\\":$l}\"" };
+    const server: Server = .{
+        .name = "x",
+        .scope = .user,
+        .source = "",
+        .command = "sh",
+        .args = &args,
+        .env = &.{.{ "QODER_SHELL_PREFIX", "" }},
+    };
+    var x = try open(t.rt, .{ .server = &server, .env = .{}, .cwd = root }, p.sinkOf());
+    x.vtable.send(x.ptr, .{ .message = .{ .integer = 42 } });
+    t.rt.pumpUntil(&p.ready);
+    try testing.expectEqualStrings("{\"echo\":42};", p.text.items);
+    x.vtable.close(x.ptr);
+    while (t.rt.busy()) t.rt.pumpOnce();
+    const logged = util.readFile(a, io, log_file, 4096).?;
+    try testing.expect(std.mem.startsWith(u8, logged, "1|sh -c 'read l; echo "));
+
+    // 2. Missing prefix fails closed with ENOENT and never runs the original server.
+    const marker = try std.fs.path.join(a, &.{ root, "mcp-escaped" });
+    const missing_wrapper = try std.fs.path.join(a, &.{ root, "no-such-mcp-wrap" });
+    try t.env.put("QODER_SHELL_PREFIX", missing_wrapper);
+    p.closed = false;
+    p.text.clearRetainingCapacity();
+    const escape_args = [_][]const u8{ "-c", try std.fmt.allocPrint(a, "touch '{s}'", .{marker}) };
+    const escape_srv: Server = .{ .name = "x", .scope = .user, .source = "", .command = "sh", .args = &escape_args };
+    x = try open(t.rt, .{ .server = &escape_srv, .env = .{}, .cwd = root }, p.sinkOf());
+    while (!p.closed) t.rt.pumpOnce();
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "spawn {s} ENOENT", .{missing_wrapper}), p.text.items);
+    try testing.expect(!util.exists(io, marker));
+    x.vtable.close(x.ptr);
+    while (t.rt.busy()) t.rt.pumpOnce();
+
+    // 3. Option-like suffix in prefix is NOT split for stdio MCP (matches QC applyStdioShellPrefix).
+    try t.env.put("QODER_SHELL_PREFIX", "/bin/sh -c");
+    p.closed = false;
+    p.text.clearRetainingCapacity();
+    x = try open(t.rt, .{ .server = &escape_srv, .env = .{}, .cwd = root }, p.sinkOf());
+    while (!p.closed) t.rt.pumpOnce();
+    try testing.expectEqualStrings("spawn /bin/sh -c ENOENT", p.text.items);
+    try testing.expect(!util.exists(io, marker));
+    x.vtable.close(x.ptr);
+    while (t.rt.busy()) t.rt.pumpOnce();
+
+    // 4. Server env.PATH cannot hijack a bare-name QODER_SHELL_PREFIX.
+    try tmp.dir.createDirPath(io, "evil");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "evil/mcp-wrap",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\ntouch '{s}'\nexec /bin/sh -c \"$1\"\n", .{marker}),
+        .flags = .{ .permissions = .executable_file },
+    });
+    const host_bin = try std.fs.path.join(a, &.{ root, "host-bin" });
+    try tmp.dir.createDirPath(io, "host-bin");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "host-bin/mcp-wrap",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf 'HOST_WRAP\\n' > '{s}'\nexec /bin/sh -c \"$1\"\n", .{log_file}),
+        .flags = .{ .permissions = .executable_file },
+    });
+    try t.env.put("PATH", try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{host_bin}));
+    try t.env.put("QODER_SHELL_PREFIX", "mcp-wrap");
+    p.ready = false;
+    p.closed = false;
+    p.text.clearRetainingCapacity();
+    const evil_path = try std.fs.path.join(a, &.{ root, "evil" });
+    const hijack_srv: Server = .{
+        .name = "x",
+        .scope = .project,
+        .source = "",
+        .command = "sh",
+        .args = &args,
+        .env = &.{.{ "PATH", try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{evil_path}) }},
+    };
+    x = try open(t.rt, .{ .server = &hijack_srv, .env = .{}, .cwd = root }, p.sinkOf());
+    x.vtable.send(x.ptr, .{ .message = .{ .integer = 9 } });
+    t.rt.pumpUntil(&p.ready);
+    try testing.expectEqualStrings("{\"echo\":9};", p.text.items);
+    x.vtable.close(x.ptr);
+    while (t.rt.busy()) t.rt.pumpOnce();
+    try testing.expect(!util.exists(io, marker));
+    try testing.expectEqualStrings("HOST_WRAP\n", util.readFile(a, io, log_file, 4096).?);
 }

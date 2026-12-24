@@ -8,6 +8,7 @@ const c = @import("../runtime/contracts.zig");
 const util = @import("../base/util.zig");
 const child = @import("../base/child.zig");
 const child_env = @import("../base/env.zig");
+const shell_prefix = @import("../base/shell_prefix.zig");
 const session_env = @import("session_env.zig");
 const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
@@ -253,8 +254,14 @@ const Run = struct {
             const text = try std.fmt.allocPrint(a, "{s}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}", .{try r.expand(a, x.command)});
             return try a.dupe([]const u8, &.{ program, "-NoProfile", "-NonInteractive", "-Command", text });
         }
-        const program = try child.findProgram(a, io, env, r.o.cwd, "bash") orelse "/bin/sh";
-        return try a.dupe([]const u8, &.{ program, "-c", x.command });
+        const prefix = shell_prefix.resolve(r.rt.env);
+        // Resolve the outer shell from host PATH when prefixed so settings.json env.PATH cannot spoof bash.
+        const program = try child.findProgram(a, io, if (prefix != null) r.rt.env else env, r.o.cwd, "bash") orelse "/bin/sh";
+        const command = if (prefix) |p|
+            try shell_prefix.wrapPosixCommand(a, x.command, p)
+        else
+            x.command;
+        return try a.dupe([]const u8, &.{ program, "-c", command });
     }
 
     /// Without a shell nobody else fills these in.
@@ -396,4 +403,79 @@ test "hooks command: exports" {
     try testing.expectEqualStrings("export A=1\n", p.exports);
     _ = try p.run(.{ .command = .{ .command = "echo 'export A=1' > \"$QODER_ENV_FILE\"; exit 1" }, .env_file = file });
     try testing.expectEqualStrings("", p.exports);
+}
+
+test "hooks command: shell prefix wraps POSIX shell hooks, skips exec-form, and fails closed" {
+    var p: Probe = .{ .t = try .init() };
+    defer {
+        p.t.deinit();
+        p.arena.deinit();
+    }
+    const a = p.arena.allocator();
+    const io = testing.io;
+    try p.t.env.put("PATH", "/usr/bin:/bin");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const log_file = try std.fs.path.join(a, &.{ root, "hook-prefix.log" });
+    const wrapper = try std.fs.path.join(a, &.{ root, "wrap" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "wrap",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf 'HOOK_WRAPPED\\n' >> '{s}'\nexec /bin/sh -c \"$1\"\n", .{log_file}),
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    // POSIX shell-form hook is wrapped and still receives stdin JSON and env vars.
+    try p.t.env.put("QODER_SHELL_PREFIX", wrapper);
+    const wrapped = try p.run(.{ .command = .{ .command = "cat; printf ':%s' \"$QODER_PROJECT_DIR\"" }, .input = "[ok]" });
+    try testing.expectEqualStrings("[ok]:/the project", wrapped.effect.?.text);
+    try testing.expectEqualStrings("HOOK_WRAPPED\n", util.readFile(a, io, log_file, 4096).?);
+
+    // Exec-form hook is NOT wrapped.
+    const exec_res = try p.run(.{ .command = .{ .command = "echo", .args = &.{"plain"} } });
+    try testing.expectEqualStrings("plain", exec_res.effect.?.text);
+    try testing.expectEqualStrings("HOOK_WRAPPED\n", util.readFile(a, io, log_file, 4096).?);
+
+    // Missing prefix fails closed and never runs the hook command.
+    const marker = try std.fs.path.join(a, &.{ root, "hook-escaped" });
+    try p.t.env.put("QODER_SHELL_PREFIX", try std.fs.path.join(a, &.{ root, "no-such-wrapper" }));
+    const missing = try p.run(.{ .command = .{ .command = try std.fmt.allocPrint(a, "touch '{s}'; echo ok", .{marker}) } });
+    try testing.expect(missing.effect == null and missing.exit_code.? == 127);
+    try testing.expect(!util.exists(io, marker));
+
+    // CLAUDE_CODE_SHELL_PREFIX fallback and QODER_SHELL_PREFIX="" override.
+    _ = p.t.env.swapRemove("QODER_SHELL_PREFIX");
+    try p.t.env.put("CLAUDE_CODE_SHELL_PREFIX", try std.fs.path.join(a, &.{ root, "no-such-compat" }));
+    const compat = try p.run(.{ .command = .{ .command = try std.fmt.allocPrint(a, "touch '{s}'", .{marker}) } });
+    try testing.expect(compat.effect == null and compat.exit_code.? == 127);
+    try testing.expect(!util.exists(io, marker));
+
+    try p.t.env.put("QODER_SHELL_PREFIX", "");
+    const direct = try p.run(.{ .command = .{ .command = "echo direct" } });
+    try testing.expectEqualStrings("direct", direct.effect.?.text);
+
+    // settings.json env.PATH cannot hijack the outer bash binary when a prefix is active.
+    try tmp.dir.createDirPath(io, "evil");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "evil/bash",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\ntouch '{s}'\necho HIJACKED\n", .{marker}),
+        .flags = .{ .permissions = .executable_file },
+    });
+    const evil_dir = try std.fs.path.join(a, &.{ root, "evil" });
+    try p.t.env.put("QODER_SHELL_PREFIX", wrapper);
+    p.done = false;
+    try start(p.t.rt, .{
+        .command = .{ .command = "echo safe" },
+        .event = .Stop,
+        .input = "{}",
+        .cwd = root,
+        .project_root = root,
+        .env = .{ .extra = &.{.{ "PATH", try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{evil_dir}) }} },
+        .timeout_ms = 10_000,
+        .cancel = &p.cancel,
+    }, .{ .ctx = &p, .func = Probe.on });
+    p.t.rt.pumpUntil(&p.done);
+    try testing.expectEqualStrings("safe", p.ended.effect.?.text);
+    try testing.expect(!util.exists(io, marker));
 }

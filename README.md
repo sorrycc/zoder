@@ -62,6 +62,10 @@ repository you do not trust.
 
 Sessions, task lists, plan files, long tool output and saved rules are in
 `~/.qodercli-zig` (`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read.
+`QODER_SHELL_PREFIX` (or `CLAUDE_CODE_SHELL_PREFIX` when the former is unset)
+wraps Bash commands, embedded skill shell commands, POSIX shell command hooks
+and stdio MCP servers; project `.qoder/.env` and `settings.json` `env` cannot
+set or override it.
 Reading `.pdf` files uses Poppler (`pdfinfo` and `pdftotext`) when installed.
 
 | Exit code | Meaning |

@@ -485,6 +485,98 @@ test "skills body: commands in the text" {
     try testing.expectEqualStrings("[1] x!`no` (!`no`)\n[2]\n[3]\n```sh\n[4]\n``` !`` !`open", try replaced(a, text, found, &.{ "[1]", "[2]", "[3]", "[4]" }));
 }
 
+test "skills body: embedded shell commands honor shell prefix and fail closed" {
+    const Scope = @import("../runtime/Scope.zig");
+    const Inbox = @import("../runtime/inbox.zig");
+    const io = testing.io;
+
+    var env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const log_file = try std.fs.path.join(a, &.{ root, "skill-prefix.log" });
+    const wrapper = try std.fs.path.join(a, &.{ root, "skill-wrap" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "skill-wrap",
+        .data = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf 'SKILL_WRAPPED\\n' >> '{s}'\nexec /bin/sh -c \"$1\"\n", .{log_file}),
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    var inbox: Inbox = .init(testing.allocator);
+    defer inbox.deinit();
+    var view: c.ToolView = .{};
+    const scope = try Scope.create(env.rt, .{ .session_id = "s-skill", .cwd = root, .tools = &view, .permission_mode = .bypass_permissions });
+    defer scope.release();
+    const engine = try Engine.init(env.rt, .{
+        .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = root,
+        .data = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{root}) },
+        .config_dir_name = ".qoder",
+        .mode = .bypass_permissions,
+    });
+    defer engine.deinit();
+    var tasks: Tasks = .{ .rt = env.rt, .output = .{ .ptr = &view, .emit = struct {
+        fn f(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+    }.f }, .inbox = &inbox };
+    defer tasks.deinit();
+    var tool_host: @import("../tools/Host.zig") = .{
+        .rt = env.rt,
+        .data = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{root}) },
+        .home = root,
+        .config_dir_name = ".qoder",
+        .engine = engine,
+    };
+    var bash_inst: bash.Bash = .{ .host = &tool_host, .tasks = &tasks };
+    const host: Host = .{
+        .rt = env.rt,
+        .engine = engine,
+        .bash = &bash_inst,
+        .config_dir_name = ".qoder",
+        .user_root = root,
+    };
+
+    const Sink = struct {
+        done: bool = false,
+        ok: []const u8 = "",
+        failed: []const u8 = "",
+        a: Allocator,
+        fn on(ctx: *anyopaque, _: *c.Runtime, r: Rendered) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (r) {
+                .ok => |t| s.ok = s.a.dupe(u8, t) catch "",
+                .failed => |t| s.failed = s.a.dupe(u8, t) catch "",
+            }
+            s.done = true;
+        }
+    };
+
+    var cancel: c.Cancel = .{};
+    try env.env.put("PATH", "/usr/bin:/bin");
+    try env.env.put("QODER_SHELL_PREFIX", wrapper);
+    var s1: Sink = .{ .a = a };
+    const skill_ok = testSkill("val: !`echo hello`");
+    try render(&host, scope, &skill_ok, null, &cancel, .{ .ctx = &s1, .func = Sink.on });
+    env.rt.pumpUntil(&s1.done);
+    try testing.expectEqualStrings("", s1.failed);
+    try testing.expect(std.mem.endsWith(u8, s1.ok, "val: hello"));
+    try testing.expectEqualStrings("SKILL_WRAPPED\n", util.readFile(a, io, log_file, 4096).?);
+
+    // Missing prefix never runs the embedded command.
+    const marker = try std.fs.path.join(a, &.{ root, "skill-escaped" });
+    try env.env.put("QODER_SHELL_PREFIX", try std.fs.path.join(a, &.{ root, "missing-skill-wrap" }));
+    var s2: Sink = .{ .a = a };
+    const skill_esc = testSkill(try std.fmt.allocPrint(a, "val: !`touch '{s}' && echo RAN`", .{marker}));
+    try render(&host, scope, &skill_esc, null, &cancel, .{ .ctx = &s2, .func = Sink.on });
+    env.rt.pumpUntil(&s2.done);
+    try testing.expect(!util.exists(io, marker));
+    try testing.expect(std.mem.find(u8, s2.ok, "RAN") == null);
+}
+
 test "fuzz skills body" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
