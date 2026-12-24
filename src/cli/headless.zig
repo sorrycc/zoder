@@ -418,7 +418,7 @@ pub const Session = struct {
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        switch (try input.parseLine(a, line)) {
+        switch (try input.parseLineWithScratch(a, s.rt.gpa, line)) {
             .skip => return true,
             .malformed => {
                 const chars = std.unicode.calcUtf16LeLen(line) catch line.len;
@@ -435,9 +435,9 @@ pub const Session = struct {
                 s.fatal = exit_code.input;
                 return false;
             },
-            .user => |blocks| {
+            .user => |u| {
                 if (s.first) try s.context.start(s);
-                try s.submit(blocks);
+                try s.submitWithImageMeta(u.blocks, u.image_metadata);
                 return !s.rt.root_cancel.requested();
             },
         }
@@ -640,6 +640,13 @@ pub const Session = struct {
 
     /// Runs one prompt to its result.
     pub fn submit(s: *Session, user: []const Block) error{OutOfMemory}!void {
+        return s.submitWithImageMeta(user, &.{});
+    }
+
+    /// Runs one prompt to its result, appending any resized-image coordinate
+    /// annotations as a trailing synthetic user message (matching QC
+    /// `addImageMetadataMessage`).
+    pub fn submitWithImageMeta(s: *Session, user: []const Block, image_metadata: []const []const u8) error{OutOfMemory}!void {
         s.hopeless = false; // the user may have done something about it
         s.announce();
         if (s.driver) |d| d.announced(d.ptr);
@@ -723,6 +730,11 @@ pub const Session = struct {
                 try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
             }
         }
+        if (image_metadata.len > 0) {
+            const meta_blocks = try a.alloc(Block, image_metadata.len);
+            for (meta_blocks, image_metadata) |*slot, text| slot.* = .{ .text = .{ .text = text } };
+            try messages.append(a, .{ .message = .{ .role = .user, .blocks = meta_blocks }, .synthetic = true });
+        }
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
     }
@@ -771,6 +783,7 @@ pub const Session = struct {
                 .env = s.rt.env,
                 .cancel = &s.scope.cancel,
                 .cwd = s.scope.cwd,
+                .scratch = s.rt.gpa,
             },
         };
         try s.rt.spawn(.{ .ctx = &job, .func = Job.onDone }, Job.work, &job);

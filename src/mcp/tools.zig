@@ -159,7 +159,7 @@ const Run = struct {
             const path = try spill.path(a, d, scope.session_id, r.tool.name, r.call.id);
             break :blk path[0 .. path.len - ".txt".len];
         } else null;
-        var o: result.Options = .{ .server = r.tool.client.server.name, .tool = r.tool.original, .file = file, .secrets = r.secrets };
+        var o: result.Options = .{ .server = r.tool.client.server.name, .tool = r.tool.original, .file = file, .secrets = r.secrets, .scratch = scope.rt.gpa };
         if (r.host.max_tokens) |n| o.max_tokens = n;
         return result.convert(a, scope.rt.io, o, r.outcome);
     }

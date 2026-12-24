@@ -35,8 +35,10 @@ pub const State = enum {
 };
 
 pub const UserInput = struct {
-    /// Text blocks only.
+    /// Text and image blocks.
     blocks: []const types.Block,
+    /// Coordinate-scale annotations for resized images in `blocks`.
+    image_metadata: []const []const u8 = &.{},
     uuid: ?[]const u8 = null,
     priority: Priority = .next,
     /// null: from the host. Others have one text block, not wrapped yet.
@@ -104,6 +106,11 @@ fn copy(gpa: Allocator, m: UserInput) Allocator.Error!*Item {
     var out = m;
     const cloned = try (types.Message{ .role = .user, .blocks = m.blocks }).clone(a);
     out.blocks = cloned.blocks;
+    if (m.image_metadata.len > 0) {
+        const meta = try a.alloc([]const u8, m.image_metadata.len);
+        for (meta, m.image_metadata) |*slot, text| slot.* = try a.dupe(u8, text);
+        out.image_metadata = meta;
+    }
     if (m.uuid) |id| out.uuid = try a.dupe(u8, id);
     if (m.problem) |text| out.problem = try a.dupe(u8, text);
     if (m.origin) |o| out.origin = try o.clone(a);

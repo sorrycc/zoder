@@ -1,16 +1,29 @@
-//! Image validation, magic-byte detection, header dimension probing and base64
-//! encoding shared by Read, MCP results, stream-json input and --attachment.
-//! Pure and dependency-free: images are never scaled.
+//! Image validation, magic-byte detection, header dimension probing, PNG
+//! scaling/JPEG conversion (via `image_fit`), oversized animated first-frame
+//! extraction (via `still_image`), and base64 encoding shared by Read, `@`,
+//! `--attachment`, MCP results, stream-json input, and notebook outputs.
 
 const std = @import("std");
+const image_fit = @import("image_fit/image_fit.zig");
+const still_image = @import("still_image.zig");
 const json = @import("json.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Maximum raw image size in bytes (3,932,160 = 3.75 MiB), derived from QC's
-/// 5 MiB (5,242,880-character) base64 payload limit: `(5 << 20) * 3 / 4`
-/// (`API_IMAGE_MAX_BASE64_SIZE` / `IMAGE_TARGET_RAW_SIZE`).
+/// Maximum raw image size sent to providers (3,932,160 = 3.75 MiB), derived
+/// from QC's 5 MiB (5,242,880-character) base64 payload limit:
+/// `(5 << 20) * 3 / 4` (`API_IMAGE_MAX_BASE64_SIZE` / `IMAGE_TARGET_RAW_SIZE`).
 pub const max_raw_bytes: usize = (5 << 20) * 3 / 4;
+
+/// Maximum pixel side before PNG scaling kicks in, matching QC
+/// `IMAGE_MAX_WIDTH` / `IMAGE_MAX_HEIGHT`.
+pub const max_dimension: u32 = 2000;
+
+/// Maximum raw source image size read into memory for PNG scaling or
+/// oversized animated first-frame extraction (64 MiB, matching fx
+/// `max_source_image_bytes`). Bounds raw file + IDAT memory while covering
+/// high-resolution Retina screenshots and photos.
+pub const max_source_bytes: usize = 64 << 20;
 
 comptime {
     std.debug.assert(max_raw_bytes == 3_932_160);
@@ -20,24 +33,62 @@ comptime {
 
 pub const Dimensions = struct { width: u32, height: u32 };
 
+pub const ImageDimensions = struct {
+    original_width: u32,
+    original_height: u32,
+    display_width: u32,
+    display_height: u32,
+
+    pub fn unchanged(d: Dimensions) ImageDimensions {
+        return .{
+            .original_width = d.width,
+            .original_height = d.height,
+            .display_width = d.width,
+            .display_height = d.height,
+        };
+    }
+
+    pub fn wasResized(self: ImageDimensions) bool {
+        return self.original_width != self.display_width or self.original_height != self.display_height;
+    }
+};
+
+pub const Options = struct {
+    max_side: u32 = max_dimension,
+    max_bytes: usize = max_raw_bytes,
+    /// Temporary working allocator for raw file reads, PNG decoding, and JPEG
+    /// encoding so intermediate buffers are freed immediately rather than
+    /// pinned in a caller's long-lived arena. Defaults to the output allocator.
+    scratch: ?Allocator = null,
+};
+
+pub const TooLarge = struct {
+    size_bytes: ?u64 = null,
+    limit_bytes: usize = max_raw_bytes,
+    reason: ?[]const u8 = null,
+};
+
 pub const Image = struct {
-    /// Detected from the bytes: image/png, image/jpeg, image/gif or image/webp.
+    /// Output format: image/png, image/jpeg, image/gif or image/webp.
     media_type: []const u8,
-    /// Canonical standard base64.
+    /// Canonical standard base64 of the output bytes.
     base64: []const u8,
+    /// Output raw byte length (after any scaling/conversion).
     bytes: usize,
+    /// Original raw byte length before scaling/conversion (QC `originalSize`).
+    original_bytes: usize,
     mtime_ms: i64 = 0,
-    dimensions: ?Dimensions = null,
+    dimensions: ?ImageDimensions = null,
 };
 
 pub const Validated = union(enum) {
     ok: Image,
     invalid_base64,
     not_an_image,
-    /// Recognized image signature whose container is incomplete or corrupt.
+    /// Recognized image signature whose container or pixel stream is corrupt.
     corrupt: []const u8,
-    /// Raw image byte size that exceeded `max_raw_bytes`.
-    too_large: u64,
+    /// Image exceeds the applicable byte limit and could not be shrunk.
+    too_large: TooLarge,
 };
 
 pub const ReadResult = union(enum) {
@@ -48,11 +99,10 @@ pub const ReadResult = union(enum) {
     access_denied,
     not_directory,
     not_an_image,
-    /// Recognized image signature whose container is incomplete or corrupt.
+    /// Recognized image signature whose container or pixel stream is corrupt.
     corrupt: []const u8,
-    /// Raw file size in bytes that exceeded `max_raw_bytes`, or null if the
-    /// file grew past the limit while reading and its size could not be read.
-    too_large: ?u64,
+    /// Image exceeds the applicable byte limit and could not be shrunk.
+    too_large: TooLarge,
     failed,
 };
 
@@ -71,17 +121,28 @@ pub fn formatBytes(a: Allocator, n: u64) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(a, "{d:.2} MiB ({s} bytes)", .{ mib, grouped.items });
 }
 
-/// Shared explanation for images that exceed `max_raw_bytes`, naming the
-/// image's size, the limit (3.75 MiB raw / 5 MiB base64), and how to shrink it.
-pub fn tooLargeDetail(a: Allocator, size_bytes: ?u64) Allocator.Error![]const u8 {
-    if (size_bytes) |n| {
+/// Shared explanation for images that exceed a byte limit and could not be
+/// shrunk, naming the image's size, the limit, the reason, and how to shrink it.
+pub fn tooLargeDetail(a: Allocator, info: TooLarge) Allocator.Error![]const u8 {
+    const limit_desc = if (info.limit_bytes == max_raw_bytes)
+        "the 3.75 MiB (3,932,160 raw bytes, 5 MiB base64) limit"
+    else if (info.limit_bytes == max_source_bytes)
+        "the 64.00 MiB (67,108,864 bytes) source read limit"
+    else
+        try std.fmt.allocPrint(a, "the {s} limit", .{try formatBytes(a, info.limit_bytes)});
+    const why = info.reason orelse "only PNG images within 8000x8000 are scaled here";
+    if (info.size_bytes) |n| {
         return std.fmt.allocPrint(
             a,
-            "size is {s}, exceeding the 3.75 MiB (3,932,160 raw bytes, 5 MiB base64) limit; images are not scaled here. " ++ resize_hint,
-            .{try formatBytes(a, n)},
+            "size is {s}, exceeding {s} ({s}). " ++ resize_hint,
+            .{ try formatBytes(a, n), limit_desc, why },
         );
     }
-    return "size exceeds the 3.75 MiB (3,932,160 raw bytes, 5 MiB base64) limit; images are not scaled here. " ++ resize_hint;
+    return std.fmt.allocPrint(
+        a,
+        "size exceeds {s} ({s}). " ++ resize_hint,
+        .{ limit_desc, why },
+    );
 }
 
 const extensions = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp" };
@@ -192,8 +253,9 @@ fn probeWebp(bytes: []const u8) ?Dimensions {
 
 /// Base64 as servers and SDKs write it: also with line breaks, without padding
 /// or in the URL-safe alphabet. null when it is something else.
-pub fn decodeBase64(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
+pub fn decodeBase64(a: Allocator, data: []const u8) Allocator.Error!?[]u8 {
     var text: std.ArrayList(u8) = try .initCapacity(a, data.len);
+    defer text.deinit(a);
     for (data) |ch| switch (ch) {
         ' ', '\t', '\r', '\n' => {},
         '-' => text.appendAssumeCapacity('+'),
@@ -206,7 +268,10 @@ pub fn decodeBase64(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 
     if (pad > 0 and text.items.len % 4 != 0) return null;
     const decoder = std.base64.standard_no_pad.Decoder;
     const out = try a.alloc(u8, decoder.calcSizeForSlice(bare) catch return null);
-    decoder.decode(out, bare) catch return null;
+    decoder.decode(out, bare) catch {
+        a.free(out);
+        return null;
+    };
     return out;
 }
 
@@ -215,49 +280,200 @@ pub fn encodeBase64(a: Allocator, bytes: []const u8) Allocator.Error![]const u8 
     return encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
 }
 
-/// Validates raw image bytes structurally (container integrity, dimensions,
-/// and terminators) and encodes them as canonical base64.
+/// Validates raw image bytes structurally, scales/converts oversized PNGs via
+/// `image_fit`, extracts the first frame of oversized animated GIF/WebP/APNG,
+/// and encodes the result as canonical base64.
 pub fn fromBytes(a: Allocator, bytes: []const u8) Allocator.Error!Validated {
+    return fromBytesWithOptions(a, bytes, .{});
+}
+
+pub fn fromBytesWithOptions(a: Allocator, bytes: []const u8, opts: Options) Allocator.Error!Validated {
+    const scratch = opts.scratch orelse a;
     const kind = detect(bytes) orelse return .not_an_image;
-    // For PNG, validate and trim trailing bytes after IEND before the byte
-    // cap, matching QC `validatePngContainer` (e.g. clipboard footers).
+    const max_bytes = @min(opts.max_bytes, max_raw_bytes);
+
     if (std.mem.eql(u8, kind, "image/png")) {
         const res = try validatePng(a, bytes);
         const ok = switch (res) {
             .ok => |v| v,
             .corrupt => |why| return .{ .corrupt = why },
         };
-        if (ok.bytes.len > max_raw_bytes) return .{ .too_large = ok.bytes.len };
+        if (ok.bytes.len > max_source_bytes) {
+            return .{ .too_large = .{
+                .size_bytes = ok.bytes.len,
+                .limit_bytes = max_source_bytes,
+                .reason = "PNG exceeds the 64 MiB maximum source size",
+            } };
+        }
+        const within_pixels = ok.dims.width <= opts.max_side and ok.dims.height <= opts.max_side;
+        if (within_pixels and ok.bytes.len <= max_bytes) {
+            return .{ .ok = .{
+                .media_type = "image/png",
+                .base64 = try encodeBase64(a, ok.bytes),
+                .bytes = ok.bytes.len,
+                .original_bytes = ok.bytes.len,
+                .dimensions = ImageDimensions.unchanged(ok.dims),
+            } };
+        }
+        // An oversized APNG whose default frame already fits pixel and byte
+        // limits becomes a lossless still PNG, matching QC's sharp behavior.
+        if (within_pixels and ok.bytes.len > max_bytes) {
+            switch (try still_image.pngFirstFrame(scratch, ok.bytes)) {
+                .already_still => {},
+                .unreadable => return .{ .corrupt = "invalid APNG structure (incomplete default image)" },
+                .first_frame => |still_png| {
+                    defer scratch.free(still_png);
+                    if (still_png.len <= max_bytes) {
+                        return .{ .ok = .{
+                            .media_type = "image/png",
+                            .base64 = try encodeBase64(a, still_png),
+                            .bytes = still_png.len,
+                            .original_bytes = ok.bytes.len,
+                            .dimensions = ImageDimensions.unchanged(ok.dims),
+                        } };
+                    }
+                },
+            }
+        }
+        const fitted = image_fit.fitPng(scratch, ok.bytes, .{
+            .max_side = opts.max_side,
+            .max_bytes = max_bytes,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidPng => return .{ .corrupt = "invalid PNG image data (corrupt or truncated pixel stream)" },
+            error.UnsupportedPng => {
+                if (ok.bytes.len <= max_raw_bytes) {
+                    return .{ .ok = .{
+                        .media_type = "image/png",
+                        .base64 = try encodeBase64(a, ok.bytes),
+                        .bytes = ok.bytes.len,
+                        .original_bytes = ok.bytes.len,
+                        .dimensions = ImageDimensions.unchanged(ok.dims),
+                    } };
+                }
+                const reason = if (ok.interlaced)
+                    "interlaced PNGs cannot be scaled here"
+                else
+                    try std.fmt.allocPrint(a, "PNG dimensions {d}x{d} exceed the 8000x8000 built-in scaler limit", .{ ok.dims.width, ok.dims.height });
+                return .{ .too_large = .{
+                    .size_bytes = ok.bytes.len,
+                    .limit_bytes = max_raw_bytes,
+                    .reason = reason,
+                } };
+            },
+            error.CannotFit => {
+                if (ok.bytes.len <= max_raw_bytes) {
+                    return .{ .ok = .{
+                        .media_type = "image/png",
+                        .base64 = try encodeBase64(a, ok.bytes),
+                        .bytes = ok.bytes.len,
+                        .original_bytes = ok.bytes.len,
+                        .dimensions = ImageDimensions.unchanged(ok.dims),
+                    } };
+                }
+                return .{ .too_large = .{
+                    .size_bytes = ok.bytes.len,
+                    .limit_bytes = max_bytes,
+                    .reason = "PNG could not be compressed within the byte limit",
+                } };
+            },
+        };
+        defer scratch.free(fitted.jpeg);
+        return .{ .ok = .{
+            .media_type = "image/jpeg",
+            .base64 = try encodeBase64(a, fitted.jpeg),
+            .bytes = fitted.jpeg.len,
+            .original_bytes = ok.bytes.len,
+            .dimensions = .{
+                .original_width = ok.dims.width,
+                .original_height = ok.dims.height,
+                .display_width = fitted.width,
+                .display_height = fitted.height,
+            },
+        } };
+    }
+
+    if (std.mem.eql(u8, kind, "image/jpeg")) {
+        if (bytes.len > max_raw_bytes) {
+            return .{ .too_large = .{
+                .size_bytes = bytes.len,
+                .limit_bytes = max_raw_bytes,
+                .reason = "JPEG images cannot be scaled here",
+            } };
+        }
+        const ok = switch (validateJpeg(bytes)) {
+            .ok => |v| v,
+            .corrupt => |why| return .{ .corrupt = why },
+        };
         return .{ .ok = .{
             .media_type = kind,
             .base64 = try encodeBase64(a, ok.bytes),
             .bytes = ok.bytes.len,
-            .dimensions = ok.dims,
+            .original_bytes = ok.bytes.len,
+            .dimensions = ImageDimensions.unchanged(ok.dims),
         } };
     }
-    if (bytes.len > max_raw_bytes) return .{ .too_large = bytes.len };
-    const res = if (std.mem.eql(u8, kind, "image/jpeg"))
-        validateJpeg(bytes)
-    else if (std.mem.eql(u8, kind, "image/gif"))
-        validateGif(bytes)
-    else if (std.mem.eql(u8, kind, "image/webp"))
-        validateWebp(bytes)
-    else
-        return .not_an_image;
-    const ok = switch (res) {
-        .ok => |v| v,
-        .corrupt => |why| return .{ .corrupt = why },
-    };
-    return .{ .ok = .{
-        .media_type = kind,
-        .base64 = try encodeBase64(a, ok.bytes),
-        .bytes = ok.bytes.len,
-        .dimensions = ok.dims,
-    } };
+
+    if (std.mem.eql(u8, kind, "image/gif") or std.mem.eql(u8, kind, "image/webp")) {
+        const is_gif = std.mem.eql(u8, kind, "image/gif");
+        if (bytes.len > max_raw_bytes) {
+            if (bytes.len > max_source_bytes) {
+                return .{ .too_large = .{
+                    .size_bytes = bytes.len,
+                    .limit_bytes = max_source_bytes,
+                    .reason = if (is_gif) "GIF exceeds the 64 MiB maximum source size" else "WebP exceeds the 64 MiB maximum source size",
+                } };
+            }
+            // Oversized animated GIF/WebP: extract the first frame (matching
+            // QC's sharp behavior without `{ animated: true }`). Small animated
+            // images stay untouched below, also matching QC.
+            const still = if (is_gif) try still_image.gifFirstFrame(scratch, bytes) else try still_image.webpFirstFrame(scratch, bytes);
+            switch (still) {
+                .first_frame => |frame| {
+                    defer scratch.free(frame);
+                    if (frame.len <= max_raw_bytes) {
+                        const res = if (is_gif) validateGif(frame) else validateWebp(frame);
+                        const ok = switch (res) {
+                            .ok => |v| v,
+                            .corrupt => |why| return .{ .corrupt = why },
+                        };
+                        return .{ .ok = .{
+                            .media_type = kind,
+                            .base64 = try encodeBase64(a, ok.bytes),
+                            .bytes = ok.bytes.len,
+                            .original_bytes = bytes.len,
+                            .dimensions = ImageDimensions.unchanged(ok.dims),
+                        } };
+                    }
+                },
+                .unreadable => return .{ .corrupt = if (is_gif) "incomplete animated GIF image (unreadable first frame)" else "incomplete animated WebP image (unreadable first frame)" },
+                .already_still => {},
+            }
+            return .{ .too_large = .{
+                .size_bytes = bytes.len,
+                .limit_bytes = max_raw_bytes,
+                .reason = if (is_gif) "GIF images cannot be scaled here" else "WebP images cannot be scaled here",
+            } };
+        }
+        const res = if (is_gif) validateGif(bytes) else validateWebp(bytes);
+        const ok = switch (res) {
+            .ok => |v| v,
+            .corrupt => |why| return .{ .corrupt = why },
+        };
+        return .{ .ok = .{
+            .media_type = kind,
+            .base64 = try encodeBase64(a, ok.bytes),
+            .bytes = ok.bytes.len,
+            .original_bytes = ok.bytes.len,
+            .dimensions = ImageDimensions.unchanged(ok.dims),
+        } };
+    }
+
+    return .not_an_image;
 }
 
 const ContainerResult = union(enum) {
-    ok: struct { bytes: []const u8, dims: Dimensions },
+    ok: struct { bytes: []const u8, dims: Dimensions, interlaced: bool = false },
     corrupt: []const u8,
 };
 
@@ -283,6 +499,7 @@ fn validatePng(a: Allocator, bytes: []const u8) Allocator.Error!ContainerResult 
     var has_ihdr = false;
     var has_idat = false;
     var idat_bytes: u64 = 0;
+    var interlaced = false;
     var dims: Dimensions = .{ .width = 0, .height = 0 };
     while (offset + 12 <= bytes.len) {
         const len: u64 = std.mem.readInt(u32, bytes[offset..][0..4], .big);
@@ -307,6 +524,7 @@ fn validatePng(a: Allocator, bytes: []const u8) Allocator.Error!ContainerResult 
                 return .{ .corrupt = "invalid PNG structure (invalid IHDR chunk)" };
             }
             dims = .{ .width = w, .height = h };
+            interlaced = ihdr[12] == 1;
             has_ihdr = true;
         }
         const expected_crc = std.mem.readInt(u32, bytes[end - 4 ..][0..4], .big);
@@ -321,7 +539,7 @@ fn validatePng(a: Allocator, bytes: []const u8) Allocator.Error!ContainerResult 
         if (std.mem.eql(u8, chunk_type, "IEND")) {
             if (len != 0) return .{ .corrupt = "invalid PNG structure (invalid IEND chunk)" };
             if (!has_idat or idat_bytes == 0) return .{ .corrupt = "invalid PNG structure (missing IDAT chunk)" };
-            return .{ .ok = .{ .bytes = bytes[0..end], .dims = dims } };
+            return .{ .ok = .{ .bytes = bytes[0..end], .dims = dims, .interlaced = interlaced } };
         }
         offset = end;
     }
@@ -577,7 +795,8 @@ fn validateWebp(bytes: []const u8) ContainerResult {
 }
 
 /// Inspects `data` in O(1) memory to validate base64 syntax and reject
-/// oversized payloads before allocating a full decoded buffer.
+/// non-shrinkable or > `max_source_bytes` payloads before allocating a full
+/// decoded buffer.
 fn inspectOversizedBase64(data: []const u8) ?Validated {
     var head: [16]u8 = undefined;
     var tail: [4]u8 = undefined;
@@ -622,8 +841,24 @@ fn inspectOversizedBase64(data: []const u8) ?Validated {
     }
     var head_raw: [12]u8 = undefined;
     decoder.decode(&head_raw, &head) catch return .invalid_base64;
-    if (detect(&head_raw) == null) return .not_an_image;
-    return .{ .too_large = decoded_len };
+    const kind = detect(&head_raw) orelse return .not_an_image;
+    if (std.mem.eql(u8, kind, "image/jpeg")) {
+        return .{ .too_large = .{
+            .size_bytes = decoded_len,
+            .limit_bytes = max_raw_bytes,
+            .reason = "JPEG images cannot be scaled here",
+        } };
+    }
+    if (decoded_len > max_source_bytes) {
+        return .{ .too_large = .{
+            .size_bytes = decoded_len,
+            .limit_bytes = max_source_bytes,
+            .reason = "exceeds the 64 MiB maximum source size",
+        } };
+    }
+    // PNG, GIF, and WebP within max_source_bytes proceed to decoding so PNGs
+    // can be fitted and oversized animated GIF/WebP can yield their first frame.
+    return null;
 }
 
 fn readHeader(io: Io, file: Io.File, buf: *[12]u8) anyerror![]const u8 {
@@ -639,16 +874,28 @@ fn readHeader(io: Io, file: Io.File, buf: *[12]u8) anyerror![]const u8 {
     return buf[0..got];
 }
 
-/// Decodes and validates a base64 image payload.
+/// Decodes, validates, and (when needed) shrinks a base64 image payload.
 pub fn fromBase64(a: Allocator, data: []const u8) Allocator.Error!Validated {
-    if (inspectOversizedBase64(data)) |early| return early;
-    const bytes = try decodeBase64(a, data) orelse return .invalid_base64;
-    if (bytes.len == 0) return .invalid_base64;
-    return fromBytes(a, bytes);
+    return fromBase64WithOptions(a, data, .{});
 }
 
-/// Reads and validates an image file without blocking on pipes or devices.
+pub fn fromBase64WithOptions(a: Allocator, data: []const u8, opts: Options) Allocator.Error!Validated {
+    if (inspectOversizedBase64(data)) |early| return early;
+    const scratch = opts.scratch orelse a;
+    const bytes = try decodeBase64(scratch, data) orelse return .invalid_base64;
+    defer scratch.free(bytes);
+    if (bytes.len == 0) return .invalid_base64;
+    return fromBytesWithOptions(a, bytes, opts);
+}
+
+/// Reads, validates, and (when needed) shrinks an image file without blocking
+/// on pipes or devices and without writing to the user's file.
 pub fn readFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!ReadResult {
+    return readFileWithOptions(a, io, path, .{});
+}
+
+pub fn readFileWithOptions(a: Allocator, io: Io, path: []const u8, opts: Options) Allocator.Error!ReadResult {
+    const scratch = opts.scratch orelse a;
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch |e| return openError(e);
     switch (st.kind) {
         .file => {},
@@ -656,7 +903,7 @@ pub fn readFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!ReadResu
         else => return .not_regular,
     }
     if (st.size > max_raw_bytes) {
-        // Check magic bytes on the leading header without reading the whole file.
+        // Check magic bytes on the leading header before reading large files.
         const file = Io.Dir.cwd().openFile(io, path, .{}) catch |e| return openError(e);
         defer file.close(io);
         const fst = file.stat(io) catch |e| return openError(e);
@@ -668,28 +915,53 @@ pub fn readFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!ReadResu
         if (fst.size > max_raw_bytes) {
             var head_buf: [12]u8 = undefined;
             const head = readHeader(io, file, &head_buf) catch |e| return openError(e);
-            if (detect(head) == null) return .not_an_image;
-            return .{ .too_large = fst.size };
+            const kind = detect(head) orelse return .not_an_image;
+            if (std.mem.eql(u8, kind, "image/jpeg")) {
+                return .{ .too_large = .{
+                    .size_bytes = fst.size,
+                    .limit_bytes = max_raw_bytes,
+                    .reason = "JPEG images cannot be scaled here",
+                } };
+            }
+            if (fst.size > max_source_bytes) {
+                return .{ .too_large = .{
+                    .size_bytes = fst.size,
+                    .limit_bytes = max_source_bytes,
+                    .reason = "exceeds the 64 MiB maximum source size",
+                } };
+            }
         }
     }
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_raw_bytes + 1)) catch |e| return switch (e) {
+    const raw = Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(max_source_bytes + 1)) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => blk: {
-            const file = Io.Dir.cwd().openFile(io, path, .{}) catch break :blk .{ .too_large = null };
+            const file = Io.Dir.cwd().openFile(io, path, .{}) catch break :blk .{ .too_large = .{ .limit_bytes = max_source_bytes, .reason = "exceeds the 64 MiB maximum source size" } };
             defer file.close(io);
-            const fst = file.stat(io) catch break :blk .{ .too_large = null };
+            const fst = file.stat(io) catch break :blk .{ .too_large = .{ .limit_bytes = max_source_bytes, .reason = "exceeds the 64 MiB maximum source size" } };
             if (fst.kind == .directory) break :blk .is_directory;
             if (fst.kind != .file) break :blk .not_regular;
             var head_buf: [12]u8 = undefined;
-            const head = readHeader(io, file, &head_buf) catch break :blk .{ .too_large = if (fst.size > max_raw_bytes) fst.size else null };
-            if (detect(head) == null) break :blk .not_an_image;
-            break :blk .{ .too_large = if (fst.size > max_raw_bytes) fst.size else null };
+            const head = readHeader(io, file, &head_buf) catch break :blk .{ .too_large = .{ .size_bytes = if (fst.size > max_source_bytes) fst.size else null, .limit_bytes = max_source_bytes, .reason = "exceeds the 64 MiB maximum source size" } };
+            const kind = detect(head) orelse break :blk .not_an_image;
+            if (std.mem.eql(u8, kind, "image/jpeg")) {
+                break :blk .{ .too_large = .{
+                    .size_bytes = if (fst.size > max_raw_bytes) fst.size else null,
+                    .limit_bytes = max_raw_bytes,
+                    .reason = "JPEG images cannot be scaled here",
+                } };
+            }
+            break :blk .{ .too_large = .{
+                .size_bytes = if (fst.size > max_source_bytes) fst.size else null,
+                .limit_bytes = max_source_bytes,
+                .reason = "exceeds the 64 MiB maximum source size",
+            } };
         },
         else => openError(e),
     };
-    var img = switch (try fromBytes(a, raw)) {
+    defer scratch.free(raw);
+    var img = switch (try fromBytesWithOptions(a, raw, opts)) {
         .ok => |v| v,
-        .too_large => |n| return .{ .too_large = n },
+        .too_large => |info| return .{ .too_large = info },
         .corrupt => |why| return .{ .corrupt = why },
         .not_an_image, .invalid_base64 => return .not_an_image,
     };
@@ -715,13 +987,44 @@ pub fn toJsonBlock(a: Allocator, img: Image) Allocator.Error!json.Value {
     });
 }
 
-pub fn dimensionsJson(a: Allocator, d: Dimensions) Allocator.Error!json.Value {
+pub fn dimensionsJson(a: Allocator, d: ImageDimensions) Allocator.Error!json.Value {
     return json.object(a, .{
-        .originalWidth = d.width,
-        .originalHeight = d.height,
-        .displayWidth = d.width,
-        .displayHeight = d.height,
+        .originalWidth = d.original_width,
+        .originalHeight = d.original_height,
+        .displayWidth = d.display_width,
+        .displayHeight = d.display_height,
     });
+}
+
+/// Exact match of QC `createImageMetadataText` in
+/// `packages/core/src/utils/imageReader.ts`.
+pub fn createImageMetadataText(a: Allocator, d: ImageDimensions, source_path: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (d.original_width == 0 or d.original_height == 0 or d.display_width == 0 or d.display_height == 0) {
+        if (source_path) |p| return try std.fmt.allocPrint(a, "[Image source: {s}]", .{p});
+        return null;
+    }
+    const resized = d.wasResized();
+    if (!resized and source_path == null) return null;
+    if (source_path) |p| {
+        if (!resized) return try std.fmt.allocPrint(a, "[Image: source: {s}]", .{p});
+        const hundredths = scaleHundredths(d.original_width, d.display_width);
+        return try std.fmt.allocPrint(
+            a,
+            "[Image: source: {s}, original {d}x{d}, displayed at {d}x{d}. Multiply coordinates by {d}.{d:0>2} to map to original image.]",
+            .{ p, d.original_width, d.original_height, d.display_width, d.display_height, hundredths / 100, hundredths % 100 },
+        );
+    }
+    const hundredths = scaleHundredths(d.original_width, d.display_width);
+    return try std.fmt.allocPrint(
+        a,
+        "[Image: original {d}x{d}, displayed at {d}x{d}. Multiply coordinates by {d}.{d:0>2} to map to original image.]",
+        .{ d.original_width, d.original_height, d.display_width, d.display_height, hundredths / 100, hundredths % 100 },
+    );
+}
+
+fn scaleHundredths(original_width: u32, display_width: u32) u64 {
+    const ratio = @as(f64, @floatFromInt(original_width)) / @as(f64, @floatFromInt(display_width));
+    return @intFromFloat(@floor(ratio * 100.0 + 0.5));
 }
 
 /// Test helper: builds a valid CRC-checked 16x16 PNG padded to exact `size`
@@ -729,7 +1032,7 @@ pub fn dimensionsJson(a: Allocator, d: Dimensions) Allocator.Error!json.Value {
 pub fn makeSizedTestPng(a: Allocator, size: usize) Allocator.Error![]u8 {
     const base_b64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR42mP4z8CAFeEQ/s8wqmFUw/DVAACR6v8BNLV1nQAAAABJRU5ErkJggg==";
     const base = (try decodeBase64(a, base_b64)).?;
-    if (size <= base.len) return a.dupe(u8, base);
+    if (size <= base.len) return base;
     std.debug.assert(size >= base.len + 14);
     const pad = size - base.len - 14;
     const body = try a.alloc(u8, 6 + pad);
@@ -745,6 +1048,79 @@ pub fn makeSizedTestPng(a: Allocator, size: usize) Allocator.Error![]u8 {
     std.mem.writeInt(u32, out[pre + 4 + body.len ..][0..4], std.hash.Crc32.hash(body), .big);
     @memcpy(out[pre + 8 + body.len ..][0..12], base[pre..]);
     return out;
+}
+
+/// Test helper: builds a valid 11x11 JPEG padded to exact `size` bytes via
+/// `COM` (0xFF 0xFE) comment segments inserted right after SOI.
+pub fn makeSizedTestJpeg(a: Allocator, size: usize) Allocator.Error![]u8 {
+    const base = (try decodeBase64(a, test_jpeg_b64)).?;
+    if (size <= base.len) return base;
+    var extra = size - base.len;
+    std.debug.assert(extra >= 4);
+    var out: std.ArrayList(u8) = try .initCapacity(a, size);
+    out.appendSliceAssumeCapacity(base[0..2]); // SOI
+    while (extra > 0) {
+        // Each COM segment is 2-byte marker + 2-byte length + payload (total 4..65537).
+        var seg_total: usize = @min(extra, 65537);
+        // Avoid leaving a 1..3-byte remainder that cannot form a COM segment.
+        if (extra > seg_total and extra - seg_total < 4) seg_total = extra - 4;
+        const seg_len: u16 = @intCast(seg_total - 2);
+        out.appendSliceAssumeCapacity(&.{ 0xff, 0xfe, @intCast(seg_len >> 8), @intCast(seg_len & 0xff) });
+        const payload_len = seg_total - 4;
+        const start = out.items.len;
+        out.items.len += payload_len;
+        @memset(out.items[start..], 'A');
+        extra -= seg_total;
+    }
+    out.appendSliceAssumeCapacity(base[2..]);
+    std.debug.assert(out.items.len == size);
+    return out.items;
+}
+
+/// Test helper: builds a valid solid-color 8-bit RGB PNG of `width` x `height`.
+pub fn makeSolidTestPng(a: Allocator, width: u32, height: u32, rgb: [3]u8) Allocator.Error![]u8 {
+    const row_len = 1 + @as(usize, width) * 3;
+    const scanlines = try a.alloc(u8, row_len * height);
+    defer a.free(scanlines);
+    for (0..height) |y| {
+        const row = scanlines[y * row_len ..][0..row_len];
+        row[0] = 0;
+        for (0..width) |x| row[1 + x * 3 ..][0..3].* = rgb;
+    }
+    var idat = try std.Io.Writer.Allocating.initCapacity(a, 1024);
+    defer idat.deinit();
+    const window = try a.alloc(u8, std.compress.flate.max_window_len);
+    defer a.free(window);
+    const compress = try a.create(std.compress.flate.Compress);
+    defer a.destroy(compress);
+    compress.* = std.compress.flate.Compress.init(&idat.writer, window, .zlib, .fastest) catch return error.OutOfMemory;
+    compress.writer.writeAll(scanlines) catch return error.OutOfMemory;
+    compress.finish() catch return error.OutOfMemory;
+
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    @memset(ihdr[10..13], 0);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    out.writer.writeAll("\x89PNG\r\n\x1a\n") catch return error.OutOfMemory;
+    writeTestPngChunk(&out.writer, "IHDR", &ihdr) catch return error.OutOfMemory;
+    writeTestPngChunk(&out.writer, "IDAT", idat.written()) catch return error.OutOfMemory;
+    writeTestPngChunk(&out.writer, "IEND", "") catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeTestPngChunk(w: *std.Io.Writer, kind: *const [4]u8, data: []const u8) !void {
+    var crc = std.hash.Crc32.init();
+    crc.update(kind);
+    crc.update(data);
+    try w.writeInt(u32, @intCast(data.len), .big);
+    try w.writeAll(kind);
+    try w.writeAll(data);
+    try w.writeInt(u32, crc.final(), .big);
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -782,7 +1158,6 @@ test "image: detect magic bytes and probe dimensions" {
     try testing.expectEqual(@as(u32, 10), webp_dims.width);
     try testing.expectEqual(@as(u32, 5), webp_dims.height);
 
-    // 25-byte minimal VP8L lossless WebP (width=4, height=3: bits = (3-1)<<14 | (4-1) = 0x8003).
     const vp8l = "RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x03\x80\x00\x00";
     const vp8l_dims = probeDimensions(vp8l, "image/webp").?;
     try testing.expectEqual(@as(u32, 4), vp8l_dims.width);
@@ -803,26 +1178,27 @@ test "image: container validation for PNG, JPEG, GIF, WebP and trailing data" {
     const gif_bytes = (try decodeBase64(a, test_gif_b64)).?;
     const webp_bytes = (try decodeBase64(a, test_webp_b64)).?;
 
-    // Valid images of all four formats pass with verified dimensions.
     for ([_]struct { []const u8, []const u8 }{
         .{ png_bytes, "image/png" },
         .{ jpeg_bytes, "image/jpeg" },
         .{ gif_bytes, "image/gif" },
         .{ webp_bytes, "image/webp" },
     }) |case| {
-        const ok = (try fromBytes(a, case[0])).ok;
+        const ok = (try fromBytesWithOptions(a, case[0], .{ .scratch = testing.allocator })).ok;
         try testing.expectEqualStrings(case[1], ok.media_type);
-        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.width);
-        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.height);
+        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.original_width);
+        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.display_width);
+        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.original_height);
+        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.display_height);
     }
 
-    // Valid trailing data is accepted for all four formats; PNG trims trailing bytes like QC.
+    // Valid trailing data is accepted; PNG trims trailing bytes like QC.
     const png_trailing = try std.mem.concat(a, u8, &.{ png_bytes, "clipboard footer" });
     const png_trimmed = (try fromBytes(a, png_trailing)).ok;
     try testing.expectEqual(png_bytes.len, png_trimmed.bytes);
     try testing.expectEqualStrings(test_png_b64, png_trimmed.base64);
 
-    // Oversized footer on a valid PNG in memory trims down and passes, matching QC.
+    // Oversized footer on a valid PNG in memory trims down and passes unchanged.
     const big_footer = try a.alloc(u8, max_raw_bytes + 1);
     @memset(big_footer, 0);
     const png_big_footer = try std.mem.concat(a, u8, &.{ png_bytes, big_footer });
@@ -838,37 +1214,32 @@ test "image: container validation for PNG, JPEG, GIF, WebP and trailing data" {
 
     // Valid VP8L and VP8X+VP8L WebP pass; VP8X without any bitstream chunk fails.
     const vp8l = "RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x03\x80\x00\x00";
-    try testing.expectEqual(@as(u32, 4), (try fromBytes(a, vp8l)).ok.dimensions.?.width);
+    try testing.expectEqual(@as(u32, 4), (try fromBytes(a, vp8l)).ok.dimensions.?.original_width);
     const vp8x_only = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00";
     try testing.expect((try fromBytes(a, vp8x_only)) == .corrupt);
     const vp8x_with_vp8l = "RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00VP8L\x05\x00\x00\x00\x2f\x03\x80\x00\x00\x00";
-    try testing.expectEqual(@as(u32, 10), (try fromBytes(a, vp8x_with_vp8l)).ok.dimensions.?.width);
+    try testing.expectEqual(@as(u32, 10), (try fromBytes(a, vp8x_with_vp8l)).ok.dimensions.?.original_width);
 
-    // JPEG with embedded EXIF thumbnail (APP1 containing FF D8 ... FF D9) before main SOF/SOS/EOI passes.
+    // JPEG with embedded EXIF thumbnail before main SOF/SOS/EOI passes.
     const app1_thumb = "\xff\xe1\x00\x0aEXIF\xff\xd8\xff\xd9";
     const jpeg_with_app1 = try std.mem.concat(a, u8, &.{ jpeg_bytes[0..2], app1_thumb, jpeg_bytes[2..] });
-    try testing.expectEqual(@as(u32, 11), (try fromBytes(a, jpeg_with_app1)).ok.dimensions.?.width);
+    try testing.expectEqual(@as(u32, 11), (try fromBytes(a, jpeg_with_app1)).ok.dimensions.?.original_width);
 
-    // Broken / incomplete files are rejected for every format.
     const bad_crc_png = try a.dupe(u8, png_bytes);
     bad_crc_png[29] ^= 1;
     const bad_cases = [_]struct { []const u8, []const u8 }{
-        // PNG: bare header, missing IEND, truncated mid-chunk, CRC mismatch.
         .{ "\x89PNG\r\n\x1a\n", "missing initial IHDR chunk" },
         .{ png_bytes[0 .. png_bytes.len - 12], "missing IEND chunk" },
         .{ png_bytes[0 .. png_bytes.len - 20], "incomplete" },
         .{ bad_crc_png, "CRC mismatch in IHDR chunk" },
-        // JPEG: bare header, truncated mid-scan (half-downloaded), SOF+EOI without SOS, empty SOS scan.
         .{ "\xff\xd8\xff\xe0", "truncated" },
         .{ jpeg_bytes[0 .. jpeg_bytes.len - 2], "missing EOI marker" },
         .{ jpeg_bytes[0 .. jpeg_bytes.len / 2], "truncated" },
         .{ "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x06\x00\x0c\x01\x01\x11\x00\xff\xd9", "missing SOS scan data" },
         .{ "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x06\x00\x0c\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\xd9", "empty SOS scan data" },
-        // GIF: bare header, missing trailer, truncated sub-block.
         .{ "GIF89a\x04\x00\x03\x00", "truncated header" },
         .{ gif_bytes[0 .. gif_bytes.len - 1], "missing trailer" },
         .{ gif_bytes[0 .. gif_bytes.len - 8], "truncated" },
-        // WebP: bare RIFF header, truncated RIFF payload, VP8X with empty VP8/ANMF chunk.
         .{ "RIFF\x10\x00\x00\x00WEBP", "truncated header" },
         .{ webp_bytes[0 .. webp_bytes.len - 4], "truncated RIFF container" },
         .{ "RIFF\x1e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00VP8 \x00\x00\x00\x00", "invalid VP8 frame header" },
@@ -881,14 +1252,160 @@ test "image: container validation for PNG, JPEG, GIF, WebP and trailing data" {
     }
 }
 
+test "image: PNG scaling, oversized PNG conversion, metadata text, and JPEG limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Small PNG within both limits is sent unchanged byte for byte.
+    const small_png = try makeSolidTestPng(a, 64, 32, .{ 10, 20, 30 });
+    const small = (try fromBytesWithOptions(a, small_png, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/png", small.media_type);
+    try testing.expectEqual(small_png.len, small.bytes);
+    try testing.expectEqual(small_png.len, small.original_bytes);
+    try testing.expectEqualStrings(try encodeBase64(a, small_png), small.base64);
+    try testing.expect(!small.dimensions.?.wasResized());
+
+    // PNG over 2000px is scaled to <=2000px and converted to baseline JPEG.
+    const wide_png = try makeSolidTestPng(a, 3456, 2234, .{ 240, 240, 240 });
+    const wide = (try fromBytesWithOptions(a, wide_png, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", wide.media_type);
+    try testing.expectEqual(wide_png.len, wide.original_bytes);
+    try testing.expectEqual(@as(u32, 3456), wide.dimensions.?.original_width);
+    try testing.expectEqual(@as(u32, 2234), wide.dimensions.?.original_height);
+    try testing.expectEqual(@as(u32, 2000), wide.dimensions.?.display_width);
+    try testing.expectEqual(@as(u32, 1293), wide.dimensions.?.display_height);
+    try testing.expect(wide.dimensions.?.wasResized());
+    try testing.expectEqualStrings(
+        "[Image: source: shot.png, original 3456x2234, displayed at 2000x1293. Multiply coordinates by 1.73 to map to original image.]",
+        (try createImageMetadataText(a, wide.dimensions.?, "shot.png")).?,
+    );
+    try testing.expectEqualStrings(
+        "[Image: original 3456x2234, displayed at 2000x1293. Multiply coordinates by 1.73 to map to original image.]",
+        (try createImageMetadataText(a, wide.dimensions.?, null)).?,
+    );
+    try testing.expectEqualStrings("[Image: source: small.png]", (try createImageMetadataText(a, small.dimensions.?, "small.png")).?);
+    try testing.expect((try createImageMetadataText(a, small.dimensions.?, null)) == null);
+
+    // PNG over max_raw_bytes is converted to a small JPEG and accepted.
+    const over_png = try makeSizedTestPng(a, max_raw_bytes + 1);
+    const shrunk = (try fromBytesWithOptions(a, over_png, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", shrunk.media_type);
+    try testing.expect(shrunk.bytes < 10_000);
+    try testing.expectEqual(max_raw_bytes + 1, shrunk.original_bytes);
+    try testing.expectEqual(@as(u32, 16), shrunk.dimensions.?.original_width);
+    try testing.expectEqual(@as(u32, 16), shrunk.dimensions.?.display_width);
+
+    // Base64 PNG over max_raw_bytes also shrinks cleanly.
+    const over_png_b64 = try encodeBase64(a, over_png);
+    const shrunk_b64 = (try fromBase64WithOptions(a, over_png_b64, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", shrunk_b64.media_type);
+    try testing.expectEqual(max_raw_bytes + 1, shrunk_b64.original_bytes);
+
+    // JPEG boundary: exact max_raw_bytes passes unchanged; max_raw_bytes + 1 is refused.
+    const exact_jpg = try makeSizedTestJpeg(a, max_raw_bytes);
+    const over_jpg = try makeSizedTestJpeg(a, max_raw_bytes + 1);
+    const ok_jpg = (try fromBytesWithOptions(a, exact_jpg, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", ok_jpg.media_type);
+    try testing.expectEqual(max_raw_bytes, ok_jpg.bytes);
+    try testing.expectEqual(@as(usize, 5 << 20), ok_jpg.base64.len);
+
+    const refused_jpg = try fromBytes(a, over_jpg);
+    try testing.expectEqual(@as(?u64, max_raw_bytes + 1), refused_jpg.too_large.size_bytes);
+    const over_jpg_b64 = try encodeBase64(a, over_jpg);
+    try testing.expectEqual(@as(?u64, max_raw_bytes + 1), (try fromBase64(a, over_jpg_b64)).too_large.size_bytes);
+
+    const detail = try tooLargeDetail(a, refused_jpg.too_large);
+    try testing.expect(std.mem.find(u8, detail, "3,932,161 bytes") != null);
+    try testing.expect(std.mem.find(u8, detail, "3,932,160 raw bytes") != null);
+    try testing.expect(std.mem.find(u8, detail, "5 MiB base64") != null);
+    try testing.expect(std.mem.find(u8, detail, "sips -Z 2000") != null);
+    try testing.expect(std.mem.find(u8, detail, "ImageMagick") != null);
+}
+
+test "image: interlaced and huge PNGs send if within byte limit, refuse if over" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a valid CRC-checked interlaced PNG over 2000px wide (within byte limit).
+    const base_small = try makeSolidTestPng(a, 16, 16, .{ 0, 0, 0 });
+    var interlaced_small = try a.dupe(u8, base_small);
+    // Set width=2500 and interlace=1 in IHDR and recompute CRC.
+    std.mem.writeInt(u32, interlaced_small[16..20], 2500, .big);
+    interlaced_small[28] = 1;
+    std.mem.writeInt(u32, interlaced_small[29..33], std.hash.Crc32.hash(interlaced_small[12..29]), .big);
+
+    const kept = (try fromBytesWithOptions(a, interlaced_small, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/png", kept.media_type);
+    try testing.expectEqual(@as(u32, 2500), kept.dimensions.?.original_width);
+    try testing.expectEqual(@as(u32, 2500), kept.dimensions.?.display_width);
+
+    // Pad the interlaced PNG past max_raw_bytes -> refused with interlaced reason.
+    const pad_len = max_raw_bytes + 1 - interlaced_small.len - 14;
+    const body = try a.alloc(u8, 6 + pad_len);
+    @memcpy(body[0..4], "tEXt");
+    body[4] = 'k';
+    body[5] = 0;
+    @memset(body[6..], 'A');
+    const pre = interlaced_small.len - 12;
+    const interlaced_big = try a.alloc(u8, max_raw_bytes + 1);
+    @memcpy(interlaced_big[0..pre], interlaced_small[0..pre]);
+    std.mem.writeInt(u32, interlaced_big[pre..][0..4], @intCast(body.len - 4), .big);
+    @memcpy(interlaced_big[pre + 4 ..][0..body.len], body);
+    std.mem.writeInt(u32, interlaced_big[pre + 4 + body.len ..][0..4], std.hash.Crc32.hash(body), .big);
+    @memcpy(interlaced_big[pre + 8 + body.len ..][0..12], interlaced_small[pre..]);
+
+    const refused = (try fromBytesWithOptions(a, interlaced_big, .{ .scratch = testing.allocator })).too_large;
+    try testing.expect(std.mem.find(u8, refused.reason.?, "interlaced") != null);
+
+    // Huge 9000x9000 PNG over max_raw_bytes -> refused with 8000x8000 reason.
+    var huge_big = try a.dupe(u8, interlaced_big);
+    std.mem.writeInt(u32, huge_big[16..20], 9000, .big);
+    std.mem.writeInt(u32, huge_big[20..24], 9000, .big);
+    huge_big[28] = 0;
+    std.mem.writeInt(u32, huge_big[29..33], std.hash.Crc32.hash(huge_big[12..29]), .big);
+    const refused_huge = (try fromBytesWithOptions(a, huge_big, .{ .scratch = testing.allocator })).too_large;
+    try testing.expect(std.mem.find(u8, refused_huge.reason.?, "9000x9000") != null);
+    try testing.expect(std.mem.find(u8, refused_huge.reason.?, "8000x8000") != null);
+}
+
+test "image: animated GIF and APNG stay unchanged when small, drop to first frame when over byte limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Small 2-frame animated GIF passes through unchanged.
+    const gif_screen = "GIF89a\x01\x00\x01\x00\xf0\x00\x00\xff\x00\x00\x00\x00\xff";
+    const gif_loop = "\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00";
+    const gif_delay = "\x21\xf9\x04\x04\x32\x00\x00\x00";
+    const gif_f1 = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+    const gif_f2 = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+    const small_anim_gif = gif_screen ++ gif_loop ++ gif_delay ++ gif_f1 ++ gif_delay ++ gif_f2 ++ "\x3b";
+    const small_gif_res = (try fromBytesWithOptions(a, small_anim_gif, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqual(small_anim_gif.len, small_gif_res.bytes);
+    try testing.expectEqualStrings(try encodeBase64(a, small_anim_gif), small_gif_res.base64);
+
+    // Oversized animated GIF (> max_raw_bytes) extracts its first frame and succeeds.
+    var big_gif: std.ArrayList(u8) = .empty;
+    try big_gif.appendSlice(a, gif_screen ++ gif_loop ++ gif_delay ++ gif_f1);
+    while (big_gif.items.len <= max_raw_bytes) {
+        try big_gif.appendSlice(a, gif_delay ++ gif_f2);
+    }
+    try big_gif.append(a, 0x3b);
+    const big_gif_res = (try fromBytesWithOptions(a, big_gif.items, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/gif", big_gif_res.media_type);
+    try testing.expect(big_gif_res.bytes < 100);
+    try testing.expectEqual(big_gif.items.len, big_gif_res.original_bytes);
+}
+
 test "image: base64 validation and size limit" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Whitespace, missing padding, and URL-safe base64 work on valid images.
     const split_png = try std.fmt.allocPrint(a, "{s}\r\n{s}", .{ test_png_b64[0..12], std.mem.trimEnd(u8, test_png_b64[12..], "=") });
-    const img = (try fromBase64(a, split_png)).ok;
+    const img = (try fromBase64WithOptions(a, split_png, .{ .scratch = testing.allocator })).ok;
     try testing.expectEqualStrings("image/png", img.media_type);
     try testing.expectEqualStrings(test_png_b64, img.base64);
 
@@ -898,58 +1415,27 @@ test "image: base64 validation and size limit" {
         '/' => ch.* = '_',
         else => {},
     };
-    const jpeg = (try fromBase64(a, std.mem.trimEnd(u8, url_safe_jpeg, "="))).ok;
+    const jpeg = (try fromBase64WithOptions(a, std.mem.trimEnd(u8, url_safe_jpeg, "="), .{ .scratch = testing.allocator })).ok;
     try testing.expectEqualStrings("image/jpeg", jpeg.media_type);
     try testing.expectEqualStrings(test_jpeg_b64, jpeg.base64);
 
-    // Bare magic-byte headers are rejected as corrupt, not accepted.
     try testing.expect((try fromBase64(a, "iVBORw\r\n0KGgo")) == .corrupt);
     try testing.expect((try fromBase64(a, "_9j_4A")) == .corrupt);
-    // Non-canonical trailing padding bits are rejected.
     try testing.expect((try fromBase64(a, "AB==")) == .invalid_base64);
-
     try testing.expect((try fromBase64(a, "")) == .invalid_base64);
     try testing.expect((try fromBase64(a, "data:image/png;base64,iVBORw0KGgo=")) == .invalid_base64);
     try testing.expect((try fromBase64(a, "aGVsbG8=")) == .not_an_image);
 
-    // Exact boundary: max_raw_bytes - 1, max_raw_bytes, and max_raw_bytes + 1.
-    const below_png = try makeSizedTestPng(a, max_raw_bytes - 1);
-    const exact_png = try makeSizedTestPng(a, max_raw_bytes);
-    const over_png = try makeSizedTestPng(a, max_raw_bytes + 1);
-
-    const below = (try fromBytes(a, below_png)).ok;
-    try testing.expectEqual(max_raw_bytes - 1, below.bytes);
-    try testing.expectEqual(@as(usize, 5 << 20), below.base64.len);
-    try testing.expectEqual(max_raw_bytes - 1, (try fromBase64(a, below.base64)).ok.bytes);
-
-    const exact = (try fromBytes(a, exact_png)).ok;
-    try testing.expectEqual(max_raw_bytes, exact.bytes);
-    try testing.expectEqual(@as(usize, 5 << 20), exact.base64.len);
-    try testing.expectEqual(max_raw_bytes, (try fromBase64(a, exact.base64)).ok.bytes);
-
-    const over = try fromBytes(a, over_png);
-    try testing.expectEqual(@as(u64, max_raw_bytes + 1), over.too_large);
-    const over_b64 = try encodeBase64(a, over_png);
-    try testing.expect(over_b64.len > (5 << 20));
-    try testing.expectEqual(@as(u64, max_raw_bytes + 1), (try fromBase64(a, over_b64)).too_large);
-
-    // Oversized base64 fast path still distinguishes non-images and invalid base64.
     const non_img_buf = try a.alloc(u8, max_raw_bytes + 1);
     @memset(non_img_buf, 'x');
     const over_non_img = try encodeBase64(a, non_img_buf);
     try testing.expect((try fromBase64(a, over_non_img)) == .not_an_image);
-    const bad_over = try std.fmt.allocPrint(a, "{s}!", .{over_b64});
+    const over_jpg_b64 = try encodeBase64(a, try makeSizedTestJpeg(a, max_raw_bytes + 1));
+    const bad_over = try std.fmt.allocPrint(a, "{s}!", .{over_jpg_b64});
     try testing.expect((try fromBase64(a, bad_over)) == .invalid_base64);
-
-    const detail = try tooLargeDetail(a, max_raw_bytes + 1);
-    try testing.expect(std.mem.find(u8, detail, "3,932,161 bytes") != null);
-    try testing.expect(std.mem.find(u8, detail, "3,932,160 raw bytes") != null);
-    try testing.expect(std.mem.find(u8, detail, "5 MiB base64") != null);
-    try testing.expect(std.mem.find(u8, detail, "sips -Z 2000") != null);
-    try testing.expect(std.mem.find(u8, detail, "ImageMagick") != null);
 }
 
-test "image: readFile checks magic bytes, structure, type and size" {
+test "image: readFile checks magic bytes, structure, scaling and size" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -958,14 +1444,12 @@ test "image: readFile checks magic bytes, structure, type and size" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
 
-    // Valid JPEG bytes inside a .png file report image/jpeg.
     const jpeg = (try decodeBase64(a, test_jpeg_b64)).?;
     try tmp.dir.writeFile(io, .{ .sub_path = "spoof.png", .data = jpeg });
-    const spoof = (try readFile(a, io, try std.fs.path.join(a, &.{ root, "spoof.png" }))).ok;
+    const spoof = (try readFileWithOptions(a, io, try std.fs.path.join(a, &.{ root, "spoof.png" }), .{ .scratch = testing.allocator })).ok;
     try testing.expectEqualStrings("image/jpeg", spoof.media_type);
-    try testing.expectEqual(@as(u32, 11), spoof.dimensions.?.width);
+    try testing.expectEqual(@as(u32, 11), spoof.dimensions.?.original_width);
 
-    // Truncated JPEG is rejected as corrupt.
     try tmp.dir.writeFile(io, .{ .sub_path = "half.jpg", .data = jpeg[0 .. jpeg.len / 2] });
     try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "half.jpg" }))) == .corrupt);
 
@@ -974,13 +1458,23 @@ test "image: readFile checks magic bytes, structure, type and size" {
     try testing.expect((try readFile(a, io, root)) == .is_directory);
     try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "missing.png" }))) == .not_found);
 
-    // Boundary sizes on disk: max_raw_bytes - 1, max_raw_bytes, max_raw_bytes + 1, and oversized non-image.
-    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = try makeSizedTestPng(a, max_raw_bytes - 1) });
-    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = try makeSizedTestPng(a, max_raw_bytes) });
-    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = try makeSizedTestPng(a, max_raw_bytes + 1) });
-    try testing.expectEqual(max_raw_bytes - 1, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "below.png" }))).ok.bytes);
-    try testing.expectEqual(max_raw_bytes, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "exact.png" }))).ok.bytes);
-    try testing.expectEqual(@as(?u64, max_raw_bytes + 1), (try readFile(a, io, try std.fs.path.join(a, &.{ root, "over.png" }))).too_large);
+    // Oversized PNG on disk is shrunk without modifying the source file.
+    const over_png = try makeSizedTestPng(a, max_raw_bytes + 1);
+    const over_png_path = try std.fs.path.join(a, &.{ root, "over.png" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = over_png });
+    const fitted = (try readFileWithOptions(a, io, over_png_path, .{ .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", fitted.media_type);
+    try testing.expectEqual(max_raw_bytes + 1, fitted.original_bytes);
+    try testing.expect(fitted.bytes < 10_000);
+    // Original file on disk is untouched.
+    const disk_st = try tmp.dir.statFile(io, "over.png", .{});
+    try testing.expectEqual(@as(u64, max_raw_bytes + 1), disk_st.size);
+
+    // Oversized JPEG on disk is refused without reading the whole file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.jpg", .data = try makeSizedTestJpeg(a, max_raw_bytes) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.jpg", .data = try makeSizedTestJpeg(a, max_raw_bytes + 1) });
+    try testing.expectEqual(max_raw_bytes, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "exact.jpg" }))).ok.bytes);
+    try testing.expectEqual(@as(?u64, max_raw_bytes + 1), (try readFile(a, io, try std.fs.path.join(a, &.{ root, "over.jpg" }))).too_large.size_bytes);
 
     const big_fake = try a.alloc(u8, max_raw_bytes + 1);
     @memset(big_fake, 'x');

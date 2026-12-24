@@ -79,6 +79,9 @@ pub const CollectOptions = struct {
     /// Working directory for relative `[Image: source: ...]` display paths.
     cwd: []const u8 = "",
     budget_ms: i64 = timeout_ms,
+    /// Scratch allocator for decoding/scaling large PNGs without retaining
+    /// intermediate buffers in the caller's arena.
+    scratch: ?Allocator = null,
 };
 
 // ---- parsing ----------------------------------------------------------------
@@ -354,13 +357,13 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
         const ext = std.fs.path.extension(m.path);
         if (image_mod.isExtension(ext)) {
             if (image_count >= max_images_per_request) continue;
-            const img = switch (try image_mod.readFile(a, io, m.path)) {
+            const img = switch (try image_mod.readFileWithOptions(a, io, m.path, .{ .scratch = opts.scratch })) {
                 .ok => |v| v,
-                .too_large => |size| {
+                .too_large => |info| {
                     try blocks.append(a, textBlock(try std.fmt.allocPrint(
                         a,
                         invalid_image_prefix ++ "{s}` was not attached because it is too large: {s}\n",
-                        .{ m.path, try image_mod.tooLargeDetail(a, size) },
+                        .{ m.path, try image_mod.tooLargeDetail(a, info) },
                     )));
                     continue;
                 },
@@ -389,9 +392,11 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                 .{m.path},
             )));
             try blocks.append(a, .{ .image = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } });
-            if (img.dimensions != null) {
+            if (img.dimensions) |dims| {
                 const display = relativePath(a, opts.cwd, m.path);
-                try blocks.append(a, textBlock(try std.fmt.allocPrint(a, image_source_prefix ++ "{s}]\n", .{display})));
+                if (try image_mod.createImageMetadataText(a, dims, display)) |meta| {
+                    try blocks.append(a, textBlock(try std.fmt.allocPrint(a, "{s}\n", .{meta})));
+                }
             }
             const timestamp = if (img.mtime_ms != 0) img.mtime_ms else mtime_ms;
             try reads.append(a, .{
@@ -935,16 +940,25 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     for (img_res.reads) |r| try scope.read_state.put(r.path, r.state);
     try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@photo.png")).blocks.len);
 
-    // Image size boundary: max_raw_bytes - 1 and max_raw_bytes attach; max_raw_bytes + 1
-    // produces a too-large note (not a decode failure) starting with invalid_image_prefix.
+    // Image scaling and size boundary: PNGs over byte or pixel limits shrink to JPEG
+    // (with coordinate-scale metadata when resized); oversized JPEGs produce a too-large note.
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/below.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1) });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/exact.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes) });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/over.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1) });
-    const sized_imgs = try runOne(a, io, engine, scope, home, "@below.png @exact.png @over.png");
-    try std.testing.expectEqual(7, sized_imgs.blocks.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/wide.png", .data = try image_mod.makeSolidTestPng(a, 3456, 2234, .{ 180, 180, 180 }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/over.jpg", .data = try image_mod.makeSizedTestJpeg(a, image_mod.max_raw_bytes + 1) });
+    const sized_imgs = try runOne(a, io, engine, scope, home, "@below.png @exact.png @over.png @wide.png @over.jpg");
+    try std.testing.expectEqual(13, sized_imgs.blocks.len);
     try std.testing.expectEqualStrings("image/png", sized_imgs.blocks[1].image.base64.media_type);
     try std.testing.expectEqual(@as(usize, 5 << 20), sized_imgs.blocks[4].image.base64.data.len);
-    const over_note = sized_imgs.blocks[6].text.text;
+    try std.testing.expectEqualStrings("image/jpeg", sized_imgs.blocks[7].image.base64.media_type);
+    try std.testing.expectEqualStrings("[Image: source: over.png]\n", sized_imgs.blocks[8].text.text);
+    try std.testing.expectEqualStrings("image/jpeg", sized_imgs.blocks[10].image.base64.media_type);
+    try std.testing.expectEqualStrings(
+        "[Image: source: wide.png, original 3456x2234, displayed at 2000x1293. Multiply coordinates by 1.73 to map to original image.]\n",
+        sized_imgs.blocks[11].text.text,
+    );
+    const over_note = sized_imgs.blocks[12].text.text;
     try std.testing.expect(std.mem.startsWith(u8, over_note, invalid_image_prefix));
     try std.testing.expect(std.mem.find(u8, over_note, "pixel data could not be decoded") == null);
     try std.testing.expect(std.mem.find(u8, over_note, "3,932,161 bytes") != null);

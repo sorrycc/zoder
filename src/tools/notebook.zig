@@ -308,6 +308,10 @@ pub fn formatCellText(a: Allocator, cell: Cell) Allocator.Error![]const u8 {
 /// when image outputs are present (matching QC's tool-result conversion, which
 /// joins all text parts with `"\n"` and appends image parts after).
 pub fn renderContent(a: Allocator, cells: []const Cell, offset_or_limit: bool) Allocator.Error!json.Value {
+    return renderContentWithScratch(a, null, cells, offset_or_limit);
+}
+
+pub fn renderContentWithScratch(a: Allocator, scratch: ?Allocator, cells: []const Cell, offset_or_limit: bool) Allocator.Error!json.Value {
     var text_parts: std.ArrayList([]const u8) = .empty;
     var images: std.ArrayList(image_mod.Image) = .empty;
 
@@ -342,13 +346,13 @@ pub fn renderContent(a: Allocator, cells: []const Cell, offset_or_limit: bool) A
             }
             for (outputs) |o| {
                 const raw_img = o.image orelse continue;
-                const validated = switch (try image_mod.fromBase64(a, raw_img.image_data)) {
+                const validated = switch (try image_mod.fromBase64WithOptions(a, raw_img.image_data, .{ .scratch = scratch })) {
                     .ok => |v| v,
-                    .too_large => |size| {
+                    .too_large => |info| {
                         const note = try std.fmt.allocPrint(
                             a,
                             "\n[Image omitted: notebook image is too large: {s}]",
-                            .{try image_mod.tooLargeDetail(a, size)},
+                            .{try image_mod.tooLargeDetail(a, info)},
                         );
                         try current.appendSlice(a, note);
                         has_current = true;
@@ -607,8 +611,23 @@ test "notebook: image outputs validate through base/image.zig" {
         try testing.expect(rendered == .array);
         try testing.expectEqual(@as(usize, 5 << 20), json.str(json.get(rendered.array.items[1], "source").?, "data").len);
     }
-    const over_b64 = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
-    const over_out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = over_b64, .media_type = "image/png" } }};
+    // Oversized PNG and >2000px PNG shrink to JPEG; oversized JPEG becomes a note.
+    const wide_png_b64 = try image_mod.encodeBase64(a, try image_mod.makeSolidTestPng(a, 2400, 1200, .{ 100, 150, 200 }));
+    const wide_out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = wide_png_b64, .media_type = "image/png" } }};
+    const wide_cells = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &wide_out }};
+    const wide_rendered = try renderContentWithScratch(a, testing.allocator, &wide_cells, false);
+    try testing.expect(wide_rendered == .array);
+    try testing.expectEqualStrings("image/jpeg", json.str(json.get(wide_rendered.array.items[1], "source").?, "media_type"));
+
+    const over_png_b64 = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
+    const over_png_out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = over_png_b64, .media_type = "image/png" } }};
+    const over_png_cells = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &over_png_out }};
+    const over_png_rendered = try renderContentWithScratch(a, testing.allocator, &over_png_cells, false);
+    try testing.expect(over_png_rendered == .array);
+    try testing.expectEqualStrings("image/jpeg", json.str(json.get(over_png_rendered.array.items[1], "source").?, "media_type"));
+
+    const over_jpg_b64 = try image_mod.encodeBase64(a, try image_mod.makeSizedTestJpeg(a, image_mod.max_raw_bytes + 1));
+    const over_out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = over_jpg_b64, .media_type = "image/jpeg" } }};
     const over_cells = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &over_out }};
     const over_rendered = try renderContent(a, &over_cells, false);
     try testing.expect(over_rendered == .string);

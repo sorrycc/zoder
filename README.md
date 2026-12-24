@@ -67,6 +67,11 @@ wraps Bash commands, embedded skill shell commands, POSIX shell command hooks
 and stdio MCP servers; project `.qoder/.env` and `settings.json` `env` cannot
 set or override it.
 Reading `.pdf` files uses Poppler (`pdfinfo` and `pdftotext`) when installed.
+PNG images over 2000 px or 3.75 MiB (up to 64 MiB source) are scaled with a box
+filter and sent as baseline JPEG (within ~150 KB for MCP tool results); JPEG,
+WebP, GIF, and interlaced or over-8000x8000 PNGs are sent unchanged within
+3.75 MiB and refused above it (except oversized animated GIF/WebP/APNG whose
+first frame fits).
 
 | Exit code | Meaning |
 |---|---|

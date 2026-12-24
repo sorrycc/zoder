@@ -314,9 +314,12 @@ pub const ControlSession = struct {
         const a = arena.allocator();
         const content = json.get(json.get(v, "message") orelse return, "content") orelse return;
         var m: InputQueue.UserInput = .{ .blocks = &.{} };
-        switch (try input.parseContent(a, content)) {
+        switch (try input.parseContentWithScratch(a, s.rt.gpa, content)) {
             .skip => return,
-            .user => |blocks| m.blocks = blocks,
+            .user => |u| {
+                m.blocks = u.blocks;
+                m.image_metadata = u.image_metadata;
+            },
             .unsupported => |kind| m.problem = try std.fmt.allocPrint(a, "Unsupported content block type: {s}", .{util.cutUtf8(kind, 64)}),
             .image_error => |why| {
                 m.problem = why;
@@ -386,7 +389,7 @@ pub const ControlSession = struct {
             try s.keep(m);
             if (m.uuid) |id| s.lifecycle(id, .completed);
             return;
-        } else try s.session.submit(m.blocks);
+        } else try s.session.submitWithImageMeta(m.blocks, m.image_metadata);
         if (m.uuid) |id| s.lifecycle(id, endState(&s.session.result.?));
     }
 
@@ -436,6 +439,11 @@ pub const ControlSession = struct {
             const uuid: ids.Uuid = if (m.uuid) |id| id[0..36].* else ids.newUuid(s.rt.io);
             const message = try (types.Message{ .role = .user, .blocks = m.blocks }).clone(a);
             try out.append(a, .{ .message = message, .source_uuid = uuid });
+            if (m.image_metadata.len > 0) {
+                const meta_blocks = try a.alloc(types.Block, m.image_metadata.len);
+                for (meta_blocks, m.image_metadata) |*slot, text| slot.* = .{ .text = .{ .text = try a.dupe(u8, text) } };
+                try out.append(a, .{ .message = .{ .role = .user, .blocks = meta_blocks }, .synthetic = true });
+            }
             var content = json.emptyArray(a);
             for (message.blocks) |b| try json.push(&content, switch (b) {
                 .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),

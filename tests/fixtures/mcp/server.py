@@ -239,7 +239,17 @@ class Fake:
         if name == "structured":
             return {"content": [text("plain"), {"type": "image", "mimeType": "image/png", "data": PNG}], "structuredContent": {"b": 1, "a": [True, None]}}
         if name == "picture":
-            data = base64.b64encode(base64.b64decode(PNG)[:-12]).decode() if "corrupt-picture" in self.on else PNG
+            if "corrupt-picture" in self.on:
+                data = base64.b64encode(base64.b64decode(PNG)[:-12]).decode()
+            elif "big-picture" in self.on:
+                import struct, zlib
+                raw = base64.b64decode(PNG)
+                pad = 260_000 - len(raw) - 14
+                body = b"tEXtk\x00" + b"A" * pad
+                chunk = struct.pack(">I", len(body) - 4) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
+                data = base64.b64encode(raw[:-12] + chunk + raw[-12:]).decode()
+            else:
+                data = PNG
             return {"content": [{"type": "image", "mimeType": "image/png", "data": data}]}
         if name == "mixed":
             blob = base64.b64encode(b"\x00\x01\x02 bytes").decode()

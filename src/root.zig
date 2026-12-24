@@ -5,6 +5,8 @@ pub const version = @import("build_options").version;
 
 pub const json = @import("base/json.zig");
 pub const image = @import("base/image.zig");
+pub const image_fit = @import("base/image_fit/image_fit.zig");
+pub const still_image = @import("base/still_image.zig");
 pub const util = @import("base/util.zig");
 pub const unicode_nfc = @import("base/unicode_nfc.zig");
 pub const platform = @import("base/platform.zig");

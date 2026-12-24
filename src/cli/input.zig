@@ -38,11 +38,18 @@ pub fn readText(arena: Allocator, io: Io, file: Io.File, patience: ?u31) error{ 
 
 // ---- stream-json lines ------------------------------------------------------
 
+pub const UserBlocks = struct {
+    blocks: []const types.Block,
+    /// Coordinate-scale annotations for any resized images (emitted as a
+    /// trailing synthetic user message, matching QC `addImageMetadataMessage`).
+    image_metadata: []const []const u8 = &.{},
+};
+
 pub const Line = union(enum) {
     /// Nothing to submit.
     skip,
     /// Blocks of a user message, at least one of them non-empty text or image.
-    user: []const types.Block,
+    user: UserBlocks,
     /// Not JSON.
     malformed,
     /// An image block could not be validated (e.g. corrupt or > max_raw_bytes).
@@ -56,7 +63,7 @@ const block_text = "Invalid stream-json user content block";
 pub const Content = union(enum) {
     /// Empty or not a message.
     skip,
-    user: []const types.Block,
+    user: UserBlocks,
     /// The type of a block that cannot be processed.
     unsupported: []const u8,
     /// An image block could not be validated (e.g. corrupt or > max_raw_bytes).
@@ -64,27 +71,33 @@ pub const Content = union(enum) {
 };
 
 const ParsedImage = union(enum) {
-    ok: types.ImageSource,
+    ok: struct {
+        source: types.ImageSource,
+        metadata: ?[]const u8 = null,
+    },
     problem: []const u8,
 };
 
-fn decodeImageBlock(arena: Allocator, data: []const u8) Allocator.Error!ParsedImage {
-    return switch (try image_mod.fromBase64(arena, data)) {
-        .ok => |img| .{ .ok = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } },
+fn decodeImageBlock(arena: Allocator, scratch: ?Allocator, data: []const u8) Allocator.Error!ParsedImage {
+    return switch (try image_mod.fromBase64WithOptions(arena, data, .{ .scratch = scratch })) {
+        .ok => |img| .{ .ok = .{
+            .source = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } },
+            .metadata = if (img.dimensions) |d| try image_mod.createImageMetadataText(arena, d, null) else null,
+        } },
         .invalid_base64 => .{ .problem = "Unable to attach image: invalid base64 image data." },
         .not_an_image => .{ .problem = "Unable to attach image: unsupported or corrupt image (expected PNG, JPEG, GIF, or WebP)." },
         .corrupt => |why| .{ .problem = try std.fmt.allocPrint(arena, "Unable to attach image because it could not be decoded completely or read from its source. Export the original image as a new JPEG or PNG file and try again. Image processing error: Unable to read image: {s}. Use a valid image file before retrying.", .{why}) },
-        .too_large => |size| .{ .problem = try std.fmt.allocPrint(arena, "Unable to attach image: {s}", .{try image_mod.tooLargeDetail(arena, size)}) },
+        .too_large => |info| .{ .problem = try std.fmt.allocPrint(arena, "Unable to attach image: {s}", .{try image_mod.tooLargeDetail(arena, info)}) },
     };
 }
 
-fn parseImageBlock(arena: Allocator, x: json.Value) Allocator.Error!ParsedImage {
+fn parseImageBlock(arena: Allocator, scratch: ?Allocator, x: json.Value) Allocator.Error!ParsedImage {
     const source = json.get(x, "source") orelse return .{ .problem = "Invalid image block: missing source" };
     if (source != .object) return .{ .problem = "Invalid image block: source must be an object" };
     const stype = json.str(source, "type");
     if (std.mem.eql(u8, stype, "base64")) {
         const data = json.asStr(json.get(source, "data") orelse .null) orelse return .{ .problem = "Invalid image block: missing base64 data" };
-        return decodeImageBlock(arena, data);
+        return decodeImageBlock(arena, scratch, data);
     }
     if (std.mem.eql(u8, stype, "url")) {
         const raw = util.trimSpace(json.asStr(json.get(source, "url") orelse .null) orelse "");
@@ -93,19 +106,24 @@ fn parseImageBlock(arena: Allocator, x: json.Value) Allocator.Error!ParsedImage 
             const comma = std.mem.findScalar(u8, raw, ',') orelse return .{ .problem = "Unable to attach image: unsupported data URL." };
             const header = raw[0..comma];
             if (!std.ascii.endsWithIgnoreCase(header, ";base64")) return .{ .problem = "Unable to attach image: unsupported data URL." };
-            return decodeImageBlock(arena, raw[comma + 1 ..]);
+            return decodeImageBlock(arena, scratch, raw[comma + 1 ..]);
         }
         if (!std.ascii.startsWithIgnoreCase(raw, "http://") and !std.ascii.startsWithIgnoreCase(raw, "https://")) {
             return .{ .problem = "Invalid image block: url must use http(s) or data: URI" };
         }
-        return .{ .ok = .{ .url = raw } };
+        return .{ .ok = .{ .source = .{ .url = raw } } };
     }
     return .{ .problem = "Invalid image block: source.type must be \"base64\" or \"url\"" };
 }
 
 /// The content of one user message from an SDK.
 pub fn parseContent(arena: Allocator, content: json.Value) Allocator.Error!Content {
+    return parseContentWithScratch(arena, null, content);
+}
+
+pub fn parseContentWithScratch(arena: Allocator, scratch: ?Allocator, content: json.Value) Allocator.Error!Content {
     var blocks: std.ArrayList(types.Block) = .empty;
+    var image_metadata: std.ArrayList([]const u8) = .empty;
     var spoke = false;
     switch (content) {
         .string => |s| {
@@ -125,10 +143,11 @@ pub fn parseContent(arena: Allocator, content: json.Value) Allocator.Error!Conte
                 spoke = spoke or text.string.len > 0;
                 try blocks.append(arena, .{ .text = .{ .text = text.string } });
             } else if (std.mem.eql(u8, kind, "image")) {
-                switch (try parseImageBlock(arena, x)) {
+                switch (try parseImageBlock(arena, scratch, x)) {
                     .ok => |img| {
                         spoke = true;
-                        try blocks.append(arena, .{ .image = img });
+                        try blocks.append(arena, .{ .image = img.source });
+                        if (img.metadata) |meta| try image_metadata.append(arena, meta);
                     },
                     .problem => |why| return .{ .image_error = why },
                 }
@@ -136,17 +155,22 @@ pub fn parseContent(arena: Allocator, content: json.Value) Allocator.Error!Conte
         },
         else => {},
     }
-    return if (spoke) .{ .user = blocks.items } else .skip;
+    return if (spoke) .{ .user = .{ .blocks = blocks.items, .image_metadata = image_metadata.items } } else .skip;
 }
 
 /// Total: any input yields one of the cases.
 pub fn parseLine(arena: Allocator, raw: []const u8) Allocator.Error!Line {
+    return parseLineWithScratch(arena, null, raw);
+}
+
+pub fn parseLineWithScratch(arena: Allocator, scratch: ?Allocator, raw: []const u8) Allocator.Error!Line {
     const line = util.trimSpace(raw);
     if (line.len == 0) return .skip;
     const v = json.parse(arena, line) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .malformed;
     if (!std.mem.eql(u8, json.str(v, "type"), "user")) return .skip;
     const content = json.get(json.get(v, "message") orelse .null, "content") orelse return .skip;
     var blocks: std.ArrayList(types.Block) = .empty;
+    var image_metadata: std.ArrayList([]const u8) = .empty;
     var spoke = false;
     switch (content) {
         .string => |s| {
@@ -161,10 +185,11 @@ pub fn parseLine(arena: Allocator, raw: []const u8) Allocator.Error!Line {
             }
             const kind = json.str(x, "type");
             if (std.mem.eql(u8, kind, "image")) {
-                switch (try parseImageBlock(arena, x)) {
+                switch (try parseImageBlock(arena, scratch, x)) {
                     .ok => |img| {
                         spoke = true;
-                        try blocks.append(arena, .{ .image = img });
+                        try blocks.append(arena, .{ .image = img.source });
+                        if (img.metadata) |meta| try image_metadata.append(arena, meta);
                     },
                     .problem => |why| return .{ .image_error = why },
                 }
@@ -177,7 +202,7 @@ pub fn parseLine(arena: Allocator, raw: []const u8) Allocator.Error!Line {
         },
         else => return .skip,
     }
-    return if (spoke) .{ .user = blocks.items } else .skip;
+    return if (spoke) .{ .user = .{ .blocks = blocks.items, .image_metadata = image_metadata.items } } else .skip;
 }
 
 /// A thread that reads stdin line by line and hands each line to the main
@@ -268,59 +293,77 @@ test "headless input: lines" {
         "{\"type\":\"user\",\"message\":{\"content\":[]}}", "{\"type\":\"user\",\"message\":{\"content\":[\"\"]}}", "{\"type\":\"user\",\"message\":{\"content\":null}}",
     }) |s| try std.testing.expect(try parseLine(a, s) == .skip);
     for ([_][]const u8{ "{", "x", "{}}", "\xff" }) |s| try std.testing.expect(try parseLine(a, s) == .malformed);
-    const two = (try parseLine(a, " {\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"a\"},\"b\"]}} ")).user;
+    const two = (try parseLine(a, " {\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"a\"},\"b\"]}} ")).user.blocks;
     try std.testing.expectEqualStrings("b", two[1].text.text);
     const png_line = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"" ++ image_mod.test_png_b64 ++ "\"}}]}}";
     const img_blocks = (try parseLine(a, png_line)).user;
-    try std.testing.expectEqualStrings("image/png", img_blocks[0].image.base64.media_type);
-    try std.testing.expectEqualStrings(image_mod.test_png_b64, img_blocks[0].image.base64.data);
+    try std.testing.expectEqualStrings("image/png", img_blocks.blocks[0].image.base64.media_type);
+    try std.testing.expectEqualStrings(image_mod.test_png_b64, img_blocks.blocks[0].image.base64.data);
+    try std.testing.expectEqual(@as(usize, 0), img_blocks.image_metadata.len);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\"}]}}")) == .image_error);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}]}}")) == .image_error);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}}")) == .image_error);
-    const data_url_upper = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"DATA:image/png;BASE64," ++ image_mod.test_png_b64 ++ "\"}}]}}")).user;
+    const data_url_upper = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"DATA:image/png;BASE64," ++ image_mod.test_png_b64 ++ "\"}}]}}")).user.blocks;
     try std.testing.expectEqualStrings("image/png", data_url_upper[0].image.base64.media_type);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"data:text/plain,foo;base64,iVBORw0KGgo=\"}}]}}")) == .image_error);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"file:///etc/passwd\"}}]}}")) == .image_error);
-    const https_url = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://example.com/a.png\"}}]}}")).user;
+    const https_url = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://example.com/a.png\"}}]}}")).user.blocks;
     try std.testing.expectEqualStrings("https://example.com/a.png", https_url[0].image.url);
     try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\"}]}}")).rejected);
     try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"audio\"}]}}")).rejected);
 }
 
-test "headless input: image size limit boundary for base64 and data URLs" {
+test "headless input: PNG scaling, oversized PNG conversion, and JPEG size limit" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const b64_below = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1));
     const b64_exact = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes));
-    const b64_over = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
+    const b64_over_png = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
+    const b64_wide_png = try image_mod.encodeBase64(a, try image_mod.makeSolidTestPng(a, 3456, 2234, .{ 220, 220, 220 }));
+    const b64_over_jpg = try image_mod.encodeBase64(a, try image_mod.makeSizedTestJpeg(a, image_mod.max_raw_bytes + 1));
 
-    // Base64 source: below and exact succeed; over fails with size, limit, and resize hint.
+    // Base64 PNG within limit stays unchanged PNG.
     for ([_][]const u8{ b64_below, b64_exact }) |d| {
         const line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}}}]}}}}", .{d});
-        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseLine(a, line)).user[0].image.base64.data.len);
+        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseLineWithScratch(a, std.testing.allocator, line)).user.blocks[0].image.base64.data.len);
         const content = json.get(json.get(try json.parse(a, line), "message").?, "content").?;
-        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseContent(a, content)).user[0].image.base64.data.len);
+        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseContentWithScratch(a, std.testing.allocator, content)).user.blocks[0].image.base64.data.len);
     }
 
-    const over_b64_line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}}}]}}}}", .{b64_over});
-    const over_msg = (try parseLine(a, over_b64_line)).image_error;
+    // Oversized PNG shrinks to JPEG; wide PNG also emits coordinate metadata.
+    const over_png_line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}}}]}}}}", .{b64_over_png});
+    const over_png_res = (try parseLineWithScratch(a, std.testing.allocator, over_png_line)).user;
+    try std.testing.expectEqualStrings("image/jpeg", over_png_res.blocks[0].image.base64.media_type);
+    try std.testing.expectEqual(@as(usize, 0), over_png_res.image_metadata.len);
+
+    const wide_png_line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}}}]}}}}", .{b64_wide_png});
+    const wide_png_res = (try parseLineWithScratch(a, std.testing.allocator, wide_png_line)).user;
+    try std.testing.expectEqualStrings("image/jpeg", wide_png_res.blocks[0].image.base64.media_type);
+    try std.testing.expectEqual(@as(usize, 1), wide_png_res.image_metadata.len);
+    try std.testing.expectEqualStrings(
+        "[Image: original 3456x2234, displayed at 2000x1293. Multiply coordinates by 1.73 to map to original image.]",
+        wide_png_res.image_metadata[0],
+    );
+
+    // Oversized JPEG fails with size, limit, and resize hint through both base64 and data URL.
+    const over_jpg_line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"{s}\"}}}}]}}}}", .{b64_over_jpg});
+    const over_msg = (try parseLine(a, over_jpg_line)).image_error;
     try std.testing.expect(std.mem.find(u8, over_msg, "3,932,161 bytes") != null);
     try std.testing.expect(std.mem.find(u8, over_msg, "3,932,160 raw bytes") != null);
     try std.testing.expect(std.mem.find(u8, over_msg, "sips -Z 2000") != null);
     try std.testing.expect(std.mem.find(u8, over_msg, "ImageMagick") != null);
-    const over_content = json.get(json.get(try json.parse(a, over_b64_line), "message").?, "content").?;
+    const over_content = json.get(json.get(try json.parse(a, over_jpg_line), "message").?, "content").?;
     try std.testing.expectEqualStrings(over_msg, (try parseContent(a, over_content)).image_error);
 
-    // data: URL source: below and exact succeed; over returns image_error through both parseLine and parseContent.
     for ([_][]const u8{ b64_below, b64_exact }) |d| {
         const ok_url = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"url\",\"url\":\"data:image/png;base64,{s}\"}}}}]}}}}", .{d});
-        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseLine(a, ok_url)).user[0].image.base64.data.len);
+        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseLine(a, ok_url)).user.blocks[0].image.base64.data.len);
         const content = json.get(json.get(try json.parse(a, ok_url), "message").?, "content").?;
-        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseContent(a, content)).user[0].image.base64.data.len);
+        try std.testing.expectEqual(@as(usize, 5 << 20), (try parseContent(a, content)).user.blocks[0].image.base64.data.len);
     }
-    const over_url = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"url\",\"url\":\"data:image/png;base64,{s}\"}}}}]}}}}", .{b64_over});
+    const over_url = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"url\",\"url\":\"data:image/jpeg;base64,{s}\"}}}}]}}}}", .{b64_over_jpg});
     try std.testing.expectEqualStrings(over_msg, (try parseLine(a, over_url)).image_error);
     const over_url_content = json.get(json.get(try json.parse(a, over_url), "message").?, "content").?;
     try std.testing.expectEqualStrings(over_msg, (try parseContent(a, over_url_content)).image_error);

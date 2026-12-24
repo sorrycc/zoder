@@ -1,3 +1,4 @@
+import { deflateSync } from 'node:zlib';
 import { chat, gemini, messages, responses, type Reply } from './sse.ts';
 
 export interface Scenario {
@@ -114,6 +115,43 @@ const checkOmittedRecovery = (expectedRequests: number, opts: { warn?: boolean; 
   };
 const writeSizedPng = (name: string, size: number) =>
   `python3 -c "import base64, struct, zlib; raw = base64.b64decode('${png16}'); pad = ${size} - len(raw) - 14; data = b'k\\x00' + b'A' * pad; chunk = struct.pack('>I', len(data)) + b'tEXt' + data + struct.pack('>I', zlib.crc32(b'tEXt' + data) & 0xffffffff); out = raw[:-12] + chunk + raw[-12:]; assert len(out) == ${size}; open('${name}', 'wb').write(out)"`;
+const writeSizedJpeg = (name: string, size: number) =>
+  `python3 -c "import base64, struct; raw = base64.b64decode('${jpeg11}'); extra = ${size} - len(raw); parts = [raw[:2]];\nwhile extra > 0:\n seg = min(extra, 65537)\n if extra > seg and extra - seg < 4: seg = extra - 4\n parts.append(b'\\xff\\xfe' + struct.pack('>H', seg - 2) + b'A' * (seg - 4)); extra -= seg\nparts.append(raw[2:]); out = b''.join(parts); assert len(out) == ${size}; open('${name}', 'wb').write(out)"`;
+const widePngBase64 = (w: number, h: number) => {
+  const chunk = (kind: string, data: Uint8Array) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(kind, 4, 4, 'ascii');
+    Buffer.from(data).copy(out, 8);
+    out.writeUInt32BE(Bun.hash.crc32(out.subarray(4, 8 + data.length)) >>> 0, 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const row = Buffer.alloc(1 + w * 3, 210);
+  row[0] = 0;
+  const scan = Buffer.concat(Array.from({ length: h }, () => row));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(scan)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]).toString('base64');
+};
+const writeWidePng = (name: string, w: number, h: number) =>
+  `python3 -c "import struct, zlib; ch = lambda k, d: struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d) & 0xffffffff); ihdr = struct.pack('>IIBBBBB', ${w}, ${h}, 8, 2, 0, 0, 0); scan = (b'\\x00' + b'\\xd2' * (${w} * 3)) * ${h}; open('${name}', 'wb').write(b'\\x89PNG\\r\\n\\x1a\\n' + ch(b'IHDR', ihdr) + ch(b'IDAT', zlib.compress(scan, 1)) + ch(b'IEND', b''))"`;
+const smallAnimGifB64 = Buffer.from(
+  '4749463839610b000b00f00000ff00000000ff' + // 11x11 2-color GCT (red, blue)
+  '21ff0b4e45545343415045322e300301000000' + // NETSCAPE2.0 loop
+  '21f904040a000000' + // frame 1 GCE
+  '2c000000000b000b000002168c8fa9cbed0fa39cb4da8bb3debcfb0f86e24896e68900' + // frame 1 (11x11 red)
+  '21f904040a000000' + // frame 2 GCE
+  '2c000000000b000b000002168c8fa9cbed0fa39cb4da8bb3debcfb0f86e24896e68900' + // frame 2
+  '3b',
+  'hex',
+).toString('base64');
+const writeSmallAnimGif = (name: string) =>
+  `python3 -c "import base64; open('${name}','wb').write(base64.b64decode('${smallAnimGifB64}'))"`;
 const visionModel = { models: [{ model: 'm1', capabilities: { vision: true } }] };
 const imgBlock = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png16 } };
 const taggedPngBase64 = (tag: string) => {
@@ -962,20 +1000,41 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'read-image-no-vision', setup: writePng('pic.png'), args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/pic.png' }]), hello], exit: 0 },
   { name: 'read-image-exact-limit', provider: visionModel, setup: writeSizedPng('pic.png', imageMaxRawBytes), format: 'json', args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/pic.png' }]), hello], exit: 0 },
   { name: 'read-image-too-large', provider: visionModel, setup: writeSizedPng('pic.png', imageMaxRawBytes + 1), args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/pic.png' }]), hello], exit: 0,
+    differs: ['stdout[2].message.content[0].content[0].source.data', 'stdout[2].message.content[0].content[0].source.media_type', 'stdout[2].tool_use_result.file.base64', 'stdout[2].tool_use_result.file.type', 'request[1].body.messages[3].content[0].image_url.url'] },
+  { name: 'read-image-jpeg-too-large', provider: visionModel, setup: writeSizedJpeg('pic.jpg', imageMaxRawBytes + 1), args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/pic.jpg' }]), hello], exit: 0,
     differs: ['stdout[2].message.content[0].content', 'stdout[2].message.content[0].is_error', 'stdout[2].tool_use_result', 'request[1].body.messages[3].content'] },
+  { name: 'read-image-over-2000px', provider: visionModel, setup: writeWidePng('wide.png', 3456, 2234), args: ['-p', 'hi'], replies: [use(['Read', { file_path: '<ws>/wide.png' }]), hello], exit: 0,
+    differs: ['stdout[2].message.content[0].content[0].source.data', 'stdout[2].message.content[0].content[0].source.media_type', 'stdout[2].tool_use_result.file.base64', 'stdout[2].tool_use_result.file.type', 'request[1].body.messages[3].content[0].image_url.url'] },
   { name: 'at-image-vision', provider: visionModel, setup: writePng('pic.png'), args: ['-p', 'describe @pic.png'], replies: [hello], exit: 0 },
   { name: 'at-image-no-vision', setup: writePng('pic.png'), args: ['-p', 'describe @pic.png'], replies: [hello], exit: 0 },
   { name: 'at-image-exact-limit', provider: visionModel, setup: writeSizedPng('pic.png', imageMaxRawBytes), args: ['-p', 'describe @pic.png'], replies: [hello], exit: 0 },
   { name: 'at-image-too-large', provider: visionModel, setup: writeSizedPng('pic.png', imageMaxRawBytes + 1), args: ['-p', 'describe @pic.png'], replies: [hello], exit: 0,
+    differs: ['request[0].body.messages[1].content[6].image_url.url'] },
+  { name: 'at-image-jpeg-too-large', provider: visionModel, setup: writeSizedJpeg('pic.jpg', imageMaxRawBytes + 1), args: ['-p', 'describe @pic.jpg'], replies: [hello], exit: 0,
     differs: ['request[0].body.messages[1].content'] },
+  { name: 'at-image-over-2000px', provider: visionModel, setup: writeWidePng('wide.png', 3456, 2234), args: ['-p', 'describe @wide.png'], replies: [hello], exit: 0,
+    differs: ['request[0].body.messages[1].content[6].image_url.url'] },
+  { name: 'at-image-small-animated-gif', provider: visionModel, setup: writeSmallAnimGif('anim.gif'), args: ['-p', 'describe @anim.gif'], replies: [hello], exit: 0 },
   { name: 'attachment-image-and-text', provider: visionModel, setup: writePng('pic.png'), files: { 'note.txt': 'hello note\n' }, args: ['-p', 'describe', '--attachment', 'pic.png', '--attachment', 'note.txt'], replies: [hello], exit: 0 },
   { name: 'attachment-image-no-vision', setup: writePng('pic.png'), args: ['-p', 'describe', '--attachment', 'pic.png'], replies: [hello], exit: 0 },
   { name: 'attachment-image-exact-limit', provider: visionModel, setup: writeSizedPng('pic.png', imageMaxRawBytes), args: ['-p', 'describe', '--attachment', 'pic.png'], replies: [hello], exit: 0 },
   { name: 'attachment-image-too-large', provider: visionModel, setup: writeSizedPng('pic.png', imageMaxRawBytes + 1), args: ['-p', 'describe', '--attachment', 'pic.png'], replies: [hello], exit: 0,
-    differs: ['request[0].body.messages[1].content'] },
+    differs: ['request[0].body.messages[1].content[6].image_url.url'] },
+  { name: 'attachment-image-over-2000px', provider: visionModel, setup: writeWidePng('wide.png', 3456, 2234), args: ['-p', 'describe', '--attachment', 'wide.png'], replies: [hello], exit: 0,
+    differs: ['request[0].body.messages[1].content[6].image_url.url'] },
   { name: 'attachment-denied', provider: visionModel, setup: writePng('secret.png'), args: ['-p', 'hi', '--attachment', 'secret.png', '--disallowed-tools', 'Read(secret.png)'], replies: [hello], exit: 0 },
   { name: 'stream-input-image-chat', provider: visionModel, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [hello], exit: 0 },
   { name: 'stream-input-image-exact-limit', provider: visionModel, args: streamIn, stdin: user([exactLimitImgBlock, { type: 'text', text: 'what colors?' }]), replies: [hello], exit: 0 },
+  { name: 'stream-input-image-over-limit-png', provider: visionModel, args: streamIn,
+    stdin: user([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: sizedPngBase64(imageMaxRawBytes + 1) } }, { type: 'text', text: 'what colors?' }]),
+    replies: [hello], exit: 0, differs: ['request[0].body.messages[1].content[5].image_url.url'] },
+  { name: 'stream-input-image-over-2000px', provider: visionModel, args: streamIn,
+    stdin: user([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: widePngBase64(3456, 2234) } }, { type: 'text', text: 'what colors?' }]),
+    replies: [hello], exit: 0, differs: ['request[0].body.messages[1].content[5].image_url.url'] },
+  { name: 'mcp-image-over-budget-png', provider: visionModel, args: ['-p', 'hi', '--yolo'],
+    settings: { ...eager, mcpServers: { t: fake('names=picture', 'big-picture') } },
+    replies: [use(['mcp__t__picture', {}]), hello], exit: 0,
+    differs: ['stderr', 'stdout[2].message.content[0].content[0].source.data', 'stdout[2].message.content[0].content[0].source.media_type', 'stdout[2].tool_use_result[0].source.data', 'stdout[2].tool_use_result[0].source.media_type', 'request[1].body.messages[3].content[0].image_url.url'] },
   { name: 'stream-input-image-anthropic', provider: { ...claude, ...visionModel }, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [helloClaude], exit: 0 },
   { name: 'stream-input-image-responses', provider: { ...gpt, ...visionModel }, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [helloResponses], exit: 0 },
   { name: 'stream-input-image-gemini', provider: { ...google, ...visionModel }, args: streamIn, stdin: user([imgBlock, { type: 'text', text: 'what colors?' }]), replies: [helloGoogle], exit: 0 },
