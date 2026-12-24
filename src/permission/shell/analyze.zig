@@ -64,7 +64,7 @@ pub fn baseName(s: []const u8) []const u8 {
 
 /// Never fails for bad input.
 pub fn analyze(a: Allocator, command: []const u8) Allocator.Error!Analysis {
-    const base = try parse_mod.parse(a, command);
+    var base = try parse_mod.parse(a, command);
     var out: parse_mod.Output = .{ .a = a, .why = base.incomplete };
     try out.commands.appendSlice(a, base.commands);
     var execs: std.ArrayList(Exec) = .empty;
@@ -80,6 +80,8 @@ pub fn analyze(a: Allocator, command: []const u8) Allocator.Error!Analysis {
             error.Unsupported => incomplete = incomplete orelse out.why,
         };
     }
+    out.finalizeArithmetic();
+    base.defines_chdir = base.defines_chdir or out.defines_chdir;
     return .{ .base = base, .incomplete = incomplete orelse out.why, .commands = out.commands.items, .execs = execs.items };
 }
 

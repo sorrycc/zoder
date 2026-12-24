@@ -1260,6 +1260,14 @@ test "shell_permission B2: parsed shell syntax enforces deny, Read deny, removal
             "echo ${!x}",
             "echo ${x@P}",
             "echo ${(e)x}",
+            "bash -c 'echo $((x))'",
+            "eval 'echo $((x))'",
+            "[[ -v $x ]]",
+            "[[ $#$'a[$(npm publish)]' -eq 0 ]]",
+            "false && i=0; echo $((i))",
+            "declare -i x='a[$(npm publish)]'",
+            "i=0; builtin read i; echo $((i))",
+            "f() { } > out",
         }) |cmd| try w.expectBash(never, cmd);
     }
 
@@ -1273,11 +1281,12 @@ test "shell_permission B2: parsed shell syntax enforces deny, Read deny, removal
     }
 
     // 3. Redefining `cd` as a function invalidates `analyze.directory()` tracking so
-    //    `cd /tmp` cannot hide a relative write target in the workspace.
+    //    `cd /tmp` cannot hide a relative write target in the workspace (also inside `bash -c`).
     {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash"} });
         defer w.deinit();
         try w.expectBash(ask_first, "cd() { :; }; cd /tmp && echo hi > out.txt");
+        try w.expectBash(ask_first, "bash -c 'cd() { :; }; cd /tmp && echo hi > out.txt'");
     }
 }

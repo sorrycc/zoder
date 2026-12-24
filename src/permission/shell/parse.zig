@@ -174,7 +174,7 @@ pub const Output = struct {
         if (o.deferred_why == null) o.deferred_why = why;
     }
 
-    fn finalizeArithmetic(o: *Output) void {
+    pub fn finalizeArithmetic(o: *Output) void {
         if (o.why != null) return;
         if (o.taint_all and o.arith_reads.items.len > 0) {
             o.why = "arithmetic evaluates a variable whose value is not known to be an integer";
@@ -314,6 +314,10 @@ const Parser = struct {
 
     /// Commands until `stop`, or until the end of the text.
     fn list(p: *Parser, stop: Stop) Error!void {
+        _ = try p.listCount(stop);
+    }
+
+    fn listCount(p: *Parser, stop: Stop) Error!usize {
         const outer = p.open;
         if (stop != .close_open) p.open = .empty;
         defer if (stop != .close_open) {
@@ -321,6 +325,8 @@ const Parser = struct {
         };
         const top = stop == .eof and p.depth == 0;
         var piped = false;
+        var conditional = false;
+        var count: usize = 0;
         while (true) {
             if (stop == .close_open and p.open.items.len == 0) break;
             p.blanks();
@@ -332,6 +338,8 @@ const Parser = struct {
             const ch = p.s[p.i];
             if (ch == '\n') {
                 try p.newline();
+                piped = false;
+                conditional = false;
                 continue;
             }
             if (ch == ')') {
@@ -345,13 +353,18 @@ const Parser = struct {
                 }
                 p.i += 1;
                 piped = false;
+                conditional = false;
                 continue;
             }
             if (stop == .case_item and p.open.items.len == 0 and std.mem.eql(u8, p.keyword(), "esac")) break;
             if (ch == '&' and p.peek(1) != '>') {
-                if (p.peek(1) == '&') p.i += 2 else {
+                if (p.peek(1) == '&') {
+                    p.i += 2;
+                    conditional = true;
+                } else {
                     p.o.background = true;
                     p.i += 1;
+                    conditional = false;
                     // zsh: `&!` and `&|` detach the command.
                     if (p.peek(0) == '!' or p.peek(0) == '|') return p.fail("detached commands are not supported");
                 }
@@ -362,6 +375,7 @@ const Parser = struct {
                 const or_else = p.peek(1) == '|';
                 p.i += if (or_else or p.peek(1) == '&') 2 else 1;
                 piped = !or_else;
+                conditional = true;
                 continue;
             }
             const first = p.o.commands.items.len;
@@ -369,8 +383,17 @@ const Parser = struct {
             p.o.substitution = false;
             p.o.subshell = false;
             p.o.control_flow = false;
+            const open_before = p.open.items.len;
             const start = p.i;
-            try p.command(piped);
+            const int_mark = p.o.int_vars.items.len;
+            try p.command(piped, !conditional);
+            // If this command runs in the background (`i=0 &`) or feeds a pipe
+            // (`i=0 | cat`), its assignments do not persist in the parent shell.
+            p.blanks();
+            if (p.i < p.s.len and ((p.s[p.i] == '&' and p.peek(1) != '&' and p.peek(1) != '>') or (p.s[p.i] == '|' and p.peek(1) != '|'))) {
+                p.o.int_vars.items.len = @min(p.o.int_vars.items.len, int_mark);
+            }
+            if (!(stop == .close_open and open_before == 1 and p.open.items.len == 0)) count += 1;
             piped = false;
             const plain = !p.o.substitution and !p.o.subshell and !p.o.control_flow and p.open.items.len == 0;
             p.o.substitution = p.o.substitution or flags[0];
@@ -382,6 +405,7 @@ const Parser = struct {
             });
         }
         if (p.open.items.len > 0) return p.fail("a control structure is not finished");
+        return count;
     }
 
     fn keyword(p: *Parser) []const u8 {
@@ -391,10 +415,10 @@ const Parser = struct {
     }
 
     /// One command, or one piece of a control structure.
-    fn command(p: *Parser, piped: bool) Error!void {
+    fn command(p: *Parser, piped: bool, unconditional: bool) Error!void {
         const o = p.o;
         if (p.s[p.i] == '(') {
-            if (p.peek(1) == '(') return p.arithCmd();
+            if (p.peek(1) == '(') return p.arithCmd(unconditional);
             o.subshell = true;
             p.i += 1;
             try p.nested();
@@ -439,11 +463,11 @@ const Parser = struct {
             }
             // The command after the keyword belongs to the same segment.
             p.blanks();
-            if (p.i < p.s.len and std.mem.findScalar(u8, "\n;&|)", p.s[p.i]) == null) return p.command(piped);
+            if (p.i < p.s.len and std.mem.findScalar(u8, "\n;&|)", p.s[p.i]) == null) return p.command(piped, unconditional);
             return;
         }
         if (try p.tryPosixFunc()) return;
-        try p.simple(piped);
+        try p.simple(piped, unconditional);
     }
 
     /// `name in word...`, `name`, or `(( init; cond; step ))`.
@@ -497,12 +521,12 @@ const Parser = struct {
     }
 
     /// Standalone `(( expr )) [redirects]`.
-    fn arithCmd(p: *Parser) Error!void {
+    fn arithCmd(p: *Parser, unconditional: bool) Error!void {
         if (p.depth >= max_depth) return p.fail("commands are nested too deeply");
         p.o.control_flow = true;
         p.i += 2;
         p.depth += 1;
-        const allow_init = p.depth == 1 and p.open.items.len == 0;
+        const allow_init = unconditional and p.depth == 1 and p.open.items.len == 0;
         _ = try p.arithExpr(.double_rparen, allow_init);
         if (!p.at("))")) return p.fail("parentheses do not match");
         p.i += 2;
@@ -765,13 +789,25 @@ const Parser = struct {
     }
 
     fn checkVarRefWord(p: *Parser, w: Word) Error!void {
-        const bracket = std.mem.findScalar(u8, w.raw, '[') orelse return;
-        const close = std.mem.findScalarLast(u8, w.raw, ']') orelse {
+        // In bash, `[[ -v $x ]]` evaluates subscripts inside `$x` as arithmetic.
+        if (!w.static) {
+            p.o.deferFail("variable test evaluates a dynamic variable reference");
+            return;
+        }
+        const bracket = std.mem.findScalar(u8, w.value, '[') orelse return;
+        if (w.quoted) {
+            p.o.deferFail("variable test evaluates a quoted array subscript");
+            return;
+        }
+        const close = std.mem.findScalarLast(u8, w.value, ']') orelse {
             p.o.deferFail("array subscript is malformed");
             return;
         };
-        if (close <= bracket) return;
-        const sub = w.raw[bracket + 1 .. close];
+        if (close <= bracket or close + 1 != w.value.len) {
+            p.o.deferFail("array subscript is malformed");
+            return;
+        }
+        const sub = w.value[bracket + 1 .. close];
         if (std.mem.eql(u8, sub, "@") or std.mem.eql(u8, sub, "*") or isIntLiteral(sub)) return;
         if (isName(sub)) {
             _ = try p.o.readArithVar(sub);
@@ -906,7 +942,7 @@ const Parser = struct {
         const int_mark = p.o.int_vars.items.len;
         defer p.o.int_vars.items.len = int_mark;
         if (p.s[p.i] == '(') {
-            if (p.peek(1) == '(') return p.arithCmd();
+            if (p.peek(1) == '(') return p.arithCmd(false);
             p.o.subshell = true;
             p.i += 1;
             try p.nested();
@@ -930,12 +966,8 @@ const Parser = struct {
         defer p.depth -= 1;
         try p.open.append(p.o.a, .{ .close = close_word, .int_mark = p.o.int_vars.items.len });
         if (kind == .@"for") try p.forHead();
-        const body_start = p.i;
-        try p.list(.close_open);
-        if (kind == .@"{") {
-            const inner = std.mem.trim(u8, p.s[body_start..p.i], " \t\n;}");
-            if (inner.len == 0) return p.fail("a control structure is malformed");
-        }
+        const body_cmds = try p.listCount(.close_open);
+        if (kind == .@"{" and body_cmds == 0) return p.fail("a control structure is malformed");
     }
 
     /// The commands of `( ... )`; the opening character is already consumed.
@@ -962,7 +994,7 @@ const Parser = struct {
         if (redirects.items.len > 0) try p.add(&.{}, &.{}, redirects.items, start, false);
     }
 
-    fn simple(p: *Parser, piped: bool) Error!void {
+    fn simple(p: *Parser, piped: bool, unconditional: bool) Error!void {
         const a = p.o.a;
         var assigns: std.ArrayList(Word) = .empty;
         var words: std.ArrayList(Word) = .empty;
@@ -1010,7 +1042,7 @@ const Parser = struct {
             try words.append(a, w);
         }
         if (words.items.len == 0 and assigns.items.len == 0 and redirects.items.len == 0) return p.fail("the command could not be parsed");
-        try p.updateIntVars(assigns.items, words.items);
+        try p.updateIntVars(assigns.items, words.items, unconditional);
         try p.add(assigns.items, words.items, redirects.items, start, piped);
     }
 
@@ -1094,20 +1126,51 @@ const Parser = struct {
         };
     }
 
-    fn updateIntVars(p: *Parser, assigns: []const Word, words: []const Word) Allocator.Error!void {
-        const unconditional = p.depth == 0 and p.open.items.len == 0;
+    fn updateIntVars(p: *Parser, assigns: []const Word, words: []const Word, list_unconditional: bool) Allocator.Error!void {
+        const unconditional = list_unconditional and p.depth == 0 and p.open.items.len == 0;
         if (words.len == 0) {
             for (assigns) |w| try p.recordScalarAssign(w, unconditional);
             return;
         }
-        if (!words[0].literal()) {
+        // Unwrap `builtin` / `command` so `builtin read i` still taints `i`.
+        var idx: usize = 0;
+        while (idx < words.len) {
+            if (!words[idx].literal()) {
+                p.o.taint_all = true;
+                return;
+            }
+            const cur = words[idx].value[if (std.mem.findScalarLast(u8, words[idx].value, '/')) |slash| slash + 1 else 0..];
+            if (std.mem.eql(u8, cur, "builtin")) {
+                idx += 1;
+                if (idx < words.len and std.mem.eql(u8, words[idx].value, "--")) idx += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, cur, "command")) {
+                idx += 1;
+                while (idx < words.len and words[idx].literal() and words[idx].value.len > 1 and words[idx].value[0] == '-') {
+                    if (std.mem.eql(u8, words[idx].value, "--")) {
+                        idx += 1;
+                        break;
+                    }
+                    // `-v` / `-V` only inspect commands, never run them.
+                    if (std.mem.findAny(u8, words[idx].value[1..], "vV") != null) return;
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if (idx >= words.len) return;
+        const cmd_words = words[idx..];
+        const name = cmd_words[0].value[if (std.mem.findScalarLast(u8, cmd_words[0].value, '/')) |slash| slash + 1 else 0..];
+        if (std.mem.eql(u8, name, "integer")) {
             p.o.taint_all = true;
+            p.o.deferFail("integer attribute evaluates assignments as arithmetic");
             return;
         }
-        const name = words[0].value[if (std.mem.findScalarLast(u8, words[0].value, '/')) |idx| idx + 1 else 0..];
         if (isDeclBuiltin(name)) {
             const is_local = std.mem.eql(u8, name, "local");
-            for (words[1..]) |w| {
+            for (cmd_words[1..]) |w| {
                 if (!w.static) {
                     if (std.mem.findScalar(u8, w.raw, '=')) |eq| {
                         const lhs = std.mem.trimEnd(u8, w.raw[0..eq], "+");
@@ -1118,6 +1181,11 @@ const Parser = struct {
                 }
                 if (w.value.len > 1 and w.value[0] == '-') {
                     if (std.mem.findScalar(u8, w.value[1..], 'n') != null) p.o.taint_all = true;
+                    // `declare -i` / `typeset -i` / `local -i` evaluates assignments as arithmetic.
+                    if (std.mem.findScalar(u8, w.value[1..], 'i') != null) {
+                        p.o.taint_all = true;
+                        p.o.deferFail("integer attribute evaluates assignments as arithmetic");
+                    }
                     continue;
                 }
                 if (std.mem.findScalar(u8, w.raw, '=')) |_| {
@@ -1127,7 +1195,7 @@ const Parser = struct {
             return;
         }
         if (std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "mapfile") or std.mem.eql(u8, name, "readarray") or std.mem.eql(u8, name, "unset") or std.mem.eql(u8, name, "getopts")) {
-            for (words[1..]) |w| {
+            for (cmd_words[1..]) |w| {
                 if (!w.literal()) {
                     p.o.taint_all = true;
                     continue;
@@ -1139,16 +1207,16 @@ const Parser = struct {
         }
         if (std.mem.eql(u8, name, "printf")) {
             var i: usize = 1;
-            while (i < words.len) : (i += 1) {
-                const v = words[i].value;
+            while (i < cmd_words.len) : (i += 1) {
+                const v = cmd_words[i].value;
                 if (std.mem.eql(u8, v, "--")) break;
                 if (std.mem.eql(u8, v, "-v")) {
-                    if (i + 1 < words.len and words[i + 1].literal() and isName(words[i + 1].value)) {
-                        try p.o.taintVar(words[i + 1].value);
+                    if (i + 1 < cmd_words.len and cmd_words[i + 1].literal() and isName(cmd_words[i + 1].value)) {
+                        try p.o.taintVar(cmd_words[i + 1].value);
                     } else p.o.taint_all = true;
                     i += 1;
                 } else if (std.mem.startsWith(u8, v, "-v") and v.len > 2) {
-                    if (words[i].literal() and isName(v[2..])) try p.o.taintVar(v[2..]) else p.o.taint_all = true;
+                    if (cmd_words[i].literal() and isName(v[2..])) try p.o.taintVar(v[2..]) else p.o.taint_all = true;
                 }
             }
             return;
@@ -1391,19 +1459,16 @@ const Parser = struct {
                     continue;
                 }
                 if (std.mem.findScalar(u8, "$`\"\\", next) == null or next == 0) {
-                    b.safe_int = false;
-                    try b.value.append(b.a, '\\');
+                    try b.append('\\');
                     p.i += 1;
                 } else {
-                    b.safe_int = false;
-                    try b.value.append(b.a, next);
+                    try b.append(next);
                     p.i += 2;
                 }
             },
             '$', '`' => try p.expansion(b, true),
             else => |ch| {
-                b.safe_int = false;
-                try b.value.append(b.a, ch);
+                try b.append(ch);
                 p.i += 1;
             },
         };
@@ -1425,15 +1490,13 @@ const Parser = struct {
             '{' => try p.parameter(b, in_quotes),
             '[' => return p.fail("arithmetic is not supported"),
             '\'' => if (in_quotes) {
-                b.safe_int = false;
-                try b.value.append(b.a, '$');
+                try b.append('$');
                 p.i += 1;
             } else try p.ansiQuoted(b),
             '"' => {
                 p.i += 1;
                 if (in_quotes) {
-                    b.safe_int = false;
-                    try b.value.append(b.a, '$');
+                    try b.append('$');
                 } else try p.doubleQuoted(b);
             },
             '#', '?', '$' => {
@@ -1449,8 +1512,7 @@ const Parser = struct {
                 const start = p.i;
                 while (p.i < p.s.len and (std.ascii.isAlphanumeric(p.s[p.i]) or p.s[p.i] == '_')) p.i += 1;
                 if (p.i == start) {
-                    b.safe_int = false;
-                    return b.value.append(b.a, '$');
+                    return b.append('$');
                 }
                 // zsh reads `$x[1]` as an array subscript while bash reads `[1]`
                 // as a glob. Defer failure so any `$(cmd)` inside `[...]` is still
@@ -1885,7 +1947,7 @@ const Parser = struct {
             p.i += 1;
             if (ch == '\'') return;
             if (ch != '\\') {
-                try b.value.append(b.a, ch);
+                try b.append(ch);
                 continue;
             }
             const e = p.peek(0);
@@ -1903,7 +1965,7 @@ const Parser = struct {
                 else => null,
             };
             if (simple_escape) |x| {
-                try b.value.append(b.a, x);
+                try b.append(x);
                 continue;
             }
             const base: u8, const limit: usize = switch (e) {
@@ -1921,8 +1983,8 @@ const Parser = struct {
             if (e == 'u' or e == 'U') {
                 var buf: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(std.math.cast(u21, cp) orelse return p.fail("this escape sequence is not supported"), &buf) catch return p.fail("this escape sequence is not supported");
-                try b.value.appendSlice(b.a, buf[0..n]);
-            } else try b.value.append(b.a, @truncate(cp));
+                try b.appendSlice(buf[0..n]);
+            } else try b.append(@truncate(cp));
         }
         return p.fail("quotes do not match");
     }
@@ -2101,24 +2163,28 @@ test "shell_parse: what is not understood is incomplete" {
     var d: Dump = .{};
     defer d.arena.deinit();
     for ([_][]const u8{
-        "echo $((x))",                         "echo $((x+1))",                                "((x++))",                   "a=(1 2); echo $((a[0]))",
-        "echo ${a[i]}",                        "a[i]=x",                                       "a[0]=x b",                  "a=(1 2) echo hi",
-        "[[ $x -eq 0 ]]",                      "[[ -v a[x] ]]",                                "echo ${x:n:1}",             "for ((i=0; i<n; i++)); do echo $i; done",
-        "x='a[$(id)]'; echo $((x))",           "for ((i=0; i<2; i++)); do i='a[$(id)]'; done", "echo \"${x:-'a}b'}\"",      "echo ${!x}",
-        "echo ${x@P}",                         "echo ${x@Q}",                                  "echo 'a",                   "echo \"a",
-        "echo `a",                             "(a",                                           "a)",                        "{ a",
-        "if a; then b",                        "cat <<EOF\nx",                                 "f() {",                     "f() { }",
-        "f() echo hi",                         "function () { echo a; }",                      "[[ -f a",                   "[[ ]]",
-        "[[ ( -f a ]]",                        "[[ 1 -eq ]]",                                  "[[ $a =~ (foo ]]",          "[[ $a =~ [[:alpha ]]",
-        "]]",                                  "case x in x) echo a",                          "case x in ) echo a;; esac", "case x in x) if a; then echo b;; esac",
-        "esac",                                "echo a;;",                                     "a=(1 2",                    "for ((i=0; i<3)); do echo $i; done",
-        "for ((i=0; i<3; i++)) echo $i; done", "echo $((1+2",                                  "echo $((1+2)",              "((1; 2))",
-        "((echo hi); echo bye)",               "echo $((0x))",                                 "echo $((1 ? 2))",           "echo ${x:-",
-        "echo ${#x:-1}",                       "echo ${1[0]}",                                 "a\x00b",                    "select x in a; do b; done",
-        "coproc a",                            "ls *(e:x:)",                                   "echo x >! f",               "a &! b",
-        "a\rb",                                "echo ${(e)x}",                                 "repeat 3 rm x",             "echo $[1+1]",
-        "fi",                                  "echo \u{E000}",                                "alias ls='rm x'; ls",       "echo $a[1]",
-        "a >",                                 "echo \\",                                      "( ) x",
+        "echo $((x))",                       "echo $((x+1))",                                "((x++))",                               "a=(1 2); echo $((a[0]))",
+        "echo ${a[i]}",                      "a[i]=x",                                       "a[0]=x b",                              "a=(1 2) echo hi",
+        "[[ $x -eq 0 ]]",                    "[[ -v a[x] ]]",                                "echo ${x:n:1}",                         "for ((i=0; i<n; i++)); do echo $i; done",
+        "x='a[$(id)]'; echo $((x))",         "for ((i=0; i<2; i++)); do i='a[$(id)]'; done", "echo \"${x:-'a}b'}\"",                  "echo ${!x}",
+        "echo ${x@P}",                       "echo ${x@Q}",                                  "echo 'a",                               "echo \"a",
+        "echo `a",                           "(a",                                           "a)",                                    "{ a",
+        "if a; then b",                      "cat <<EOF\nx",                                 "f() {",                                 "f() { }",
+        "f() { } > out",                     "f() echo hi",                                  "function () { echo a; }",               "[[ -f a",
+        "[[ ]]",                             "[[ ( -f a ]]",                                 "[[ 1 -eq ]]",                           "[[ -v $x ]]",
+        "[[ -v 'a[0]' ]]",                   "[[ -v a[0]x ]]",                               "[[ $#$'a[$(id)]' -eq 0 ]]",             "false && i=0; echo $((i))",
+        "false && ((i=0)); echo $((i))",     "true || i=0; echo $((i))",                     "echo | i=0; echo $((i))",               "i=0 | cat; echo $((i))",
+        "i=0 & echo $((i))",                 "declare -i x='a[$(id)]'",                      "typeset -i x=1",                        "i=0; builtin read i; echo $((i))",
+        "i=0; command unset i; echo $((i))", "[[ $a =~ (foo ]]",                             "[[ $a =~ [[:alpha ]]",                  "]]",
+        "case x in x) echo a",               "case x in ) echo a;; esac",                    "case x in x) if a; then echo b;; esac", "esac",
+        "echo a;;",                          "a=(1 2",                                       "for ((i=0; i<3)); do echo $i; done",    "for ((i=0; i<3; i++)) echo $i; done",
+        "echo $((1+2",                       "echo $((1+2)",                                 "((1; 2))",                              "((echo hi); echo bye)",
+        "echo $((0x))",                      "echo $((1 ? 2))",                              "echo ${x:-",                            "echo ${#x:-1}",
+        "echo ${1[0]}",                      "a\x00b",                                       "select x in a; do b; done",             "coproc a",
+        "ls *(e:x:)",                        "echo x >! f",                                  "a &! b",                                "a\rb",
+        "echo ${(e)x}",                      "repeat 3 rm x",                                "echo $[1+1]",                           "fi",
+        "echo \u{E000}",                     "alias ls='rm x'; ls",                          "echo $a[1]",                            "a >",
+        "echo \\",                           "( ) x",
     }) |text| {
         std.testing.expectEqualStrings("!", try d.of(text)) catch |e| {
             std.debug.print("command: {s}\n", .{text});
