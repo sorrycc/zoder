@@ -185,8 +185,8 @@ pub const Decoder = struct {
         const content = json.str(delta, "content");
         const finish_reason = json.str(choice, "finish_reason");
         if (std.mem.eql(u8, finish_reason, "error_finish")) {
-            const own = std.mem.trim(u8, content, " \t\r\n");
-            const all = std.mem.trim(u8, d.received.items, " \t\r\n");
+            const own = std.mem.trim(u8, try json.sanitizeWtf8(g.arena, content), " \t\r\n");
+            const all = std.mem.trim(u8, try json.sanitizeWtf8(g.arena, d.received.items), " \t\r\n");
             const message = if (own.len > 0) own else if (all.len > 0) all else "Unknown stream error";
             return g.streamError(try std.fmt.allocPrint(g.arena, "Chat Completions stream error: {s}", .{message}), null, "");
         }
@@ -266,7 +266,7 @@ pub const Decoder = struct {
     fn toolCall(d: *Decoder, call: Value) Aggregator.Error!void {
         const g = d.g;
         const wire_index = common.counter(call, "index") orelse 0;
-        const id = json.str(call, "id");
+        const id = try json.sanitizeWtf8(g.arena, json.str(call, "id"));
         const function = json.get(call, "function") orelse .null;
         const current = d.by_index.get(wire_index);
         var found = current;
@@ -392,6 +392,36 @@ test "wire chat: errors inside the stream" {
     try expectDecode("Failed: Chat Completions stream error: no\n", &.{"{\"error\":{\"message\":\"no\",\"code\":429}}"});
     try expectDecode("start(i,m,in=0)\nopen0 text\ndelta0 text bad\nFailed: Chat Completions stream error: bad\n", &.{ chunk("{\"content\":\"bad\"}"), end("error_finish") });
     try expectDecode("Protocol: op: invalid SSE event\n", &.{"{x"});
+}
+
+test "wire chat: split and lone surrogates in thinking, text, and tool arguments" {
+    try expectDecode(
+        "start(i,m,in=0)\n" ++
+            "open0 thinking\n" ++
+            "delta0 thinking think \n" ++
+            "delta0 thinking 😀\n" ++
+            "block0 thinking(think 😀,-)\n" ++
+            "open1 text\n" ++
+            "delta1 text hi \n" ++
+            "delta1 text 😀!\n" ++
+            "delta1 text \u{FFFD}\n" ++
+            "block1 text(hi 😀!\u{FFFD})\n" ++
+            "open2 tool_use\n" ++
+            "delta2 input_json {\"msg\":\"\n" ++
+            "delta2 input_json 😀\",\"lone\":\"\\ud83d\"}\n" ++
+            "block2 tool(c1,Echo,{\"lone\":\"\u{FFFD}\",\"msg\":\"😀\"})\n" ++
+            "done tool_use in=0 out=0 read=0 write=0 blocks=3\n",
+        &.{
+        chunk("{\"reasoning_content\":\"think \\ud83d\"}"),
+        chunk("{\"reasoning_content\":\"\"}"),
+        chunk("{\"reasoning_content\":\"\\ude00\"}"),
+        chunk("{\"content\":\"hi \\ud83d\"}"),
+        chunk("{}"),
+        chunk("{\"content\":\"\\ude00!\\ud83d\"}"),
+        chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"Echo\",\"arguments\":\"{\\\"msg\\\":\\\"\\ud83d\"}}]}"),
+        chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\ude00\\\",\\\"lone\\\":\\\"\\\\ud83d\\\"}\"}}]}"),
+        end("tool_calls"),
+    });
 }
 
 test "wire chat: request body" {

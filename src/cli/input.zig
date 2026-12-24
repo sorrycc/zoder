@@ -373,6 +373,14 @@ test "headless input: reader keeps lines apart and ends" {
     try std.testing.expectEqualStrings("[one][][two][last]", S.out.items);
 }
 
+test "headless input: lone surrogate in stream-json becomes U+FFFD" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try parseLine(arena.allocator(), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi \\ud83d\"}}");
+    try std.testing.expect(got == .user);
+    try std.testing.expectEqualStrings("hi \u{FFFD}", got.user[0].text.text);
+}
+
 test "fuzz headless input" {
     try std.testing.fuzz({}, struct {
         fn one(_: void, s: *std.testing.Smith) !void {

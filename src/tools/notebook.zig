@@ -664,3 +664,11 @@ test "notebook: detectFormat, parseCellId, and createPatchAndStat" {
         p_same.file_diff,
     );
 }
+
+test "notebook: lone surrogate in cell source parses with U+FFFD" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cells = try parseForRead(arena.allocator(), "{\"cells\":[{\"cell_type\":\"markdown\",\"id\":\"c1\",\"source\":[\"hi \\ud83d\"]}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":0}");
+    try testing.expectEqual(@as(usize, 1), cells.len);
+    try testing.expectEqualStrings("hi \u{FFFD}", cells[0].source);
+}

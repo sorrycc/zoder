@@ -560,3 +560,14 @@ test "resume: listing sessions" {
     // Names are not accepted by find (--resume matches only UUID or list index).
     try std.testing.expect(try find(a, io, data, "/w", "Shared Name") == null);
 }
+
+test "resume: session line with lone surrogate loads with U+FFFD" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const line =
+        "{\"type\":\"user\",\"uuid\":\"11111111-1111-4111-8111-111111111111\",\"parentUuid\":null,\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi \\ud83d\"}}\n";
+    const loaded = try parse(arena.allocator(), line);
+    try std.testing.expectEqual(@as(usize, 0), loaded.bad_lines);
+    try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
+    try std.testing.expectEqualStrings("hi \u{FFFD}", loaded.entries[0].message.blocks[0].text.text);
+}

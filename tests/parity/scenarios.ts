@@ -2187,4 +2187,210 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
       },
     ] satisfies Scenario[];
   })(),
+  // ---- N1 split surrogates
+  {
+    name: 'surrogate-split-chat',
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      {
+        body:
+          chat.thinking('think \ud83d') +
+          chat.thinking('') +
+          chat.thinking('\ude00') +
+          chat.text('hi \ud83d') +
+          chat.delta({}) +
+          chat.text('\ude00!') +
+          chat.tool(0, 'call_s1', 'Bash', '{"command":"printf \'%s\' \'ok \ud83d') +
+          chat.args(0, '') +
+          chat.args(0, '\ude00\'"}') +
+          chat.end('tool_calls'),
+      },
+      say('done 😀'),
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'surrogate-split-messages',
+    args: ['-p', 'hi', '--yolo'],
+    provider: thinkingClaude,
+    replies: [
+      {
+        body:
+          messages.start() +
+          event({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } }) +
+          event({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'think \ud83d' } }) +
+          event({ type: 'ping' }) +
+          event({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '\ude00' } }) +
+          event({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig' } }) +
+          event({ type: 'content_block_stop', index: 0 }) +
+          event({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }) +
+          event({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'hi \ud83d' } }) +
+          event({ type: 'ping' }) +
+          event({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '\ude00!' } }) +
+          event({ type: 'content_block_stop', index: 1 }) +
+          event({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'toolu_s1', name: 'Bash', input: {} } }) +
+          event({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"command":"printf \'%s\' \'ok \ud83d' } }) +
+          event({ type: 'ping' }) +
+          event({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '\ude00\'"}' } }) +
+          event({ type: 'content_block_stop', index: 2 }) +
+          messages.end('tool_use'),
+      },
+      { body: messages.start() + messages.text(0, 'done 😀') + messages.end() },
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'surrogate-split-responses',
+    args: ['-p', 'hi', '--yolo'],
+    provider: gpt,
+    replies: [
+      {
+        body:
+          responses.start() +
+          event({ type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_0', summary: [] } }) +
+          event({ type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'rs_0', summary_index: 0, delta: 'think \ud83d' }) +
+          event({ type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'rs_0', summary_index: 0, delta: '\ude00' }) +
+          event({ type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'rs_0', summary: [{ type: 'summary_text', text: 'think 😀' }], encrypted_content: 'enc' } }) +
+          event({ type: 'response.output_item.added', output_index: 1, item: { type: 'message', id: 'item_1', role: 'assistant', content: [] } }) +
+          event({ type: 'response.output_text.delta', output_index: 1, item_id: 'item_1', content_index: 0, delta: 'hi \ud83d' }) +
+          event({ type: 'response.output_text.delta', output_index: 1, item_id: 'item_1', content_index: 0, delta: '\ude00!' }) +
+          event({ type: 'response.output_item.done', output_index: 1, item: { type: 'message', id: 'item_1', role: 'assistant', content: [{ type: 'output_text', text: 'hi 😀!' }] } }) +
+          event({ type: 'response.output_item.added', output_index: 2, item: { type: 'function_call', id: 'fc_2', call_id: 'call_s1', name: 'Bash', arguments: '' } }) +
+          event({ type: 'response.function_call_arguments.delta', output_index: 2, item_id: 'fc_2', delta: '{"command":"printf \'%s\' \'ok \ud83d' }) +
+          event({ type: 'response.function_call_arguments.delta', output_index: 2, item_id: 'fc_2', delta: '\ude00\'"}' }) +
+          event({ type: 'response.output_item.done', output_index: 2, item: { type: 'function_call', id: 'fc_2', call_id: 'call_s1', name: 'Bash', arguments: '{"command":"printf \'%s\' \'ok 😀\'"}' } }) +
+          responses.end(),
+      },
+      { body: responses.start() + responses.text(0, 'done 😀') + responses.end() },
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'surrogate-split-gemini',
+    args: ['-p', 'hi'],
+    provider: google,
+    replies: [
+      {
+        body:
+          gemini.parts([{ text: 'think \ud83d', thought: true }]) +
+          gemini.parts([{ text: '' }]) +
+          gemini.parts([{ text: '\ude00', thought: true }]) +
+          gemini.parts([{ text: 'hi \ud83d' }]) +
+          gemini.parts([{ text: '\ude00!' }], 'STOP'),
+      },
+    ],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'surrogate-split-partial',
+    args: ['-p', 'hi', '--include-partial-messages', '--yolo'],
+    differs: ['stdout'],
+    replies: [
+      {
+        body:
+          chat.text('hi \ud83d') +
+          chat.text('\ude00!') +
+          chat.tool(0, 'call_p1', 'Bash', '{"command":"printf \'%s\' \'go \ud83d') +
+          chat.args(0, '\ude00\'"}') +
+          chat.end('tool_calls'),
+      },
+      say('done 😀'),
+    ],
+    exit: 0,
+    requests: 2,
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const raw = JSON.stringify(zig.stdout);
+      if (/\\ud[89abcef][0-9a-f]{2}/i.test(raw)) errs.push(`zig stdout contains lone surrogate escape: ${raw.slice(0, 300)}`);
+      const textDeltas = zig.stdout
+        .filter((f: any) => f.type === 'stream_event' && f.event?.type === 'content_block_delta' && f.event?.delta?.type === 'text_delta')
+        .map((f: any) => f.event.delta.text);
+      if (textDeltas.slice(0, 2).join('') !== 'hi 😀!') errs.push(`unexpected text deltas: ${JSON.stringify(textDeltas)}`);
+      const jsonDeltas = zig.stdout
+        .filter((f: any) => f.type === 'stream_event' && f.event?.type === 'content_block_delta' && f.event?.delta?.type === 'input_json_delta')
+        .map((f: any) => f.event.delta.partial_json);
+      if (jsonDeltas.join('') !== '{"command":"printf \'%s\' \'go 😀\'"}') errs.push(`unexpected input_json deltas: ${JSON.stringify(jsonDeltas)}`);
+      const assistants = zig.stdout.filter((f: any) => f.type === 'assistant');
+      const firstText = assistants[0]?.message?.content?.[0]?.text;
+      if (firstText !== 'hi 😀!') errs.push(`unexpected assistant text: ${JSON.stringify(firstText)}`);
+      const toolCmd = assistants[1]?.message?.content?.[0]?.input?.command;
+      if (toolCmd !== "printf '%s' 'go 😀'") errs.push(`unexpected assistant tool input: ${JSON.stringify(toolCmd)}`);
+      const toolRes = zig.stdout.find((f: any) => f.type === 'user')?.message?.content?.[0]?.content;
+      if (toolRes !== 'go 😀') errs.push(`unexpected tool result: ${JSON.stringify(toolRes)}`);
+      const result = zig.stdout.find((f: any) => f.type === 'result');
+      if (result?.result !== 'done 😀') errs.push(`unexpected result: ${JSON.stringify(result?.result)}`);
+      return errs;
+    },
+  },
+  {
+    name: 'surrogate-lone-text',
+    args: ['-p', 'hi'],
+    format: 'text',
+    replies: [{ body: chat.text('a\ud83db') + chat.text('c\ud83d') + chat.end() }],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'surrogate-lone-stream-and-tool',
+    args: ['-p', 'hi', '--yolo'],
+    differs: ['stdout', 'request'],
+    replies: [
+      {
+        body:
+          chat.text('a\ud83db') +
+          chat.tool(0, 'call_l1', 'Bash', '{"command":"printf \'%s\' \'\\ud83d\'"}') +
+          chat.end('tool_calls'),
+      },
+      say('after lone'),
+    ],
+    exit: 0,
+    requests: 2,
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const raw = JSON.stringify({ stdout: zig.stdout, requests: zig.requests });
+      if (/\\ud[89abcef][0-9a-f]{2}/i.test(raw)) errs.push('zig output or request contains lone surrogate escape');
+      const assistants = zig.stdout.filter((f: any) => f.type === 'assistant');
+      const firstText = assistants[0]?.message?.content?.[0]?.text;
+      if (firstText !== 'a\uFFFDb') errs.push(`expected first assistant text with U+FFFD, got ${JSON.stringify(firstText)}`);
+      const toolInput = assistants[1]?.message?.content?.[0]?.input?.command;
+      if (toolInput !== "printf '%s' '\uFFFD'") errs.push(`expected tool input with U+FFFD, got ${JSON.stringify(toolInput)}`);
+      const toolRes = zig.stdout.find((f: any) => f.type === 'user')?.message?.content?.[0];
+      if (toolRes?.is_error) errs.push(`tool failed unexpectedly: ${JSON.stringify(toolRes)}`);
+      if (toolRes?.content !== '\uFFFD') errs.push(`expected tool stdout U+FFFD, got ${JSON.stringify(toolRes?.content)}`);
+      return errs;
+    },
+  },
+  {
+    name: 'surrogate-external-inputs',
+    args: [...streamIn, '--yolo'],
+    differs: ['stdout', 'request'],
+    stdin: '{"type":"user","message":{"role":"user","content":"read nb \\ud83d"}}\n',
+    settings: {
+      env: { SURROGATE_NOTE: 'cfg \ud83d' },
+      ...hooks({
+        PostToolUse: [sh(`printf '%s\\n' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"hook \\ud83d"}}'`)],
+      }),
+    },
+    files: {
+      'nb.ipynb': '{"cells":[{"cell_type":"markdown","id":"c1","source":["cell \\ud83d"]}],"metadata":{},"nbformat":4,"nbformat_minor":0}\n',
+    },
+    replies: [use(['Read', { file_path: '<ws>/nb.ipynb' }]), say('all read')],
+    exit: 0,
+    requests: 2,
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const req0 = JSON.stringify(zig.requests[0]?.body ?? {});
+      if (!req0.includes('read nb \uFFFD')) errs.push(`request[0] missing U+FFFD user prompt: ${req0.slice(-300)}`);
+      const req1 = JSON.stringify(zig.requests[1]?.body ?? {});
+      if (!req1.includes('cell \uFFFD')) errs.push('request[1] missing notebook cell with U+FFFD');
+      if (!req1.includes('hook \uFFFD')) errs.push('request[1] missing hook context with U+FFFD');
+      const result = zig.stdout.find((f: any) => f.type === 'result');
+      if (result?.result !== 'all read') errs.push(`unexpected result: ${JSON.stringify(result)}`);
+      return errs;
+    },
+  },
 ];

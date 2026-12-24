@@ -180,7 +180,7 @@ pub const Decoder = struct {
         const g = d.g;
         const v = try common.parseEvent(g, d.op, data);
         if (json.get(v, "error")) |e| if (e == .object) {
-            const text = json.strOr(e, "message", "unknown error");
+            const text = try json.sanitizeWtf8(g.arena, json.strOr(e, "message", "unknown error"));
             // The code is the HTTP status the request would have had.
             g.failure = .{ .stream = .{
                 .message = try std.fmt.allocPrint(g.arena, "Gemini stream error: {s}", .{text}),
@@ -318,6 +318,32 @@ test "wire gemini: limits, refusals, cuts and errors" {
     try expectDecode("start(,fallback,in=8)\ndone refusal in=8 out=3 read=0 write=0 blocks=0\n", &.{frame("", "SAFETY")});
     try expectDecode("start(,fallback,in=8)\nopen0 text\ndelta0 text x\n", &.{frame("{\"text\":\"x\"}", "")});
     try expectDecode("Failed: Gemini stream error: m\n", &.{"{\"error\":{\"message\":\"m\"}}"});
+}
+
+test "wire gemini: split and lone surrogates in thinking, text, and function args" {
+    try expectDecode(
+        "start(,fallback,in=8)\n" ++
+            "open0 thinking\n" ++
+            "delta0 thinking t \n" ++
+            "delta0 thinking 😀\n" ++
+            "block0 thinking(t 😀,-)\n" ++
+            "open1 text\n" ++
+            "delta1 text hi \n" ++
+            "delta1 text 😀\n" ++
+            "delta1 text \u{FFFD}\n" ++
+            "block1 text(hi 😀\u{FFFD})\n" ++
+            "open2 tool_use\n" ++
+            "delta2 input_json {\"msg\":\"\u{FFFD}\"}\n" ++
+            "block2 tool(gemini-tool-2-r,Echo,{\"msg\":\"\u{FFFD}\"})\n" ++
+            "done tool_use in=8 out=3 read=0 write=0 blocks=3\n",
+        &.{
+        frame("{\"text\":\"t \\ud83d\",\"thought\":true}", ""),
+        frame("{\"text\":\"\"}", ""),
+        frame("{\"text\":\"\\ude00\",\"thought\":true}", ""),
+        frame("{\"text\":\"hi \\ud83d\"}", ""),
+        frame("{\"text\":\"\\ude00\\ud83d\"}", ""),
+        frame("{\"functionCall\":{\"name\":\"Echo\",\"args\":{\"msg\":\"\\ud83d\"}}}", "STOP"),
+    });
 }
 
 test "wire gemini: request body and URL" {

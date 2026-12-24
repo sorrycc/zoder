@@ -39,15 +39,13 @@ fn checkDepth(text: []const u8) error{TooDeep}!void {
 }
 
 pub fn parse(arena: Allocator, text: []const u8) !Value {
-    try checkDepth(text);
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
+    return parseTolerant(arena, text, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
 }
 
 /// Like `parse`, keeping every JSON number as `.number_string` so serialization
 /// preserves original spelling (e.g. `1.0`, `1e-5`).
 pub fn parsePreserveNumbers(arena: Allocator, text: []const u8) !Value {
-    try checkDepth(text);
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{
+    return parseTolerant(arena, text, .{
         .allocate = .alloc_always,
         .duplicate_field_behavior = .use_last,
         .parse_numbers = false,
@@ -57,8 +55,393 @@ pub fn parsePreserveNumbers(arena: Allocator, text: []const u8) !Value {
 /// Zero-copy parse: unescaped string values and keys borrow directly from
 /// `text`, which must outlive the returned Value (e.g. both live in the same arena).
 pub fn parseBorrowed(arena: Allocator, text: []const u8) !Value {
+    return parseTolerant(arena, text, .{ .allocate = .alloc_if_needed, .duplicate_field_behavior = .use_last });
+}
+
+/// Like `parse`, but preserves lone UTF-16 surrogate escapes (`\uD800`..`\uDFFF`)
+/// in string values as 3-byte WTF-8 sequences (`ED A0 80`..`ED BF BF`) so a
+/// streaming consumer can join halves split across events. Object keys always
+/// remain valid UTF-8 (lone surrogates become U+FFFD).
+pub fn parsePreservingSurrogates(arena: Allocator, text: []const u8) !Value {
     try checkDepth(text);
-    return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_if_needed, .duplicate_field_behavior = .use_last });
+    const opts: std.json.ParseOptions = .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last };
+    return std.json.parseFromSliceLeaky(Value, arena, text, opts) catch |e| {
+        if (e != error.SyntaxError) return e;
+        const rewritten = (try rewriteLoneSurrogates(arena, text, .stuff_nul)) orelse return e;
+        var v = try std.json.parseFromSliceLeaky(Value, arena, rewritten, opts);
+        try unstuffValue(arena, &v);
+        return v;
+    };
+}
+
+fn parseTolerant(arena: Allocator, text: []const u8, opts: std.json.ParseOptions) !Value {
+    try checkDepth(text);
+    return std.json.parseFromSliceLeaky(Value, arena, text, opts) catch |e| {
+        if (e != error.SyntaxError) return e;
+        const fixed = (try rewriteLoneSurrogates(arena, text, .replace_fffd)) orelse return e;
+        return std.json.parseFromSliceLeaky(Value, arena, fixed, opts);
+    };
+}
+
+const RewriteMode = enum { replace_fffd, stuff_nul };
+
+fn parseHex4(s: []const u8) ?u16 {
+    if (s.len < 4) return null;
+    var v: u16 = 0;
+    inline for (0..4) |k| {
+        const d: u16 = switch (s[k]) {
+            '0'...'9' => s[k] - '0',
+            'a'...'f' => s[k] - 'a' + 10,
+            'A'...'F' => s[k] - 'A' + 10,
+            else => return null,
+        };
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+fn isValidSurrogatePairAt(text: []const u8, i: usize, code1: u16) bool {
+    if (!std.unicode.utf16IsHighSurrogate(code1)) return false;
+    if (i + 12 > text.len or text[i + 6] != '\\' or text[i + 7] != 'u') return false;
+    const code2 = parseHex4(text[i + 8 ..]) orelse return false;
+    return std.unicode.utf16IsLowSurrogate(code2);
+}
+
+fn hasLoneSurrogateEscape(text: []const u8) bool {
+    var in_string = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (!in_string) {
+            if (c == '"') in_string = true;
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            in_string = false;
+            i += 1;
+            continue;
+        }
+        if (c != '\\') {
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= text.len) return false;
+        if (text[i + 1] != 'u') {
+            i += 2;
+            continue;
+        }
+        const code1 = parseHex4(text[i + 2 ..]) orelse {
+            i += 2;
+            continue;
+        };
+        if (std.unicode.utf16IsHighSurrogate(code1)) {
+            if (isValidSurrogatePairAt(text, i, code1)) {
+                i += 12;
+                continue;
+            }
+            return true;
+        }
+        if (std.unicode.utf16IsLowSurrogate(code1)) return true;
+        i += 6;
+    }
+    return false;
+}
+
+/// Rewrites unpaired `\uD800`..`\uDFFF` escapes inside JSON string literals.
+/// Returns `null` without allocating if `text` contains no unpaired surrogate escapes.
+fn rewriteLoneSurrogates(arena: Allocator, text: []const u8, comptime mode: RewriteMode) Allocator.Error!?[]const u8 {
+    if (!hasLoneSurrogateEscape(text)) return null;
+    const cap = if (mode == .replace_fffd) text.len else text.len + 16;
+    var out: std.ArrayList(u8) = try .initCapacity(arena, cap);
+    var in_string = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (!in_string) {
+            if (c == '"') in_string = true;
+            try out.append(arena, c);
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            in_string = false;
+            try out.append(arena, c);
+            i += 1;
+            continue;
+        }
+        if (c != '\\') {
+            try out.append(arena, c);
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= text.len) {
+            try out.append(arena, c);
+            i += 1;
+            continue;
+        }
+        if (text[i + 1] != 'u') {
+            try out.appendSlice(arena, text[i .. i + 2]);
+            i += 2;
+            continue;
+        }
+        const code1 = parseHex4(text[i + 2 ..]) orelse {
+            try out.appendSlice(arena, text[i .. i + 2]);
+            i += 2;
+            continue;
+        };
+        if (mode == .stuff_nul and code1 == 0) {
+            try out.appendSlice(arena, "\\u00000");
+            i += 6;
+            continue;
+        }
+        if (std.unicode.utf16IsHighSurrogate(code1)) {
+            if (isValidSurrogatePairAt(text, i, code1)) {
+                try out.appendSlice(arena, text[i .. i + 12]);
+                i += 12;
+                continue;
+            }
+            if (mode == .replace_fffd) {
+                try out.appendSlice(arena, "\\ufffd");
+            } else {
+                var buf: [10]u8 = undefined;
+                const tag = std.fmt.bufPrint(&buf, "\\u0000{x:0>4}", .{code1}) catch unreachable;
+                try out.appendSlice(arena, tag);
+            }
+            i += 6;
+            continue;
+        }
+        if (std.unicode.utf16IsLowSurrogate(code1)) {
+            if (mode == .replace_fffd) {
+                try out.appendSlice(arena, "\\ufffd");
+            } else {
+                var buf: [10]u8 = undefined;
+                const tag = std.fmt.bufPrint(&buf, "\\u0000{x:0>4}", .{code1}) catch unreachable;
+                try out.appendSlice(arena, tag);
+            }
+            i += 6;
+            continue;
+        }
+        try out.appendSlice(arena, text[i .. i + 6]);
+        i += 6;
+    }
+    return out.items;
+}
+
+/// Encodes a UTF-16 surrogate code unit (`0xD800`..`0xDFFF`) as 3-byte WTF-8.
+pub fn encodeWtf8Surrogate(unit: u16) [3]u8 {
+    std.debug.assert(unit >= 0xD800 and unit <= 0xDFFF);
+    return .{
+        0xED,
+        @intCast(0x80 | ((unit >> 6) & 0x3F)),
+        @intCast(0x80 | (unit & 0x3F)),
+    };
+}
+
+/// Decodes a 3-byte WTF-8 surrogate at the start of `s`, or null.
+pub fn decodeWtf8Surrogate(s: []const u8) ?u16 {
+    if (s.len < 3 or s[0] != 0xED) return null;
+    if (s[1] < 0xA0 or s[1] > 0xBF) return null;
+    if (s[2] < 0x80 or s[2] > 0xBF) return null;
+    return (@as(u16, 0xD) << 12) | (@as(u16, s[1] & 0x3F) << 6) | @as(u16, s[2] & 0x3F);
+}
+
+/// Whether `s` contains any 3-byte WTF-8 lone surrogate sequence.
+pub fn hasWtf8Surrogate(s: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, s, i, 0xED)) |pos| {
+        if (decodeWtf8Surrogate(s[pos..]) != null) return true;
+        i = pos + 1;
+    }
+    return false;
+}
+
+/// Joins split UTF-16 surrogate halves across chunks and converts any unpaired
+/// surrogate into U+FFFD so emitted slices are always valid UTF-8.
+pub const SurrogateJoiner = struct {
+    pending_high: ?u16 = null,
+
+    pub fn push(j: *SurrogateJoiner, arena: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
+        if (s.len == 0) return;
+        if (j.pending_high == null and !hasWtf8Surrogate(s)) {
+            try out.appendSlice(arena, s);
+            return;
+        }
+        var i: usize = 0;
+        if (j.pending_high) |hi| {
+            j.pending_high = null;
+            if (decodeWtf8Surrogate(s)) |u| {
+                if (std.unicode.utf16IsLowSurrogate(u)) {
+                    var buf: [4]u8 = undefined;
+                    const cp = std.unicode.utf16DecodeSurrogatePair(&.{ hi, u }) catch unreachable;
+                    const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+                    try out.appendSlice(arena, buf[0..n]);
+                    i = 3;
+                } else {
+                    try out.appendSlice(arena, "\u{FFFD}");
+                }
+            } else {
+                try out.appendSlice(arena, "\u{FFFD}");
+            }
+        }
+        while (i < s.len) {
+            const pos = std.mem.findScalarPos(u8, s, i, 0xED) orelse {
+                try out.appendSlice(arena, s[i..]);
+                return;
+            };
+            const u = decodeWtf8Surrogate(s[pos..]) orelse {
+                try out.appendSlice(arena, s[i .. pos + 1]);
+                i = pos + 1;
+                continue;
+            };
+            if (pos > i) try out.appendSlice(arena, s[i..pos]);
+            i = pos + 3;
+            if (std.unicode.utf16IsHighSurrogate(u)) {
+                if (i == s.len) {
+                    j.pending_high = u;
+                    return;
+                }
+                if (decodeWtf8Surrogate(s[i..])) |lo| {
+                    if (std.unicode.utf16IsLowSurrogate(lo)) {
+                        var buf: [4]u8 = undefined;
+                        const cp = std.unicode.utf16DecodeSurrogatePair(&.{ u, lo }) catch unreachable;
+                        const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+                        try out.appendSlice(arena, buf[0..n]);
+                        i += 3;
+                        continue;
+                    }
+                }
+                try out.appendSlice(arena, "\u{FFFD}");
+            } else {
+                try out.appendSlice(arena, "\u{FFFD}");
+            }
+        }
+    }
+
+    pub fn flush(j: *SurrogateJoiner, arena: Allocator, out: *std.ArrayList(u8)) Allocator.Error!bool {
+        if (j.pending_high == null) return false;
+        j.pending_high = null;
+        try out.appendSlice(arena, "\u{FFFD}");
+        return true;
+    }
+};
+
+/// Collapses any adjacent WTF-8 surrogate pairs in `s` into valid UTF-8 and
+/// replaces any remaining lone surrogate with U+FFFD. Returns `s` untouched
+/// without allocating when it contains no WTF-8 surrogates.
+pub fn sanitizeWtf8(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    if (!hasWtf8Surrogate(s)) return s;
+    var j: SurrogateJoiner = .{};
+    var out: std.ArrayList(u8) = try .initCapacity(arena, s.len);
+    try j.push(arena, &out, s);
+    _ = try j.flush(arena, &out);
+    return out.items;
+}
+
+/// Recursively sanitizes any WTF-8 surrogates inside `v` into valid UTF-8.
+pub fn sanitizeValue(arena: Allocator, v: Value) Allocator.Error!Value {
+    if (!valueHasWtf8(v)) return v;
+    return sanitizeValueInner(arena, v);
+}
+
+fn sanitizeValueInner(arena: Allocator, v: Value) Allocator.Error!Value {
+    return switch (v) {
+        .string => |s| .{ .string = try sanitizeWtf8(arena, s) },
+        .array => |xs| blk: {
+            var out = try Array.initCapacity(arena, xs.items.len);
+            for (xs.items) |x| out.appendAssumeCapacity(try sanitizeValueInner(arena, x));
+            break :blk .{ .array = out };
+        },
+        .object => |o| blk: {
+            var out: ObjectMap = .empty;
+            try out.ensureTotalCapacity(arena, o.count());
+            for (o.keys(), o.values()) |k, val| {
+                try out.put(arena, try sanitizeWtf8(arena, k), try sanitizeValueInner(arena, val));
+            }
+            break :blk .{ .object = out };
+        },
+        else => v,
+    };
+}
+
+fn valueHasWtf8(v: Value) bool {
+    return switch (v) {
+        .string => |s| hasWtf8Surrogate(s),
+        .array => |xs| blk: {
+            for (xs.items) |x| if (valueHasWtf8(x)) break :blk true;
+            break :blk false;
+        },
+        .object => |o| blk: {
+            for (o.keys(), o.values()) |k, val| {
+                if (hasWtf8Surrogate(k) or valueHasWtf8(val)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn unstuffString(arena: Allocator, s: []const u8, comptime preserve_surrogates: bool) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, s, 0) == null) return s;
+    var out: std.ArrayList(u8) = try .initCapacity(arena, s.len);
+    var i: usize = 0;
+    while (i < s.len) {
+        const pos = std.mem.findScalarPos(u8, s, i, 0) orelse {
+            try out.appendSlice(arena, s[i..]);
+            break;
+        };
+        if (pos > i) try out.appendSlice(arena, s[i..pos]);
+        if (pos + 1 < s.len and s[pos + 1] == '0') {
+            try out.append(arena, 0);
+            i = pos + 2;
+        } else if (pos + 5 <= s.len) {
+            if (parseHex4(s[pos + 1 .. pos + 5])) |u| {
+                if (u >= 0xD800 and u <= 0xDFFF) {
+                    if (preserve_surrogates) {
+                        const bytes = encodeWtf8Surrogate(u);
+                        try out.appendSlice(arena, &bytes);
+                    } else {
+                        try out.appendSlice(arena, "\u{FFFD}");
+                    }
+                    i = pos + 5;
+                    continue;
+                }
+            }
+            try out.append(arena, 0);
+            i = pos + 1;
+        } else {
+            try out.append(arena, 0);
+            i = pos + 1;
+        }
+    }
+    return out.items;
+}
+
+fn unstuffValue(arena: Allocator, v: *Value) Allocator.Error!void {
+    switch (v.*) {
+        .string => |*s| s.* = try unstuffString(arena, s.*, true),
+        .array => |*a| for (a.items) |*x| try unstuffValue(arena, x),
+        .object => |*o| {
+            var key_needs_unstuff = false;
+            for (o.keys()) |k| if (std.mem.findScalar(u8, k, 0) != null) {
+                key_needs_unstuff = true;
+                break;
+            };
+            if (!key_needs_unstuff) {
+                for (o.values()) |*val| try unstuffValue(arena, val);
+                return;
+            }
+            var rebuilt: ObjectMap = .empty;
+            try rebuilt.ensureTotalCapacity(arena, o.count());
+            for (o.keys(), o.values()) |k, val| {
+                var next_val = val;
+                try unstuffValue(arena, &next_val);
+                try rebuilt.put(arena, try unstuffString(arena, k, false), next_val);
+            }
+            o.* = rebuilt;
+        },
+        else => {},
+    }
 }
 
 pub fn parseBorrowedOrNull(arena: Allocator, text: []const u8) ?Value {
@@ -380,6 +763,11 @@ pub fn writeString(w: *std.Io.Writer, s: []const u8) !void {
             '\t' => try w.writeAll("\\t"),
             0...8, 11, 12, 14...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
             else => {
+                if (decodeWtf8Surrogate(s[i..]) != null) {
+                    try w.writeAll("\u{FFFD}");
+                    i += 3;
+                    continue;
+                }
                 const n = std.unicode.utf8ByteSequenceLength(c) catch {
                     try w.writeAll("\u{FFFD}");
                     i += 1;
@@ -533,4 +921,99 @@ test "tuples become arrays" {
     const a = arena.allocator();
     const v = try object(a, .{ .@"enum" = .{ "fresh", "fork" }, .required = .{"task"}, .m = .{ 1, .{ .k = true } } });
     try std.testing.expectEqualStrings("{\"enum\":[\"fresh\",\"fork\"],\"m\":[1,{\"k\":true}],\"required\":[\"task\"]}", try stringify(a, v));
+}
+
+test "json: lone surrogates become U+FFFD in parse, parseBorrowed, and parsePreserveNumbers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Lone high, lone low, valid pair, high+high+low, uppercase, escaped backslash, Hangul 힣 (ED 9E A3).
+    const doc =
+        \\{"hi":"a\ud83db","lo":"c\ude00d","pair":"\ud83d\ude00","hhl":"\uD83D\uD83D\uDE00","esc":"\\ud83d","bs":"\\\ud83d","hangul":"\ud83d힣","num":1.0,"\ud83d":"key"}
+    ;
+    for ([_]Value{
+        try parse(a, doc),
+        try parseBorrowed(a, doc),
+        try parsePreserveNumbers(a, doc),
+    }) |v| {
+        try std.testing.expectEqualStrings("a\u{FFFD}b", str(v, "hi"));
+        try std.testing.expectEqualStrings("c\u{FFFD}d", str(v, "lo"));
+        try std.testing.expectEqualStrings("😀", str(v, "pair"));
+        try std.testing.expectEqualStrings("\u{FFFD}😀", str(v, "hhl"));
+        try std.testing.expectEqualStrings("\\ud83d", str(v, "esc"));
+        try std.testing.expectEqualStrings("\\\u{FFFD}", str(v, "bs"));
+        try std.testing.expectEqualStrings("\u{FFFD}힣", str(v, "hangul"));
+        try std.testing.expectEqualStrings("key", str(v, "\u{FFFD}"));
+    }
+    const preserved = try parsePreserveNumbers(a, doc);
+    try std.testing.expectEqualStrings("1.0", get(preserved, "num").?.number_string);
+}
+
+test "json: parsePreservingSurrogates keeps WTF-8 halves and literal NULs distinct" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const v = try parsePreservingSurrogates(a, "{\"s\":\"\\u0000\\ud83d\\u0000d83d\\ude00\",\"\\ud83d\":\"k\"}");
+    const s = str(v, "s");
+    const want = "\x00" ++ encodeWtf8Surrogate(0xD83D) ++ "\x00d83d" ++ encodeWtf8Surrogate(0xDE00);
+    try std.testing.expectEqualStrings(want, s);
+    try std.testing.expectEqualStrings("k", str(v, "\u{FFFD}"));
+
+    // writeString turns a 3-byte WTF-8 surrogate into one U+FFFD, not three, and keeps Hangul intact.
+    const quoted = try quote(a, &encodeWtf8Surrogate(0xD83D) ++ "힣");
+    try std.testing.expectEqualStrings("\"\u{FFFD}힣\"", quoted);
+}
+
+test "json: broken JSON still fails even alongside lone surrogates" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{
+        "\"\\u\"",
+        "\"\\ud83\"",
+        "\"\\ud83g\"",
+        "\"\\ud83d\\\"",
+        "{\"a\":\"\\ud83d\",}",
+        "{\"a\":\"\\ud83d\" \"b\":1}",
+        "{\"a\":\"\\ud83d\\x\"}",
+        "{\"a\":\"\\ud83d\n\"}",
+        "\\ud83d",
+        "{\"a\":\"\\ud83d\x00\"}",
+    }) |bad| {
+        try std.testing.expect(parse(a, bad) == error.SyntaxError or parse(a, bad) == error.UnexpectedEndOfInput or parse(a, bad) == error.UnexpectedToken);
+        try std.testing.expect(parsePreservingSurrogates(a, bad) == error.SyntaxError or parsePreservingSurrogates(a, bad) == error.UnexpectedEndOfInput or parsePreservingSurrogates(a, bad) == error.UnexpectedToken);
+    }
+}
+
+test "json: SurrogateJoiner joins across chunks and flushes lone halves" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const hi = encodeWtf8Surrogate(0xD83D);
+    const lo1 = encodeWtf8Surrogate(0xDE00);
+    const lo2 = encodeWtf8Surrogate(0xDE01);
+
+    // Split pair with empty chunk, chained split, high+high+low, Hangul after pending high, trailing high.
+    var j: SurrogateJoiner = .{};
+    var out: std.ArrayList(u8) = .empty;
+    try j.push(a, &out, "hi " ++ &hi);
+    try std.testing.expectEqualStrings("hi ", out.items);
+    try j.push(a, &out, "");
+    try j.push(a, &out, &lo1 ++ &hi);
+    try std.testing.expectEqualStrings("hi 😀", out.items);
+    try j.push(a, &out, &lo2 ++ &hi);
+    try std.testing.expectEqualStrings("hi 😀😁", out.items);
+    try j.push(a, &out, &hi);
+    try std.testing.expectEqualStrings("hi 😀😁\u{FFFD}", out.items);
+    try j.push(a, &out, &lo1 ++ &hi);
+    try std.testing.expectEqualStrings("hi 😀😁\u{FFFD}😀", out.items);
+    try j.push(a, &out, "힣" ++ &hi);
+    try std.testing.expectEqualStrings("hi 😀😁\u{FFFD}😀\u{FFFD}힣", out.items);
+    try std.testing.expect(try j.flush(a, &out));
+    try std.testing.expectEqualStrings("hi 😀😁\u{FFFD}😀\u{FFFD}힣\u{FFFD}", out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
 }

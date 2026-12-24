@@ -345,7 +345,7 @@ pub const Decoder = struct {
         const kind = json.str(v, "type");
         if (eql(u8, kind, "message_start")) {
             const message = json.get(v, "message") orelse .null;
-            const id = json.str(message, "id");
+            const id = try json.sanitizeWtf8(g.arena, json.str(message, "id"));
             if (d.message_id) |old| {
                 const blank = std.mem.trim(u8, old, " ").len == 0 or std.mem.trim(u8, id, " ").len == 0;
                 if (!d.replaceable or blank or eql(u8, old, id)) return g.protocolError("Unexpected repeated Messages message_start");
@@ -518,6 +518,42 @@ test "wire messages: errors and restarts" {
     // `restart` drops the first attempt from the output.
     try expectDecode("start(b,c,in=12)\n", &(thought ++ .{started("b")}));
     try expectDecode("start(a,c,in=12)\nopen0 text\nProtocol: Unexpected repeated Messages message_start\n", &.{ started("a"), open("0", "{\"type\":\"text\",\"text\":\"\"}"), started("b") });
+}
+
+test "wire messages: split and lone surrogates across ping gaps" {
+    try expectDecode(
+        "start(a,c,in=12)\n" ++
+            "open0 thinking\n" ++
+            "delta0 thinking t \n" ++
+            "delta0 thinking 😀\n" ++
+            "block0 thinking(t 😀,-)\n" ++
+            "open1 text\n" ++
+            "delta1 text hi \n" ++
+            "delta1 text 😀\n" ++
+            "delta1 text \u{FFFD}\n" ++
+            "block1 text(hi 😀\u{FFFD})\n" ++
+            "open2 tool_use\n" ++
+            "delta2 input_json {\"x\":\"\n" ++
+            "delta2 input_json 😀\"}\n" ++
+            "block2 tool(t1,Echo,{\"x\":\"😀\"})\n" ++
+            "done tool_use in=12 out=5 read=3 write=2 blocks=3\n",
+        &(.{
+        started("a"),
+        open("0", "{\"type\":\"thinking\",\"thinking\":\"t \\ud83d\"}"),
+        "{\"type\":\"ping\"}",
+        piece("0", "{\"type\":\"thinking_delta\",\"thinking\":\"\\ude00\"}"),
+        closed("0"),
+        open("1", "{\"type\":\"text\",\"text\":\"\"}"),
+        piece("1", "{\"type\":\"text_delta\",\"text\":\"hi \\ud83d\"}"),
+        "{\"type\":\"ping\"}",
+        piece("1", "{\"type\":\"text_delta\",\"text\":\"\\ude00\\ud83d\"}"),
+        closed("1"),
+        open("2", "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Echo\",\"input\":{}}"),
+        piece("2", "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":\\\"\\ud83d\"}"),
+        "{\"type\":\"ping\"}",
+        piece("2", "{\"type\":\"input_json_delta\",\"partial_json\":\"\\ude00\\\"}\"}"),
+        closed("2"),
+    } ++ stopped("tool_use")));
 }
 
 test "wire messages: request body" {

@@ -217,6 +217,17 @@ test "envelope: built frames" {
     try testing.expectEqual("Unsupported control request type: \"\"".len + max_name_bytes, long.len);
 }
 
+test "envelope: lone surrogate in control message becomes U+FFFD" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"1\",\"error\":\"bad \\ud83d\"}}";
+    try testing.expectEqual(Kind.reply, classify(a, line));
+    const got = try parse(a, line);
+    try testing.expect(got == .response);
+    try testing.expectEqualStrings("bad \u{FFFD}", got.response.result.failure.message);
+}
+
 test "fuzz envelope" {
     try testing.fuzz({}, struct {
         fn one(_: void, s: *testing.Smith) !void {

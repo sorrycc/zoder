@@ -111,8 +111,10 @@ pub fn compact(arena: Allocator, v: Value) Allocator.Error![]const u8 {
 }
 
 /// Parses one stream event. Fails the stream when it is not JSON.
+/// Lone surrogate escapes stay encoded as internal WTF-8 so `Aggregator` can
+/// join halves split across consecutive deltas of the same block.
 pub fn parseEvent(g: *Aggregator, operation: []const u8, data: []const u8) Aggregator.Error!Value {
-    return json.parse(g.arena, data) catch |e| switch (e) {
+    return json.parsePreservingSurrogates(g.arena, data) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => g.protocolError(try std.fmt.allocPrint(g.arena, "{s}: invalid SSE event", .{operation})),
     };

@@ -443,6 +443,39 @@ test "wire responses: limits, refusals, cuts and errors" {
     try expectDecode("Failed: Responses request failed: server_error: m\n", &.{"{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"m\"}}}"});
 }
 
+test "wire responses: split and lone surrogates in reasoning, text, and tool arguments" {
+    try expectDecode(
+        "start(r,g,in=0)\n" ++
+            "open0 thinking\n" ++
+            "delta0 thinking t \n" ++
+            "delta0 thinking 😀\n" ++
+            "block0 thinking(t 😀,-) replay={\"id\":\"rs\",\"summary\":[{\"text\":\"t 😀\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}\n" ++
+            "open1 text\n" ++
+            "delta1 text hi \n" ++
+            "delta1 text 😀\n" ++
+            "delta1 text \u{FFFD}\n" ++
+            "block1 text(hi 😀\u{FFFD})\n" ++
+            "open2 tool_use\n" ++
+            "delta2 input_json {\"x\":\"\n" ++
+            "delta2 input_json 😀\"}\n" ++
+            "block2 tool(c1,Echo,{\"x\":\"😀\"})\n" ++
+            "done tool_use in=9 out=3 read=2 write=0 blocks=3\n",
+        &.{
+        created,
+        "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs\",\"delta\":\"t \\ud83d\"}",
+        "{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs\",\"delta\":\"\\ude00\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"t \\ud83d\\ude00\"}]}}",
+        "{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"hi \\ud83d\"}",
+        "{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"\\ude00\\ud83d\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi \\ud83d\\ude00\\ud83d\"}]}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"Echo\"}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{\\\"x\\\":\\\"\\ud83d\"}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"\\ude00\\\"}\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"Echo\",\"arguments\":\"{\\\"x\\\":\\\"\\ud83d\\ude00\\\"}\"}}",
+        completed,
+    });
+}
+
 test "wire responses: request body and URL" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -163,3 +163,12 @@ pub const EndedCont = struct {
     ctx: *anyopaque,
     func: *const fn (*anyopaque, *c.Runtime, *const Ended) void,
 };
+
+test "hooks reader: lone surrogate in JSON output becomes U+FFFD" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r: Reader = .{ .event = .PostToolUse };
+    const got = try r.read(arena.allocator(), "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"hi \\ud83d\"}}");
+    try std.testing.expect(got == .effect);
+    try std.testing.expectEqualStrings("hi \u{FFFD}", got.effect.context);
+}

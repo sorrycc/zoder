@@ -43,7 +43,9 @@ const Buffer = struct {
     kind: Kind,
     /// Text, thinking, redacted data or tool arguments.
     body: std.ArrayList(u8) = .empty,
+    body_joiner: json.SurrogateJoiner = .{},
     signature: ?std.ArrayList(u8) = null,
+    sig_joiner: json.SurrogateJoiner = .{},
     replay: ?json.Value = null,
     id: []const u8 = "",
     name: []const u8 = "",
@@ -61,16 +63,20 @@ pub fn protocolError(g: *Aggregator, message: []const u8) error{Protocol} {
     return error.Protocol;
 }
 
-pub fn streamError(g: *Aggregator, message: []const u8, code: ?[]const u8, body: []const u8) error{Failed} {
-    g.failure = .{ .stream = .{ .message = message, .code = code, .body = body } };
+pub fn streamError(g: *Aggregator, message: []const u8, code: ?[]const u8, body: []const u8) error{ Failed, OutOfMemory } {
+    g.failure = .{ .stream = .{
+        .message = try json.sanitizeWtf8(g.arena, message),
+        .code = if (code) |c| try json.sanitizeWtf8(g.arena, c) else null,
+        .body = try json.sanitizeWtf8(g.arena, body),
+    } };
     return error.Failed;
 }
 
 // ---- input from decoders ----------------------------------------------------
 
 pub fn start(g: *Aggregator, id: []const u8, model: []const u8, usage: ?types.Usage) Error!void {
-    g.id = try g.arena.dupe(u8, id);
-    g.model = try g.arena.dupe(u8, model);
+    g.id = try g.arena.dupe(u8, try json.sanitizeWtf8(g.arena, id));
+    g.model = try g.arena.dupe(u8, try json.sanitizeWtf8(g.arena, model));
     g.usage = usage orelse .{};
     try g.emit(.{ .message_start = .{ .id = g.id, .model = g.model, .usage = g.usage } });
 }
@@ -88,18 +94,26 @@ pub fn openText(g: *Aggregator, index: u32) Error!void {
 }
 
 pub fn openThinking(g: *Aggregator, index: u32, replay: ?json.Value) Error!void {
-    try g.openBlock(index, .{ .kind = .thinking, .replay = replay }, .{ .thinking = .{ .text = "", .replay = replay } });
+    const clean_replay = if (replay) |r| try json.sanitizeValue(g.arena, r) else null;
+    try g.openBlock(index, .{ .kind = .thinking, .replay = clean_replay }, .{ .thinking = .{ .text = "", .replay = clean_replay } });
 }
 
 pub fn openTool(g: *Aggregator, index: u32, id: []const u8, name: []const u8, replay: ?json.Value) Error!void {
-    const b: Buffer = .{ .kind = .tool_use, .id = try g.arena.dupe(u8, id), .name = try g.arena.dupe(u8, name), .replay = replay };
-    try g.openBlock(index, b, .{ .tool_use = .{ .id = b.id, .name = b.name, .input = json.emptyObject(), .replay = replay } });
+    const clean_replay = if (replay) |r| try json.sanitizeValue(g.arena, r) else null;
+    const b: Buffer = .{
+        .kind = .tool_use,
+        .id = try g.arena.dupe(u8, try json.sanitizeWtf8(g.arena, id)),
+        .name = try g.arena.dupe(u8, try json.sanitizeWtf8(g.arena, name)),
+        .replay = clean_replay,
+    };
+    try g.openBlock(index, b, .{ .tool_use = .{ .id = b.id, .name = b.name, .input = json.emptyObject(), .replay = clean_replay } });
 }
 
 pub fn openRedacted(g: *Aggregator, index: u32, data: []const u8, replay: ?json.Value) Error!void {
-    var b: Buffer = .{ .kind = .redacted_thinking, .replay = replay };
-    try b.body.appendSlice(g.arena, data);
-    try g.openBlock(index, b, .{ .redacted_thinking = .{ .data = b.body.items, .replay = replay } });
+    const clean_replay = if (replay) |r| try json.sanitizeValue(g.arena, r) else null;
+    var b: Buffer = .{ .kind = .redacted_thinking, .replay = clean_replay };
+    try b.body.appendSlice(g.arena, try json.sanitizeWtf8(g.arena, data));
+    try g.openBlock(index, b, .{ .redacted_thinking = .{ .data = b.body.items, .replay = clean_replay } });
 }
 
 fn openBlock(g: *Aggregator, index: u32, b: Buffer, block: types.Block) Error!void {
@@ -113,8 +127,19 @@ fn openBlock(g: *Aggregator, index: u32, b: Buffer, block: types.Block) Error!vo
 pub fn delta(g: *Aggregator, index: u32, d: types.Delta) Error!void {
     const b = g.open.getPtr(index) orelse return;
     if (b.repaired != null) return g.protocolError("Tool input received after content_block_stop");
-    const bytes = switch (d) {
-        inline else => |s| try g.arena.dupe(u8, s),
+    const raw = switch (d) {
+        inline else => |s| s,
+    };
+    const joiner = if (d == .signature) &b.sig_joiner else &b.body_joiner;
+    const bytes: []const u8 = if (raw.len == 0)
+        ""
+    else if (joiner.pending_high == null and !json.hasWtf8Surrogate(raw))
+        try g.arena.dupe(u8, raw)
+    else blk: {
+        var tmp: std.ArrayList(u8) = .empty;
+        try joiner.push(g.arena, &tmp, raw);
+        if (tmp.items.len == 0) return;
+        break :blk tmp.items;
     };
     switch (d) {
         .signature => {
@@ -135,10 +160,11 @@ pub fn delta(g: *Aggregator, index: u32, d: types.Delta) Error!void {
 pub fn close(g: *Aggregator, index: u32, replay: ?json.Value) Error!void {
     const b = g.open.getPtr(index) orelse return;
     if (b.repaired != null) return;
-    if (replay) |r| b.replay = r;
+    if (replay) |r| b.replay = try json.sanitizeValue(g.arena, r);
+    // The arguments were cut off; the call must not run.
+    if (b.kind == .tool_use and g.stop_reason == .max_tokens) return;
+    try g.flushPending(index, b);
     if (b.kind == .tool_use) {
-        // The arguments were cut off; the call must not run.
-        if (g.stop_reason == .max_tokens) return;
         if (g.stop_reason == null or g.stop_reason == .tool_use) {
             if (try repair(g.arena, b.body.items)) |fixed| {
                 b.repaired = fixed;
@@ -149,6 +175,24 @@ pub fn close(g: *Aggregator, index: u32, replay: ?json.Value) Error!void {
         }
     }
     try g.finishBlock(index);
+}
+
+fn flushPending(g: *Aggregator, index: u32, b: *Buffer) Error!void {
+    if (try b.body_joiner.flush(g.arena, &b.body)) {
+        const d: types.Delta = switch (b.kind) {
+            .text => .{ .text = "\u{FFFD}" },
+            .thinking => .{ .thinking = "\u{FFFD}" },
+            .tool_use => .{ .input_json = "\u{FFFD}" },
+            .redacted_thinking => return,
+        };
+        try g.emit(.{ .block_delta = .{ .index = index, .delta = d } });
+    }
+    if (b.sig_joiner.pending_high != null) {
+        if (b.signature == null) b.signature = .empty;
+        if (try b.sig_joiner.flush(g.arena, &b.signature.?)) {
+            try g.emit(.{ .block_delta = .{ .index = index, .delta = .{ .signature = "\u{FFFD}" } } });
+        }
+    }
 }
 
 pub fn stop(g: *Aggregator, reason: types.StopReason, usage: ?types.Usage) Error!void {
@@ -240,12 +284,24 @@ fn releaseHeld(g: *Aggregator) Allocator.Error!void {
 
 fn assemble(g: *Aggregator, b: *const Buffer) Allocator.Error!types.Block {
     // The buffer may grow again after a partial snapshot.
-    const body = try g.arena.dupe(u8, b.body.items);
+    const body = if (b.body_joiner.pending_high != null)
+        try std.mem.concat(g.arena, u8, &.{ b.body.items, "\u{FFFD}" })
+    else
+        try g.arena.dupe(u8, b.body.items);
+    const sig: ?[]const u8 = if (b.signature) |s|
+        (if (b.sig_joiner.pending_high != null)
+            try std.mem.concat(g.arena, u8, &.{ s.items, "\u{FFFD}" })
+        else
+            try g.arena.dupe(u8, s.items))
+    else if (b.sig_joiner.pending_high != null)
+        try g.arena.dupe(u8, "\u{FFFD}")
+    else
+        null;
     return switch (b.kind) {
         .text => .{ .text = .{ .text = body } },
         .thinking => .{ .thinking = .{
             .text = body,
-            .signature = if (b.signature) |s| try g.arena.dupe(u8, s.items) else null,
+            .signature = sig,
             .replay = b.replay,
         } },
         .redacted_thinking => .{ .redacted_thinking = .{ .data = body, .replay = b.replay } },
@@ -417,4 +473,67 @@ test "wire aggregator: tool input parsing" {
     try std.testing.expectEqualStrings("INVALID_TOOL_PARAMS: Tool arguments must be a JSON object.", toolInputProblem(list.value).?);
     try std.testing.expect(std.mem.startsWith(u8, toolInputProblem((try parseToolInput(a, "{")).value).?, "JSON_PARSE"));
     try std.testing.expect(toolInputProblem(json.emptyObject()) == null);
+
+    // Lone surrogate escape inside tool arguments parses with U+FFFD instead of failing.
+    const lone = try parseToolInput(a, "{\"cmd\":\"echo \\ud83d\"}");
+    try std.testing.expect(!lone.failed);
+    try std.testing.expectEqualStrings("echo \u{FFFD}", json.str(lone.value, "cmd"));
+}
+
+test "wire aggregator: split surrogates across deltas, interleaved blocks, and partial snapshots" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hi = json.encodeWtf8Surrogate(0xD83D);
+    const lo = json.encodeWtf8Surrogate(0xDE00);
+
+    // Split text and tool arguments with interleaved block deltas and empty delta in between.
+    var g: Aggregator = .init(a, "r");
+    try g.start("m", "x", null);
+    try g.openText(0);
+    try g.delta(0, .{ .text = "a" ++ &hi });
+    try g.delta(0, .{ .text = "" });
+    try g.openTool(1, "c1", "Bash", null);
+    try g.delta(1, .{ .input_json = "{\"cmd\":\"echo " ++ &hi });
+    try g.delta(0, .{ .text = &lo ++ "b" });
+    try g.close(0, null);
+    try g.delta(1, .{ .input_json = &lo ++ "\"" }); // missing '}' repaired on tool_use
+    try g.close(1, null);
+    try g.stop(.tool_use, null);
+    try g.finish();
+    try std.testing.expectEqualStrings(
+        \\start(m,x,in=0)
+        \\open0 text
+        \\delta0 text a
+        \\delta0 text 
+        \\open1 tool_use
+        \\delta1 input_json {"cmd":"echo 
+        \\delta0 text 😀b
+        \\block0 text(a😀b)
+        \\delta1 input_json 😀"
+        \\delta1 input_json }
+        \\block1 tool(c1,Bash,{"cmd":"echo 😀"})
+        \\done tool_use in=0 out=0 read=0 write=0 blocks=2
+        \\
+    , try dump(a, g.out.items));
+
+    // Lone trailing surrogate flushes as U+FFFD on close and on partial snapshot.
+    var g2: Aggregator = .init(a, "r");
+    try g2.start("m", "x", null);
+    try g2.openText(0);
+    try g2.delta(0, .{ .text = "hi" ++ &hi });
+    const snap = try g2.partial();
+    try std.testing.expectEqualStrings("hi\u{FFFD}", snap.blocks[0].text.text);
+    try g2.close(0, null);
+    try g2.stop(.end_turn, null);
+    try g2.finish();
+    try std.testing.expectEqualStrings(
+        "start(m,x,in=0)\n" ++
+            "open0 text\n" ++
+            "delta0 text hi\n" ++
+            "delta0 text \u{FFFD}\n" ++
+            "block0 text(hi\u{FFFD})\n" ++
+            "done end_turn in=0 out=0 read=0 write=0 blocks=1\n",
+        try dump(a, g2.out.items),
+    );
 }
