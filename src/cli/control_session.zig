@@ -396,12 +396,27 @@ pub const ControlSession = struct {
     /// Adds a message to the history without asking the model.
     fn keep(s: *ControlSession, m: *const InputQueue.UserInput) error{OutOfMemory}!void {
         const log = s.session.o.store.log();
+        const now = std.Io.Clock.real.now(s.rt.io).toMilliseconds();
         try log.vtable.append(log.ptr, .{
             .uuid = ids.newUuid(s.rt.io),
             .parent = log.vtable.tip(log.ptr),
-            .timestamp_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
+            .timestamp_ms = now,
             .message = .{ .role = .user, .blocks = m.blocks },
         });
+        if (m.image_metadata.len > 0) {
+            var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const meta_blocks = try a.alloc(types.Block, m.image_metadata.len);
+            for (meta_blocks, m.image_metadata) |*slot, text| slot.* = .{ .text = .{ .text = text } };
+            try log.vtable.append(log.ptr, .{
+                .uuid = ids.newUuid(s.rt.io),
+                .parent = log.vtable.tip(log.ptr),
+                .timestamp_ms = now,
+                .message = .{ .role = .user, .blocks = meta_blocks },
+                .meta = .{ .synthetic = true },
+            });
+        }
     }
 
     fn endState(r: *const c.TurnResult) InputQueue.State {

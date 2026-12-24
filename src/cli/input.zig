@@ -421,7 +421,7 @@ test "headless input: lone surrogate in stream-json becomes U+FFFD" {
     defer arena.deinit();
     const got = try parseLine(arena.allocator(), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi \\ud83d\"}}");
     try std.testing.expect(got == .user);
-    try std.testing.expectEqualStrings("hi \u{FFFD}", got.user[0].text.text);
+    try std.testing.expectEqualStrings("hi \u{FFFD}", got.user.blocks[0].text.text);
 }
 
 test "fuzz headless input" {

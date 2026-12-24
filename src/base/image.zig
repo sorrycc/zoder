@@ -290,7 +290,8 @@ pub fn fromBytes(a: Allocator, bytes: []const u8) Allocator.Error!Validated {
 pub fn fromBytesWithOptions(a: Allocator, bytes: []const u8, opts: Options) Allocator.Error!Validated {
     const scratch = opts.scratch orelse a;
     const kind = detect(bytes) orelse return .not_an_image;
-    const max_bytes = @min(opts.max_bytes, max_raw_bytes);
+    const max_side: u32 = if (opts.max_side == 0) max_dimension else opts.max_side;
+    const max_bytes: usize = if (opts.max_bytes == 0) max_raw_bytes else @min(opts.max_bytes, max_raw_bytes);
 
     if (std.mem.eql(u8, kind, "image/png")) {
         const res = try validatePng(a, bytes);
@@ -305,7 +306,7 @@ pub fn fromBytesWithOptions(a: Allocator, bytes: []const u8, opts: Options) Allo
                 .reason = "PNG exceeds the 64 MiB maximum source size",
             } };
         }
-        const within_pixels = ok.dims.width <= opts.max_side and ok.dims.height <= opts.max_side;
+        const within_pixels = ok.dims.width <= max_side and ok.dims.height <= max_side;
         if (within_pixels and ok.bytes.len <= max_bytes) {
             return .{ .ok = .{
                 .media_type = "image/png",
@@ -335,10 +336,7 @@ pub fn fromBytesWithOptions(a: Allocator, bytes: []const u8, opts: Options) Allo
                 },
             }
         }
-        const fitted = image_fit.fitPng(scratch, ok.bytes, .{
-            .max_side = opts.max_side,
-            .max_bytes = max_bytes,
-        }) catch |err| switch (err) {
+        const fitted = fitPngWithFallback(scratch, ok.bytes, max_side, max_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidPng => return .{ .corrupt = "invalid PNG image data (corrupt or truncated pixel stream)" },
             error.UnsupportedPng => {
@@ -353,8 +351,10 @@ pub fn fromBytesWithOptions(a: Allocator, bytes: []const u8, opts: Options) Allo
                 }
                 const reason = if (ok.interlaced)
                     "interlaced PNGs cannot be scaled here"
+                else if (ok.dims.width > image_fit.max_source_side or ok.dims.height > image_fit.max_source_side)
+                    try std.fmt.allocPrint(a, "PNG dimensions {d}x{d} exceed the {d}px per-side built-in scaler limit", .{ ok.dims.width, ok.dims.height, image_fit.max_source_side })
                 else
-                    try std.fmt.allocPrint(a, "PNG dimensions {d}x{d} exceed the 8000x8000 built-in scaler limit", .{ ok.dims.width, ok.dims.height });
+                    try std.fmt.allocPrint(a, "PNG dimensions {d}x{d} exceed the 8000x8000 pixel built-in scaler limit", .{ ok.dims.width, ok.dims.height });
                 return .{ .too_large = .{
                     .size_bytes = ok.bytes.len,
                     .limit_bytes = max_raw_bytes,
@@ -470,6 +470,22 @@ pub fn fromBytesWithOptions(a: Allocator, bytes: []const u8, opts: Options) Allo
     }
 
     return .not_an_image;
+}
+
+/// Fits `png` within `max_side` and `max_bytes`; if a tight custom budget
+/// (such as a very small MCP token cap) returns `CannotFit`, falls back once
+/// to media-limit fitting (`max_raw_bytes`) like QC `processImageBufferWithTokenBudget`.
+fn fitPngWithFallback(scratch: Allocator, png: []const u8, max_side: u32, max_bytes: usize) image_fit.Error!image_fit.Fitted {
+    return image_fit.fitPng(scratch, png, .{
+        .max_side = max_side,
+        .max_bytes = max_bytes,
+    }) catch |err| switch (err) {
+        error.CannotFit => if (max_bytes < max_raw_bytes)
+            image_fit.fitPng(scratch, png, .{ .max_side = max_side, .max_bytes = max_raw_bytes })
+        else
+            error.CannotFit,
+        else => err,
+    };
 }
 
 const ContainerResult = union(enum) {
@@ -894,69 +910,77 @@ pub fn readFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!ReadResu
     return readFileWithOptions(a, io, path, .{});
 }
 
+fn readAllFromFile(alloc: Allocator, io: Io, file: Io.File, prefix: []const u8, limit: usize) error{ OutOfMemory, StreamTooLong, ReadFailed }![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, prefix);
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buf}) catch |e| switch (e) {
+            error.EndOfStream => return out.toOwnedSlice(alloc),
+            else => return error.ReadFailed,
+        };
+        if (n == 0) return out.toOwnedSlice(alloc);
+        if (out.items.len + n > limit) return error.StreamTooLong;
+        try out.appendSlice(alloc, buf[0..n]);
+    }
+}
+
 pub fn readFileWithOptions(a: Allocator, io: Io, path: []const u8, opts: Options) Allocator.Error!ReadResult {
     const scratch = opts.scratch orelse a;
+    // Check file kind before openFile so FIFOs and devices do not block on open.
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch |e| return openError(e);
     switch (st.kind) {
         .file => {},
         .directory => return .is_directory,
         else => return .not_regular,
     }
-    if (st.size > max_raw_bytes) {
-        // Check magic bytes on the leading header before reading large files.
-        const file = Io.Dir.cwd().openFile(io, path, .{}) catch |e| return openError(e);
-        defer file.close(io);
-        const fst = file.stat(io) catch |e| return openError(e);
-        switch (fst.kind) {
-            .file => {},
-            .directory => return .is_directory,
-            else => return .not_regular,
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |e| return openError(e);
+    defer file.close(io);
+    const fst = file.stat(io) catch |e| return openError(e);
+    switch (fst.kind) {
+        .file => {},
+        .directory => return .is_directory,
+        else => return .not_regular,
+    }
+    var head_buf: [12]u8 = undefined;
+    const head = readHeader(io, file, &head_buf) catch |e| return openError(e);
+    const kind = detect(head) orelse return .not_an_image;
+    if (fst.size > max_raw_bytes) {
+        if (std.mem.eql(u8, kind, "image/jpeg")) {
+            return .{ .too_large = .{
+                .size_bytes = fst.size,
+                .limit_bytes = max_raw_bytes,
+                .reason = "JPEG images cannot be scaled here",
+            } };
         }
-        if (fst.size > max_raw_bytes) {
-            var head_buf: [12]u8 = undefined;
-            const head = readHeader(io, file, &head_buf) catch |e| return openError(e);
-            const kind = detect(head) orelse return .not_an_image;
-            if (std.mem.eql(u8, kind, "image/jpeg")) {
-                return .{ .too_large = .{
-                    .size_bytes = fst.size,
-                    .limit_bytes = max_raw_bytes,
-                    .reason = "JPEG images cannot be scaled here",
-                } };
-            }
-            if (fst.size > max_source_bytes) {
-                return .{ .too_large = .{
-                    .size_bytes = fst.size,
-                    .limit_bytes = max_source_bytes,
-                    .reason = "exceeds the 64 MiB maximum source size",
-                } };
-            }
+        if (fst.size > max_source_bytes) {
+            return .{ .too_large = .{
+                .size_bytes = fst.size,
+                .limit_bytes = max_source_bytes,
+                .reason = "exceeds the 64 MiB maximum source size",
+            } };
         }
     }
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(max_source_bytes + 1)) catch |e| return switch (e) {
+    const read_limit = if (std.mem.eql(u8, kind, "image/jpeg")) max_raw_bytes else max_source_bytes;
+    const raw = readAllFromFile(scratch, io, file, head, read_limit) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => blk: {
-            const file = Io.Dir.cwd().openFile(io, path, .{}) catch break :blk .{ .too_large = .{ .limit_bytes = max_source_bytes, .reason = "exceeds the 64 MiB maximum source size" } };
-            defer file.close(io);
-            const fst = file.stat(io) catch break :blk .{ .too_large = .{ .limit_bytes = max_source_bytes, .reason = "exceeds the 64 MiB maximum source size" } };
-            if (fst.kind == .directory) break :blk .is_directory;
-            if (fst.kind != .file) break :blk .not_regular;
-            var head_buf: [12]u8 = undefined;
-            const head = readHeader(io, file, &head_buf) catch break :blk .{ .too_large = .{ .size_bytes = if (fst.size > max_source_bytes) fst.size else null, .limit_bytes = max_source_bytes, .reason = "exceeds the 64 MiB maximum source size" } };
-            const kind = detect(head) orelse break :blk .not_an_image;
+            const latest = file.stat(io) catch fst;
             if (std.mem.eql(u8, kind, "image/jpeg")) {
                 break :blk .{ .too_large = .{
-                    .size_bytes = if (fst.size > max_raw_bytes) fst.size else null,
+                    .size_bytes = if (latest.size > max_raw_bytes) latest.size else null,
                     .limit_bytes = max_raw_bytes,
                     .reason = "JPEG images cannot be scaled here",
                 } };
             }
             break :blk .{ .too_large = .{
-                .size_bytes = if (fst.size > max_source_bytes) fst.size else null,
+                .size_bytes = if (latest.size > max_source_bytes) latest.size else null,
                 .limit_bytes = max_source_bytes,
                 .reason = "exceeds the 64 MiB maximum source size",
             } };
         },
-        else => openError(e),
+        error.ReadFailed => .failed,
     };
     defer scratch.free(raw);
     var img = switch (try fromBytesWithOptions(a, raw, opts)) {
@@ -965,7 +989,7 @@ pub fn readFileWithOptions(a: Allocator, io: Io, path: []const u8, opts: Options
         .corrupt => |why| return .{ .corrupt = why },
         .not_an_image, .invalid_base64 => return .not_an_image,
     };
-    img.mtime_ms = st.mtime.toMilliseconds();
+    img.mtime_ms = fst.mtime.toMilliseconds();
     return .{ .ok = img };
 }
 
@@ -1368,6 +1392,25 @@ test "image: interlaced and huge PNGs send if within byte limit, refuse if over"
     const refused_huge = (try fromBytesWithOptions(a, huge_big, .{ .scratch = testing.allocator })).too_large;
     try testing.expect(std.mem.find(u8, refused_huge.reason.?, "9000x9000") != null);
     try testing.expect(std.mem.find(u8, refused_huge.reason.?, "8000x8000") != null);
+
+    // Wide 20000x100 PNG (< 8000x8000 total pixels, > 16384 per side) names the 16384px per-side limit.
+    var wide_big = try a.dupe(u8, huge_big);
+    std.mem.writeInt(u32, wide_big[16..20], 20000, .big);
+    std.mem.writeInt(u32, wide_big[20..24], 100, .big);
+    std.mem.writeInt(u32, wide_big[29..33], std.hash.Crc32.hash(wide_big[12..29]), .big);
+    const refused_wide = (try fromBytesWithOptions(a, wide_big, .{ .scratch = testing.allocator })).too_large;
+    try testing.expect(std.mem.find(u8, refused_wide.reason.?, "20000x100") != null);
+    try testing.expect(std.mem.find(u8, refused_wide.reason.?, "16384px per-side") != null);
+
+    // Zero options fall back safely without asserting, and tiny custom max_bytes
+    // falls back to media-limit fitting rather than returning an unscaled >2000px PNG.
+    const wide_png = try makeSolidTestPng(a, 2400, 1200, .{ 120, 130, 140 });
+    const zero_opts = (try fromBytesWithOptions(a, wide_png, .{ .max_side = 0, .max_bytes = 0, .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", zero_opts.media_type);
+    try testing.expectEqual(@as(u32, 2000), zero_opts.dimensions.?.display_width);
+    const tiny_budget = (try fromBytesWithOptions(a, wide_png, .{ .max_side = 2000, .max_bytes = 16, .scratch = testing.allocator })).ok;
+    try testing.expectEqualStrings("image/jpeg", tiny_budget.media_type);
+    try testing.expectEqual(@as(u32, 2000), tiny_budget.dimensions.?.display_width);
 }
 
 test "image: animated GIF and APNG stay unchanged when small, drop to first frame when over byte limit" {

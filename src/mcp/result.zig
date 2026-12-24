@@ -124,7 +124,8 @@ fn image(a: Allocator, o: Options, data: []const u8, mime: []const u8, label: []
     const known = image_mod.isKnownMediaType(mime);
     // QC `processImageBufferWithTokenBudget`: `Math.ceil(len / 6) <= maxTokens`
     // (150,000 raw bytes for the default 25,000-token MCP budget).
-    const mcp_max_bytes: usize = @min(image_mod.max_raw_bytes, std.math.mul(usize, o.max_tokens, 6) catch image_mod.max_raw_bytes);
+    const effective_tokens = if (o.max_tokens == 0) default_max_tokens else o.max_tokens;
+    const mcp_max_bytes: usize = @min(image_mod.max_raw_bytes, std.math.mul(usize, effective_tokens, 6) catch image_mod.max_raw_bytes);
     const img = switch (try image_mod.fromBase64WithOptions(a, data, .{ .max_bytes = mcp_max_bytes, .scratch = o.scratch })) {
         .ok => |v| v,
         .invalid_base64 => return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, if (known) "invalid base64 data" else "unsupported image type" })),
