@@ -34,12 +34,19 @@ pub fn isExtension(ext: []const u8) bool {
     return false;
 }
 
+/// Canonical supported image media type (normalizing `image/jpg` to
+/// `image/jpeg`), or null when unrecognized.
+pub fn canonicalMediaType(mime: []const u8) ?[]const u8 {
+    if (std.ascii.eqlIgnoreCase(mime, "image/png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(mime, "image/jpeg") or std.ascii.eqlIgnoreCase(mime, "image/jpg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(mime, "image/gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(mime, "image/webp")) return "image/webp";
+    return null;
+}
+
 /// Whether `mime` names one of the four supported image media types.
 pub fn isKnownMediaType(mime: []const u8) bool {
-    for ([_][]const u8{ "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp" }) |m| {
-        if (std.ascii.eqlIgnoreCase(m, mime)) return true;
-    }
-    return false;
+    return canonicalMediaType(mime) != null;
 }
 
 /// Real image format from the leading bytes, or null when unrecognized.
@@ -103,18 +110,21 @@ fn probeJpeg(bytes: []const u8) ?Dimensions {
 }
 
 fn probeWebp(bytes: []const u8) ?Dimensions {
-    if (bytes.len < 30) return null;
+    if (bytes.len < 20) return null;
     const chunk = bytes[12..16];
     var w: u32 = 0;
     var h: u32 = 0;
     if (std.mem.eql(u8, chunk, "VP8X")) {
+        if (bytes.len < 30) return null;
         w = 1 + (@as(u32, bytes[24]) | (@as(u32, bytes[25]) << 8) | (@as(u32, bytes[26]) << 16));
         h = 1 + (@as(u32, bytes[27]) | (@as(u32, bytes[28]) << 8) | (@as(u32, bytes[29]) << 16));
-    } else if (std.mem.eql(u8, chunk, "VP8L") and bytes[20] == 0x2f) {
+    } else if (std.mem.eql(u8, chunk, "VP8L")) {
+        if (bytes.len < 25 or bytes[20] != 0x2f) return null;
         const bits = std.mem.readInt(u32, bytes[21..25], .little);
         w = 1 + (bits & 0x3fff);
         h = 1 + ((bits >> 14) & 0x3fff);
-    } else if (std.mem.eql(u8, chunk, "VP8 ") and bytes[23] == 0x9d and bytes[24] == 0x01 and bytes[25] == 0x2a) {
+    } else if (std.mem.eql(u8, chunk, "VP8 ")) {
+        if (bytes.len < 30 or bytes[23] != 0x9d or bytes[24] != 0x01 or bytes[25] != 0x2a) return null;
         w = std.mem.readInt(u16, bytes[26..28], .little) & 0x3fff;
         h = std.mem.readInt(u16, bytes[28..30], .little) & 0x3fff;
     } else return null;
@@ -243,6 +253,12 @@ test "image: detect magic bytes and probe dimensions" {
     const webp_dims = probeDimensions(webp, "image/webp").?;
     try testing.expectEqual(@as(u32, 10), webp_dims.width);
     try testing.expectEqual(@as(u32, 5), webp_dims.height);
+
+    // 25-byte minimal VP8L lossless WebP (width=4, height=3: bits = (3-1)<<14 | (4-1) = 0x8003).
+    const vp8l = "RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x03\x80\x00\x00";
+    const vp8l_dims = probeDimensions(vp8l, "image/webp").?;
+    try testing.expectEqual(@as(u32, 4), vp8l_dims.width);
+    try testing.expectEqual(@as(u32, 3), vp8l_dims.height);
 
     try testing.expect(detect("not an image") == null);
     try testing.expect(detect("<svg></svg>") == null);

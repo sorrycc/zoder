@@ -688,7 +688,7 @@ const Job = struct {
         if (j.canceled()) return j.finish(.canceled);
         const a = j.arena.allocator();
         if (j.failure) |e| {
-            if (!j.strip_images and (e.kind == .prompt_too_long or e.kind == .invalid_request) and hasImages(j.all)) {
+            if (!j.strip_images and (e.kind == .prompt_too_long or e.kind == .invalid_request) and hasImages(j.request.messages)) {
                 j.strip_images = true;
                 return j.ask();
             }

@@ -114,14 +114,26 @@ fn remember(s: *State, _: *c.ToolResult) void {
 }
 
 fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolResult {
+    const io = s.host.rt.io;
     if (!s.vision) {
+        const st = std.Io.Dir.cwd().statFile(io, s.path, .{}) catch |e| return switch (e) {
+            error.FileNotFound, error.NotDir => .{
+                .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
+                .is_error = true,
+                .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
+            },
+            error.IsDir => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+            error.AccessDenied, error.PermissionDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+            else => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        };
+        if (st.kind == .directory) return try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path});
+        if (st.kind != .file) return try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path});
         const bare = try std.ascii.allocLowerString(a, ext[1..]);
         return .{
             .content = .{ .string = try std.fmt.allocPrint(a, "This file is an image ({s}). The current model does not support reading image files. You can describe what you need from this image, and the user can switch to a vision-capable model, or you can suggest an alternative approach.", .{bare}) },
             .is_error = false,
         };
     }
-    const io = s.host.rt.io;
     const img = image_mod.readFile(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.NotFound, error.NotDirectory => .{
@@ -294,13 +306,25 @@ test "read: images with and without vision" {
     scope.cwd = root;
     var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
 
-    // Non-vision returns an informational note, not an error.
+    // Non-vision returns an informational note for an existing file, and errors on missing/directory paths.
     var s: State = .{ .host = &host, .call = &call, .path = try std.fs.path.join(a, &.{ root, "a.png" }), .offset = 1, .limit = null, .vision = false, .before = null };
     const no_vis = (try work(&s, a)).?;
     try std.testing.expect(!no_vis.is_error);
     try std.testing.expect(std.mem.startsWith(u8, no_vis.content.string, "This file is an image (png). The current model does not support reading image files."));
 
+    s.path = try std.fs.path.join(a, &.{ root, "missing.png" });
+    const missing = (try work(&s, a)).?;
+    try std.testing.expect(missing.is_error);
+    try std.testing.expectEqualStrings("file_not_found", json.str(missing.structured.?, "errorType"));
+
+    try tmp.dir.createDirPath(io, "dir.png");
+    s.path = try std.fs.path.join(a, &.{ root, "dir.png" });
+    const dir_res = (try work(&s, a)).?;
+    try std.testing.expect(dir_res.is_error);
+    try std.testing.expect(std.mem.find(u8, dir_res.content.string, "EISDIR") != null);
+
     // Vision returns the image block and structured metadata.
+    s.path = try std.fs.path.join(a, &.{ root, "a.png" });
     s.vision = true;
     const vis = (try work(&s, a)).?;
     try std.testing.expect(!vis.is_error);

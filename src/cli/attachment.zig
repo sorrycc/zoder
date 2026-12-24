@@ -28,7 +28,7 @@ pub fn prepareCli(a: Allocator, raw: []const []const u8, cwd: []const u8, home: 
     for (raw) |entry| {
         const trimmed = util.trimSpace(entry);
         if (trimmed.len == 0) continue;
-        const abs = try resolvePath(a, trimmed, cwd, home);
+        const abs = try resolvePath(a, trimmed, cwd, home) orelse continue;
         const dup = for (unique.items) |existing| {
             if (std.mem.eql(u8, existing, abs)) break true;
         } else false;
@@ -51,17 +51,21 @@ pub fn prependPrefix(a: Allocator, text: []const u8, prefix: []const u8) Allocat
     return std.fmt.allocPrint(a, "{s} {s}", .{ prefix, text });
 }
 
-fn resolvePath(a: Allocator, raw: []const u8, cwd: []const u8, home: []const u8) Allocator.Error![]const u8 {
-    if (raw[0] == '~' and (raw.len == 1 or raw[1] == '/'))
-        return std.fs.path.resolve(a, &.{ home, std.mem.trimStart(u8, raw[1..], "/") });
-    return std.fs.path.resolve(a, &.{ cwd, raw });
+fn resolvePath(a: Allocator, raw: []const u8, cwd: []const u8, home: []const u8) Allocator.Error!?[]const u8 {
+    if (raw[0] == '~' and (raw.len == 1 or raw[1] == '/')) {
+        if (home.len == 0) return null;
+        return try std.fs.path.resolve(a, &.{ home, std.mem.trimStart(u8, raw[1..], "/") });
+    }
+    return try std.fs.path.resolve(a, &.{ cwd, raw });
 }
 
-/// POSIX escaping matching QC `escapePath`.
+/// POSIX escaping matching QC `escapePath`, plus escaping trailing sentence
+/// punctuation (`.`, `,`, `:`) so `@`-mention parsing preserves the full path.
 fn appendEscapedPath(a: Allocator, out: *std.ArrayList(u8), p: []const u8) Allocator.Error!void {
     const special = " \t()[]{};|*?$`'\"#&<>!~\\";
-    for (p) |ch| {
-        if (std.mem.findScalar(u8, special, ch) != null) try out.append(a, '\\');
+    for (p, 0..) |ch, i| {
+        const trailing_punct = i + 1 == p.len and (ch == '.' or ch == ',' or ch == ':');
+        if (trailing_punct or std.mem.findScalar(u8, special, ch) != null) try out.append(a, '\\');
         try out.append(a, ch);
     }
 }
@@ -84,4 +88,9 @@ test "attachment: prepareCli resolves, deduplicates, escapes and caps at 5" {
     try testing.expectEqualStrings("@/ws/pic\\ one.png @/home/u/a.txt", try prependPrefix(a, "", ok.prefix));
 
     try testing.expect((try prepareCli(a, &.{ "1", "2", "3", "4", "5", "6" }, "/ws", "/home/u")) == .too_many);
+
+    // Empty home skips tilde paths instead of producing relative paths, and trailing punctuation is escaped.
+    const edge = (try prepareCli(a, &.{ "~/ignored.png", "photo.", "a:b:" }, "/ws", "")).ok;
+    try testing.expectEqual(2, edge.paths.len);
+    try testing.expectEqualStrings("@/ws/photo\\. @/ws/a:b\\:", edge.prefix);
 }

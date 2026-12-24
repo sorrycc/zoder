@@ -266,7 +266,8 @@ pub fn load(arena: Allocator, env: *const Environ.Map, trusted: *const Environ.M
 
 /// Merges `--settings` provider overrides onto matching user providers so
 /// flags can toggle fields like `models[].capabilities.vision` without copying
-/// `baseUrl` or `apiKey`.
+/// `baseUrl` or `apiKey`. Credentials (`apiKey`, `headers`) are never inherited
+/// when `--settings` points the provider at a different `baseUrl`.
 fn mergeFlagProviders(arena: Allocator, user: Value, flag: Value) Allocator.Error!Value {
     if (user != .object or flag != .object) return flag;
     var out = json.emptyObject();
@@ -275,10 +276,56 @@ fn mergeFlagProviders(arena: Allocator, user: Value, flag: Value) Allocator.Erro
         const base = json.get(user, e.key_ptr.*) orelse .null;
         if (base == .object and e.value_ptr.* == .object) {
             var merged = try json.shallowCopy(arena, base);
+            const base_url = json.asStr(json.get(base, "baseUrl") orelse .null);
+            const flag_url = json.asStr(json.get(e.value_ptr.*, "baseUrl") orelse .null);
+            if (flag_url != null and (base_url == null or !std.mem.eql(u8, base_url.?, flag_url.?))) {
+                _ = merged.object.orderedRemove("apiKey");
+                _ = merged.object.orderedRemove("headers");
+            }
             var fit = e.value_ptr.object.iterator();
-            while (fit.next()) |f| try json.put(arena, &merged, f.key_ptr.*, f.value_ptr.*);
+            while (fit.next()) |f| {
+                if (std.mem.eql(u8, f.key_ptr.*, "models") and f.value_ptr.* == .array) {
+                    if (json.get(base, "models")) |bm| if (bm == .array) {
+                        try json.put(arena, &merged, "models", try mergeModelArrays(arena, bm.array.items, f.value_ptr.array.items));
+                        continue;
+                    };
+                }
+                try json.put(arena, &merged, f.key_ptr.*, f.value_ptr.*);
+            }
             try json.put(arena, &out, e.key_ptr.*, merged);
         } else try json.put(arena, &out, e.key_ptr.*, e.value_ptr.*);
+    }
+    return out;
+}
+
+fn mergeModelArrays(arena: Allocator, base_models: []const Value, flag_models: []const Value) Allocator.Error!Value {
+    var out = json.emptyArray(arena);
+    for (base_models) |m| try json.push(&out, m);
+    for (flag_models) |fm| {
+        const id = if (fm == .object) json.str(fm, "model") else "";
+        const existing = if (id.len > 0) blk: {
+            for (out.array.items, 0..) |bm, idx| {
+                if (bm == .object and std.mem.eql(u8, json.str(bm, "model"), id)) break :blk idx;
+            }
+            break :blk null;
+        } else null;
+        if (existing) |idx| {
+            var merged = try json.shallowCopy(arena, out.array.items[idx]);
+            var it = fm.object.iterator();
+            while (it.next()) |f| {
+                if (std.mem.eql(u8, f.key_ptr.*, "capabilities") and f.value_ptr.* == .object) {
+                    if (json.get(out.array.items[idx], "capabilities")) |bc| if (bc == .object) {
+                        var caps = try json.shallowCopy(arena, bc);
+                        var cit = f.value_ptr.object.iterator();
+                        while (cit.next()) |cf| try json.put(arena, &caps, cf.key_ptr.*, cf.value_ptr.*);
+                        try json.put(arena, &merged, "capabilities", caps);
+                        continue;
+                    };
+                }
+                try json.put(arena, &merged, f.key_ptr.*, f.value_ptr.*);
+            }
+            out.array.items[idx] = merged;
+        } else try json.push(&out, fm);
     }
     return out;
 }
@@ -782,12 +829,26 @@ test "providers: project layers do not expand variables" {
     try std.testing.expectEqualStrings("http://user", c.find("u/m").?.provider.base_url);
     try std.testing.expectEqualStrings("secret", c.find("f/m").?.provider.api_key);
 
-    // Partial provider override in --settings inherits baseUrl and apiKey from user layer.
+    // Partial provider override in --settings inherits baseUrl/apiKey, preserves
+    // sibling models and existing model fields/capabilities, and does not leak
+    // user credentials if --settings overrides baseUrl without apiKey.
+    layers.set(.user, try json.parse(a, "{\"providers\":{\"u\":{\"baseUrl\":\"http://user\",\"apiKey\":\"${MYKEY}\",\"models\":[{\"model\":\"m\",\"contextWindow\":262144,\"capabilities\":{\"thinking\":{\"modes\":[\"enabled\"]}}},{\"model\":\"other\"}]}}}"));
     layers.set(.flag, try json.parse(a, "{\"providers\":{\"u\":{\"models\":[{\"model\":\"m\",\"capabilities\":{\"vision\":true}}]}}}"));
     warnings = .empty;
     const merged = try load(a, &env, &env, .{ .merged = .null, .layers = layers, .warnings = &.{} }, &warnings);
-    try std.testing.expect(merged.find("u/m").?.model.vision);
-    try std.testing.expectEqualStrings("http://user", merged.find("u/m").?.provider.base_url);
+    const m_ref = merged.find("u/m").?;
+    try std.testing.expect(m_ref.model.vision);
+    try std.testing.expect(m_ref.model.supportsThinking());
+    try std.testing.expectEqual(@as(u32, 262144), m_ref.model.context_window);
+    try std.testing.expectEqualStrings("http://user", m_ref.provider.base_url);
+    try std.testing.expect(merged.find("u/other") != null);
+
+    layers.set(.flag, try json.parse(a, "{\"providers\":{\"u\":{\"baseUrl\":\"http://other\",\"models\":[{\"model\":\"m\"}]}}}"));
+    warnings = .empty;
+    const redirected = try load(a, &env, &env, .{ .merged = .null, .layers = layers, .warnings = &.{} }, &warnings);
+    // Without apiKey on the redirected override, the user apiKey is not copied to http://other.
+    try std.testing.expectEqualStrings("http://user", redirected.find("u/m").?.provider.base_url);
+    try std.testing.expect(warnings.items.len > 0);
 }
 
 test "providers: the .env of a project cannot redirect keys" {

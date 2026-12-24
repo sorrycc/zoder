@@ -372,17 +372,18 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                 const display = relativePath(a, opts.cwd, m.path);
                 try blocks.append(a, textBlock(try std.fmt.allocPrint(a, image_source_prefix ++ "{s}]\n", .{display})));
             }
+            const timestamp = if (img.mtime_ms != 0) img.mtime_ms else mtime_ms;
             try reads.append(a, .{
                 .path = m.path,
                 .state = .{
                     .hash = text_file.hash(""),
-                    .mtime_ms = mtime_ms,
+                    .mtime_ms = timestamp,
                     .offset = null,
                     .limit = null,
                     .full = true,
                 },
             });
-            try newly_full.put(a, m.path, mtime_ms);
+            try newly_full.put(a, m.path, timestamp);
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
             continue;
         }

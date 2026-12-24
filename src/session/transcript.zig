@@ -3,6 +3,7 @@
 //! take several lines: one per block of an answer, one per tool result.
 
 const std = @import("std");
+const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
 const time = @import("../base/time.zig");
@@ -136,9 +137,10 @@ fn decodeBlock(v: Value) ?types.Block {
             const source = json.get(v, "source") orelse return null;
             const kind = json.str(source, "type");
             if (std.mem.eql(u8, kind, "base64")) {
-                const media = optional(source, "media_type") orelse optional(source, "mediaType") orelse return null;
+                const raw_media = optional(source, "media_type") orelse optional(source, "mediaType") orelse return null;
                 const data = optional(source, "data") orelse return null;
-                if (media.len == 0 or data.len == 0) return null;
+                if (raw_media.len == 0 or data.len == 0) return null;
+                const media = image_mod.canonicalMediaType(raw_media) orelse raw_media;
                 break :blk .{ .image = .{ .base64 = .{ .media_type = media, .data = data } } };
             }
             if (std.mem.eql(u8, kind, "url")) {
@@ -297,6 +299,11 @@ test "transcript: a round trip keeps everything a provider needs" {
     try std.testing.expectEqualStrings("image/png", img_rec.entry.message.blocks[1].image.base64.media_type);
     try std.testing.expectEqualStrings("iVBORw0KGgo=", img_rec.entry.message.blocks[1].image.base64.data);
     try std.testing.expectEqualStrings("https://example.com/a.png", img_rec.entry.message.blocks[2].image.url);
+
+    // Non-canonical image/jpg media_type is normalized to image/jpeg on decode.
+    const jpg_line = try json.parse(a, "{\"type\":\"user\",\"uuid\":\"11111111-1111-1111-1111-111111111111\",\"parentUuid\":null,\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"mediaType\":\"IMAGE/JPG\",\"data\":\"/9j/4A==\"}}]}}");
+    const jpg_rec = (try decode(a, jpg_line)).?;
+    try std.testing.expectEqualStrings("image/jpeg", jpg_rec.entry.message.blocks[0].image.base64.media_type);
 }
 
 test "fuzz transcript" {

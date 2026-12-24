@@ -86,14 +86,19 @@ fn parseImageBlock(arena: Allocator, x: json.Value) Allocator.Error!ParsedImage 
         const raw = util.trimSpace(json.asStr(json.get(source, "url") orelse .null) orelse "");
         if (raw.len == 0) return .{ .problem = "Invalid image block: missing url" };
         if (std.ascii.startsWithIgnoreCase(raw, "data:")) {
-            const sep = std.mem.find(u8, raw, ";base64,") orelse return .{ .problem = "Unable to attach image: unsupported data URL." };
-            const img = image_mod.fromBase64(arena, raw[sep + ";base64,".len ..]) catch |e| return .{ .problem = switch (e) {
+            const comma = std.mem.findScalar(u8, raw, ',') orelse return .{ .problem = "Unable to attach image: unsupported data URL." };
+            const header = raw[0..comma];
+            if (!std.ascii.endsWithIgnoreCase(header, ";base64")) return .{ .problem = "Unable to attach image: unsupported data URL." };
+            const img = image_mod.fromBase64(arena, raw[comma + 1 ..]) catch |e| return .{ .problem = switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidBase64 => "Unable to attach image: invalid base64 image data.",
                 error.NotAnImage => "Unable to attach image: unsupported or corrupt image (expected PNG, JPEG, GIF, or WebP).",
                 error.TooLarge => "Unable to attach image: image exceeds the 5 MiB size limit and cannot be scaled.",
             } };
             return .{ .ok = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } };
+        }
+        if (!std.ascii.startsWithIgnoreCase(raw, "http://") and !std.ascii.startsWithIgnoreCase(raw, "https://")) {
+            return .{ .problem = "Invalid image block: url must use http(s) or data: URI" };
         }
         return .{ .ok = .{ .url = raw } };
     }
@@ -273,6 +278,12 @@ test "headless input: lines" {
     try std.testing.expectEqualStrings("iVBORw0KGgo=", img_blocks[0].image.base64.data);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\"}]}}")) == .image_error);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}]}}")) == .image_error);
+    const data_url_upper = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"DATA:image/png;BASE64,iVBORw0KGgo=\"}}]}}")).user;
+    try std.testing.expectEqualStrings("image/png", data_url_upper[0].image.base64.media_type);
+    try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"data:text/plain,foo;base64,iVBORw0KGgo=\"}}]}}")) == .image_error);
+    try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"file:///etc/passwd\"}}]}}")) == .image_error);
+    const https_url = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://example.com/a.png\"}}]}}")).user;
+    try std.testing.expectEqualStrings("https://example.com/a.png", https_url[0].image.url);
     try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\"}]}}")).rejected);
     try std.testing.expectEqualStrings(block_text, (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"audio\"}]}}")).rejected);
 }
