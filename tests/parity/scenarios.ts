@@ -1345,6 +1345,59 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     ].join('\n');
     const missingPoppler =
       'mkdir -p ../bin && printf "#!/bin/sh\\nexit 1\\n" > ../bin/pdfinfo && chmod +x ../bin/pdfinfo';
+    const missingPdftoppm = [
+      fakePoppler,
+      'printf "#!/bin/sh\\nexit 1\\n" > ../bin/pdftoppm && chmod +x ../bin/pdftoppm',
+    ].join('\n');
+    const makeRealPdfs = `python3 - << 'PY'
+def build_pdf(objs):
+    out = bytearray(b"%PDF-1.4\\n")
+    offs = []
+    for o in objs:
+        offs.append(len(out))
+        out += o
+    xref = len(out)
+    out += f"xref\\n0 {len(offs) + 1}\\n0000000000 65535 f \\n".encode()
+    for off in offs:
+        out += f"{off:010d} 00000 n \\n".encode()
+    out += f"trailer << /Size {len(offs) + 1} /Root 1 0 R >>\\nstartxref\\n{xref}\\n%%EOF\\n".encode()
+    return bytes(out)
+
+def text_pdf(pages):
+    objs = [b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\\n"]
+    kids = " ".join(f"{4 + 2*i} 0 R" for i in range(len(pages)))
+    objs.append(f"2 0 obj << /Type /Pages /Kids [{kids}] /Count {len(pages)} >> endobj\\n".encode())
+    objs.append(b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\\n")
+    for i, label in enumerate(pages):
+        p_id = 4 + 2*i
+        c_id = p_id + 1
+        stream = f"BT /F1 18 Tf 20 100 Td ({label}) Tj ET\\n".encode()
+        objs.append(f"{p_id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 3 0 R >> >> /Contents {c_id} 0 R >> endobj\\n".encode())
+        objs.append(f"{c_id} 0 obj << /Length {len(stream)} >> stream\\n".encode() + stream + b"endstream endobj\\n")
+    return build_pdf(objs)
+
+def scan_pdf():
+    w, h = 16, 16
+    px = bytearray()
+    for y in range(h):
+        for x in range(w):
+            px += bytes((20, 40, 120) if (x + y) % 2 == 0 else (240, 240, 245))
+    draw = b"q 180 0 0 180 10 10 cm /Im0 Do Q\\n"
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >> endobj\\n",
+        f"4 0 obj << /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {len(px)} >> stream\\n".encode() + px + b"\\nendstream endobj\\n",
+        f"5 0 obj << /Length {len(draw)} >> stream\\n".encode() + draw + b"endstream endobj\\n",
+    ]
+    return build_pdf(objs)
+
+open("text.pdf", "wb").write(text_pdf(["TEXT-PDF-PAGE-1"]))
+open("scan.pdf", "wb").write(scan_pdf())
+open("multi.pdf", "wb").write(text_pdf(["MULTI-1", "MULTI-2", "MULTI-3"]))
+open("two.pdf", "wb").write(text_pdf(["TWO-1", "TWO-2"]))
+open("many.pdf", "wb").write(text_pdf([f"P-{i}" for i in range(1, 13)]))
+PY`;
     return [
       {
         name: 'read-pdf-basic',
@@ -1415,6 +1468,86 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
         args: ['-p', 'summarize @doc.pdf @many.pdf @empty.pdf'],
         replies: [hello],
         exit: 0,
+      },
+      // ---- Vision PDF page rendering (I3)
+      {
+        name: 'read-pdf-vision-real',
+        provider: visionModel,
+        setup: makeRealPdfs,
+        args: ['-p', 'hi'],
+        replies: [
+          use(['Read', { file_path: '<ws>/text.pdf' }]),
+          use(['Read', { file_path: '<ws>/scan.pdf' }]),
+          use(['Read', { file_path: '<ws>/multi.pdf' }]),
+          use(['Read', { file_path: '<ws>/multi.pdf', pages: '2-3' }]),
+          use(['Read', { file_path: '<ws>/many.pdf' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'read-pdf-novision-real',
+        setup: makeRealPdfs,
+        args: ['-p', 'hi'],
+        replies: [
+          use(['Read', { file_path: '<ws>/text.pdf' }]),
+          use(['Read', { file_path: '<ws>/scan.pdf' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'at-pdf-vision',
+        provider: visionModel,
+        setup: makeRealPdfs,
+        args: ['-p', 'inspect @scan.pdf @multi.pdf @many.pdf'],
+        replies: [hello],
+        exit: 0,
+      },
+      {
+        name: 'attachment-pdf-vision',
+        provider: visionModel,
+        setup: makeRealPdfs,
+        args: ['-p', 'inspect', '--attachment', 'scan.pdf', '--attachment', 'multi.pdf'],
+        replies: [hello],
+        exit: 0,
+      },
+      {
+        name: 'read-pdf-vision-missing-pdftoppm',
+        provider: visionModel,
+        setup: missingPdftoppm,
+        files: { 'doc.pdf': '%PDF-1.4' },
+        args: ['-p', 'hi'],
+        replies: [use(['Read', { file_path: '<ws>/doc.pdf' }]), hello],
+        exit: 0,
+      },
+      {
+        name: 'read-pdf-vision-image-limit',
+        provider: visionModel,
+        setup: makeRealPdfs,
+        env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
+        args: ['-p', 'hi'],
+        replies: [
+          use(['Read', { file_path: '<ws>/multi.pdf' }]),
+          use(['Read', { file_path: '<ws>/two.pdf' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'read-pdf-vision-refused-400',
+        provider: visionModel,
+        setup: makeRealPdfs,
+        args: ['-p', 'hi'],
+        replies: [
+          use(['Read', { file_path: '<ws>/scan.pdf' }]),
+          refusedImage400(),
+          hello,
+        ],
+        exit: 1,
+        zigExit: 0,
+        differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+        zigCheck: checkOmittedRecovery(3, { placeholderReqIndices: [2], noImageReqIndices: [2] }),
       },
     ];
   })(),

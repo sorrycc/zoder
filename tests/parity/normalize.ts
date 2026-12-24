@@ -88,6 +88,7 @@ function text(raw0: string, p: Paths): string {
 function walk(v: any, p: Paths, key = ''): any {
   if (typeof v === 'string') {
     if (key === 'session_id' || key === 'prompt_cache_key') return '<sid>';
+    if (key === 'outputDir' && v.includes('qoder-pdf-')) return '<pdf-tmp>';
     if (TIME_KEYS.has(key)) return '<time>';
     return text(v, p);
   }

@@ -291,8 +291,12 @@ fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]cons
     while (i < blocks.len and blocks[i] == .text) : (i += 1) {
         const text = blocks[i].text.text;
         if (std.mem.startsWith(u8, text, attachments.tool_pair_prefix)) {
-            if (i + 1 < blocks.len and (blocks[i + 1] == .image or (blocks[i + 1] == .text and std.mem.eql(u8, blocks[i + 1].text.text, recovery.omitted_image_placeholder)))) {
+            var saw_image = false;
+            while (i + 1 < blocks.len and (blocks[i + 1] == .image or (blocks[i + 1] == .text and std.mem.eql(u8, blocks[i + 1].text.text, recovery.omitted_image_placeholder)))) {
+                saw_image = true;
                 i += 1;
+            }
+            if (saw_image) {
                 if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.image_source_prefix)) i += 1;
             } else if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.truncated_note_prefix)) {
                 i += 1;
@@ -1079,6 +1083,10 @@ test "compact: contextBlocks skips per-turn @ attachments and keeps bypass remin
         .{ .text = .{ .text = "<system-reminder>\n[tool_use: Read { path: \"/w/pic.png\" }]\n[tool_result: image attached below]\n</system-reminder>" } },
         .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } } },
         .{ .text = .{ .text = "[Image: source: pic.png]\n" } },
+        .{ .text = .{ .text = "<system-reminder>\n[tool_use: Read { path: \"/w/doc.pdf\" }]\n[tool_result: PDF doc.pdf (1.2 KB, 3 pages) rendered as page images below]\n</system-reminder>" } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/jpeg", .data = "/9j/4AAQ" } } },
+        .{ .image = .{ .base64 = .{ .media_type = "image/jpeg", .data = "/9j/4AAQ" } } },
+        .{ .text = .{ .text = recovery.omitted_image_placeholder } },
         .{ .text = .{ .text = "The image `/w/bad.png` was not attached because its pixel data could not be decoded completely.\n" } },
         .{ .text = .{ .text = "<system-reminder>\nWhile bypass permissions mode is active:\n</system-reminder>\n" } },
         .{ .text = .{ .text = "check @a.txt @pic.png" } },

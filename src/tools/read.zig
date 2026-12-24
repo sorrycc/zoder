@@ -177,8 +177,10 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
     const io = s.host.rt.io;
     const range = if (s.pages) |p| pdf_mod.parsePageRange(p) else null;
     const outcome = try pdf_mod.read(a, io, s.host.rt.env, s.path, .{
+        .mode = if (s.vision) .images else .text,
         .range = range,
         .cancel = s.call.cancel,
+        .scratch = s.host.rt.gpa,
     });
     return switch (outcome) {
         .canceled => Host.failure(a, "[Request interrupted by user for tool use]", false),
@@ -196,6 +198,29 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
             .{ r.page_count, pdf_mod.max_pages_per_read },
         ),
         .err => |e| Host.failure(a, e.message, e.kind != .unavailable),
+        .images => |r| blk: {
+            var blocks = json.emptyArray(a);
+            for (r.pages) |img| try json.push(&blocks, try image_mod.toJsonBlock(a, img));
+            s.seen = .{
+                .hash = text_file.hash(""),
+                .mtime_ms = r.mtime_ms,
+                .offset = null,
+                .limit = null,
+                .full = s.pages == null,
+            };
+            break :blk .{
+                .content = blocks,
+                .structured = try json.object(a, .{
+                    .type = "parts",
+                    .file = .{
+                        .filePath = try Host.relative(a, s.call.scope, s.path),
+                        .originalSize = r.original_size,
+                        .count = r.pages.len,
+                        .outputDir = r.output_dir,
+                    },
+                }),
+            };
+        },
         .text => |r| blk: {
             const num_lines: u32 = @intCast(std.mem.count(u8, r.content, "\n") + 1);
             s.seen = .{
@@ -579,6 +604,108 @@ test "read: pdf validation, pages, structured metadata, and missing tools" {
     const r5 = (try work(&s, a)).?;
     try std.testing.expect(r5.is_error and !r5.hard_failure);
     try std.testing.expect(std.mem.find(u8, r5.content.string, "poppler-utils") != null);
+}
+
+test "read: pdf vision renders page images and fails when pdftoppm is missing" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdfinfo", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\[ "$1" = "--" ] && shift
+        \\case "$1" in
+        \\  *many.pdf) printf 'Pages: 12\n' ;;
+        \\  *multi.pdf) printf 'Pages: 3\n' ;;
+        \\  *) printf 'Pages: 1\n' ;;
+        \\esac
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftotext", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\printf 'TEXT-ONLY\n\f'
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try t.env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{root}));
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "multi.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "many.pdf", .data = "%PDF-1.4" });
+    const jpg = (try image_mod.decodeBase64(a, image_mod.test_jpeg_b64)).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "page.jpg", .data = jpg });
+    const jpg_path = try std.fs.path.join(a, &.{ root, "page.jpg" });
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+    var s: State = .{ .host = &host, .call = &call, .path = try std.fs.path.join(a, &.{ root, "one.pdf" }), .offset = 1, .limit = null, .vision = true, .before = null };
+
+    // Without pdftoppm, vision Read fails cleanly with install guidance (no text fallback).
+    const no_ppm = (try work(&s, a)).?;
+    try std.testing.expect(no_ppm.is_error and !no_ppm.hard_failure);
+    try std.testing.expect(std.mem.find(u8, no_ppm.content.string, "poppler-utils") != null);
+
+    // With pdftoppm, vision Read returns image blocks and `type: "parts"` structured metadata.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftoppm", .data = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\first=1; last=1
+        \\while [ $# -gt 0 ]; do
+        \\  case "$1" in
+        \\    -jpeg) shift ;;
+        \\    -r) shift 2 ;;
+        \\    -f) first="$2"; shift 2 ;;
+        \\    -l) last="$2"; shift 2 ;;
+        \\    --) shift; break ;;
+        \\    *) break ;;
+        \\  esac
+        \\done
+        \\prefix="$2"
+        \\p="$first"
+        \\while [ "$p" -le "$last" ]; do
+        \\  cp "{s}" "${{prefix}}-${{p}}.jpg"
+        \\  p=$((p + 1))
+        \\done
+        \\
+    , .{jpg_path}), .flags = .{ .permissions = .executable_file } });
+
+    const r_one = (try work(&s, a)).?;
+    try std.testing.expect(!r_one.is_error);
+    try std.testing.expectEqual(@as(usize, 1), r_one.content.array.items.len);
+    try std.testing.expectEqualStrings("image/jpeg", json.str(json.get(r_one.content.array.items[0], "source").?, "media_type"));
+    try std.testing.expectEqualStrings("parts", json.str(r_one.structured.?, "type"));
+    const file_meta = json.get(r_one.structured.?, "file").?;
+    try std.testing.expectEqualStrings("one.pdf", json.str(file_meta, "filePath"));
+    try std.testing.expectEqual(@as(i64, 1), json.int(file_meta, "count"));
+    try std.testing.expectEqual(@as(i64, 8), json.int(file_meta, "originalSize"));
+    try std.testing.expect(std.mem.find(u8, json.str(file_meta, "outputDir"), "qoder-pdf-") != null);
+    try std.testing.expect(s.seen.?.full);
+
+    // Multi-page range marks partial view and returns 2 page images.
+    s.path = try std.fs.path.join(a, &.{ root, "multi.pdf" });
+    s.pages = "2-3";
+    s.seen = null;
+    const r_range = (try work(&s, a)).?;
+    try std.testing.expect(!r_range.is_error);
+    try std.testing.expectEqual(@as(usize, 2), r_range.content.array.items.len);
+    try std.testing.expectEqual(@as(i64, 2), json.int(json.get(r_range.structured.?, "file").?, "count"));
+    try std.testing.expect(!s.seen.?.full);
+
+    // >10 pages without range still requires pages parameter.
+    s.path = try std.fs.path.join(a, &.{ root, "many.pdf" });
+    s.pages = null;
+    const r_many = (try work(&s, a)).?;
+    try std.testing.expect(r_many.is_error and !r_many.hard_failure);
+    try std.testing.expect(std.mem.find(u8, r_many.content.string, "This PDF has 12 pages.") != null);
 }
 
 test "read: notebooks return formatted cells, outputs, images, and errors" {

@@ -1,9 +1,12 @@
-//! PDF text extraction via Poppler (`pdfinfo` and `pdftotext`). Follows QC
+//! PDF reading via Poppler (`pdfinfo`, `pdftotext`, and `pdftoppm`). Follows QC
 //! `utils/pdf.ts`, `utils/pdfNative.ts`, `utils/pdfContent.ts`, and
-//! `utils/pdfUtils.ts`. Streams page text over stdout with no temporary files.
+//! `utils/pdfUtils.ts`. Text mode streams over stdout with no temporary files;
+//! image mode renders pages to JPEG via `pdftoppm`, validates every page
+//! through `base/image.zig`, and removes its temporary directory on every path.
 
 const std = @import("std");
 const child = @import("../base/child.zig");
+const image_mod = @import("../base/image.zig");
 const util = @import("../base/util.zig");
 const tokens = @import("../model/tokens.zig");
 const Cancel = @import("../runtime/Cancel.zig");
@@ -26,6 +29,8 @@ const probe_max_bytes: usize = 64 * 1024;
 pub const unavailable_message =
     "Required Poppler tools are not available. Install poppler-utils (e.g. `brew install poppler` or `apt-get install poppler-utils`) to enable PDF reading.";
 
+pub const Mode = enum { text, images };
+
 pub const Range = struct {
     first: u32,
     /// null means open-ended ("N-").
@@ -33,10 +38,25 @@ pub const Range = struct {
 };
 
 pub const Options = struct {
+    mode: Mode = .text,
     range: ?Range = null,
     max_tokens: u64 = max_output_tokens,
     timeout_ms: i64 = default_timeout_ms,
     cancel: *const Cancel,
+    /// Temporary working allocator for reading/validating rendered page images.
+    scratch: ?Allocator = null,
+};
+
+pub const ImagesResult = struct {
+    pages: []const image_mod.Image,
+    page_count: u32,
+    first_page: u32,
+    last_page: u32,
+    original_size: u64,
+    mtime_ms: i64,
+    /// Path of the temporary render directory (already removed before return;
+    /// kept for QC-compatible `tool_use_result.file.outputDir`).
+    output_dir: []const u8,
 };
 
 pub const TextResult = struct {
@@ -77,6 +97,7 @@ pub const ReadError = struct {
 
 pub const Outcome = union(enum) {
     text: TextResult,
+    images: ImagesResult,
     reference: Reference,
     not_found,
     not_directory,
@@ -262,8 +283,8 @@ pub const TextCollector = struct {
     }
 };
 
-/// Reads text pages from `path` using `pdfinfo` and `pdftotext`. Blocking; run
-/// on a worker thread.
+/// Reads pages from `path` using Poppler (`pdfinfo` plus `pdftotext` in text
+/// mode or `pdftoppm` in images mode). Blocking; run on a worker thread.
 pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opts: Options) Allocator.Error!Outcome {
     if (opts.cancel.requested()) return .canceled;
     const st = Io.Dir.cwd().statFile(io, path, .{}) catch |e| return switch (e) {
@@ -281,7 +302,8 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
 
     const pdfinfo_path = try findTool(a, io, env, "pdfinfo") orelse
         return .{ .err = .{ .kind = .unavailable, .message = unavailable_message } };
-    const pdftotext_path = try findTool(a, io, env, "pdftotext") orelse
+    const worker_name = if (opts.mode == .images) "pdftoppm" else "pdftotext";
+    const worker_path = try findTool(a, io, env, worker_name) orelse
         return .{ .err = .{ .kind = .unavailable, .message = unavailable_message } };
 
     const clean_env = try sanitizedEnv(a, env);
@@ -291,7 +313,7 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
         .canceled => return .canceled,
         .timed_out => return .{ .err = .{ .kind = .timed_out, .message = "PDF processing timed out." } },
     }
-    switch (try probeTool(a, io, &clean_env, pdftotext_path, deadline_ms, opts.cancel)) {
+    switch (try probeTool(a, io, &clean_env, worker_path, deadline_ms, opts.cancel)) {
         .available => {},
         .unavailable => return .{ .err = .{ .kind = .unavailable, .message = unavailable_message } },
         .canceled => return .canceled,
@@ -320,6 +342,10 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
         .pages => |p| p,
     };
 
+    if (opts.mode == .images) {
+        return readImages(a, io, &clean_env, worker_path, path, page_count, pages.first, pages.last, st.size, mtime_ms, deadline_ms, opts);
+    }
+
     var collector = TextCollector.init(pages.first, pages.last, opts.max_tokens);
     var has_text = false;
     const total_pages: u32 = pages.last - pages.first + 1;
@@ -327,7 +353,7 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
         const page: u32 = pages.first + @as(u32, @intCast(offset));
         var page_buf: [16]u8 = undefined;
         const page_str = std.fmt.bufPrint(&page_buf, "{d}", .{page}) catch unreachable;
-        const page_res = try runCommand(a, io, &clean_env, &.{ pdftotext_path, "-enc", "UTF-8", "-f", page_str, "-l", page_str, "--", path, "-" }, .{
+        const page_res = try runCommand(a, io, &clean_env, &.{ worker_path, "-enc", "UTF-8", "-f", page_str, "-l", page_str, "--", path, "-" }, .{
             .deadline_ms = deadline_ms,
             .stdout_limit = max_output_bytes,
             .truncate_stdout = true,
@@ -370,6 +396,239 @@ pub fn read(a: Allocator, io: Io, env: *const Environ.Map, path: []const u8, opt
             .original_size = st.size,
             .mtime_ms = mtime_ms,
         } },
+    };
+}
+
+fn readImages(
+    a: Allocator,
+    io: Io,
+    clean_env: *const Environ.Map,
+    pdftoppm_path: []const u8,
+    path: []const u8,
+    page_count: u32,
+    first_page: u32,
+    last_page: u32,
+    original_size: u64,
+    mtime_ms: i64,
+    deadline_ms: i64,
+    opts: Options,
+) Allocator.Error!Outcome {
+    if (opts.cancel.requested()) return .canceled;
+    if (util.monoMs(io) >= deadline_ms) return .{ .err = .{ .kind = .timed_out, .message = "PDF processing timed out." } };
+
+    const output_dir = try createTempDir(a, io, clean_env) orelse
+        return .{ .err = .{ .kind = .unknown, .message = "Failed to create temporary directory for PDF rendering." } };
+    const dir_slot = active.addDir(io, output_dir);
+    defer {
+        Io.Dir.cwd().deleteTree(io, output_dir) catch {};
+        active.removeDir(io, dir_slot);
+    }
+
+    var first_buf: [16]u8 = undefined;
+    var last_buf: [16]u8 = undefined;
+    const first_str = std.fmt.bufPrint(&first_buf, "{d}", .{first_page}) catch unreachable;
+    const last_str = std.fmt.bufPrint(&last_buf, "{d}", .{last_page}) catch unreachable;
+    const prefix = try std.fs.path.join(a, &.{ output_dir, "page" });
+
+    const render_res = try runCommand(a, io, clean_env, &.{
+        pdftoppm_path,
+        "-jpeg",
+        "-r",
+        "100",
+        "-f",
+        first_str,
+        "-l",
+        last_str,
+        "--",
+        path,
+        prefix,
+    }, .{
+        .deadline_ms = deadline_ms,
+        .stdout_limit = pdfinfo_max_stdout,
+        .truncate_stdout = false,
+        .cancel = opts.cancel,
+    });
+    const out = switch (render_res) {
+        .exited => |x| x,
+        .canceled => return .canceled,
+        .timed_out => return .{ .err = .{ .kind = .timed_out, .message = "PDF processing timed out." } },
+        .output_too_large => return .{ .err = .{ .kind = .corrupted, .message = "pdftoppm output exceeded the 1 MiB limit." } },
+        .spawn_failed => return .{ .err = .{ .kind = .unavailable, .message = unavailable_message } },
+    };
+    if (out.code != 0) return .{ .err = try commandError(a, "pdftoppm", out) };
+    if (opts.cancel.requested()) return .canceled;
+    if (util.monoMs(io) >= deadline_ms) return .{ .err = .{ .kind = .timed_out, .message = "PDF processing timed out." } };
+
+    var dir = Io.Dir.cwd().openDir(io, output_dir, .{ .iterate = true }) catch {
+        return .{ .err = .{ .kind = .corrupted, .message = "PDF rendering did not return all requested pages." } };
+    };
+    defer dir.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch {
+        return .{ .err = .{ .kind = .corrupted, .message = "PDF rendering did not return all requested pages." } };
+    }) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".jpg")) continue;
+        const est = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (est.kind != .file) continue;
+        try names.append(a, try a.dupe(u8, entry.name));
+    }
+
+    const expected: usize = @as(usize, last_page - first_page) + 1;
+    if (names.items.len != expected) {
+        return .{ .err = .{ .kind = .corrupted, .message = "PDF rendering did not return all requested pages." } };
+    }
+    std.mem.sort([]const u8, names.items, {}, pageNameLessThan);
+
+    var rendered: std.ArrayList(image_mod.Image) = try .initCapacity(a, names.items.len);
+    for (names.items, 0..) |name, idx| {
+        if (opts.cancel.requested()) return .canceled;
+        if (util.monoMs(io) >= deadline_ms) return .{ .err = .{ .kind = .timed_out, .message = "PDF processing timed out." } };
+        const page_num: u32 = first_page + @as(u32, @intCast(idx));
+        const page_path = try std.fs.path.join(a, &.{ output_dir, name });
+        const img = switch (try image_mod.readFileWithOptions(a, io, page_path, .{ .scratch = opts.scratch })) {
+            .ok => |v| v,
+            .too_large => |info| return .{ .err = .{
+                .kind = .too_large,
+                .message = try std.fmt.allocPrint(a, "Rendered PDF page {d} image is too large: {s}", .{ page_num, try image_mod.tooLargeDetail(a, info) }),
+            } },
+            .corrupt => |why| return .{ .err = .{
+                .kind = .corrupted,
+                .message = try std.fmt.allocPrint(a, "Rendered PDF page {d} image is invalid: {s}", .{ page_num, why }),
+            } },
+            .not_an_image => return .{ .err = .{
+                .kind = .corrupted,
+                .message = try std.fmt.allocPrint(a, "Rendered PDF page {d} did not produce a valid JPEG image.", .{page_num}),
+            } },
+            else => return .{ .err = .{
+                .kind = .corrupted,
+                .message = try std.fmt.allocPrint(a, "Failed to read rendered PDF page {d} image.", .{page_num}),
+            } },
+        };
+        rendered.appendAssumeCapacity(img);
+    }
+
+    return .{ .images = .{
+        .pages = rendered.items,
+        .page_count = page_count,
+        .first_page = first_page,
+        .last_page = last_page,
+        .original_size = original_size,
+        .mtime_ms = mtime_ms,
+        .output_dir = output_dir,
+    } };
+}
+
+fn createTempDir(a: Allocator, io: Io, env: *const Environ.Map) Allocator.Error!?[]const u8 {
+    const base = util.tempDir(env);
+    var rand: [8]u8 = undefined;
+    for (0..16) |_| {
+        io.random(&rand);
+        var name_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "qoder-pdf-{x}", .{rand}) catch unreachable;
+        const dir = try std.fs.path.join(a, &.{ base, name });
+        Io.Dir.cwd().createDir(io, dir, .fromMode(0o700)) catch |e| switch (e) {
+            error.PathAlreadyExists => continue,
+            else => return null,
+        };
+        return dir;
+    }
+    return null;
+}
+
+fn pageNameLessThan(_: void, x: []const u8, y: []const u8) bool {
+    if (parsePageSuffix(x)) |nx| if (parsePageSuffix(y)) |ny| if (nx != ny) return nx < ny;
+    return std.mem.order(u8, x, y) == .lt;
+}
+
+fn parsePageSuffix(name: []const u8) ?u32 {
+    if (!std.mem.endsWith(u8, name, ".jpg")) return null;
+    const stem = name[0 .. name.len - 4];
+    const dash = std.mem.findScalarLast(u8, stem, '-') orelse return null;
+    const digits = stem[dash + 1 ..];
+    if (digits.len == 0) return null;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+/// Tracks active Poppler child process groups and temporary render directories
+/// so process shutdown (including signal exits that skip worker joins) leaves
+/// no orphan `pdftoppm` processes or temp files behind.
+const active = struct {
+    var mutex: Io.Mutex = .init;
+    var pids: [32]child.Pid = @splat(0);
+    var dirs: [32]DirSlot = @splat(.{});
+
+    const DirSlot = struct {
+        len: usize = 0,
+        buf: [std.fs.max_path_bytes]u8 = undefined,
+
+        fn slice(self: *const DirSlot) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    fn addPid(io: Io, pid: child.Pid) ?usize {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        for (&pids, 0..) |*slot, i| if (slot.* == 0) {
+            slot.* = pid;
+            return i;
+        };
+        return null;
+    }
+
+    fn removePid(io: Io, idx: ?usize, pid: child.Pid) void {
+        const i = idx orelse return;
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        if (pids[i] == pid) pids[i] = 0;
+    }
+
+    fn addDir(io: Io, path: []const u8) ?usize {
+        if (path.len == 0 or path.len > std.fs.max_path_bytes) return null;
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        for (&dirs, 0..) |*slot, i| if (slot.len == 0) {
+            @memcpy(slot.buf[0..path.len], path);
+            slot.len = path.len;
+            return i;
+        };
+        return null;
+    }
+
+    fn removeDir(io: Io, idx: ?usize) void {
+        const i = idx orelse return;
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        dirs[i].len = 0;
+    }
+};
+
+/// Ends any still-running Poppler child process groups and removes active
+/// temporary PDF render directories. Called at process shutdown alongside
+/// `process.killLingering`.
+pub fn cleanupActive(io: Io) void {
+    active.mutex.lockUncancelable(io);
+    defer active.mutex.unlock(io);
+    var any_killed = false;
+    for (active.pids) |pid| if (pid > 1) {
+        _ = std.c.kill(-pid, .KILL);
+        any_killed = true;
+    };
+    if (any_killed) {
+        const until = util.monoMs(io) + 150;
+        for (&active.pids) |*pid| if (pid.* > 1) {
+            while (util.monoMs(io) < until and !child.leaderGone(pid.*)) {
+                Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+            }
+            pid.* = 0;
+        };
+    }
+    for (&active.dirs) |*slot| if (slot.len > 0) {
+        Io.Dir.cwd().deleteTree(io, slot.slice()) catch {};
+        slot.len = 0;
     };
 }
 
@@ -481,12 +740,14 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
         error.OutOfMemory => return error.OutOfMemory,
         error.SpawnFailed => return .spawn_failed,
     };
+    const pid_slot = active.addPid(io, ch.pid);
     var reaped = false;
     defer {
         if (!reaped) {
             child.killGroup(io, ch.pid, 0);
             _ = child.reap(ch.pid);
         }
+        active.removePid(io, pid_slot, ch.pid);
         ch.closeAll();
     }
     child.closeFd(&ch.stdin);
@@ -959,4 +1220,306 @@ test "pdf: real poppler integration (skipped if missing)" {
     const p2 = (try read(a, io, &env, path, .{ .range = .{ .first = 2, .last = 2 }, .cancel = &cancel })).text;
     try std.testing.expect(std.mem.find(u8, p2.content, "PDF-PAGE-ONE") == null);
     try std.testing.expect(std.mem.find(u8, p2.content, "PDF-PAGE-TWO") != null);
+
+    const has_ppm = try findTool(a, io, &env, "pdftoppm");
+    if (has_ppm == null) {
+        std.debug.print("skipping real pdftoppm integration: pdftoppm not found in PATH\n", .{});
+        return;
+    }
+
+    // Use an isolated TMPDIR so we can verify zero qoder-pdf-* directories leak.
+    try tmp.dir.createDirPath(io, "tmp");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, "tmp", a);
+    try env.put("TMPDIR", tmp_path);
+
+    // Text PDF renders 2 valid JPEGs in image mode, and 1 JPEG for pages="2-2".
+    const full_img = (try read(a, io, &env, path, .{ .mode = .images, .cancel = &cancel })).images;
+    try std.testing.expectEqual(@as(u32, 2), full_img.page_count);
+    try std.testing.expectEqual(@as(usize, 2), full_img.pages.len);
+    for (full_img.pages) |pg| {
+        try std.testing.expectEqualStrings("image/jpeg", pg.media_type);
+        try std.testing.expect(pg.bytes > 0 and pg.bytes <= image_mod.max_raw_bytes);
+    }
+    try std.testing.expect(!util.exists(io, full_img.output_dir));
+
+    const p2_img = (try read(a, io, &env, path, .{ .mode = .images, .range = .{ .first = 2, .last = 2 }, .cancel = &cancel })).images;
+    try std.testing.expectEqual(@as(usize, 1), p2_img.pages.len);
+    try std.testing.expect(!util.exists(io, p2_img.output_dir));
+
+    // Scan-only PDF (embedded image XObject, zero text operators): text mode gets
+    // "No text was extracted", while image mode renders a valid JPEG page.
+    const scan_pdf = try buildImageOnlyPdf(a, 16, 16);
+    try tmp.dir.writeFile(io, .{ .sub_path = "scan.pdf", .data = scan_pdf });
+    const scan_path = try tmp.dir.realPathFileAlloc(io, "scan.pdf", a);
+    const scan_txt = (try read(a, io, &env, scan_path, .{ .mode = .text, .cancel = &cancel })).text;
+    try std.testing.expect(std.mem.startsWith(u8, scan_txt.content, "No text was extracted from this PDF."));
+    const scan_img = (try read(a, io, &env, scan_path, .{ .mode = .images, .cancel = &cancel })).images;
+    try std.testing.expectEqual(@as(usize, 1), scan_img.pages.len);
+    try std.testing.expectEqualStrings("image/jpeg", scan_img.pages[0].media_type);
+    try std.testing.expect(!util.exists(io, scan_img.output_dir));
+
+    // Huge-page PDF (14400x14400 pt -> >3.75 MiB JPEG at 100 DPI) fails cleanly with too_large and cleans up.
+    const huge_pdf = try buildBlankPagesPdf(a, 1, 14400, 14400);
+    try tmp.dir.writeFile(io, .{ .sub_path = "huge-page.pdf", .data = huge_pdf });
+    const huge_path = try tmp.dir.realPathFileAlloc(io, "huge-page.pdf", a);
+    const huge_res = (try read(a, io, &env, huge_path, .{ .mode = .images, .cancel = &cancel })).err;
+    try std.testing.expectEqual(ErrorKind.too_large, huge_res.kind);
+    try std.testing.expect(std.mem.find(u8, huge_res.message, "3,932,160 raw bytes") != null);
+
+    // Zero-page and broken PDFs return clean errors without crashing or hanging.
+    const zero_pdf = try buildBlankPagesPdf(a, 0, 200, 200);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zero.pdf", .data = zero_pdf });
+    const zero_path = try tmp.dir.realPathFileAlloc(io, "zero.pdf", a);
+    const zero_res = (try read(a, io, &env, zero_path, .{ .mode = .images, .cancel = &cancel })).err;
+    try std.testing.expect(zero_res.kind == .corrupted or zero_res.kind == .unknown);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.pdf", .data = "%PDF-1.4\nnot-a-valid-pdf\n" });
+    const broken_path = try tmp.dir.realPathFileAlloc(io, "broken.pdf", a);
+    const broken_res = (try read(a, io, &env, broken_path, .{ .mode = .images, .cancel = &cancel })).err;
+    try std.testing.expect(broken_res.kind == .corrupted or broken_res.kind == .unknown);
+
+    try std.testing.expectEqual(@as(usize, 0), try countTempDirs(io, tmp_path));
+}
+
+fn countTempDirs(io: Io, dir_path: []const u8) !usize {
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "qoder-pdf-")) count += 1;
+    }
+    return count;
+}
+
+fn buildBlankPagesPdf(a: Allocator, page_count: u32, w: u32, h: u32) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var offsets: std.ArrayList(usize) = .empty;
+    try out.appendSlice(a, "%PDF-1.4\n");
+    try offsets.append(a, out.items.len);
+    try out.appendSlice(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+    try offsets.append(a, out.items.len);
+    try out.appendSlice(a, "2 0 obj << /Type /Pages /Kids [");
+    for (0..page_count) |i| {
+        if (i > 0) try out.append(a, ' ');
+        try out.print(a, "{d} 0 R", .{3 + i});
+    }
+    try out.print(a, "] /Count {d} >> endobj\n", .{page_count});
+    for (0..page_count) |i| {
+        try offsets.append(a, out.items.len);
+        try out.print(a, "{d} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {d} {d}] >> endobj\n", .{ 3 + i, w, h });
+    }
+    const xref = out.items.len;
+    try out.print(a, "xref\n0 {d}\n0000000000 65535 f \n", .{offsets.items.len + 1});
+    for (offsets.items) |off| try out.print(a, "{d:0>10} 00000 n \n", .{off});
+    try out.print(a, "trailer << /Size {d} /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{ offsets.items.len + 1, xref });
+    return out.items;
+}
+
+fn buildImageOnlyPdf(a: Allocator, w: u32, h: u32) Allocator.Error![]const u8 {
+    const pixels = try a.alloc(u8, w * h * 3);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const idx = (y * w + x) * 3;
+            const dark = (x + y) % 2 == 0;
+            pixels[idx] = if (dark) 30 else 235;
+            pixels[idx + 1] = if (dark) 40 else 240;
+            pixels[idx + 2] = if (dark) 120 else 245;
+        }
+    }
+    const draw = "q 180 0 0 180 10 10 cm /Im0 Do Q\n";
+    var out: std.ArrayList(u8) = .empty;
+    var offsets: std.ArrayList(usize) = .empty;
+    try out.appendSlice(a, "%PDF-1.4\n");
+    try offsets.append(a, out.items.len);
+    try out.appendSlice(a, "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+    try offsets.append(a, out.items.len);
+    try out.appendSlice(a, "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n");
+    try offsets.append(a, out.items.len);
+    try out.appendSlice(a, "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >> endobj\n");
+    try offsets.append(a, out.items.len);
+    try out.print(a, "4 0 obj << /Type /XObject /Subtype /Image /Width {d} /Height {d} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {d} >> stream\n", .{ w, h, pixels.len });
+    try out.appendSlice(a, pixels);
+    try out.appendSlice(a, "\nendstream endobj\n");
+    try offsets.append(a, out.items.len);
+    try out.print(a, "5 0 obj << /Length {d} >> stream\n{s}endstream endobj\n", .{ draw.len, draw });
+    const xref = out.items.len;
+    try out.print(a, "xref\n0 {d}\n0000000000 65535 f \n", .{offsets.items.len + 1});
+    for (offsets.items) |off| try out.print(a, "{d:0>10} 00000 n \n", .{off});
+    try out.print(a, "trailer << /Size {d} /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{ offsets.items.len + 1, xref });
+    return out.items;
+}
+
+test "pdf: images mode with stand-in pdftoppm covers limits, validation, missing tool, and cleanup" {
+    var f: FakePoppler = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const io = std.testing.io;
+
+    try f.tmp.dir.createDirPath(io, "tmp");
+    const tmp_path = try std.fs.path.join(a, &.{ f.dir, "tmp" });
+    try f.env.put("TMPDIR", tmp_path);
+
+    // Prepare distinct valid, corrupt, and oversized JPEG fixture files.
+    const valid_jpg = (try image_mod.decodeBase64(a, image_mod.test_jpeg_b64)).?;
+    const p1_jpg = try image_mod.makeSizedTestJpeg(a, valid_jpg.len + 16);
+    const p2_jpg = try image_mod.makeSizedTestJpeg(a, valid_jpg.len + 32);
+    const over_jpg = try image_mod.makeSizedTestJpeg(a, image_mod.max_raw_bytes + 1);
+    const f_p1 = try f.writeFile("p1.jpg", p1_jpg);
+    const f_p2 = try f.writeFile("p2.jpg", p2_jpg);
+    const f_over = try f.writeFile("over.jpg", over_jpg);
+    const f_corrupt = try f.writeFile("corrupt.jpg", "\xff\xd8\xff\xe0truncated");
+
+    try f.writeTool("pdfinfo",
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && { printf 'pdfinfo version 26.0.0\n' >&2; exit 0; }
+        \\[ "$1" = "--" ] && shift
+        \\case "$1" in
+        \\  *many.pdf) printf 'Pages:          12\n' ;;
+        \\  *multi.pdf) printf 'Pages:          10\n' ;;
+        \\  *zero.pdf) printf 'Pages:          0\n' ;;
+        \\  *enc.pdf) printf 'Command Line Error: Incorrect password\n' >&2; exit 1 ;;
+        \\  *) printf 'Pages:          1\n' ;;
+        \\esac
+        \\
+    );
+    try f.writeTool("pdftotext",
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\printf 'TEXT-ONLY\n\f'
+        \\
+    );
+
+    // Missing pdftoppm fails with .unavailable (no silent fallback to pdftotext).
+    const one = try f.writeFile("one.pdf", "%PDF-1.4");
+    const miss = (try read(a, io, &f.env, one, .{ .mode = .images, .cancel = &f.cancel })).err;
+    try std.testing.expectEqual(ErrorKind.unavailable, miss.kind);
+    try std.testing.expect(std.mem.find(u8, miss.message, "poppler-utils") != null);
+
+    // Install stand-in pdftoppm supporting single, range, numeric order, errors, corrupt, oversized.
+    try f.writeTool("pdftoppm", try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && {{ printf 'pdftoppm version 26.0.0\n' >&2; exit 99; }}
+        \\first=1; last=1
+        \\while [ $# -gt 0 ]; do
+        \\  case "$1" in
+        \\    -jpeg) shift ;;
+        \\    -r) shift 2 ;;
+        \\    -f) first="$2"; shift 2 ;;
+        \\    -l) last="$2"; shift 2 ;;
+        \\    --) shift; break ;;
+        \\    *) break ;;
+        \\  esac
+        \\done
+        \\in="$1"; prefix="$2"
+        \\case "$in" in
+        \\  *fail.pdf) printf 'Syntax Error: damaged stream\n' >&2; exit 1 ;;
+        \\  *short.pdf) cp "{s}" "${{prefix}}-1.jpg" ;;
+        \\  *corrupt.pdf) cp "{s}" "${{prefix}}-1.jpg" ;;
+        \\  *oversized.pdf) cp "{s}" "${{prefix}}-1.jpg" ;;
+        \\  *multi.pdf)
+        \\    p="$first"
+        \\    while [ "$p" -le "$last" ]; do
+        \\      if [ "$p" = "10" ]; then cp "{s}" "${{prefix}}-10.jpg"; else cp "{s}" "${{prefix}}-${{p}}.jpg"; fi
+        \\      p=$((p + 1))
+        \\    done
+        \\    ;;
+        \\  *) cp "{s}" "${{prefix}}-1.jpg" ;;
+        \\esac
+        \\
+    , .{ f_p1, f_corrupt, f_over, f_p2, f_p1, f_p1 }));
+
+    // Single page succeeds, validates JPEG, and removes temp dir.
+    const r1 = (try read(a, io, &f.env, one, .{ .mode = .images, .cancel = &f.cancel })).images;
+    try std.testing.expectEqual(@as(usize, 1), r1.pages.len);
+    try std.testing.expectEqualStrings("image/jpeg", r1.pages[0].media_type);
+    try std.testing.expectEqual(p1_jpg.len, r1.pages[0].bytes);
+    try std.testing.expect(!util.exists(io, r1.output_dir));
+
+    // Multi-page range 9-10 sorts page 9 before page 10 even without zero-padding.
+    const multi = try f.writeFile("multi.pdf", "%PDF-1.4");
+    const r2 = (try read(a, io, &f.env, multi, .{ .mode = .images, .range = .{ .first = 9, .last = 10 }, .cancel = &f.cancel })).images;
+    try std.testing.expectEqual(@as(usize, 2), r2.pages.len);
+    try std.testing.expectEqual(p1_jpg.len, r2.pages[0].bytes);
+    try std.testing.expectEqual(p2_jpg.len, r2.pages[1].bytes);
+    try std.testing.expect(!util.exists(io, r2.output_dir));
+
+    // Dash-prefixed filename works through `--`.
+    const dash = try f.writeFile("-dash.pdf", "%PDF-1.4");
+    try std.testing.expectEqual(@as(usize, 1), (try read(a, io, &f.env, dash, .{ .mode = .images, .cancel = &f.cancel })).images.pages.len);
+
+    // >10 pages without range returns reference; >20 returns range error; encrypted & zero-page fail cleanly.
+    const many = try f.writeFile("many.pdf", "%PDF-1.4");
+    try std.testing.expectEqual(@as(u32, 12), (try read(a, io, &f.env, many, .{ .mode = .images, .cancel = &f.cancel })).reference.page_count);
+    const enc = try f.writeFile("enc.pdf", "%PDF-1.4");
+    try std.testing.expectEqual(ErrorKind.password_protected, (try read(a, io, &f.env, enc, .{ .mode = .images, .cancel = &f.cancel })).err.kind);
+    const zero = try f.writeFile("zero.pdf", "%PDF-1.4");
+    try std.testing.expectEqual(ErrorKind.corrupted, (try read(a, io, &f.env, zero, .{ .mode = .images, .cancel = &f.cancel })).err.kind);
+
+    // pdftoppm error, missing page count, corrupt JPEG, and oversized (>3,932,160 B) JPEG all fail and clean up.
+    const fail_pdf = try f.writeFile("fail.pdf", "%PDF-1.4");
+    try std.testing.expectEqual(ErrorKind.corrupted, (try read(a, io, &f.env, fail_pdf, .{ .mode = .images, .cancel = &f.cancel })).err.kind);
+    const short_pdf = try f.writeFile("short.pdf", "%PDF-1.4");
+    try f.writeTool("pdfinfo",
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\[ "$1" = "--" ] && shift
+        \\case "$1" in
+        \\  *short.pdf) printf 'Pages: 2\n' ;;
+        \\  *) printf 'Pages: 1\n' ;;
+        \\esac
+        \\
+    );
+    const short_err = (try read(a, io, &f.env, short_pdf, .{ .mode = .images, .cancel = &f.cancel })).err;
+    try std.testing.expectEqual(ErrorKind.corrupted, short_err.kind);
+    try std.testing.expect(std.mem.find(u8, short_err.message, "did not return all requested pages") != null);
+
+    const corrupt_pdf = try f.writeFile("corrupt.pdf", "%PDF-1.4");
+    try std.testing.expectEqual(ErrorKind.corrupted, (try read(a, io, &f.env, corrupt_pdf, .{ .mode = .images, .cancel = &f.cancel })).err.kind);
+
+    const over_pdf = try f.writeFile("oversized.pdf", "%PDF-1.4");
+    const over_err = (try read(a, io, &f.env, over_pdf, .{ .mode = .images, .cancel = &f.cancel })).err;
+    try std.testing.expectEqual(ErrorKind.too_large, over_err.kind);
+    try std.testing.expect(std.mem.find(u8, over_err.message, "3,932,160 raw bytes") != null);
+
+    // Hanging pdftoppm with background helper is killed on timeout and leaves no temp dir or orphan process.
+    const helper_pid_file = try std.fs.path.join(a, &.{ f.dir, "ppm-helper.pid" });
+    try f.writeTool("pdftoppm", try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\sleep 30 </dev/null >/dev/null 2>&1 &
+        \\printf '%d\n' "$!" > "{s}"
+        \\wait
+        \\
+    , .{helper_pid_file}));
+    const t0 = util.monoMs(io);
+    const to = (try read(a, io, &f.env, one, .{ .mode = .images, .timeout_ms = 150, .cancel = &f.cancel })).err;
+    try std.testing.expectEqual(ErrorKind.timed_out, to.kind);
+    try std.testing.expect(util.monoMs(io) - t0 < 2000);
+    if (util.readFile(a, io, helper_pid_file, 64)) |txt| {
+        if (std.fmt.parseInt(child.Pid, util.trimSpace(txt), 10)) |hpid| {
+            const wait_dead = util.monoMs(io) + 500;
+            while (std.c.kill(hpid, @fromBackingInt(@intCast(0))) == 0 and util.monoMs(io) < wait_dead) {
+                Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+            }
+            try std.testing.expect(std.c.kill(hpid, @fromBackingInt(@intCast(0))) != 0);
+        } else |_| {}
+    }
+
+    // Cancel during pdftoppm returns .canceled and leaves no temp dir.
+    f.cancel.set();
+    try std.testing.expectEqual(Outcome.canceled, try read(a, io, &f.env, one, .{ .mode = .images, .cancel = &f.cancel }));
+    f.cancel = .{};
+
+    // cleanupActive removes any registered active temp directory.
+    const manual_dir = (try createTempDir(a, io, &f.env)).?;
+    const slot = active.addDir(io, manual_dir);
+    try std.testing.expect(slot != null);
+    try std.testing.expect(util.exists(io, manual_dir));
+    cleanupActive(io);
+    try std.testing.expect(!util.exists(io, manual_dir));
+
+    // Zero qoder-pdf-* directories remain in TMPDIR after every path above.
+    try std.testing.expectEqual(@as(usize, 0), try countTempDirs(io, tmp_path));
 }

@@ -76,11 +76,13 @@ pub const CollectOptions = struct {
     access: Engine.Access,
     env: *const std.process.Environ.Map,
     cancel: *const c.Cancel,
-    /// Working directory for relative `[Image: source: ...]` display paths.
+    /// Working directory for relative `[Image: source: ...]` and PDF display paths.
     cwd: []const u8 = "",
+    /// Whether the active model supports image inputs (renders PDF pages as JPEG images).
+    vision: bool = false,
     budget_ms: i64 = timeout_ms,
-    /// Scratch allocator for decoding/scaling large PNGs without retaining
-    /// intermediate buffers in the caller's arena.
+    /// Scratch allocator for decoding/scaling large PNGs and reading PDF pages
+    /// without retaining intermediate buffers in the caller's arena.
     scratch: ?Allocator = null,
 };
 
@@ -319,7 +321,7 @@ fn unescapePosix(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
 /// Must run on a worker thread. Caller retains/releases `opts.access`.
 pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Result {
     if (opts.mentions.len == 0) return .{};
-    const deadline_ns = util.nowNs(io) + @as(i128, opts.budget_ms) * std.time.ns_per_ms;
+    var remaining_optional_ns: i128 = if (opts.budget_ms > 0) @as(i128, opts.budget_ms) * std.time.ns_per_ms else 0;
     var blocks: std.ArrayList(types.Block) = .empty;
     var reads: std.ArrayList(RecordedRead) = .empty;
     var mentioned_paths: std.ArrayList([]const u8) = .empty;
@@ -329,7 +331,13 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
 
     for (opts.mentions, 0..) |m, idx| {
         if (opts.cancel.requested()) break;
-        if (opts.budget_ms > 0 and util.nowNs(io) >= deadline_ns) break;
+        const is_pdf_ext = pdf_mod.isExtension(std.fs.path.extension(m.path));
+        if (!is_pdf_ext and opts.budget_ms > 0 and remaining_optional_ns <= 0) continue;
+        const item_start_ns = util.nowNs(io);
+        defer if (!is_pdf_ext and opts.budget_ms > 0) {
+            const elapsed = util.nowNs(io) - item_start_ns;
+            if (elapsed > 0) remaining_optional_ns -= elapsed;
+        };
         if (std.mem.findScalar(u8, m.path, 0) != null) continue;
         if (read_tool.isBlockedDevice(m.path)) continue;
 
@@ -414,14 +422,11 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
             continue;
         }
         if (pdf_mod.isExtension(ext)) {
-            const pdf_timeout_ms: i64 = if (opts.budget_ms > 0) blk: {
-                const rem_ns = deadline_ns - util.nowNs(io);
-                if (rem_ns <= 0) break;
-                break :blk @max(@as(i64, @intCast(@divTrunc(rem_ns, std.time.ns_per_ms))), 1);
-            } else pdf_mod.default_timeout_ms;
             switch (try pdf_mod.read(a, io, opts.env, m.path, .{
-                .timeout_ms = pdf_timeout_ms,
+                .mode = if (opts.vision) .images else .text,
+                .timeout_ms = pdf_mod.default_timeout_ms,
                 .cancel = opts.cancel,
+                .scratch = opts.scratch,
             })) {
                 .canceled => break,
                 .not_found, .not_directory, .access_denied, .stat_failed => continue,
@@ -432,6 +437,19 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                         "Note: `{s}` is a PDF file with {d} pages ({d:.1} KB). Please use the FileRead tool with page range parameters to read specific sections.\n",
                         .{ m.path, r.page_count, kb },
                     )));
+                    try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+                },
+                .images => |r| {
+                    const display = relativePath(a, opts.cwd, m.path);
+                    const kb = @as(f64, @floatFromInt(r.original_size)) / 1024.0;
+                    try blocks.append(a, textBlock(try std.fmt.allocPrint(
+                        a,
+                        "<system-reminder>\n[tool_use: Read {{ path: \"{s}\" }}]\n[tool_result: PDF {s} ({d:.1} KB, {d} pages) rendered as page images below]\n</system-reminder>",
+                        .{ m.path, display, kb, r.page_count },
+                    )));
+                    for (r.pages) |img| {
+                        try blocks.append(a, .{ .image = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } });
+                    }
                     try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
                 },
                 .text => |r| {
@@ -1079,6 +1097,162 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
         try std.testing.expectEqual(1, dir_res.blocks.len);
         try std.testing.expect(std.mem.find(u8, dir_res.blocks[0].text.text, "total 1") != null);
     }
+}
+
+test "attachments: vision PDF renders page images and keeps independent 120s budget" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.createDirPath(io, "home");
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    const jpg = (try image_mod.decodeBase64(a, image_mod.test_jpeg_b64)).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "page.jpg", .data = jpg });
+    const jpg_path = try std.fs.path.join(a, &.{ root, "page.jpg" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdfinfo", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\[ "$1" = "--" ] && shift
+        \\case "$1" in
+        \\  *big.pdf) printf 'Pages: 12\n' ;;
+        \\  *multi.pdf) printf 'Pages: 2\n' ;;
+        \\  *) printf 'Pages: 1\n' ;;
+        \\esac
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftotext", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\printf 'TEXT-MODE\n\f'
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/multi.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/slow.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/big.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/after.txt", .data = "AFTER-OK\n" });
+    try t.env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{root}));
+
+    const empty_settings: @import("../config/settings.zig").Settings = .{
+        .merged = @import("../base/json.zig").emptyObject(),
+        .layers = .initFill(@import("../base/json.zig").emptyObject()),
+        .warnings = &.{},
+    };
+    const data: @import("../config/paths.zig").DataPaths = .{ .root = home, .project = home };
+    const engine = try Engine.init(t.rt, .{
+        .settings = empty_settings,
+        .home = home,
+        .data = data,
+        .config_dir_name = ".qoder",
+    });
+    defer engine.deinit();
+    var empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s-pdf-vis",
+        .model_key = "m",
+        .max_turns = 0,
+        .cwd = ws,
+        .workspace = .{ .root = ws, .project_root = ws, .write_roots = &.{ws}, .read_roots = &.{ws} },
+        .tools = &empty_view,
+    });
+    defer scope.release();
+
+    const access = Engine.Access.init(engine, scope);
+    defer access.deinit();
+
+    // Missing pdftoppm with vision reports an error block instead of falling back to text.
+    const m_miss = try parseMentions(a, "@multi.pdf", ws, home, &.{});
+    const miss_already = try a.alloc(?i64, m_miss.len);
+    @memset(miss_already, null);
+    const miss_res = try collect(a, io, .{
+        .mentions = m_miss,
+        .already_read = miss_already,
+        .access = access,
+        .env = t.env,
+        .cancel = &scope.cancel,
+        .cwd = ws,
+        .vision = true,
+    });
+    try std.testing.expectEqual(@as(usize, 1), miss_res.blocks.len);
+    try std.testing.expect(std.mem.find(u8, miss_res.blocks[0].text.text, "Failed to read PDF: Required Poppler tools") != null);
+
+    // Install stand-in pdftoppm (slow.pdf sleeps 80ms to verify independent PDF budget).
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftoppm", .data = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\first=1; last=1
+        \\while [ $# -gt 0 ]; do
+        \\  case "$1" in
+        \\    -jpeg) shift ;;
+        \\    -r) shift 2 ;;
+        \\    -f) first="$2"; shift 2 ;;
+        \\    -l) last="$2"; shift 2 ;;
+        \\    --) shift; break ;;
+        \\    *) break ;;
+        \\  esac
+        \\done
+        \\in="$1"; prefix="$2"
+        \\case "$in" in
+        \\  *slow.pdf) sleep 0.08 ;;
+        \\esac
+        \\p="$first"
+        \\while [ "$p" -le "$last" ]; do
+        \\  cp "{s}" "${{prefix}}-${{p}}.jpg"
+        \\  p=$((p + 1))
+        \\done
+        \\
+    , .{jpg_path}), .flags = .{ .permissions = .executable_file } });
+
+    // Vision renders multi.pdf as header + 2 image blocks and big.pdf as reference.
+    const m_vis = try parseMentions(a, "@multi.pdf @big.pdf", ws, home, &.{});
+    const vis_already = try a.alloc(?i64, m_vis.len);
+    @memset(vis_already, null);
+    const vis_res = try collect(a, io, .{
+        .mentions = m_vis,
+        .already_read = vis_already,
+        .access = access,
+        .env = t.env,
+        .cancel = &scope.cancel,
+        .cwd = ws,
+        .vision = true,
+    });
+    try std.testing.expectEqual(@as(usize, 4), vis_res.blocks.len);
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "<system-reminder>\n[tool_use: Read {{ path: \"{s}/multi.pdf\" }}]\n[tool_result: PDF multi.pdf (0.0 KB, 2 pages) rendered as page images below]\n</system-reminder>", .{ws}),
+        vis_res.blocks[0].text.text,
+    );
+    try std.testing.expectEqualStrings("image/jpeg", vis_res.blocks[1].image.base64.media_type);
+    try std.testing.expectEqualStrings("image/jpeg", vis_res.blocks[2].image.base64.media_type);
+    try std.testing.expect(isPdfReference(vis_res.blocks[3].text.text));
+    try std.testing.expectEqual(@as(usize, 0), vis_res.reads.len);
+    try std.testing.expectEqual(@as(usize, 2), vis_res.mentioned_paths.len);
+
+    // Slow PDF exceeding the optional 30ms budget neither times out nor starves a following @after.txt.
+    const m_slow = try parseMentions(a, "@slow.pdf @after.txt", ws, home, &.{});
+    const slow_already = try a.alloc(?i64, m_slow.len);
+    @memset(slow_already, null);
+    const slow_res = try collect(a, io, .{
+        .mentions = m_slow,
+        .already_read = slow_already,
+        .access = access,
+        .env = t.env,
+        .cancel = &scope.cancel,
+        .cwd = ws,
+        .vision = true,
+        .budget_ms = 30,
+    });
+    try std.testing.expectEqual(@as(usize, 3), slow_res.blocks.len);
+    try std.testing.expectEqualStrings("image/jpeg", slow_res.blocks[1].image.base64.media_type);
+    try std.testing.expect(std.mem.find(u8, slow_res.blocks[2].text.text, "AFTER-OK") != null);
 }
 
 test "fuzz attachments parseMentions" {

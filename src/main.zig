@@ -775,6 +775,7 @@ const App = struct {
             .args = args,
             .initial_prompt = initial,
             .env = app.env,
+            .catalog = catalog,
             .user_root = plan.paths.user_root,
             .home = plan.paths.home,
             .config_dir_name = plan.paths.dir_name,
@@ -839,6 +840,7 @@ const App = struct {
         });
         const code = try session.run();
         q.process.killLingering(app.io);
+        q.pdf_tool.cleanupActive(app.io);
         sign_in.close();
         mcp.close();
         // Servers get the time to end that `mcp/stdio.zig` allows, also when the

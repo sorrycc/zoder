@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
+const providers = @import("../config/providers.zig");
 const types = @import("../model/types.zig");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
@@ -75,6 +76,8 @@ pub fn incompatibility(a: args_mod.Args, format: args_mod.OutputFormat) ?[]const
 pub const Options = struct {
     args: args_mod.Args,
     env: *const std.process.Environ.Map,
+    /// Configured provider catalog, used to check model vision capability for `@` PDF attachments.
+    catalog: providers.Catalog = .{},
     user_root: []const u8,
     home: []const u8 = "",
     /// Name of the project configuration directory (usually `.qoder`).
@@ -692,7 +695,8 @@ pub const Session = struct {
         const before_bypass = if (has_bypass) about.len - 1 else about.len;
         try blocks.appendSlice(a, about[cut..before_bypass]);
         const mention_input = if (started) |x| x.text else if (started_mcp != null) "" else if (user.len > 0 and user[user.len - 1] == .text) user[user.len - 1].text.text else "";
-        const attached = try s.collectAttachments(a, mention_input);
+        const model_override = if (started) |x| x.skill.model else null;
+        const attached = try s.collectAttachments(a, mention_input, model_override);
         try blocks.appendSlice(a, attached.blocks);
         if (!s.scope.cancel.requested()) {
             for (attached.reads) |r| s.scope.read_state.put(r.path, r.state) catch {};
@@ -740,7 +744,7 @@ pub const Session = struct {
     }
 
     /// Resolves `@file` and `@directory` references on a worker thread.
-    fn collectAttachments(s: *Session, a: Allocator, text: []const u8) error{OutOfMemory}!attachments.Result {
+    fn collectAttachments(s: *Session, a: Allocator, text: []const u8, model_override: ?[]const u8) error{OutOfMemory}!attachments.Result {
         if (std.mem.findScalar(u8, text, '@') == null) return .{};
         var agent_names: std.ArrayList([]const u8) = .empty;
         if (s.scope.tools.contains("Agent")) {
@@ -756,6 +760,13 @@ pub const Session = struct {
         for (already, mentions) |*slot, m| {
             slot.* = if (s.scope.read_state.get(m.path)) |st| (if (st.full and !st.not_in_context) st.mtime_ms else null) else null;
         }
+        const effective_key = model_override orelse s.scope.modelKey();
+        const vision = if (s.scope.selection) |sel|
+            sel.model.vision
+        else if (s.o.catalog.find(effective_key)) |ref|
+            ref.model.vision
+        else
+            false;
         const Job = struct {
             a: Allocator,
             io: Io,
@@ -783,6 +794,7 @@ pub const Session = struct {
                 .env = s.rt.env,
                 .cancel = &s.scope.cancel,
                 .cwd = s.scope.cwd,
+                .vision = vision,
                 .scratch = s.rt.gpa,
             },
         };
