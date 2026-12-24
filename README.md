@@ -4,13 +4,13 @@ A headless qodercli in Zig: one small binary for scripts, CI, evaluations and
 the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
 **Status: all 5 phases are done.** The agent loop, configuration, four model
-protocols, all output formats, the tools Read, Write, Edit, Glob, Grep, Bash,
-WebFetch, Skill, TaskCreate, TaskGet, TaskList, TaskUpdate, TaskStop, Agent,
-and (with an SDK or `--permission-prompt-tool`) EnterPlanMode and ExitPlanMode,
-permissions (including `plan` mode), saved sessions, compaction, the control
-protocol of the Agent SDKs, MCP servers with OAuth, hooks, skills and
-subagents, also in the background and in git worktrees, work. Flags that need
-what is missing fail with a message.
+protocols, all output formats, the tools Read, Write, Edit, NotebookEdit, Glob,
+Grep, Bash, WebFetch, Skill, TaskCreate, TaskGet, TaskList, TaskUpdate,
+TaskStop, Agent, and (with an SDK or `--permission-prompt-tool`) EnterPlanMode
+and ExitPlanMode, permissions (including `plan` mode), saved sessions,
+compaction, the control protocol of the Agent SDKs, MCP servers with OAuth,
+hooks, skills and subagents, also in the background and in git worktrees, work.
+Flags that need what is missing fail with a message.
 
 ## Use
 

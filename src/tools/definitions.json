@@ -317,8 +317,50 @@
   }
  },
  {
+  "name": "NotebookEdit",
+  "description": "Replace the contents of a specific cell in a Jupyter notebook.\nCompletely replaces the contents of a specific cell in a Jupyter notebook (.ipynb file) with new source. Jupyter notebooks are interactive documents that combine code, text, and visualizations, commonly used for data analysis and scientific computing. The notebook_path parameter must be an absolute path, not a relative path. The cell_id is the ID of the cell to edit (as shown in the Read output), or a 0-indexed cell-N format (e.g. cell-0, cell-1). Use edit_mode=insert to add a new cell after the cell specified by cell_id. Use edit_mode=delete to delete the cell specified by cell_id.",
+  "input_schema": {
+   "type": "object",
+   "properties": {
+    "notebook_path": {
+     "type": "string",
+     "description": "The absolute path to the Jupyter notebook file to edit (must be absolute, not relative)"
+    },
+    "cell_id": {
+     "type": "string",
+     "description": "The ID of the cell to edit. When inserting a new cell, the new cell will be inserted after the cell with this ID, or at the beginning if not specified."
+    },
+    "new_source": {
+     "type": "string",
+     "description": "The new source for the cell. Not required when edit_mode is delete."
+    },
+    "cell_type": {
+     "type": "string",
+     "enum": [
+      "code",
+      "markdown"
+     ],
+     "description": "The type of the cell (code or markdown). If not specified, it defaults to the current cell type. If using edit_mode=insert, this is required."
+    },
+    "edit_mode": {
+     "type": "string",
+     "enum": [
+      "replace",
+      "insert",
+      "delete"
+     ],
+     "description": "The type of edit to make (replace, insert, delete). Defaults to replace."
+    }
+   },
+   "required": [
+    "notebook_path"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
   "name": "Read",
-  "description": "Reads a file from the local filesystem. You can access any file directly by using this tool.\nAssume this tool is able to read all files on the machine. If the User provides a path to a file assume that path is valid. It is okay to read a file that does not exist; an error will be returned.\n\nUsage:\n- The file_path parameter must be an absolute path, not a relative path\n- By default, it reads up to 2000 lines starting from the beginning of the file\n- When you already know which part of the file you need, only read that part. This can be important for larger files.\n- Results are returned using cat -n format, with line numbers starting at 1\n- This tool allows reading images (eg PNG, JPG, etc). When reading an image file, its contents are presented visually.\n- This tool can read PDF files (.pdf). For large PDFs (more than 10 pages), you MUST provide the pages parameter to read specific page ranges (e.g., pages: \"1-5\"). Reading a large PDF without the pages parameter will fail. Maximum 20 pages per request.\n- This tool can only read files, not directories. To list files in a directory, use the registered shell tool.\n- You will regularly be asked to read screenshots. If the user provides a path to a screenshot, ALWAYS use this tool to view the file at the path. This tool will work with all temporary file paths.\n- If you read a file that exists but has empty contents you will receive a system reminder warning in place of file contents.\n- Do NOT re-read a file you just edited to verify — Edit/Write would have errored if the change failed, and the harness tracks file state for you.",
+  "description": "Reads a file from the local filesystem. You can access any file directly by using this tool.\nAssume this tool is able to read all files on the machine. If the User provides a path to a file assume that path is valid. It is okay to read a file that does not exist; an error will be returned.\n\nUsage:\n- The file_path parameter must be an absolute path, not a relative path\n- By default, it reads up to 2000 lines starting from the beginning of the file\n- When you already know which part of the file you need, only read that part. This can be important for larger files.\n- Results are returned using cat -n format, with line numbers starting at 1\n- This tool allows reading images (eg PNG, JPG, etc). When reading an image file, its contents are presented visually.\n- This tool can read PDF files (.pdf). For large PDFs (more than 10 pages), you MUST provide the pages parameter to read specific page ranges (e.g., pages: \"1-5\"). Reading a large PDF without the pages parameter will fail. Maximum 20 pages per request.\n- This tool can read Jupyter notebooks (.ipynb files) and returns all cells with their outputs, combining code, text, and visualizations.\n- This tool can only read files, not directories. To list files in a directory, use the registered shell tool.\n- You will regularly be asked to read screenshots. If the user provides a path to a screenshot, ALWAYS use this tool to view the file at the path. This tool will work with all temporary file paths.\n- If you read a file that exists but has empty contents you will receive a system reminder warning in place of file contents.\n- Do NOT re-read a file you just edited to verify — Edit/Write would have errored if the change failed, and the harness tracks file state for you.",
   "input_schema": {
    "type": "object",
    "properties": {

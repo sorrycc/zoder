@@ -514,6 +514,7 @@ const App = struct {
             try q.edit_tool.tool(a, &host),
             try q.glob_tool.tool(a, &host),
             try q.grep_tool.tool(a, &host),
+            try q.notebook_edit_tool.tool(a, &host),
             try q.read_tool.tool(a, &host),
             try q.task_stop.tool(a, &tasks),
             try web_fetch.tool(a),

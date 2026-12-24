@@ -8,6 +8,7 @@ const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
 const Host = @import("Host.zig");
+const notebook = @import("notebook.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
 
@@ -110,7 +111,8 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     // older: `mv` and `cp -p` bring their own.
     if (unread or old.mtime_ms != last.?.mtime_ms) {
         const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(old.content)) else false;
-        if (!same and !(last == null and answer == .automatic)) return .{ .problem = if (unread)
+        const is_ipynb = notebook.isExtension(std.fs.path.extension(s.path));
+        if (!same and !(last == null and answer == .automatic and !is_ipynb)) return .{ .problem = if (unread)
             Host.failure(a, "File has not been read yet. Read it first before writing to it.", true)
         else
             Host.failure(a, "File has been modified since it was last read. Read it again before attempting to write it.", false) };
@@ -156,4 +158,38 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         }) },
         .structured = try text_file.changeResult(a, s.path, old_text, new_text, new_text.len, ready.old != null),
     };
+}
+
+test "write: existing .ipynb requires prior read even when auto-allowed" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.ipynb", .data = "{\"cells\":[]}" });
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.read_state = .init(std.testing.allocator);
+    defer scope.read_state.deinit();
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Write", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // Unread existing .ipynb is refused.
+    const existing = try std.fs.path.join(a, &.{ root, "existing.ipynb" });
+    call.input = try json.object(a, .{ .file_path = existing, .content = "{\"cells\":[]}" });
+    var s = state(&host, &call);
+    const err = (try checkOnly(&s, a)).?;
+    try std.testing.expect(err.is_error);
+    try std.testing.expect(std.mem.find(u8, err.content.string, "File has not been read yet") != null);
+
+    // New .ipynb is allowed without prior read.
+    const fresh = try std.fs.path.join(a, &.{ root, "fresh.ipynb" });
+    call.input = try json.object(a, .{ .file_path = fresh, .content = "{\"cells\":[]}" });
+    s = state(&host, &call);
+    try std.testing.expect((try checkOnly(&s, a)) == null);
 }

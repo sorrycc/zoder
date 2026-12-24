@@ -678,17 +678,25 @@ const CallRun = struct {
 
     // ---- files that hooks change --------------------------------------------
 
-    /// The state of the file that an Edit or Write call has just written.
-    fn written(x: *CallRun) ?c.FileState.State {
+    /// The path written by an Edit, Write, or NotebookEdit call.
+    fn writtenPath(x: *CallRun) ?[]const u8 {
         const name = x.tool.?.spec.name;
-        if (!std.mem.eql(u8, name, "Edit") and !std.mem.eql(u8, name, "Write")) return null;
-        return x.call.scope.read_state.get(json.str(x.call.input, "file_path"));
+        if (std.mem.eql(u8, name, "Edit") or std.mem.eql(u8, name, "Write")) return json.str(x.call.input, "file_path");
+        if (std.mem.eql(u8, name, "NotebookEdit")) return json.str(x.call.input, "notebook_path");
+        return null;
+    }
+
+    /// The state of the file that an Edit, Write, or NotebookEdit call has just written.
+    fn written(x: *CallRun) ?c.FileState.State {
+        const path = x.writtenPath() orelse return null;
+        return x.call.scope.read_state.get(path);
     }
 
     /// Formatters run as PostToolUse hooks. Without another look the agent
     /// would be told that it knows the file, and its next Write be refused.
     fn lookAgain(_: Allocator, x: *CallRun) c.Runtime.Result {
-        const t = text_file.read(x.call.arena, x.call.scope.rt.io, json.str(x.call.input, "file_path")) catch return .{};
+        const path = x.writtenPath() orelse return .{};
+        const t = text_file.read(x.call.arena, x.call.scope.rt.io, path) catch return .{};
         if (t.not_text == null) x.file_now = .{ .hash = text_file.hash(t.content), .mtime_ms = t.mtime_ms, .full = true };
         return .{};
     }
@@ -701,7 +709,7 @@ const CallRun = struct {
 
     fn refreshFile(x: *CallRun) Allocator.Error!void {
         const known = &x.call.scope.read_state;
-        const file = json.str(x.call.input, "file_path");
+        const file = x.writtenPath() orelse return;
         const old = x.written() orelse return;
         const now = x.file_now orelse {
             known.remove(file);

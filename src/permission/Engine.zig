@@ -638,7 +638,7 @@ fn combine(a: Allocator, s: *const Snapshot, tool: []const u8, hook: c.HookVerdi
     return switch (mode) {
         .dont_ask => .{ .deny = .{ .kind = .mode, .message = dont_ask_text } },
         .bypass_permissions => if (q.bypass_immune) .{ .ask = q } else .{ .allow = .{} },
-        .accept_edits => if (q.fillable and (std.mem.eql(u8, tool, "Write") or std.mem.eql(u8, tool, "Edit"))) .{ .allow = .{} } else .{ .ask = q },
+        .accept_edits => if (q.fillable and (std.mem.eql(u8, tool, "Write") or std.mem.eql(u8, tool, "Edit") or std.mem.eql(u8, tool, "NotebookEdit"))) .{ .allow = .{} } else .{ .ask = q },
         .default, .auto, .plan => .{ .ask = q },
     };
 }

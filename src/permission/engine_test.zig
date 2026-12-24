@@ -552,3 +552,36 @@ test "plan mode: EnterPlanMode, ExitPlanMode and mode transitions" {
     w.engine.plan_disabled = true;
     try std.testing.expectError(error.PlanDisabled, w.engine.setMode(.plan));
 }
+
+test "permission engine: NotebookEdit follows Edit rules, accept_edits, and protected files" {
+    var w: World = undefined;
+    try w.init(.{ .deny = &.{"Edit(/locked/**)"} });
+    defer w.deinit();
+    const a = w.arena.allocator();
+
+    const nb = struct {
+        fn target(world: *World, al: std.mem.Allocator, rel: []const u8) !c.PermissionTarget {
+            return .{ .tool = "NotebookEdit", .kind = .{ .write_path = try std.fs.path.resolve(al, &.{ world.scope.cwd, try world.text(rel) }) } };
+        }
+    }.target;
+
+    // Workspace notebook: ask in default, allow in accept_edits, deny in dont_ask, allow in bypass_permissions.
+    const ok_target = try nb(&w, a, "ok.ipynb");
+    for ([4][]const u8{ "ask", "allow", "deny", "allow" }, all_modes) |want, mode| {
+        try std.testing.expectEqualStrings(want, try w.decide(mode, ok_target, .none, false));
+    }
+
+    // Edit(/locked/**) deny rule blocks NotebookEdit in every mode.
+    const denied_target = try nb(&w, a, "locked/a.ipynb");
+    for (all_modes) |mode| {
+        try std.testing.expectEqualStrings("deny", try w.decide(mode, denied_target, .none, false));
+    }
+
+    // Protected files (.git/, .qoder/settings.ipynb) ask even in accept_edits.
+    const prot_target = try nb(&w, a, ".git/nb.ipynb");
+    try std.testing.expectEqualStrings("ask", try w.decide(.accept_edits, prot_target, .none, false));
+
+    // Outside workspace asks even in accept_edits.
+    const out_target = try nb(&w, a, "<T>/outside/nb.ipynb");
+    try std.testing.expectEqualStrings("ask", try w.decide(.accept_edits, out_target, .none, false));
+}

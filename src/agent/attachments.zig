@@ -916,16 +916,17 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     for (img_res.reads) |r| try scope.read_state.put(r.path, r.state);
     try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@photo.png")).blocks.len);
 
-    // PDF attaches extracted text (small), reference notice (>10 pages), or error note; notebooks remain unsupported.
+    // PDF attaches extracted text (small), reference notice (>10 pages), or error note; notebooks attach content like QC.
     const pdf_and_nb = try runOne(a, io, engine, scope, home, "@spec.pdf @big.pdf @empty.pdf @nb.ipynb");
     try std.testing.expectEqual(4, pdf_and_nb.blocks.len);
-    try std.testing.expectEqual(1, pdf_and_nb.reads.len);
+    try std.testing.expectEqual(2, pdf_and_nb.reads.len);
     try std.testing.expect(pdf_and_nb.reads[0].state.full);
+    try std.testing.expect(pdf_and_nb.reads[1].state.full);
     try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[0].text.text, "PDF-INLINE-OK") != null);
     try std.testing.expect(isPdfReference(pdf_and_nb.blocks[1].text.text));
     try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[1].text.text, "15 pages") != null);
     try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[2].text.text, "Failed to read PDF: PDF file is empty.") != null);
-    try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[3].text.text, "Reading .ipynb files is not supported by qodercli-zig.") != null);
+    try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[3].text.text, "{\"cells\":[]}") != null);
     for (pdf_and_nb.reads) |r| try scope.read_state.put(r.path, r.state);
     try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@spec.pdf")).blocks.len);
 

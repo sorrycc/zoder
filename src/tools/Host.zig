@@ -107,7 +107,7 @@ test "tools: every definition is complete" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    inline for (.{ "Bash", "Edit", "Glob", "Grep", "Read", "TaskCreate", "TaskGet", "TaskList", "TaskStop", "TaskUpdate", "WebFetch", "Write" }) |name| {
+    inline for (.{ "Bash", "Edit", "Glob", "Grep", "NotebookEdit", "Read", "TaskCreate", "TaskGet", "TaskList", "TaskStop", "TaskUpdate", "WebFetch", "Write" }) |name| {
         const s = try spec(a, name);
         try std.testing.expect(s.description.len > 50 and json.get(s.input_schema, "properties") != null);
         // These features do not exist here.

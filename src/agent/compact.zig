@@ -20,6 +20,7 @@ const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
 const text_file = @import("../tools/text_file.zig");
+const notebook_mod = @import("../tools/notebook.zig");
 const pdf_mod = @import("../tools/pdf.zig");
 const unchanged_text = @import("../tools/read.zig").unchanged_text;
 const Store = @import("../session/store.zig").Store;
@@ -776,6 +777,14 @@ const Job = struct {
         if (try j.access.?.read(a, facts) != .automatic) return;
         const t = try text_file.read(a, io, f.path);
         if (t.not_text != null) return;
+        if (notebook_mod.isExtension(ext)) {
+            const cells = notebook_mod.parseForRead(a, t.content) catch return;
+            const rendered = try notebook_mod.renderPlainText(a, cells);
+            if (tokens.text(rendered) > restore_file_tokens) return;
+            f.text = rendered;
+            f.state = .{ .hash = text_file.hash(t.content), .mtime_ms = t.mtime_ms, .full = true };
+            return;
+        }
         var out: std.ArrayList(u8) = .empty;
         var lines = std.mem.splitScalar(u8, t.content, '\n');
         var n: u32 = 1;

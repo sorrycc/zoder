@@ -193,20 +193,26 @@ pub fn restoreFiles(state: *c.FileState, entries: []const c.Entry) error{OutOfMe
         if (e.message.role != .assistant) continue;
         for (e.message.blocks) |b| if (b == .tool_use) {
             const t = b.tool_use;
-            const Kind = enum { Read, Write, Edit };
+            const Kind = enum { Read, Write, Edit, NotebookEdit };
             const kind = std.meta.stringToEnum(Kind, t.name) orelse continue;
-            const path = json.str(t.input, "file_path");
+            const path = json.str(t.input, if (kind == .NotebookEdit) "notebook_path" else "file_path");
             if (path.len == 0 or path[0] != '/') continue;
             const r = resultOf(entries[i + 1 ..], t.id) orelse continue;
             if (r.block.is_error) continue;
             var content: []const u8 = json.str(t.input, "content");
-            if (kind == .Edit) {
+            if (kind == .Edit or kind == .NotebookEdit) {
                 // The new text is not in the history.
                 state.remove(path);
                 continue;
             }
             if (kind == .Read) {
-                const file = json.get(r.structured orelse continue, "file") orelse continue;
+                const structured = r.structured orelse continue;
+                const file = json.get(structured, "file") orelse continue;
+                if (std.mem.eql(u8, json.str(structured, "type"), "notebook")) {
+                    // Notebooks are always read in full.
+                    try state.put(path, .{ .hash = text_file.hash(""), .mtime_ms = r.time_ms, .full = true });
+                    continue;
+                }
                 const whole = json.int(file, "startLine") == 1 and json.int(file, "numLines") == json.int(file, "totalLines");
                 if (!whole) continue;
                 content = json.str(file, "content");

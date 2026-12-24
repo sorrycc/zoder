@@ -7,6 +7,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const tokens = @import("../model/tokens.zig");
 const Host = @import("Host.zig");
+const notebook = @import("notebook.zig");
 const pdf_mod = @import("pdf.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
@@ -47,7 +48,7 @@ pub const binary_extensions = [_][]const u8{
     ".7z",  ".a",   ".bin", ".bmp", ".bz2", ".class", ".dat", ".dll", ".doc", ".docx", ".dylib", ".exe", ".gz",   ".jar", ".lib",  ".o",
     ".obj", ".odp", ".ods", ".odt", ".ppt", ".pptx",  ".pyc", ".pyo", ".rar", ".so",   ".tar",   ".war", ".wasm", ".xls", ".xlsx", ".zip",
 };
-pub const unsupported_extensions = [_][]const u8{".ipynb"};
+pub const unsupported_extensions = [_][]const u8{};
 
 pub fn listed(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
@@ -232,8 +233,67 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
     };
 }
 
+fn readNotebook(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
+    const io = s.host.rt.io;
+    const t = text_file.read(a, io, s.path) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound, error.NotDirectory => .{
+            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
+            .is_error = true,
+            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
+        },
+        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        error.TooLarge => try Host.failed(a, false, "File '{s}' is too large to read. Use the Bash tool to look at parts of it.", .{s.path}),
+        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+    };
+
+    const cells = notebook.parseForRead(a, t.content) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidJson => Host.failure(a, "Invalid JSON in Jupyter notebook.", true),
+    };
+    const cells_val = try notebook.cellsToJsonValue(a, cells);
+    const cells_json = try json.stringifyOpts(a, cells_val, .{ .sort_keys = false });
+
+    if (cells_json.len > max_output_bytes) return try Host.failed(
+        a,
+        false,
+        "Notebook content ({d} bytes) exceeds maximum allowed size ({d} bytes). Use the available shell tool with jq to read specific portions:\n  cat \"{s}\" | jq '.cells[:20]' # First 20 cells\n  cat \"{s}\" | jq '.cells[100:120]' # Cells 100-120\n  cat \"{s}\" | jq '.cells | length' # Count total cells\n  cat \"{s}\" | jq '.cells[] | select(.cell_type==\"code\") | .source' # All code sources",
+        .{ cells_json.len, max_output_bytes, s.path, s.path, s.path, s.path },
+    );
+
+    const count = tokens.text(cells_json);
+    if (count > max_output_tokens) return try Host.failed(
+        a,
+        false,
+        "File content ({d} tokens) exceeds maximum allowed tokens ({d}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",
+        .{ count, max_output_tokens },
+    );
+
+    s.seen = .{
+        .hash = text_file.hash(t.content),
+        .mtime_ms = t.mtime_ms,
+        .offset = null,
+        .limit = null,
+        .full = true,
+    };
+
+    return .{
+        .content = try notebook.renderContent(a, cells, s.offset > 1 or s.limit != null),
+        .structured = try json.object(a, .{
+            .type = "notebook",
+            .file = .{
+                .filePath = try Host.relative(a, s.call.scope, s.path),
+                .cells = cells_val,
+            },
+        }),
+    };
+}
+
 fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const ext = std.fs.path.extension(s.path);
+    if (notebook.isExtension(ext)) return try readNotebook(s, a);
     if (image_mod.isExtension(ext)) return try readImage(s, a, ext);
     if (pdf_mod.isExtension(ext)) return try readPdf(s, a);
     const io = s.host.rt.io;
@@ -515,4 +575,58 @@ test "read: pdf validation, pages, structured metadata, and missing tools" {
     const r5 = (try work(&s, a)).?;
     try std.testing.expect(r5.is_error and !r5.hard_failure);
     try std.testing.expect(std.mem.find(u8, r5.content.string, "poppler-utils") != null);
+}
+
+test "read: notebooks return formatted cells, outputs, images, and errors" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const png16 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR42mP4z8CAFeEQ/s8wqmFUw/DVAACR6v8BNLV1nQAAAABJRU5ErkJggg==";
+    const nb_json = try std.fmt.allocPrint(a,
+        \\{{"cells":[{{"id":"c1","cell_type":"code","source":["print(1)"],"execution_count":1,"outputs":[{{"output_type":"stream","text":["1\n"]}},{{"output_type":"display_data","data":{{"image/png":"{s}"}}}}]}},{{"cell_type":"markdown","source":"# Hi"}}],"metadata":{{"language_info":{{"name":"python"}}}},"nbformat":4,"nbformat_minor":5}}
+    , .{png16});
+    try tmp.dir.writeFile(io, .{ .sub_path = "nb.ipynb", .data = nb_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.ipynb", .data = "{bad" });
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // Validate accepts .ipynb now.
+    call.input = try json.object(a, .{ .file_path = "nb.ipynb" });
+    try std.testing.expect(validate(&host, &call) == null);
+
+    var s: State = .{ .host = &host, .call = &call, .path = try std.fs.path.join(a, &.{ root, "nb.ipynb" }), .offset = 1, .limit = null, .vision = true, .before = null };
+    const r1 = (try work(&s, a)).?;
+    try std.testing.expect(!r1.is_error);
+    try std.testing.expect(r1.content == .array);
+    try std.testing.expectEqual(@as(usize, 2), r1.content.array.items.len);
+    try std.testing.expectEqualStrings(
+        "<cell id=\"c1\">print(1)</cell id=\"c1\">\n1\n\n<cell id=\"cell-1\"><cell_type>markdown</cell_type># Hi</cell id=\"cell-1\">",
+        json.str(r1.content.array.items[0], "text"),
+    );
+    try std.testing.expectEqualStrings("image", json.str(r1.content.array.items[1], "type"));
+    try std.testing.expectEqualStrings("notebook", json.str(r1.structured.?, "type"));
+    try std.testing.expect(s.seen.?.full);
+
+    // Offset/limit prepends note.
+    s.offset = 2;
+    const r2 = (try work(&s, a)).?;
+    try std.testing.expect(!r2.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, json.str(r2.content.array.items[0], "text"), "Note: offset and limit parameters are not supported"));
+
+    // Invalid JSON fails with hard failure.
+    s.offset = 1;
+    s.path = try std.fs.path.join(a, &.{ root, "broken.ipynb" });
+    const r3 = (try work(&s, a)).?;
+    try std.testing.expect(r3.is_error and r3.hard_failure);
 }

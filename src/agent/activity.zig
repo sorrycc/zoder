@@ -25,7 +25,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
     var in = try json.clone(a, given);
     if (try schema.validate(a, tool.spec.input_schema, &in) != null) return null;
     if (tool.vtable.hook_context != null) return if (std.mem.startsWith(u8, tool.spec.name, "mcp__")) try json.stringifyOpts(a, in, .{ .sort_keys = false }) else null;
-    const Known = enum { Read, Write, Edit, Bash, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch };
+    const Known = enum { Read, Write, Edit, NotebookEdit, Bash, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch };
     const root = scope.workspace.root;
     switch (std.meta.stringToEnum(Known, tool.spec.name) orelse return null) {
         .Read, .Write => return try shorten(a, try relative(a, root, try absolute(a, o, scope, json.str(in, "file_path")))),
@@ -36,6 +36,12 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
             if (std.mem.eql(u8, path, o.home)) return "~";
             if (std.mem.startsWith(u8, path, o.home) and path[o.home.len] == '/') return try shorten(a, try std.mem.concat(a, u8, &.{ "~", path[o.home.len..] }));
             return try shorten(a, path);
+        },
+        .NotebookEdit => {
+            const path = try absolute(a, o, scope, json.str(in, "notebook_path"));
+            const name = util.basename(path);
+            const cid = json.str(in, "cell_id");
+            return if (cid.len > 0) try std.fmt.allocPrint(a, "{s}@{s}", .{ name, cid }) else name;
         },
         .Bash => {
             const text = json.str(in, "description");

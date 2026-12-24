@@ -75,7 +75,8 @@ fn title(s: *StdioAsker, call: *c.ToolCall) error{OutOfMemory}!?[]const u8 {
         const host = if (try url_mod.parse(call.arena, raw)) |p| p.host else raw;
         return try std.fmt.allocPrint(call.arena, "Fetching {s}", .{host});
     }
-    const path = json.str(call.input, "file_path");
+    const file_path = json.str(call.input, "file_path");
+    const path = if (file_path.len > 0) file_path else json.str(call.input, "notebook_path");
     if (path.len == 0) return null;
     if (std.mem.eql(u8, call.name, "Read")) return try std.fmt.allocPrint(call.arena, "Read {s}", .{path});
     return try std.fmt.allocPrint(call.arena, "Edit {s}", .{std.fs.path.basename(path)});

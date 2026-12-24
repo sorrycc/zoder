@@ -943,4 +943,168 @@ export const scenarios: Scenario[] = [
       ['-p', 'continue', '--resume', sessionId, '--permission-mode', 'plan'],
     ],
     exit: 0, requests: 3 },
+  // ---- Notebooks (T5)
+  ...(() => {
+    const basicNb = JSON.stringify({
+      cells: [
+        {
+          id: 'c1',
+          cell_type: 'code',
+          source: ['print("hello")\n'],
+          execution_count: 1,
+          metadata: {},
+          outputs: [
+            { output_type: 'stream', name: 'stdout', text: ['hello\n'] },
+            { output_type: 'execute_result', data: { 'text/plain': ['42'] } },
+          ],
+        },
+        {
+          cell_type: 'markdown',
+          source: ['# Heading'],
+          metadata: { tag: 'intro' },
+        },
+        {
+          id: 'err1',
+          cell_type: 'code',
+          source: ['1/0'],
+          execution_count: 2,
+          metadata: {},
+          outputs: [
+            { output_type: 'error', ename: 'ZeroDivisionError', evalue: 'division by zero', traceback: ['tb1', 'tb2'] },
+          ],
+        },
+      ],
+      metadata: { language_info: { name: 'python' } },
+      nbformat: 4,
+      nbformat_minor: 4,
+    }, null, 1);
+    const juliaNb = JSON.stringify({
+      cells: [{ id: 'j1', cell_type: 'code', source: ['println(1)'], metadata: {}, execution_count: null, outputs: [] }],
+      metadata: { language_info: { name: 'julia' } },
+      nbformat: 4,
+      nbformat_minor: 4,
+    }, null, 1);
+    const largeOutNb = JSON.stringify({
+      cells: [{
+        id: 'big1',
+        cell_type: 'code',
+        source: ['print("x"*20000)'],
+        metadata: {},
+        execution_count: 1,
+        outputs: [{ output_type: 'stream', text: ['x'.repeat(10_500)] }],
+      }],
+      metadata: { language_info: { name: 'python' } },
+      nbformat: 4,
+      nbformat_minor: 4,
+    }, null, 1);
+    const imgNb = JSON.stringify({
+      cells: [
+        {
+          id: 'p1',
+          cell_type: 'code',
+          source: ['plot()'],
+          metadata: {},
+          execution_count: 1,
+          outputs: [{
+            output_type: 'display_data',
+            data: { 'text/plain': ['<Figure>'], 'image/png': png16 },
+          }],
+        },
+        { id: 'm1', cell_type: 'markdown', source: ['done'], metadata: {} },
+      ],
+      metadata: { language_info: { name: 'python' } },
+      nbformat: 4,
+      nbformat_minor: 4,
+    }, null, 1);
+    return [
+      {
+        name: 'read-notebook-basic',
+        args: ['-p', 'hi'],
+        files: { 'nb.ipynb': basicNb, 'julia.ipynb': juliaNb, 'bigout.ipynb': largeOutNb },
+        replies: [
+          use(['Read', { file_path: '<ws>/nb.ipynb' }]),
+          use(['Read', { file_path: '<ws>/nb.ipynb' }]),
+          use(['Read', { file_path: '<ws>/nb.ipynb', offset: 2, limit: 1 }]),
+          use(['Read', { file_path: '<ws>/julia.ipynb' }]),
+          use(['Read', { file_path: '<ws>/bigout.ipynb' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'read-notebook-images-vision',
+        args: ['-p', 'hi'],
+        provider: visionModel,
+        files: { 'plot.ipynb': imgNb },
+        replies: [use(['Read', { file_path: '<ws>/plot.ipynb' }]), hello],
+        exit: 0,
+      },
+      {
+        name: 'read-notebook-images-novision',
+        args: ['-p', 'hi'],
+        files: { 'plot.ipynb': imgNb },
+        replies: [use(['Read', { file_path: '<ws>/plot.ipynb' }]), hello],
+        exit: 0,
+      },
+      {
+        name: 'notebook-edit-ops',
+        args: ['-p', 'hi', '--permission-mode', 'accept_edits'],
+        files: { 'nb.ipynb': basicNb },
+        replies: [
+          use(['Read', { file_path: '<ws>/nb.ipynb' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'c1', new_source: "print('EDITED')" }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'c1', edit_mode: 'insert', cell_type: 'markdown', new_source: 'inserted after c1' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', edit_mode: 'insert', cell_type: 'code', new_source: 'x = 0' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'err1', edit_mode: 'delete' }]),
+          use(['Read', { file_path: '<ws>/nb.ipynb' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'notebook-edit-errors',
+        args: ['-p', 'hi', '--yolo'],
+        files: { 'nb.ipynb': basicNb, 'other.py': 'x = 1\n', 'bad.ipynb': '{not json' },
+        replies: [
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'c1', new_source: 'a' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/other.py', cell_id: 'c1', new_source: 'a' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'c1' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', edit_mode: 'insert', new_source: 'a' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', new_source: 'a' }]),
+          use(['Edit', { file_path: '<ws>/nb.ipynb', old_string: 'hello', new_string: 'world' }]),
+          use(['Write', { file_path: '<ws>/nb.ipynb', content: '{}' }]),
+          use(['Read', { file_path: '<ws>/nb.ipynb' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'missing', new_source: 'a' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'cell-9', new_source: 'a' }]),
+          use(['Bash', { command: `python3 -c "import os,time; t=time.time()+10; os.utime('<ws>/nb.ipynb',(t,t))"` }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'c1', new_source: 'stale' }]),
+          use(['Write', { file_path: '<ws>/fresh.ipynb', content: juliaNb }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'notebook-edit-permissions',
+        args: ['-p', 'hi', '--permission-mode', 'accept_edits'],
+        settings: { permissions: { deny: ['Edit(/locked/**)'] } },
+        setup: 'mkdir -p .git locked',
+        files: { 'ok.ipynb': juliaNb, 'locked/deny.ipynb': juliaNb, '.git/prot.ipynb': juliaNb },
+        replies: [
+          use(['Read', { file_path: '<ws>/ok.ipynb' }], ['Read', { file_path: '<ws>/locked/deny.ipynb' }], ['Read', { file_path: '<ws>/.git/prot.ipynb' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/ok.ipynb', cell_id: 'j1', new_source: 'println(2)' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/locked/deny.ipynb', cell_id: 'j1', new_source: 'println(2)' }]),
+          use(['NotebookEdit', { notebook_path: '<ws>/.git/prot.ipynb', cell_id: 'j1', new_source: 'println(2)' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'at-notebook',
+        args: ['-p', 'inspect @julia.ipynb'],
+        files: { 'julia.ipynb': juliaNb },
+        replies: [hello],
+        exit: 0,
+      },
+    ];
+  })(),
 ];

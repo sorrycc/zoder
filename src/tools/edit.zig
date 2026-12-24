@@ -35,6 +35,9 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
     if (std.mem.eql(u8, json.str(call.input, "old_string"), json.str(call.input, "new_string"))) return "No changes to make: old_string and new_string are exactly the same.";
     host.pinPath(call, "file_path");
+    if (std.mem.eql(u8, std.fs.path.extension(json.str(call.input, "file_path")), ".ipynb")) {
+        return "File must be a Jupyter notebook (.ipynb file). Use the NotebookEdit tool to edit notebook files.";
+    }
     return null;
 }
 
@@ -408,4 +411,28 @@ test "edit: matching and style" {
             return e;
         };
     }
+}
+
+test "edit: refuses .ipynb files" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = "/tmp", .project = "/tmp" }, .home = "/tmp", .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = "/ws";
+    var call: c.ToolCall = .{
+        .scope = &scope,
+        .id = "1",
+        .name = "Edit",
+        .input = try json.object(a, .{ .file_path = "nb.ipynb", .old_string = "a", .new_string = "b" }),
+        .message_uuid = undefined,
+        .arena = a,
+        .cancel = &t.rt.root_cancel,
+    };
+    try std.testing.expectEqualStrings(
+        "File must be a Jupyter notebook (.ipynb file). Use the NotebookEdit tool to edit notebook files.",
+        validate(&host, &call).?,
+    );
 }

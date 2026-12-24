@@ -43,6 +43,17 @@ pub fn parse(arena: Allocator, text: []const u8) !Value {
     return std.json.parseFromSliceLeaky(Value, arena, text, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
 }
 
+/// Like `parse`, keeping every JSON number as `.number_string` so serialization
+/// preserves original spelling (e.g. `1.0`, `1e-5`).
+pub fn parsePreserveNumbers(arena: Allocator, text: []const u8) !Value {
+    try checkDepth(text);
+    return std.json.parseFromSliceLeaky(Value, arena, text, .{
+        .allocate = .alloc_always,
+        .duplicate_field_behavior = .use_last,
+        .parse_numbers = false,
+    });
+}
+
 /// Zero-copy parse: unescaped string values and keys borrow directly from
 /// `text`, which must outlive the returned Value (e.g. both live in the same arena).
 pub fn parseBorrowed(arena: Allocator, text: []const u8) !Value {
@@ -269,8 +280,10 @@ pub const WriteOptions = struct {
     /// Object keys in byte order. Keeps request prefixes byte-stable no
     /// matter how an object was assembled (prompt caching).
     sort_keys: bool = true,
-    /// Two-space indentation (config files).
+    /// Pretty-print with `indent` per nesting level (config files, notebooks).
     pretty: bool = false,
+    /// Indentation unit per nesting level when `pretty` is true.
+    indent: []const u8 = "  ",
 };
 
 pub fn write(w: *std.Io.Writer, v: Value, opts: WriteOptions) std.Io.Writer.Error!void {
@@ -331,7 +344,7 @@ fn writeIndented(w: *std.Io.Writer, v: Value, opts: WriteOptions, depth: usize) 
 fn newline(w: *std.Io.Writer, opts: WriteOptions, depth: usize) !void {
     if (!opts.pretty) return;
     try w.writeByte('\n');
-    try w.splatByteAll(' ', depth * 2);
+    for (0..depth) |_| try w.writeAll(opts.indent);
 }
 
 fn writeFloat(w: *std.Io.Writer, f: f64) !void {
