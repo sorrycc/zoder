@@ -1370,3 +1370,190 @@ test "turn: recovery retry skips auto-compaction so pending watermark stays vali
     try std.testing.expect(!history.hasImages(k.script.sent.items[2].messages));
     try std.testing.expect(k.scope.recovery.strip_images_through != null);
 }
+
+test "turn: malformed tool_use retries once across text, thinking, and empty responses and resets after recovery" {
+    const Case = struct { blocks: []const Block };
+    for ([_]Case{
+        .{ .blocks = &.{text("let me look")} },
+        .{ .blocks = &.{.{ .thinking = .{ .text = "hmm" } }} },
+        .{ .blocks = &.{} },
+    }) |case| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        var k: Talk = undefined;
+        try k.init(&w, "s", &.{
+            .{ .say = .{ .blocks = case.blocks, .stop = .tool_use } },
+            .{ .say = .{ .blocks = &.{text("fixed")} } },
+        }, 0);
+        defer k.deinit();
+        const r = try k.run();
+        try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+        try std.testing.expectEqual(@as(u32, 2), r.num_turns);
+        try std.testing.expectEqual(types.StopReason.end_turn, r.stop_reason.?);
+        // The malformed first attempt's text must not leak into the final result.
+        try std.testing.expectEqualStrings("fixed", r.text);
+        try std.testing.expectEqual(@as(usize, 2), k.script.sent.items.len);
+        const retry_msgs = k.script.sent.items[1].messages;
+        const last_user = retry_msgs[retry_msgs.len - 1];
+        try std.testing.expectEqual(types.Role.user, last_user.role);
+        try std.testing.expectEqualStrings(
+            "Your tool call was malformed and could not be parsed. Please retry.",
+            last_user.blocks[last_user.blocks.len - 1].text.text,
+        );
+    }
+
+    // Recovery resets the retry flag so a later malformed response in the same Turn can retry again.
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{text("bad 1")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{try call(a, "c1", "{\"text\":\"ok\"}")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{text("bad 2")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{text("done")} } },
+    }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqual(@as(u32, 4), r.num_turns);
+    try std.testing.expectEqualStrings("done", r.text);
+}
+
+test "turn: malformed tool_use fails with MALFORMED_TOOL_USE_EXHAUSTED and fires StopFailure" {
+    const HookSpy = struct {
+        stop_fired: u32 = 0,
+        stop_failure_fired: u32 = 0,
+        err_kind: []const u8 = "",
+        err_details: []const u8 = "",
+        last_msg: []const u8 = "",
+        arena: Allocator,
+        fn hooks(s: *@This()) c.Hooks {
+            return .{ .ptr = s, .fire = fire };
+        }
+        fn fire(ptr: *anyopaque, _: *c.Scope, event: c.HookEvent, input: json.Value, cont: c.HookCont) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (event == .Stop) s.stop_fired += 1;
+            if (event == .StopFailure) {
+                s.stop_failure_fired += 1;
+                s.err_kind = s.arena.dupe(u8, json.str(input, "error")) catch "";
+                s.err_details = s.arena.dupe(u8, json.str(input, "error_details")) catch "";
+                s.last_msg = s.arena.dupe(u8, json.str(input, "last_assistant_message")) catch "";
+            }
+            const empty: c.HookOutcome = .{};
+            cont.func(cont.ctx, undefined, &empty);
+        }
+    };
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var spy: HookSpy = .{ .arena = w.arena.allocator() };
+    w.svc.hooks = spy.hooks();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{text("first broken")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{text("second broken")}, .stop = .tool_use } },
+    }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.err, r.outcome);
+    try std.testing.expectEqual(@as(u32, 2), r.num_turns);
+    try std.testing.expectEqual(types.StopReason.tool_use, r.stop_reason.?);
+    try std.testing.expectEqual(@as(?u32, 500), r.numeric_code);
+    try std.testing.expectEqual(types.ErrorKind.invalid_request, r.err.?.kind);
+    try std.testing.expectEqualStrings("MALFORMED_TOOL_USE_EXHAUSTED", r.err.?.code.?);
+    try std.testing.expectEqualStrings("The model's tool call could not be parsed (retry also failed).", r.err.?.message);
+    try std.testing.expectEqual(@as(u32, 0), spy.stop_fired);
+    try std.testing.expectEqual(@as(u32, 1), spy.stop_failure_fired);
+    try std.testing.expectEqualStrings("invalid_request", spy.err_kind);
+    try std.testing.expectEqualStrings("The model's tool call could not be parsed (retry also failed).", spy.err_details);
+    try std.testing.expectEqualStrings("second broken", spy.last_msg);
+
+    // When the exhausted retry carries no text (thinking-only), StopFailure omits last_assistant_message
+    // rather than leaking text from the first attempt.
+    var w2: World = undefined;
+    try w2.init();
+    defer w2.deinit();
+    var spy2: HookSpy = .{ .arena = w2.arena.allocator() };
+    w2.svc.hooks = spy2.hooks();
+    var k2: Talk = undefined;
+    try k2.init(&w2, "s", &.{
+        .{ .say = .{ .blocks = &.{text("first broken")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{.{ .thinking = .{ .text = "hmm" } }}, .stop = .tool_use } },
+    }, 0);
+    defer k2.deinit();
+    const r2 = try k2.run();
+    try std.testing.expectEqual(c.Outcome.err, r2.outcome);
+    try std.testing.expectEqual(@as(u32, 1), spy2.stop_failure_fired);
+    try std.testing.expectEqualStrings("", spy2.last_msg);
+}
+
+test "turn: partial stream interruption resets malformed tool_use retry budget" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const partial_blocks = [_]Block{text("partial")};
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{text("bad 1")}, .stop = .tool_use } },
+        .{ .broken = .{ .blocks = &partial_blocks, .err = .{
+            .kind = .network,
+            .message = "cut",
+            .interruption = .ended_early,
+            .partial = .{ .id = "id", .model = "m", .blocks = &partial_blocks, .stop_reason = null, .usage = .{}, .request_id = "" },
+        } } },
+        .{ .say = .{ .blocks = &.{text("bad 2")}, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{text("recovered")} } },
+    }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqual(@as(u32, 4), r.num_turns);
+    try std.testing.expectEqualStrings("recovered", r.text);
+}
+
+test "turn: malformed tool_use skips retry when disabled, at max_turns, or with no tools" {
+    const Reason = enum { disabled, max_turns, no_tools };
+    for ([_]Reason{ .disabled, .max_turns, .no_tools }) |reason| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        var k: Talk = undefined;
+        try k.init(&w, "s", &.{
+            .{ .say = .{ .blocks = &.{text("let me look")}, .stop = .tool_use } },
+            .{ .say = .{ .blocks = &.{text("should not run")} } },
+        }, if (reason == .max_turns) 1 else 0);
+        defer k.deinit();
+        if (reason == .disabled) k.options.disable_malformed_tool_use_retry = true;
+        const empty_view: c.ToolView = .{};
+        if (reason == .no_tools) k.scope.tools = &empty_view;
+        const r = try k.run();
+        try std.testing.expectEqual(c.Outcome.err, r.outcome);
+        try std.testing.expectEqual(@as(u32, 1), r.num_turns);
+        try std.testing.expectEqual(@as(usize, 1), k.script.sent.items.len);
+        try std.testing.expectEqual(types.StopReason.tool_use, r.stop_reason.?);
+        try std.testing.expectEqual(@as(?u32, 500), r.numeric_code);
+        try std.testing.expectEqualStrings("MALFORMED_TOOL_USE", r.err.?.code.?);
+        try std.testing.expectEqualStrings("The model's tool call could not be parsed.", r.err.?.message);
+    }
+}
+
+test "turn: real tool call with non-tool_use stop_reason still executes" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{try call(a, "c1", "{\"text\":\"ping\"}")}, .stop = .end_turn } },
+        .{ .say = .{ .blocks = &.{text("done")}, .stop = .end_turn } },
+    }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqual(@as(u32, 2), r.num_turns);
+    try std.testing.expectEqual(@as(u32, 1), k.scope.tool_uses);
+    try std.testing.expectEqualStrings("done", r.text);
+}

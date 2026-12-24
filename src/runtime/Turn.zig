@@ -39,7 +39,19 @@ pub const Options = struct {
     end_hooks: bool = true,
     /// Of an agent, for its hooks; "" for none.
     transcript_path: []const u8 = "",
+    /// Honour `QODER_DISABLE_MALFORMED_TOOL_USE_RETRY`.
+    disable_malformed_tool_use_retry: bool = false,
 };
+
+pub const malformed_retry_disable_env = "QODER_DISABLE_MALFORMED_TOOL_USE_RETRY";
+
+/// Matches QC `isMalformedToolUseRetryDisabled` (`parseBoolean`: only "true" or
+/// "1", trimmed and ASCII case-insensitive, disables the retry).
+pub fn malformedRetryDisabled(env: *const std.process.Environ.Map) bool {
+    const raw = env.get(malformed_retry_disable_env) orelse return false;
+    const v = util.trimSpace(raw);
+    return std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+}
 
 pub const StartError = error{ OutOfMemory, Busy };
 
@@ -52,6 +64,12 @@ const synthetic_model = "<synthetic>";
 
 const refusal_text = "Sorry, I'm unable to answer this question for now. Let's change the topic!";
 const output_limit_text = "The model reached its output token limit and the response is incomplete. Please try again or break the task into smaller parts.";
+const malformed_retry_text = "Your tool call was malformed and could not be parsed. Please retry.";
+const malformed_text = "The model's tool call could not be parsed.";
+const malformed_exhausted_text = "The model's tool call could not be parsed (retry also failed).";
+const malformed_code = "MALFORMED_TOOL_USE";
+const malformed_exhausted_code = "MALFORMED_TOOL_USE_EXHAUSTED";
+const request_error_code: u32 = 500;
 const continuing_text = "Model response interrupted. Continuing with the preserved output.";
 const stopped_text = "Model response interrupted. Completed output is preserved; automatic continuation stopped.";
 const not_dispatched_text = "Error: Tool was not executed because the model response was interrupted before this call was dispatched. Reissue the call if it is still needed.";
@@ -76,6 +94,8 @@ restarts: u32 = 0,
 recoveries: u32 = 0,
 /// Tool results were just added, so waiting input may join.
 after_tools: bool = false,
+/// The current request is the one retry after a malformed tool call stop.
+malformed_tool_use_retried: bool = false,
 /// Belongs to the model that was cut off; another one may not accept it.
 raised_output_limit: ?struct { limit: u32, model_key: []const u8 } = null,
 text: std.ArrayList(u8) = .empty,
@@ -115,6 +135,8 @@ streamed: std.ArrayList(Block) = .empty,
 response: types.Response = undefined,
 batch: c.Batch = undefined,
 failure: types.ModelError = undefined,
+fail_stop: ?types.StopReason = null,
+fail_numeric_code: ?u32 = null,
 
 /// Main thread. `on_done` runs later, never from inside this call. `svc` must
 /// outlive the Turn.
@@ -419,14 +441,37 @@ fn answered(t: *Turn) error{OutOfMemory}!void {
     t.recoveries = 0;
     try t.commitRecovery();
     t.recovery_attempted = .{};
+    const has_tool_use = for (r.blocks) |b| {
+        if (b == .tool_use) break true;
+    } else false;
+    const malformed = r.stop_reason == .tool_use and !has_tool_use;
+    const was_malformed_retry = t.malformed_tool_use_retried;
+    if (!malformed) t.malformed_tool_use_retried = false;
     try t.deliver(r, false);
     if (r.stop_reason == .refusal) {
         try t.emitSynthetic(refusal_text);
         return t.finish(.{ .outcome = .refusal, .stop_reason = .refusal, .err = .{ .kind = .unknown, .message = refusal_text } });
     }
-    for (r.blocks) |b| if (b == .tool_use) return t.log.vtable.barrier(t.log.ptr, t.cont(runTools));
+    if (malformed) return t.malformedToolUse(was_malformed_retry);
+    if (has_tool_use) return t.log.vtable.barrier(t.log.ptr, t.cont(runTools));
     if (r.stop_reason == .max_tokens) return t.raiseOutputLimit();
     t.fireStop(afterStop);
+}
+
+fn malformedToolUse(t: *Turn, was_retry: bool) error{OutOfMemory}!void {
+    const limit = t.scope.max_turns;
+    const max_turns_blocked = limit > 0 and t.num_turns >= limit;
+    const no_tools = t.request.tools.len == 0;
+    if (!was_retry and !t.opts.disable_malformed_tool_use_retry and !max_turns_blocked and !no_tools) {
+        t.malformed_tool_use_retried = true;
+        t.text.clearRetainingCapacity();
+        try t.addSyntheticUser(malformed_retry_text, true);
+        t.goto(prepare);
+        return;
+    }
+    const msg = if (was_retry) malformed_exhausted_text else malformed_text;
+    const code = if (was_retry) malformed_exhausted_code else malformed_code;
+    t.failWith(.{ .kind = .invalid_request, .message = msg, .code = code }, .tool_use, request_error_code);
 }
 
 const AfterHook = fn (*Turn, *const c.HookOutcome) error{OutOfMemory}!void;
@@ -543,6 +588,7 @@ fn interrupted(t: *Turn) error{OutOfMemory}!void {
     // The provider accepted the request and began streaming output.
     try t.commitRecovery();
     // Tool calls of a cut response never run; `recover` accounts for them.
+    t.malformed_tool_use_retried = false;
     var shown = partial;
     var blocks: std.ArrayList(Block) = .empty;
     for (partial.blocks) |b| if (!leftOut(b)) try blocks.append(t.step.allocator(), b);
@@ -787,8 +833,14 @@ fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) 
 
 /// Reports `e` as the model's answer and ends the Turn.
 fn fail(t: *Turn, e: types.ModelError) void {
+    t.failWith(e, null, null);
+}
+
+fn failWith(t: *Turn, e: types.ModelError, stop_reason: ?types.StopReason, numeric_code: ?u32) void {
     t.emitSynthetic(e.message) catch {};
     t.failure = e;
+    t.fail_stop = stop_reason;
+    t.fail_numeric_code = numeric_code;
     if (!t.opts.end_hooks) return t.failed();
     // `e` lives in the step arena, which stays until the Turn is over.
     const input = json.object(t.step.allocator(), .{
@@ -809,7 +861,7 @@ fn fail(t: *Turn, e: types.ModelError) void {
 }
 
 fn failed(t: *Turn) void {
-    t.finish(.{ .outcome = .err, .err = t.failure });
+    t.finish(.{ .outcome = .err, .stop_reason = t.fail_stop, .numeric_code = t.fail_numeric_code, .err = t.failure });
 }
 
 /// The names QC has for hooks.
@@ -856,4 +908,18 @@ fn destroy(ctx: ?*anyopaque, rt: *Runtime, _: Runtime.Result) void {
     t.step.deinit();
     t.arena.deinit();
     rt.gpa.destroy(t);
+}
+
+test "turn: QODER_DISABLE_MALFORMED_TOOL_USE_RETRY parsing matches QC parseBoolean" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(!malformedRetryDisabled(&env));
+    for ([_][]const u8{ "true", "TRUE", " True ", "1", " 1\n" }) |v| {
+        try env.put(malformed_retry_disable_env, v);
+        try std.testing.expect(malformedRetryDisabled(&env));
+    }
+    for ([_][]const u8{ "", "   ", "false", "0", "yes", "on", "invalid", "2" }) |v| {
+        try env.put(malformed_retry_disable_env, v);
+        try std.testing.expect(!malformedRetryDisabled(&env));
+    }
 }

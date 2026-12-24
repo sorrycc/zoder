@@ -1165,6 +1165,7 @@ const Child = struct {
             .overlay = if (x.fork) |f| .{ .allowed_tools = f.tools } else null,
             .end_hooks = x.fork == null,
             .transcript_path = x.transcript_path,
+            .disable_malformed_tool_use_retry = Turn.malformedRetryDisabled(s.env),
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => unreachable, // the scope is new

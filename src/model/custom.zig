@@ -628,3 +628,34 @@ test "provider: unusable proxy fails immediately without retrying or direct conn
     try std.testing.expect((try h.run(0, 0)) == .message_complete);
     try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
 }
+
+test "provider: tool_calls stop without content bypasses empty-completion retries" {
+    const empty_tool_stop = "data: {\"id\":\"i\",\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    const thinking_tool_stop = "data: {\"id\":\"i\",\"model\":\"m\",\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"},\"finish_reason\":null}]}\n\n" ++ empty_tool_stop;
+    const empty_normal_stop = "data: {\"id\":\"i\",\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    // Empty and thinking-only tool_calls responses complete in 1 hit so Turn handles malformed tool-use retry.
+    for ([_][]const u8{ empty_tool_stop, thinking_tool_stop }) |body| {
+        var h: Harness = undefined;
+        try h.init(&.{.{ .body = body }});
+        defer h.deinit();
+        const r = (try h.run(0, 0)).message_complete;
+        try std.testing.expectEqual(types.StopReason.tool_use, r.stop_reason.?);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
+
+    // Empty normal stop still retries up to 2 times (3 hits) and fails with empty_completion.
+    var h: Harness = undefined;
+    try h.init(&.{.{ .body = empty_normal_stop }});
+    const e = (try h.run(0, 0)).failed;
+    try std.testing.expectEqual(types.ErrorKind.empty_completion, e.kind);
+    try std.testing.expectEqual(@as(u32, 3), h.mock.hits.load(.monotonic));
+    h.deinit();
+
+    // An empty normal stop followed by an empty tool_calls stop delivers message_complete on attempt 2.
+    try h.init(&.{ .{ .body = empty_normal_stop }, .{ .body = empty_tool_stop } });
+    defer h.deinit();
+    const r = (try h.run(0, 0)).message_complete;
+    try std.testing.expectEqual(types.StopReason.tool_use, r.stop_reason.?);
+    try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
+}

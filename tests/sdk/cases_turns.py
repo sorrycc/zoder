@@ -369,3 +369,44 @@ def test_title_after_long_answer(model):
                "QODERCLI_ZIG_HOME": os.path.join(s.base, "state")}
         listed = subprocess.run([BINARY, "--list-sessions"], cwd=s.cwd, env=env, capture_output=True, text=True, timeout=20).stdout
         check("the second prompt" in listed and "the first prompt" not in listed, listed)
+
+
+def test_malformed_tool_use_retry_and_exhaustion(model):
+    """SDK sessions retry malformed tool_use stops once (text, thinking, empty), fail with code 500 on exhaustion, and stay alive."""
+    script = [
+        text("let me look", finish_reason="tool_calls"),
+        text("recovered"),
+        {"thinking": "hmm", "finish_reason": "tool_calls"},
+        text("recovered thinking"),
+        text("", finish_reason="tool_calls"),
+        text("recovered empty"),
+        text("broken 1", finish_reason="tool_calls"),
+        text("broken 2", finish_reason="tool_calls"),
+        text("still alive"),
+    ]
+    with Session(model, script) as s:
+        s.init()
+        for idx, (prompt, want) in enumerate([
+            ("first", "recovered"),
+            ("second", "recovered thinking"),
+            ("third", "recovered empty"),
+        ], start=1):
+            s.user(prompt, uuid=uid(idx))
+            r = s.result()
+            equal((r["is_error"], r["subtype"], r["num_turns"], r["result"], r["stop_reason"]),
+                  (False, "success", 2, want, "end_turn"))
+        s.user("fourth", uuid=uid(4))
+        r4 = s.result()
+        equal((r4["is_error"], r4["subtype"], r4["num_turns"], r4["stop_reason"], r4["error_code"], r4["errors"]),
+              (True, "error_during_execution", 2, "tool_use", 500,
+               ["The model's tool call could not be parsed (retry also failed)."]))
+        check("terminal_reason" not in r4, r4)
+        s.user("fifth", uuid=uid(5))
+        r5 = s.result()
+        equal((r5["is_error"], r5["result"]), (False, "still alive"))
+        s.end()
+        s.exit(0)
+        for idx in (1, 2, 3, 5):
+            equal(lifecycle(s, uid(idx)), ["queued", "started", "completed"])
+        equal(lifecycle(s, uid(4)), ["queued", "started", "cancelled"])
+        equal(len(s.requests()), 9)

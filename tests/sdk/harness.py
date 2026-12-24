@@ -97,6 +97,8 @@ class FakeModel:
         for part in reply.get("parts", ()):  # one after the other
             chunk({"role": "assistant", "content": part})
             time.sleep(reply.get("pause", 0))
+        if reply.get("thinking"):
+            chunk({"role": "assistant", "reasoning_content": reply["thinking"]})
         if reply.get("text"):
             chunk({"role": "assistant", "content": reply["text"]})
         for at, (name, value) in enumerate(reply.get("tools", ())):
@@ -105,7 +107,7 @@ class FakeModel:
         if reply.get("hang"):
             time.sleep(reply["hang"])
             return
-        chunk({}, "tool_calls" if reply.get("tools") else "stop")
+        chunk({}, reply.get("finish_reason") or ("tool_calls" if reply.get("tools") else "stop"))
         handler.wfile.write(b"data: [DONE]\n\n")
 
 

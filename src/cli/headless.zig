@@ -1161,6 +1161,7 @@ pub const Session = struct {
             .before_request = &s.before_request,
             .on_overflow = s.compactor.onOverflow(),
             .overlay = overlay,
+            .disable_malformed_tool_use_retry = Turn.malformedRetryDisabled(s.o.env),
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => unreachable, // submissions run one after another
