@@ -219,6 +219,7 @@ pub const Directory = struct {
 /// Where `cmd` runs when the text starts in `cwd`: after `cd X &&` in X.
 pub fn directory(a: Allocator, x: Analysis, cmd: *const Simple, cwd: []const u8, home: []const u8) Allocator.Error!Directory {
     var out: Directory = .{ .path = cwd };
+    if (x.base.defines_chdir) out.known = false;
     const position = begin(cmd);
     for (x.commands) |*other| {
         if (other.source.ptr != cmd.source.ptr or other.words.len == 0 or begin(other) >= position) continue;
@@ -226,6 +227,10 @@ pub fn directory(a: Allocator, x: Analysis, cmd: *const Simple, cwd: []const u8,
         const name = words[0].value;
         if (std.mem.eql(u8, name, "popd")) out.known = false;
         if (!std.mem.eql(u8, name, "cd") and !std.mem.eql(u8, name, "pushd")) continue;
+        if (x.base.defines_chdir) {
+            out.known = false;
+            continue;
+        }
         var i: usize = 1;
         while (i < words.len and oneOf(&.{ "-P", "-L", "-e", "-q", "-s" }, words[i].value)) i += 1;
         if (i < words.len and std.mem.eql(u8, words[i].value, "--")) i += 1;

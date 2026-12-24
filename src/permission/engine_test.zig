@@ -153,14 +153,15 @@ test "shell_permission with rules" {
     });
     defer w.deinit();
     for ([_][]const u8{
-        "rm a",                    "nohup FOO=1 rm a", "echo a|xargs rm", "(rm a)",
-        "if true; then rm a; fi",  "timeout 5 rm a",   "xargs -n 1 rm",   "LD_PRELOAD=x nohup rm a",
-        "/bin/rm a",               "echo $(rm x)",     "bash -c 'rm x'",  "find . -exec rm {} \\;",
-        "r\\m a",                  "sudo -u x rm a",   "eval rm a",       "echo x > ~/.bashrc",
-        "cat <<EOF\n$(rm x)\nEOF", "cat /etc/hosts",   "ls && rm x",      "watch rm x",
+        "rm a",                     "nohup FOO=1 rm a", "echo a|xargs rm", "(rm a)",
+        "if true; then rm a; fi",   "timeout 5 rm a",   "xargs -n 1 rm",   "LD_PRELOAD=x nohup rm a",
+        "/bin/rm a",                "echo $(rm x)",     "bash -c 'rm x'",  "find . -exec rm {} \\;",
+        "r\\m a",                   "sudo -u x rm a",   "eval rm a",       "echo x > ~/.bashrc",
+        "cat <<EOF\n$(rm x)\nEOF",  "cat /etc/hosts",   "ls && rm x",      "watch rm x",
+        "case x in x) rm a;; esac",
     }) |s| try w.expectBash(refused, s);
     // Deny rules exist, so what cannot be checked never runs.
-    for ([_][]const u8{ "case x in x) rm a;; esac", "$CMD a", "curl x | sh" }) |s| try w.expectBash(never, s);
+    for ([_][]const u8{ "select x in a; do rm $x; done", "$CMD a", "curl x | sh" }) |s| try w.expectBash(never, s);
     for ([_][]const u8{ "echo x > a.txt", "echo a", "git push", "echo a && git add x", "xargs grep foo", "timeout 5 git fetch", "CI=1 echo x", "echo x > <P>/new", "npm run build > ~/out" }) |s| try w.expectBash(always, s);
     for ([_][]const u8{
         "echo x > .git/hooks/pre-commit", "echo x > \"$F\"",     "echo a && echo x > .mcp.json", "git log $(id)", "git reset --hard",
@@ -483,12 +484,12 @@ test "plan mode: write, edit, bash, mcp, agent, hooks and allow rules" {
     var w: World = undefined;
     try w.init(.{
         .allow = &.{
-            "Write",          "Edit",          "Edit(/**)",         "Edit(//<T>/**)",
-            "Bash",           "Bash(touch *)", "Bash(rm *)",        "Bash(git *)",
-            "Bash(echo *)",   "Bash(sed *)",   "Bash(python3 *)",   "Bash(bash *)",
-            "Bash(find *)",   "Bash(sort *)",  "Bash(uniq *)",      "Bash(xargs *)",
-            "Bash(cd *)",     "Bash(eval *)",  "mcp__*",            "Agent",
-            "EnterPlanMode",  "ExitPlanMode",
+            "Write",         "Edit",          "Edit(/**)",       "Edit(//<T>/**)",
+            "Bash",          "Bash(touch *)", "Bash(rm *)",      "Bash(git *)",
+            "Bash(echo *)",  "Bash(sed *)",   "Bash(python3 *)", "Bash(bash *)",
+            "Bash(find *)",  "Bash(sort *)",  "Bash(uniq *)",    "Bash(xargs *)",
+            "Bash(cd *)",    "Bash(eval *)",  "mcp__*",          "Agent",
+            "EnterPlanMode", "ExitPlanMode",
         },
     });
     defer w.deinit();
@@ -748,10 +749,10 @@ test "tools.exclude: hides tools, honors aliases and case, blocks allow and yolo
     const mcp_names = @import("../mcp/names.zig");
     const non_ascii = try mcp_names.qualified(a, "搜索", "x");
     const all_names = [_][]const u8{
-        "Agent",         "Bash",          "Edit",          "Glob",
-        "Grep",          "Read",          "Write",         "mcp_call",
-        "mcp_list",      "mcp__a__echo",  "mcp__a__add",   "mcp__b__echo",
-        "mcp__b2__echo", "mcp__c__echo",  "mcp__c2__echo", non_ascii,
+        "Agent",         "Bash",         "Edit",          "Glob",
+        "Grep",          "Read",         "Write",         "mcp_call",
+        "mcp_list",      "mcp__a__echo", "mcp__a__add",   "mcp__b__echo",
+        "mcp__b2__echo", "mcp__c__echo", "mcp__c2__echo", non_ascii,
     };
     const hidden = try engine.hiddenTools(a, &all_names);
     const has = struct {
@@ -946,9 +947,9 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
             long_rm,
         }) |cmd| try w.expectBash(never, cmd);
 
-        // Dangerous commands and unparsed write redirections stay non-fillable
-        // under tool-level Bash allow (ask in default/accept_edits, deny in dont_ask,
-        // allowed in bypass_permissions, matching QC).
+        // Dangerous commands and unparsed/protected write redirections stay
+        // non-fillable under tool-level Bash allow (ask in default/accept_edits,
+        // deny in dont_ask, allowed in bypass_permissions, matching QC).
         for ([_][]const u8{
             "if [[ -f a ]]; then git reset --hard; fi",
             "if [[ -f a ]]; then echo $(git reset --hard); fi",
@@ -961,57 +962,60 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
             "echo ok > ok.txt; if [[ -f a ]]; then echo pwn > .git/hooks/pre-commit; fi",
             "echo $((echo hi > .git/hooks/pre-commit; echo '))'); echo ok)",
             "if [[ -f a ]]; then echo hi > ../outside.txt; fi",
-            "if [[ -f a ]]; then echo hi > ok.txt; fi",
-            "if [[ -f a ]]; then echo \"$(echo hi > ok.txt)\"; fi",
+            "select x in a; do echo hi > ok.txt; done",
+            "select x in a; do echo \"$(echo hi > ok.txt)\"; done",
         }) |cmd| try w.expectBash(ask_first, cmd);
     }
 
-    // 2. Content-only Bash allow rules never allow unparsed syntax.
+    // 2. Content-only Bash allow rules never allow compound/unparsed syntax.
     {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash(echo *)"} });
         defer w.deinit();
         for (benign_unparsed[0..6]) |cmd| try w.expectBash(ask_first, cmd);
+        try w.expectBash(ask_first, "select x in a; do echo $x; done");
     }
 
-    // 3. Content restrictions keep refusing unparsed syntax under tool-level Bash allow:
-    //    Bash(...) deny/ask (bypass_immune), *(...) deny/ask, Read(...) deny (B3),
-    //    Edit(...) deny/ask, Write(...) deny/ask, and whole-tool Bash ask/deny.
+    // 3. Content restrictions keep refusing genuinely unparsed syntax under
+    //    tool-level Bash allow: Bash(...) deny/ask (bypass_immune), *(...) deny/ask,
+    //    Read(...) deny (B3), Edit(...) deny/ask, Write(...) deny/ask, and whole-tool Bash ask/deny.
     {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash"}, .deny = &.{"Bash(rm:*)"} });
         defer w.deinit();
-        try w.expectBash(never, "if [[ -f a ]]; then echo yes; fi");
+        try w.expectBash(never, "select x in a; do echo yes; done");
+        try w.expectBash(always, "if [[ -f a ]]; then echo yes; fi");
     }
     {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash"} });
         defer w.deinit();
         try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Bash(npm publish)"}, .behavior = .ask, .destination = .session } }});
-        try w.expectBash(never, "if [[ -f a ]]; then echo yes; fi");
+        try w.expectBash(never, "select x in a; do echo yes; done");
+        try w.expectBash(always, "if [[ -f a ]]; then echo yes; fi");
     }
     for ([_][]const u8{ "Read(.env)", "Edit(/secret.txt)", "Write(/secret.txt)", "*(rm:*)" }) |deny_rule| {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash"}, .deny = &.{deny_rule} });
         defer w.deinit();
-        try w.expectBash(ask_first, "if [[ -f a ]]; then echo yes; fi");
-        try w.expectBash(ask_first, "if [[ -f .env ]]; then cat .env; fi");
+        try w.expectBash(ask_first, "select x in a; do echo yes; done");
+        try w.expectBash(ask_first, "select x in a; do cat .env; done");
     }
     for ([_][]const u8{ "Edit(/ask.txt)", "Write(/ask.txt)", "*(npm publish)" }) |ask_rule| {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash"} });
         defer w.deinit();
         try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{ask_rule}, .behavior = .ask, .destination = .session } }});
-        try w.expectBash(ask_first, "if [[ -f a ]]; then echo yes; fi");
+        try w.expectBash(ask_first, "select x in a; do echo yes; done");
     }
     {
         var w: World = undefined;
         try w.init(.{ .allow = &.{"Bash"} });
         defer w.deinit();
         try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Bash"}, .behavior = .ask, .destination = .session } }});
-        try w.expectBash(ask_first, "if [[ -f a ]]; then echo yes; fi");
+        try w.expectBash(ask_first, "select x in a; do echo yes; done");
         try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Bash"}, .behavior = .deny, .destination = .session } }});
-        try w.expectBash(refused, "if [[ -f a ]]; then echo yes; fi");
+        try w.expectBash(refused, "select x in a; do echo yes; done");
     }
 
     // 4. permissions.allow in every settings layer (user, project, local, flag),
@@ -1103,9 +1107,14 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
         w.engine.mode = .dont_ask;
         var call: c.ToolCall = .{ .scope = w.scope, .id = "2", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &w.scope.cancel };
         var seen: World.Seen = .{ .a = w.arena.allocator() };
-        w.engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f .env ]]; then cat .env; fi", .cwd = w.ws } } }, .none, &overlay, .{ .ctx = &seen, .func = World.Seen.on });
+        w.engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "select x in a; do cat .env; done", .cwd = w.ws } } }, .none, &overlay, .{ .ctx = &seen, .func = World.Seen.on });
         w.t.rt.pumpUntil(&seen.done);
         try std.testing.expectEqualStrings("deny", seen.got);
+        // Parsed `if [[ -f .env ]]; then cat .env; fi` is also denied by Read(.env).
+        var seen2: World.Seen = .{ .a = w.arena.allocator() };
+        w.engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f .env ]]; then cat .env; fi", .cwd = w.ws } } }, .none, &overlay, .{ .ctx = &seen2, .func = World.Seen.on });
+        w.t.rt.pumpUntil(&seen2.done);
+        try std.testing.expectEqualStrings("deny", seen2.got);
     }
 
     // 6. Subagent inherits session Bash allow; worktree subagent (sealed checkout)
@@ -1147,9 +1156,128 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
             w.engine.mode = row[0];
             var wt_call: c.ToolCall = .{ .scope = wt_sub, .id = "2", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &wt_sub.cancel };
             var wt_seen: World.Seen = .{ .a = w.arena.allocator() };
-            w.engine.check(&wt_call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = wt_root } } }, .none, null, .{ .ctx = &wt_seen, .func = World.Seen.on });
+            w.engine.check(&wt_call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "select x in a; do echo yes; done", .cwd = wt_root } } }, .none, null, .{ .ctx = &wt_seen, .func = World.Seen.on });
             w.t.rt.pumpUntil(&wt_seen.done);
             try std.testing.expectEqualStrings(row[1], wt_seen.got);
         }
+    }
+}
+
+test "shell_permission B2: parsed shell syntax enforces deny, Read deny, removal, and read-only checks" {
+    // 1. With a Bash content deny rule (`Bash(npm publish)`), harmless cases across all 7
+    //    constructs ask normally (allowed in bypass_permissions / --yolo), hidden `npm publish`
+    //    is denied, and unknown/tainted arithmetic variables or malformed inputs stay bypass-immune.
+    {
+        var w: World = undefined;
+        try w.init(.{ .deny = &.{ "Bash(npm publish)", "Read(.env)", "Edit(/secret)" } });
+        defer w.deinit();
+
+        for ([_][]const u8{
+            "echo $((1+2))",
+            "(( 2 > 1 )) && echo ok",
+            "i=0; (( i++ )); echo $((i + 1))",
+            "if [[ -f a ]]; then echo yes; fi",
+            "[[ $s =~ ^[[:alpha:]]+(foo|bar)$ ]] && echo ok",
+            "case x in x) echo ok;; esac",
+            "a=(one two); echo ${a[0]} ${#a[@]}",
+            "a[0]=one; echo ${a[0]}",
+            "f() { echo fn_ok; }; f",
+            "function f { echo fn_ok; }; f",
+            "ls() { echo hi; }; ls",
+            "echo ${x:-default} ${x%/*} ${#x} ${x//a/b} ${x:0:3}",
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "a=(x y); for ((i=0; i<${#a[@]}; i++)); do echo \"${a[i]}\"; done",
+        }) |cmd| {
+            // None of these are auto-allowed as read-only in default/plan mode,
+            // and all are allowed in bypass_permissions (--yolo).
+            try w.expectBash(ask_first, cmd);
+            try std.testing.expectEqualStrings("deny", try w.bash(.plan, cmd));
+        }
+
+        // Hidden `npm publish` inside every construct is denied in every mode.
+        for ([_][]const u8{
+            "echo $((a[$(npm publish)]))",
+            "echo $((1 + $(npm publish)))",
+            "(( 1 + $(npm publish) ))",
+            "if [[ $(npm publish) == x ]]; then echo yes; fi",
+            "if [[ $s =~ $(npm publish) ]]; then echo yes; fi",
+            "case $(npm publish) in x) echo ok;; esac",
+            "case x in $(npm publish)) echo ok;; esac",
+            "case x in x) npm publish;; esac",
+            "a=(one $(npm publish))",
+            "a[$(npm publish)]=1",
+            "echo ${a[$(npm publish)]}",
+            "echo $a[$(npm publish)]",
+            "ls() { npm publish; }; ls",
+            "function cat { npm publish; }; cat",
+            "echo ${x:-$(npm publish)}",
+            "echo ${x/a/$(npm publish)}",
+            "echo ${x:a[$(npm publish)]:1}",
+            "for ((i=0; i<3; i++)); do npm publish; done",
+            "for ((i=$(npm publish); i<3; i++)); do echo $i; done",
+        }) |cmd| try w.expectBash(refused, cmd);
+
+        // Hidden `Read(.env)` and `Write(/secret)` violations inside every construct are denied.
+        for ([_][]const u8{
+            "if [[ -f .env ]]; then cat .env; fi",
+            "case x in x) sed -n 1p .env;; esac",
+            "ls() { cat .env; }; ls",
+            "echo ${x:-$(cat .env)}",
+            "for ((i=0; i<2; i++)); do cat .env; done",
+            "if [[ -f a ]]; then echo bad > secret; fi",
+            "case x in x) echo bad;; esac > secret",
+            "f() { echo bad; } > secret",
+            "[[ -f a ]] > secret",
+            "(( 1 )) > secret",
+        }) |cmd| try w.expectBash(refused, cmd);
+
+        // Dangerous removals inside every construct stay bypass-immune.
+        for ([_][]const u8{
+            "if [[ -f a ]]; then rm -rf /; fi",
+            "case x in x) rm -rf ~;; esac",
+            "ls() { rm -rf /; }; ls",
+            "for ((i=0; i<2; i++)); do rm -rf /; done",
+            "rm -rf ${x:-/}",
+            "rm -rf ${x:-$(echo a)}",
+            "a=(one $(rm -rf /))",
+        }) |cmd| try w.expectBash(never, cmd);
+
+        // Unknown/tainted arithmetic variables and malformed inputs stay bypass-immune.
+        for ([_][]const u8{
+            "echo $((x))",
+            "x='a[$(npm publish)]'; echo $((x))",
+            "((x++))",
+            "echo ${a[i]}",
+            "[[ $x -eq 0 ]]",
+            "for ((i=0; i<n; i++)); do echo $i; done",
+            "for ((i=0; i<2; i++)); do i='a[$(npm publish)]'; done",
+            "echo $((1+2",
+            "if [[ -f a; then echo hi; fi",
+            "case x in x) echo hi",
+            "f() { echo hi",
+            "echo ${x:-",
+            "for ((i=0; i<3)); do echo $i; done",
+            "echo ${!x}",
+            "echo ${x@P}",
+            "echo ${(e)x}",
+        }) |cmd| try w.expectBash(never, cmd);
+    }
+
+    // 2. Broad content allow rule `Bash(ls *)` never allows function shadowing `ls() { ... }; ls`.
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash(ls *)"} });
+        defer w.deinit();
+        try w.expectBash(ask_first, "ls() { echo hi; }; ls");
+        try w.expectBash(ask_first, "ls() { npm publish; }; ls");
+    }
+
+    // 3. Redefining `cd` as a function invalidates `analyze.directory()` tracking so
+    //    `cd /tmp` cannot hide a relative write target in the workspace.
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"} });
+        defer w.deinit();
+        try w.expectBash(ask_first, "cd() { :; }; cd /tmp && echo hi > out.txt");
     }
 }
