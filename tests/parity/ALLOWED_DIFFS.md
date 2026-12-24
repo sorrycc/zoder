@@ -68,6 +68,7 @@ request; anything not listed here is a failure.
 | Writing `.qoder/settings.json` and other configuration needs approval in every mode but yolo, whatever a rule allows | QC lists these files as protected but lets the writes through |
 | Read-only git commands ask when the repository configures programs that git would run | QC runs them without a check |
 | Commands and the headers of HTTP hooks do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
+| `env` in the settings is passed to commands | QC does not pass it on, so the command does not see the variable; what the settings spell out is given on purpose |
 | The `.env` of a project does not count in the `baseUrl` of providers from the user settings and `--settings` | A repository could send the user's keys to its own server |
 | Variables that hold provider keys stay unexpanded in the settings of a project | The same: `env` there could hand them to commands |
 | Two processes cannot continue the same session | QC lets both write |
