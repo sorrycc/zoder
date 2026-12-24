@@ -47,7 +47,56 @@ pub fn denied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.D
             if (try paths.writeDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
         }
     }
+    if (in.s.hasContentRule(.deny, "Read")) {
+        const table = try readonly.parseTable(a);
+        var targets: std.ArrayList([]const u8) = .empty;
+        for (x.execs) |e| {
+            var here = try withDirectory(a, in, x, e.command);
+            var words = e.words;
+            if (std.mem.eql(u8, e.name, "git")) {
+                const at = danger.gitCommand(e);
+                if (at > 1 and at < e.words.len) {
+                    var i: usize = 1;
+                    while (i < at) : (i += 1) {
+                        const v = e.words[i].value;
+                        if (std.mem.eql(u8, v, "-C") and i + 1 < at) {
+                            i += 1;
+                            try applyGitChdir(a, in.s.home, &here, e.words[i].value, e.words[i].literal());
+                        } else if (std.mem.startsWith(u8, v, "-C") and v.len > 2) {
+                            try applyGitChdir(a, in.s.home, &here, v[2..], e.words[i].literal());
+                        } else if (analyze.oneOf(&.{ "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env" }, v) and i + 1 < at) {
+                            i += 1;
+                        }
+                    }
+                    var stripped: std.ArrayList(Word) = .empty;
+                    try stripped.append(a, e.words[0]);
+                    try stripped.appendSlice(a, e.words[at..]);
+                    words = stripped.items;
+                }
+            }
+            targets.clearRetainingCapacity();
+            try readonly.readTargets(a, table, words, &targets);
+            for (targets.items) |p| {
+                const facts = try resolve(a, here, p);
+                if (try paths.readDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
+            }
+        }
+    }
     return null;
+}
+
+fn applyGitChdir(a: Allocator, home: []const u8, here: *Input, dir: []const u8, is_literal: bool) Allocator.Error!void {
+    if (!is_literal) {
+        here.cwd_known = false;
+        return;
+    }
+    if (dir.len > 0 and dir[0] == '~' and (dir.len == 1 or dir[1] == '/')) {
+        here.cwd = try std.fs.path.resolve(a, &.{ home, std.mem.trimStart(u8, dir[1..], "/") });
+        here.cwd_known = true;
+    } else {
+        here.cwd = try std.fs.path.resolve(a, &.{ here.cwd, dir });
+        here.cwd_known = here.cwd_known or (dir.len > 0 and dir[0] == '/');
+    }
 }
 
 pub const plan_bash_deny_text = "Plan mode is active: only read-only shell commands are allowed.";

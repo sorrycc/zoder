@@ -74,6 +74,7 @@ request; anything not listed here is a failure.
 | `--yolo` fails when the settings disable it | QC warns and uses `default`; an explicit flag should not be ignored |
 | Writing `.qoder/settings.json` and other configuration needs approval in every mode but yolo, whatever a rule allows | QC lists these files as protected but lets the writes through |
 | Read-only git commands ask when the repository configures programs that git would run | QC runs them without a check |
+| `Read(...)` deny rules block known file-reading shell commands in every permission mode and even when a `Bash(...)` content allow rule matches, behind wrappers, after `cd`, with redirections, for `git diff`/`git grep` without `--no-index`, or with unsafe flags such as `sed -i`/`sed -f`/`jq -f`/`jq --rawfile` | QC checks shell read paths only inside read-only auto-allow (step 4), so content allow rules (`Bash(cat *)`, `Bash(sed *)`) and non-read-only forms skip `Read` deny rules |
 | Commands and the headers of HTTP hooks do not see the variables that hold provider keys | They could leak them; `env` in the settings can pass a value on purpose |
 | `env` in the settings is passed to commands | QC does not pass it on, so the command does not see the variable; what the settings spell out is given on purpose |
 | The `.env` of a project does not count in the `baseUrl` of providers from the user settings and `--settings` | A repository could send the user's keys to its own server |

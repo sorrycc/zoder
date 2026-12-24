@@ -200,6 +200,117 @@ test "shell_permission nothing hides a command or a target" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "shell_permission Read deny rules across modes and allow rules" {
+    var w: World = undefined;
+    try w.init(.{
+        .allow = &.{
+            "Bash",
+            "Bash(cat *)",
+            "Bash(sed *)",
+            "Bash(sed -n 1p .env)",
+            "Bash(jq *)",
+            "Bash(git *)",
+            "Bash(sha1sum *)",
+            "Bash(md5sum *)",
+            "Bash(sha256sum *)",
+            "Bash(fd *)",
+            "Bash(fdfind *)",
+        },
+        .deny = &.{ "Read(.env)", "Read(/src/secret.txt)", "Read(~/secret.txt)" },
+    });
+    defer w.deinit();
+
+    // Every path-checked command reading a denied file is refused in all modes,
+    // in plan mode, under any Bash allow rule, and on recheck after approval.
+    for ([_][]const u8{
+        "cat .env",
+        "/bin/cat .env",
+        "sed -n 1p .env",
+        "sed -n '1,5p' .env",
+        "sed -e '1p' .env",
+        "sed -f .env a",
+        "sed -i 's/a/b/' .env",
+        "sed -ne '1p' .env",
+        "jq . .env",
+        "jq -r '.a' .env",
+        "jq --arg k v . .env",
+        "jq -f .env a",
+        "jq --rawfile x .env -n '$x'",
+        "git grep --no-index SECRET .env",
+        "git grep --no-index -e SECRET .env",
+        "git grep --no-index -f .env",
+        "git grep SECRET .env",
+        "git -C src grep --no-index SECRET secret.txt",
+        "git -C~ grep --no-index SECRET secret.txt",
+        "git -c foo=bar -C src grep --no-index SECRET secret.txt",
+        "sha1sum .env",
+        "md5sum .env",
+        "sha256sum .env",
+        "sha256sum -c .env",
+        "fd pat .env",
+        "fd --search-path .env pat",
+        "fd --base-directory=.env pat",
+        "fd --ignore-file .env pat",
+        "fdfind pat .env",
+        "cd src && sed -n 1p secret.txt",
+        "nohup sed -n 1p .env",
+        "bash -c 'jq . .env'",
+        "sed -n 1p .env | head -n 1",
+        "cat .env > out",
+    }) |cmd| {
+        try w.expectBash(refused, cmd);
+        try std.testing.expectEqualStrings("deny", try w.bash(.plan, cmd));
+        const target: c.PermissionTarget = .{ .tool = "Bash", .kind = .{ .shell = .{ .command = try w.text(cmd), .cwd = w.scope.cwd } } };
+        try std.testing.expectEqualStrings("deny", try w.decide(.bypass_permissions, target, .allow, true));
+    }
+
+    // Nearest allowed cases (not reading denied paths) keep working without rules too.
+    var plain_w: World = undefined;
+    try plain_w.init(.{ .deny = &.{ "Read(.env)", "Read(main)" } });
+    defer plain_w.deinit();
+    for ([_][]const u8{
+        "sed -n '1p' a",
+        "sed -n -e '/alpha/p' a",
+        "sed 's/foo/bar/g' a",
+        "jq . a",
+        "jq -r '.name' a",
+        "jq --arg k .env '.a' a",
+        "git grep .env",
+        "git grep SECRET a",
+        "git rev-parse main",
+        "sha256sum a",
+        "sha1sum a",
+        "md5sum a",
+        "fd .env src",
+        "fdfind pat src",
+        "grep -e '/etc' a",
+        "grep .env a",
+    }) |cmd| try plain_w.expectBash(always, cmd);
+
+    // Unsafe or incomplete forms keep asking (never auto-allowed in default/dont_ask).
+    for ([_][]const u8{
+        "sed -i 's/a/b/' a",
+        "sed 'w out' a",
+        "sed 's/a/b/w out' a",
+        "sed 's/a/b/e' a",
+        "sed 'e ls' a",
+        "sed 'r a' a",
+        "sed -f a a",
+        "jq -f a a",
+        "jq env a",
+        "jq '$ENV' a",
+        "jq --rawfile x a -n '$x'",
+        "fd -x rm pat",
+        "sha256sum -c a",
+        "sort --temporary-directory=<T>/outside a",
+        "sed -n '1p' <T>/outside/secret",
+        "jq . <T>/outside/secret",
+        "sha256sum <T>/outside/secret",
+        "git grep --no-index x <T>/outside/secret",
+        "fd pat <T>/outside",
+    }) |cmd| try plain_w.expectBash(ask_first, cmd);
+}
+
 test "shell_permission removals after a change of directory" {
     var w: World = undefined;
     try w.init(.{});

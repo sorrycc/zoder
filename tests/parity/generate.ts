@@ -142,8 +142,10 @@ function unicodeRanges() {
 
 /** What `readonly.zig` accepts. Entries with a callback need code there. */
 const readOnly = [
-  ...['diff', 'log', 'show', 'status', 'blame', 'ls-files', 'rev-parse', 'describe', 'branch', 'tag', 'remote', 'shortlog', 'merge-base', 'rev-list', 'cat-file', 'stash list', 'stash show', 'worktree list'].map((x) => `git ${x}`),
-  'ls', 'cat', 'head', 'tail', 'wc', 'stat', 'file', 'du', 'df', 'cut', 'diff', 'uniq', 'sort', 'realpath', 'readlink', 'tree', 'grep', 'rg', 'find', 'pwd', 'echo', 'printf', 'true', 'false', 'date', 'uname', 'whoami', 'which', 'basename', 'dirname',
+  ...['diff', 'log', 'show', 'status', 'blame', 'ls-files', 'rev-parse', 'describe', 'branch', 'tag', 'remote', 'shortlog', 'merge-base', 'rev-list', 'cat-file', 'stash list', 'stash show', 'worktree list', 'grep'].map((x) => `git ${x}`),
+  'ls', 'cat', 'head', 'tail', 'wc', 'stat', 'file', 'du', 'df', 'cut', 'diff', 'uniq', 'sort', 'realpath', 'readlink', 'tree', 'grep', 'rg', 'find',
+  'sha256sum', 'sha1sum', 'md5sum', 'fd', 'fdfind', 'sed', 'jq',
+  'pwd', 'echo', 'printf', 'true', 'false', 'date', 'uname', 'whoami', 'which', 'basename', 'dirname',
 ];
 
 async function readOnlyFlags() {
