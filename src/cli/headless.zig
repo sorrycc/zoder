@@ -646,6 +646,10 @@ pub const Session = struct {
             try blocks.appendSlice(a, user);
         }
         var messages: std.ArrayList(c.PendingInput) = .empty;
+        if (try s.taskReminder(a)) |text| {
+            const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
+            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+        }
         try messages.append(a, .{ .message = .{ .role = .user, .blocks = blocks.items } });
         if (started_mcp) |x| {
             for (x.messages) |m| try messages.append(a, .{ .message = m, .synthetic = true });
@@ -657,10 +661,6 @@ pub const Session = struct {
             }
         }
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
-        if (try s.taskReminder(a)) |text| {
-            const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
-            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
-        }
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
     }
 

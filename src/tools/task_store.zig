@@ -536,10 +536,11 @@ fn parseLeadingDecimal(value: []const u8) u64 {
 fn compareTaskIds(_: void, left: []const u8, right: []const u8) bool {
     const ln = std.fmt.parseFloat(f64, left) catch std.math.nan(f64);
     const rn = std.fmt.parseFloat(f64, right) catch std.math.nan(f64);
-    if (!std.math.isNan(ln) and !std.math.isNan(rn)) {
-        if (ln != rn) return ln < rn;
-    }
-    return false;
+    const lf = std.math.isFinite(ln);
+    const rf = std.math.isFinite(rn);
+    if (lf != rf) return lf;
+    if (lf and ln != rn) return ln < rn;
+    return std.mem.lessThan(u8, left, right);
 }
 
 fn parseTaskValue(a: Allocator, v: json.Value) Allocator.Error!?Task {
@@ -689,6 +690,14 @@ test "task store: monotonic ids, highwatermark, and non-decimal files" {
 
     const hw = try Io.Dir.cwd().readFileAlloc(io, store.highwatermark_path, a, .limited(64));
     try testing.expectEqualStrings("2\n", hw);
+
+    // listTasks sorts numeric IDs even with non-numeric files present.
+    _ = try store.createTask(a, .{ .subject = "Ten", .description = "ten" });
+    const tasks = try store.listTasks(a);
+    try testing.expectEqual(3, tasks.len);
+    try testing.expectEqualStrings("2", tasks[0].id);
+    try testing.expectEqualStrings("3", tasks[1].id);
+    try testing.expectEqualStrings("invalid", tasks[2].id);
 }
 
 test "task store: dependencies, deletion cleanup, metadata, and internal flag" {

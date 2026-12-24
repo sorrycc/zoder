@@ -759,6 +759,14 @@ export const scenarios: Scenario[] = [
       say('reminded'),
     ],
     exit: 0, requests: 12 },
+  { name: 'task-list-reminder-initial', args: streamIn,
+    stdin: user('make task') + Array.from({ length: 10 }, (_, i) => user(`step ${i + 1}`)).join(''),
+    replies: [
+      use(['TaskCreate', { subject: 'Open initial', description: 'open task' }]),
+      say('created'),
+      ...Array.from({ length: 10 }, (_, i) => say(`reply ${i + 1}`)),
+    ],
+    exit: 0, requests: 12 },
   { name: 'task-list-hooks', args: hooked, unordered: true, differs: ['stderr'],
     settings: hooks({
       TaskCreated: [sh('python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(2) if d.get(\'task_subject\')==\'Blocked\' else print(\'ok\')" 2>/dev/null || { echo "blocked by create hook" >&2; exit 2; }')],

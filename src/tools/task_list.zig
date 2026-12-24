@@ -288,27 +288,45 @@ fn hookBlockReason(o: *const c.HookOutcome) ?HookBlock {
     return null;
 }
 
+fn cloneTask(a: Allocator, t: Task) Allocator.Error!Task {
+    const blocks = try a.alloc([]const u8, t.blocks.len);
+    for (blocks, t.blocks) |*slot, s| slot.* = try a.dupe(u8, s);
+    const blocked_by = try a.alloc([]const u8, t.blocked_by.len);
+    for (blocked_by, t.blocked_by) |*slot, s| slot.* = try a.dupe(u8, s);
+    return .{
+        .id = try a.dupe(u8, t.id),
+        .subject = try a.dupe(u8, t.subject),
+        .description = try a.dupe(u8, t.description),
+        .active_form = if (t.active_form) |s| try a.dupe(u8, s) else null,
+        .owner = if (t.owner) |s| try a.dupe(u8, s) else null,
+        .status = t.status,
+        .blocks = blocks,
+        .blocked_by = blocked_by,
+        .metadata = if (t.metadata) |m| try json.clone(a, m) else null,
+        .business_info = if (t.business_info) |b| try json.clone(a, b) else null,
+    };
+}
+
+fn cloneToolResult(a: Allocator, r: c.ToolResult) Allocator.Error!c.ToolResult {
+    var out = r;
+    out.content = try json.clone(a, r.content);
+    if (r.structured) |st| out.structured = try json.clone(a, st);
+    return out;
+}
+
 fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const tools = from(ptr);
     const State = struct {
         tools: *TaskTools,
         call: *c.ToolCall,
         cont: c.ToolCont,
+        input: task_store.CreateInput,
         task: ?Task = null,
         err_msg: ?[]const u8 = null,
         block: ?HookBlock = null,
 
-        fn createJob(_: Allocator, s: *@This()) c.Runtime.Result {
-            const a = s.call.arena;
-            const in = s.call.input;
-            const af = if (json.get(in, "activeForm")) |v| (if (v == .string) v.string else null) else null;
-            const meta = if (json.get(in, "metadata")) |v| (if (v == .object) v else null) else null;
-            s.task = s.tools.store.createTask(a, .{
-                .subject = json.str(in, "subject"),
-                .description = json.str(in, "description"),
-                .active_form = af,
-                .metadata = meta,
-            }) catch |err| {
+        fn createJob(job_arena: Allocator, s: *@This()) c.Runtime.Result {
+            s.task = s.tools.store.createTask(job_arena, s.input) catch |err| {
                 s.err_msg = storeErrorMessage(err);
                 return .{};
             };
@@ -322,14 +340,19 @@ fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
                 const res = Host.failure(a, msg, true);
                 return s.cont.func(s.cont.ctx, rt, &res);
             }
-            const task = s.task.?;
+            // Copy task from job_arena into call.arena before job_arena is freed.
+            const task = cloneTask(a, s.task.?) catch {
+                const res = Host.failure(a, "Out of memory", true);
+                return s.cont.func(s.cont.ctx, rt, &res);
+            };
+            s.task = task;
+            if (s.call.cancel.requested()) return s.rollback(rt, "Operation cancelled", true);
             const payload = json.object(a, .{
                 .task_id = task.id,
                 .task_subject = task.subject,
                 .task_description = task.description,
             }) catch {
-                const res = Host.failure(a, "Out of memory", true);
-                return s.cont.func(s.cont.ctx, rt, &res);
+                return s.rollback(rt, "Out of memory", false);
             };
             const h = s.tools.hooks;
             h.fire(h.ptr, s.call.scope, .TaskCreated, payload, .{ .ctx = s, .func = afterHook });
@@ -339,20 +362,24 @@ fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             const a = s.call.arena;
             if (hookBlockReason(o)) |b| {
-                s.block = .{ .reason = a.dupe(u8, b.reason) catch b.reason, .stopped = b.stopped };
-                rt.spawn(.{ .ctx = s, .func = afterRollback }, rollbackJob, s) catch {
-                    const res = Host.failure(a, s.block.?.reason, !s.block.?.stopped);
-                    s.cont.func(s.cont.ctx, rt, &res);
-                };
-                return;
+                return s.rollback(rt, a.dupe(u8, b.reason) catch b.reason, b.stopped);
             }
+            if (s.call.cancel.requested()) return s.rollback(rt, "Operation cancelled", true);
             const task = s.task.?;
             const res = buildCreateSuccess(a, task) catch Host.failure(a, "Out of memory", true);
             s.cont.func(s.cont.ctx, rt, &res);
         }
 
-        fn rollbackJob(_: Allocator, s: *@This()) c.Runtime.Result {
-            _ = s.tools.store.deleteTask(s.call.arena, s.task.?.id, null) catch {};
+        fn rollback(s: *@This(), rt: *c.Runtime, reason: []const u8, stopped: bool) void {
+            s.block = .{ .reason = reason, .stopped = stopped };
+            rt.spawn(.{ .ctx = s, .func = afterRollback }, rollbackJob, s) catch {
+                const res = Host.failure(s.call.arena, reason, !stopped);
+                s.cont.func(s.cont.ctx, rt, &res);
+            };
+        }
+
+        fn rollbackJob(job_arena: Allocator, s: *@This()) c.Runtime.Result {
+            _ = s.tools.store.deleteTask(job_arena, s.task.?.id, null) catch {};
             return .{};
         }
 
@@ -363,8 +390,21 @@ fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             s.cont.func(s.cont.ctx, rt, &res);
         }
     };
+    const in = call.input;
+    const af = if (json.get(in, "activeForm")) |v| (if (v == .string) v.string else null) else null;
+    const meta = if (json.get(in, "metadata")) |v| (if (v == .object) v else null) else null;
     const state = call.arena.create(State) catch @panic("out of memory");
-    state.* = .{ .tools = tools, .call = call, .cont = cont };
+    state.* = .{
+        .tools = tools,
+        .call = call,
+        .cont = cont,
+        .input = .{
+            .subject = json.str(in, "subject"),
+            .description = json.str(in, "description"),
+            .active_form = af,
+            .metadata = meta,
+        },
+    };
     call.scope.rt.spawn(.{ .ctx = state, .func = State.afterCreate }, State.createJob, state) catch @panic("out of memory");
 }
 
@@ -383,27 +423,45 @@ fn runGet(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const tools = from(ptr);
     const State = struct {
         store: *TaskStore,
+        call: *c.ToolCall,
+        cont: c.ToolCont,
         task_id: []const u8,
-    };
-    Host.background(call, cont, State{
-        .store = tools.store,
-        .task_id = json.str(call.input, "taskId"),
-    }, struct {
-        fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
-            const maybe = s.store.getTask(a, s.task_id) catch |err| return Host.failure(a, storeErrorMessage(err), true);
-            if (maybe == null or maybe.?.isInternal()) {
-                return .{
-                    .content = .{ .string = "Task not found" },
-                    .structured = try json.object(a, .{ .task = @as(json.Value, .null) }),
-                };
-            }
-            const task = maybe.?;
-            return .{
-                .content = .{ .string = try formatTaskDetails(a, task) },
-                .structured = try buildTaskGetOutput(a, task),
-            };
+        result: ?c.ToolResult = null,
+
+        fn work(job_arena: Allocator, s: *@This()) c.Runtime.Result {
+            s.result = getJob(s.store, job_arena, s.task_id) catch Host.failure(job_arena, "Out of memory", true);
+            return .{};
         }
-    }.work, null);
+
+        fn done(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            const res = cloneToolResult(s.call.arena, s.result.?) catch Host.failure(s.call.arena, "Out of memory", true);
+            s.cont.func(s.cont.ctx, rt, &res);
+        }
+    };
+    const state = call.arena.create(State) catch @panic("out of memory");
+    state.* = .{
+        .store = tools.store,
+        .call = call,
+        .cont = cont,
+        .task_id = json.str(call.input, "taskId"),
+    };
+    call.scope.rt.spawn(.{ .ctx = state, .func = State.done }, State.work, state) catch @panic("out of memory");
+}
+
+fn getJob(store: *TaskStore, a: Allocator, task_id: []const u8) Allocator.Error!c.ToolResult {
+    const maybe = store.getTask(a, task_id) catch |err| return Host.failure(a, storeErrorMessage(err), true);
+    if (maybe == null or maybe.?.isInternal()) {
+        return .{
+            .content = .{ .string = "Task not found" },
+            .structured = try json.object(a, .{ .task = @as(json.Value, .null) }),
+        };
+    }
+    const task = maybe.?;
+    return .{
+        .content = .{ .string = try formatTaskDetails(a, task) },
+        .structured = try buildTaskGetOutput(a, task),
+    };
 }
 
 fn formatTaskDetails(a: Allocator, task: Task) Allocator.Error![]const u8 {
@@ -447,17 +505,35 @@ fn buildTaskGetOutput(a: Allocator, task: Task) Allocator.Error!json.Value {
 
 fn runList(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const tools = from(ptr);
-    const State = struct { store: *TaskStore };
-    Host.background(call, cont, State{ .store = tools.store }, struct {
-        fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
-            const tasks = s.store.listTasks(a) catch |err| return Host.failure(a, storeErrorMessage(err), true);
-            const built = try buildTaskList(a, tasks);
-            return .{
-                .content = .{ .string = built.text },
-                .structured = built.structured,
-            };
+    const State = struct {
+        store: *TaskStore,
+        call: *c.ToolCall,
+        cont: c.ToolCont,
+        result: ?c.ToolResult = null,
+
+        fn work(job_arena: Allocator, s: *@This()) c.Runtime.Result {
+            s.result = listJob(s.store, job_arena) catch Host.failure(job_arena, "Out of memory", true);
+            return .{};
         }
-    }.work, null);
+
+        fn done(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            const res = cloneToolResult(s.call.arena, s.result.?) catch Host.failure(s.call.arena, "Out of memory", true);
+            s.cont.func(s.cont.ctx, rt, &res);
+        }
+    };
+    const state = call.arena.create(State) catch @panic("out of memory");
+    state.* = .{ .store = tools.store, .call = call, .cont = cont };
+    call.scope.rt.spawn(.{ .ctx = state, .func = State.done }, State.work, state) catch @panic("out of memory");
+}
+
+fn listJob(store: *TaskStore, a: Allocator) Allocator.Error!c.ToolResult {
+    const tasks = store.listTasks(a) catch |err| return Host.failure(a, storeErrorMessage(err), true);
+    const built = try buildTaskList(a, tasks);
+    return .{
+        .content = .{ .string = built.text },
+        .structured = built.structured,
+    };
 }
 
 const BuiltList = struct {
@@ -563,6 +639,7 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         lease: ?TaskStore.Lease = null,
         current: ?Task = null,
         err_msg: ?[]const u8 = null,
+        err_hard: bool = true,
         not_found: bool = false,
         result: ?c.ToolResult = null,
 
@@ -580,17 +657,13 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             s.cont.func(s.cont.ctx, rt, &res);
         }
 
-        fn acquireAndRead(_: Allocator, s: *@This()) c.Runtime.Result {
-            const a = s.call.arena;
-            s.updates = parseUpdateInput(a, s.call.input) catch {
-                s.err_msg = "Out of memory";
-                return .{};
-            };
+        fn acquireAndRead(job_arena: Allocator, s: *@This()) c.Runtime.Result {
             s.lease = s.tools.store.acquireTaskLease(s.task_id, s.call.cancel) catch |err| {
                 s.err_msg = storeErrorMessage(err);
+                s.err_hard = err != error.Canceled;
                 return .{};
             };
-            const cur = s.tools.store.getTask(a, s.task_id) catch |err| {
+            const cur = s.tools.store.getTask(job_arena, s.task_id) catch |err| {
                 s.releaseLease();
                 s.err_msg = storeErrorMessage(err);
                 return .{};
@@ -607,12 +680,14 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         fn afterRead(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             const a = s.call.arena;
-            if (s.err_msg) |msg| return s.failWith(rt, msg, true);
+            if (s.err_msg) |msg| return s.failWith(rt, msg, s.err_hard);
             if (s.not_found) {
                 const res = buildUpdateNotFound(a, s.task_id) catch Host.failure(a, "Out of memory", true);
                 return s.cont.func(s.cont.ctx, rt, &res);
             }
-            const cur = s.current.?;
+            const cur = cloneTask(a, s.current.?) catch return s.failWith(rt, "Out of memory", true);
+            s.current = cur;
+            if (s.call.cancel.requested()) return s.failWith(rt, "Operation cancelled", false);
             if (s.updates.status == .completed and cur.status != .completed) {
                 const payload = json.object(a, .{
                     .task_id = cur.id,
@@ -631,6 +706,7 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
                 const reason = s.call.arena.dupe(u8, b.reason) catch b.reason;
                 return s.failWith(rt, reason, !b.stopped);
             }
+            if (s.call.cancel.requested()) return s.failWith(rt, "Operation cancelled", false);
             s.startApply(rt);
         }
 
@@ -638,53 +714,52 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             rt.spawn(.{ .ctx = s, .func = afterApply }, applyJob, s) catch s.failWith(rt, "Out of memory", true);
         }
 
-        fn applyJob(_: Allocator, s: *@This()) c.Runtime.Result {
+        fn applyJob(job_arena: Allocator, s: *@This()) c.Runtime.Result {
             defer s.releaseLease();
-            const a = s.call.arena;
             const cur = s.current.?;
             const u = s.updates;
 
             var fields: std.ArrayList([]const u8) = .empty;
             if (u.subject) |v| if (!std.mem.eql(u8, v, cur.subject)) {
-                fields.append(a, "subject") catch return oomResult(s);
+                fields.append(job_arena, "subject") catch return oomResult(s);
             };
             if (u.description) |v| if (!std.mem.eql(u8, v, cur.description)) {
-                fields.append(a, "description") catch return oomResult(s);
+                fields.append(job_arena, "description") catch return oomResult(s);
             };
             if (u.active_form) |v| if (!optStringEql(cur.active_form, v)) {
-                fields.append(a, "activeForm") catch return oomResult(s);
+                fields.append(job_arena, "activeForm") catch return oomResult(s);
             };
             if (u.owner == .set and !optStringEql(cur.owner, u.owner.set)) {
-                fields.append(a, "owner") catch return oomResult(s);
+                fields.append(job_arena, "owner") catch return oomResult(s);
             }
             if (u.metadata != null) {
-                fields.append(a, "metadata") catch return oomResult(s);
+                fields.append(job_arena, "metadata") catch return oomResult(s);
             }
             if (u.status) |st| if (st != .deleted and !std.mem.eql(u8, @tagName(st), @tagName(cur.status))) {
-                fields.append(a, "status") catch return oomResult(s);
+                fields.append(job_arena, "status") catch return oomResult(s);
             };
             if (u.add_blocks) |list| {
                 for (list) |id| if (!containsString(cur.blocks, id)) {
-                    fields.append(a, "blocks") catch return oomResult(s);
+                    fields.append(job_arena, "blocks") catch return oomResult(s);
                     break;
                 };
             }
             if (u.add_blocked_by) |list| {
                 for (list) |id| if (!containsString(cur.blocked_by, id)) {
-                    fields.append(a, "blockedBy") catch return oomResult(s);
+                    fields.append(job_arena, "blockedBy") catch return oomResult(s);
                     break;
                 };
             }
 
-            const updated = s.tools.store.updateTaskWithinLease(a, s.task_id, u) catch |err| {
+            const updated = s.tools.store.updateTaskWithinLease(job_arena, s.task_id, u) catch |err| {
                 s.err_msg = storeErrorMessage(err);
                 return .{};
             };
             if (updated == null) {
                 fields.clearRetainingCapacity();
-                fields.append(a, "deleted") catch return oomResult(s);
+                fields.append(job_arena, "deleted") catch return oomResult(s);
             }
-            s.result = buildUpdateSuccess(a, s.task_id, cur.status, if (updated) |t| t.status else null, fields.items) catch {
+            s.result = buildUpdateSuccess(job_arena, s.task_id, cur.status, if (updated) |t| t.status else null, fields.items) catch {
                 s.err_msg = "Out of memory";
                 return .{};
             };
@@ -699,7 +774,8 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         fn afterApply(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             if (s.err_msg) |msg| return s.failWith(rt, msg, true);
-            s.cont.func(s.cont.ctx, rt, &s.result.?);
+            const res = cloneToolResult(s.call.arena, s.result.?) catch return s.failWith(rt, "Out of memory", true);
+            s.cont.func(s.cont.ctx, rt, &res);
         }
     };
 
@@ -709,6 +785,7 @@ fn runUpdate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         .call = call,
         .cont = cont,
         .task_id = json.str(call.input, "taskId"),
+        .updates = parseUpdateInput(call.arena, call.input) catch @panic("out of memory"),
     };
     call.scope.rt.spawn(.{ .ctx = state, .func = State.afterRead }, State.acquireAndRead, state) catch @panic("out of memory");
 }
@@ -822,7 +899,7 @@ pub fn reminder(
             try out.print(a, "#{s}. [{s}] {s}", .{ t.id, @tagName(t.status), t.subject });
         }
     }
-    try out.appendSlice(a, "\n</system-reminder>\n");
+    try out.appendSlice(a, "\n</system-reminder>");
     return out.items;
 }
 
@@ -945,9 +1022,6 @@ fn invokeTool(t: *c.Runtime.Testing, scope: *c.Scope, tool: c.Tool, raw_json: []
             w.done = true;
         }
     };
-    var out_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    // Caller test uses testing.allocator via leaked arena? Keep it simple: copy into caller's testing arena isn't needed if we return string.
-    _ = &out_arena;
     var wait: Wait = .{ .gpa = scope.arena.allocator() };
     tool.vtable.run(tool.ptr, &call, .{ .ctx = &wait, .func = Wait.on });
     t.rt.pumpUntil(&wait.done);
@@ -1074,6 +1148,30 @@ test "task tools: hooks block creation with rollback and block completion" {
     try testing.expect(blocked_complete.is_error);
     try testing.expect(!blocked_complete.hard_failure);
     try testing.expectEqualStrings("Error: tests still fail", blocked_complete.content.string);
+    try testing.expectEqual(.pending, (try store.getTask(a, "2")).?.status);
+
+    // Cancellation during hook rolls back creation and skips persisting completion.
+    const CancelHooks = struct {
+        fn hooks(s: *@This()) c.Hooks {
+            return .{ .ptr = s, .fire = fire };
+        }
+        fn fire(_: *anyopaque, sc: *c.Scope, _: c.HookEvent, _: json.Value, cont: c.HookCont) void {
+            sc.cancel.set();
+            const empty_outcome: c.HookOutcome = .{};
+            cont.func(cont.ctx, sc.rt, &empty_outcome);
+        }
+    };
+    var cancel_hooks: CancelHooks = .{};
+    var ctt: TaskTools = .{ .store = store, .hooks = cancel_hooks.hooks() };
+    const cancel_create = try invokeTool(&t, scope, try ctt.createTool(a), "{\"subject\":\"Aborted\",\"description\":\"d\"}");
+    try testing.expect(cancel_create.is_error);
+    try testing.expect(!cancel_create.hard_failure);
+    try testing.expect(try store.getTask(a, "3") == null);
+
+    scope.cancel.reset();
+    const cancel_complete = try invokeTool(&t, scope, try ctt.updateTool(a), "{\"taskId\":\"2\",\"status\":\"completed\"}");
+    try testing.expect(cancel_complete.is_error);
+    try testing.expect(!cancel_complete.hard_failure);
     try testing.expectEqual(.pending, (try store.getTask(a, "2")).?.status);
 }
 
