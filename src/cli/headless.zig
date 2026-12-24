@@ -44,6 +44,8 @@ const mcp_names = @import("../mcp/names.zig");
 const mcp_prompts = @import("../mcp/prompts.zig");
 const mcp_tools = @import("../mcp/tools.zig");
 const ToolHost = @import("../tools/Host.zig");
+const task_store_mod = @import("../tools/task_store.zig");
+const task_list = @import("../tools/task_list.zig");
 const Catalog = @import("../skills/Catalog.zig");
 const listing = @import("../skills/listing.zig");
 const body = @import("../skills/body.zig");
@@ -87,6 +89,7 @@ pub const Options = struct {
     /// Holds the conversation so far when a session is resumed.
     store: *Store,
     tasks: *Tasks,
+    task_store: ?*const task_store_mod.TaskStore = null,
     resumed: bool = false,
     /// Custom display name from `-n`/`--name` or restored/inherited from the transcript.
     custom_title: ?[]const u8 = null,
@@ -654,6 +657,10 @@ pub const Session = struct {
             }
         }
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
+        if (try s.taskReminder(a)) |text| {
+            const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
+            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+        }
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
     }
 
@@ -1232,11 +1239,21 @@ pub const Session = struct {
         try s.refresh();
         if (!after_tools) return &.{};
         const queued = if (s.driver) |d| try d.drain(d.ptr, a) else try s.takeQueue(a);
-        const said = try std.mem.concat(a, []const u8, &.{ try s.o.hooks.drainAsync(a), try s.news(a) });
-        if (said.len == 0) return queued;
-        const blocks = try a.alloc(Block, said.len);
-        for (blocks, said) |*b, text| b.* = .{ .text = .{ .text = text } };
+        var extra: std.ArrayList([]const u8) = .empty;
+        try extra.appendSlice(a, try s.o.hooks.drainAsync(a));
+        try extra.appendSlice(a, try s.news(a));
+        if (try s.taskReminder(a)) |text| try extra.append(a, text);
+        if (extra.items.len == 0) return queued;
+        const blocks = try a.alloc(Block, extra.items.len);
+        for (blocks, extra.items) |*b, text| b.* = .{ .text = .{ .text = text } };
         return std.mem.concat(a, c.PendingInput, &.{ &.{.{ .message = .{ .role = .user, .blocks = blocks }, .synthetic = true }}, queued });
+    }
+
+    fn taskReminder(s: *Session, a: Allocator) Allocator.Error!?[]const u8 {
+        const ts = s.o.task_store orelse return null;
+        const log = s.o.store.log();
+        const history = try log.vtable.messages(log.ptr, a, null);
+        return task_list.reminder(a, ts, s.o.env, s.scope.tools, history);
     }
 
     /// Nothing is running: the next message of `s.queue` gets a Turn.

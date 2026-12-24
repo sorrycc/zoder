@@ -5,10 +5,10 @@ the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
 
 **Status: all 5 phases are done.** The agent loop, configuration, four model
 protocols, all output formats, the tools Read, Write, Edit, Glob, Grep, Bash,
-WebFetch, Skill, TaskStop and Agent, permissions, saved sessions, compaction,
-the control protocol of the Agent SDKs, MCP servers with OAuth, hooks, skills
-and subagents, also in the background and in git worktrees, work. Flags that
-need what is missing fail with a message.
+WebFetch, Skill, TaskCreate, TaskGet, TaskList, TaskUpdate, TaskStop and Agent,
+permissions, saved sessions, compaction, the control protocol of the Agent SDKs,
+MCP servers with OAuth, hooks, skills and subagents, also in the background and
+in git worktrees, work. Flags that need what is missing fail with a message.
 
 ## Use
 
@@ -52,7 +52,7 @@ settings, or a permission mode. Rules in a project's own settings count too,
 and the hooks and MCP servers that a project configures run by themselves (stderr
 names them), so do not run it in a repository you do not trust.
 
-Sessions, long tool output and saved rules are in `~/.qodercli-zig`
+Sessions, task lists, long tool output and saved rules are in `~/.qodercli-zig`
 (`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read.
 
 | Exit code | Meaning |
@@ -93,8 +93,9 @@ in.
 
 Hooks of these events run: SessionStart, SessionEnd, UserPromptSubmit,
 PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification,
-PreCompact, PostCompact, Stop, StopFailure, SubagentStart and SubagentStop. A
-hook is a command, an HTTP request, a prompt or, in an SDK program, a callback.
+PreCompact, PostCompact, Stop, StopFailure, SubagentStart, SubagentStop,
+TaskCreated and TaskCompleted. A hook is a command, an HTTP request, a prompt
+or, in an SDK program, a callback.
 
 A skill with `context: fork` runs in an agent of its own, and only its answer
 comes back. When you start it with `/name`, that answer is the result.

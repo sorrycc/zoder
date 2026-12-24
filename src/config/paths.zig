@@ -118,6 +118,11 @@ pub const DataPaths = struct {
         return std.fmt.allocPrint(a, "{s}/session-env/{s}", .{ p.root, session_id });
     }
 
+    /// Persistent task list for TaskCreate/TaskGet/TaskList/TaskUpdate.
+    pub fn taskList(p: DataPaths, a: Allocator, task_list_id: []const u8) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/tasks/{s}", .{ p.root, task_list_id });
+    }
+
     pub fn permissions(p: DataPaths, a: Allocator, scope: enum { user, project }) Allocator.Error![]const u8 {
         const name = if (scope == .user) "user" else path.basename(p.project);
         return std.fmt.allocPrint(a, "{s}/permissions/{s}.json", .{ p.root, name });

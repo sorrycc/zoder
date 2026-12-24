@@ -25,7 +25,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
     var in = try json.clone(a, given);
     if (try schema.validate(a, tool.spec.input_schema, &in) != null) return null;
     if (tool.vtable.hook_context != null) return if (std.mem.startsWith(u8, tool.spec.name, "mcp__")) try json.stringifyOpts(a, in, .{ .sort_keys = false }) else null;
-    const Known = enum { Read, Write, Edit, Bash, Glob, Grep, Skill, TaskStop, Agent, SendMessage, WebFetch };
+    const Known = enum { Read, Write, Edit, Bash, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch };
     const root = scope.workspace.root;
     switch (std.meta.stringToEnum(Known, tool.spec.name) orelse return null) {
         .Read, .Write => return try shorten(a, try relative(a, root, try absolute(a, o, scope, json.str(in, "file_path")))),
@@ -57,7 +57,11 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
             const skill = (o.skills orelse return null).get(name) orelse return try std.fmt.allocPrint(a, "\"{s}\" (?) unknown skill", .{name});
             return try std.fmt.allocPrint(a, "\"{s}\": {s}", .{ name, skill.description });
         },
+        .TaskCreate => return try std.fmt.allocPrint(a, "Creating task: {s}", .{json.str(in, "subject")}),
+        .TaskGet => return try std.fmt.allocPrint(a, "Retrieving task {s}", .{json.str(in, "taskId")}),
+        .TaskList => return "Listing tasks",
         .TaskStop => return "",
+        .TaskUpdate => return try std.fmt.allocPrint(a, "Updating task {s}", .{json.str(in, "taskId")}),
         .SendMessage => return try std.fmt.allocPrint(a, "Send message to {s}", .{json.str(in, "to")}),
         .Agent => return util.truncateUtf16(json.str(in, "description"), max_description_chars),
         .WebFetch => {

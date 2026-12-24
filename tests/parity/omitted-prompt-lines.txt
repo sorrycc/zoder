@@ -1,1 +1,0 @@
- - Use TaskCreate, TaskGet, TaskUpdate, and TaskList to plan and track multi-step work. Keep task status current as work progresses, record dependencies when order matters, and mark tasks completed immediately after verification.

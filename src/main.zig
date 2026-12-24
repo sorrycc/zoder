@@ -438,10 +438,15 @@ const App = struct {
             .client = &net,
             .allow_loopback = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_WEBFETCH_ALLOW_LOOPBACK"), "1"),
         };
+        const task_store_inst: ?*q.task_store.TaskStore = if (q.task_store.tasksEnabled(app.env))
+            try q.task_store.TaskStore.init(app.gpa, app.io, plan.data, app.env, choice.id)
+        else
+            null;
         // Runs before `rt.deinit`: jobs must end while their client and cache exist.
         defer if (!app.leave_now) {
             rt.root_cancel.set();
             while (rt.inflight > 0) rt.pumpOnce();
+            if (task_store_inst) |ts| ts.deinit();
             web_fetch.deinit(app.gpa);
             if (fake == null) custom.deinit();
             net.deinit();
@@ -473,6 +478,8 @@ const App = struct {
         };
         var hooks: q.HookEngine = .{ .rt = rt };
         defer if (!app.leave_now) hooks.deinit();
+        var task_tools: q.task_list.TaskTools = undefined;
+        if (task_store_inst) |ts| task_tools = .{ .store = ts, .hooks = hooks.hooks() };
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
         // The rest follows when everything it needs exists.
         var agents: q.subagent.Agents = undefined;
@@ -492,6 +499,12 @@ const App = struct {
             try q.task_stop.tool(a, &tasks),
             try web_fetch.tool(a),
             try q.write_tool.tool(a, &host),
+        });
+        if (task_store_inst != null) try builtin.appendSlice(a, &.{
+            try task_tools.createTool(a),
+            try task_tools.getTool(a),
+            try task_tools.listTool(a),
+            try task_tools.updateTool(a),
         });
         if (test_tools) try builtin.append(a, try q.stub.tool(a));
         registry.setOwned(.builtin, builtin.items) catch |e| switch (e) {
@@ -743,6 +756,7 @@ const App = struct {
             .engine = engine,
             .store = &store,
             .tasks = &tasks,
+            .task_store = task_store_inst,
             .resumed = loaded.entries.len > 0,
             .custom_title = args.name orelse loaded.custom_title,
             .mcp = mcp,

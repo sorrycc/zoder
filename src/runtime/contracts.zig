@@ -334,6 +334,8 @@ pub const Tool = struct {
         traits: *const fn (*anyopaque, *const ToolCall) Traits,
         /// Returns the problem with the input, or null.
         validate: *const fn (*anyopaque, *ToolCall) ?[]const u8,
+        /// Optional replacement message when schema validation fails.
+        steer: ?*const fn (*anyopaque, *const ToolCall) ?[]const u8 = null,
         /// Like `validate`, for a call that is well-formed and still cannot
         /// run. The model gets the text as it is, and no hook hears of it.
         refuse: ?*const fn (*anyopaque, *ToolCall) ?[]const u8 = null,
@@ -708,7 +710,7 @@ pub const HookEvent = enum {
     /// Whether anything in this program raises the event yet.
     pub fn fired(e: HookEvent) bool {
         return switch (e) {
-            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop => true,
+            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted => true,
             else => false,
         };
     }

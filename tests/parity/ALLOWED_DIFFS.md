@@ -17,13 +17,12 @@ request; anything not listed here is a failure.
 | `mcp_context` has no `plugin` | There are no plugins |
 | Files with long or binary output of MCP tools have other paths | They are with the session, not in `/tmp` |
 | Of the request `tools` only the names of those that both sides have are compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
-| Session files are in `~/.qodercli-zig`, output of background commands too | QC's directories are never written; its background output goes to `/tmp/qwen-code-<uid>` |
+| Session files, task lists and output of background commands are in `~/.qodercli-zig` | QC's directories are never written; its task lists are in `~/.qoder/tasks` and background output goes to `/tmp/qwen-code-<uid>` |
 | No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
 | Frames about tasks and compaction are compared without their position, and those of agents that run at the same time agent by agent (`unordered`) | In QC they overtake the messages; here they come when it happens |
 | `tools` of `task_started` has only the names that both sides have, and the tasks of `background_tasks_changed` are sorted | QC has more tools, and registers agents of one message in any order |
 | `status: null` once at the end of a compaction | QC can send it twice |
 | The list of agents lacks `statusline-setup`, and names only tools that exist here | See "Agents" |
-| The system prompt lacks the lines in `omitted-prompt-lines.txt` | They describe tools that are not registered yet |
 
 ## In single scenarios (`differs` in `scenarios.ts`)
 
@@ -33,7 +32,7 @@ request; anything not listed here is a failure.
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
 | `subagent-mcp` | The main conversation does not get the tool, and stderr names a missing server | See "Agents" |
 | `agents-flag-bad` | Wording on stderr | Different JSON parser |
-| `hooks_*`, `mcp_*`, `skills*`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
+| `hooks_*`, `task-list-hooks`, `mcp_*`, `skills*`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
@@ -46,9 +45,15 @@ request; anything not listed here is a failure.
 | `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag` | The prompt does not mention Bash | `--tools` left it out |
+<<<<<<< HEAD
 | `resume-unknown`, `session-name-resume` | "Searched current project:" | Other worktrees of the repository are not searched |
 | `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `image-resume-and-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
+=======
+| `resume-unknown` | "Searched current project:" | Other worktrees of the repository are not searched |
+| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `task-list-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `rules-compact` | Re-injected conditional rules appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
+>>>>>>> 43d779f (feat: add TaskCreate, TaskGet, TaskList, and TaskUpdate tools (T2))
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 | `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
@@ -88,6 +93,8 @@ request; anything not listed here is a failure.
 | `WebFetch` converts HTML with a built-in converter instead of Turndown, and always returns direct readable content without a secondary model request | No Turndown dependency, and no remote QCS `webfetch_model_policy` gate (matches headless QC without a Qoder login) |
 | `WebFetch` permission rules also accept `WebFetch(domain:<host>)` in addition to QC's `WebFetch(<host>)` and `WebFetch(<host><path>)` | Matches common `domain:` rule syntax for allow, ask, and deny rules |
 | Subdirectory `AGENTS.md`, `AGENTS.local.md`, and their `@import` targets are never loaded when their real path escapes the workspace or additional directories, and their 32 KiB budget is allocated in discovery order rather than re-ranked per request | QC checks only lexical paths (letting symlinks escape the workspace) and re-projects history per request around the latest accessed file |
+| Task list locking uses OS exclusive file locks (`flock`) plus in-process leases instead of `proper-lockfile` | No Node/proper-lockfile dependency |
+| Agent Teams integration and subagent task-list sharing are omitted from `TaskCreate`/`TaskUpdate` (no automatic teammate `owner` claiming on `in_progress`, no teammate assignment notifications, no `teammate_name`/`team_name` fields in `TaskCreated`/`TaskCompleted` hook inputs, no `QODER_AGENT_TEAMS` team-derived list ID, and no task list directory injected into subagent prompts) | Agent Teams and sharing the task list with subagents are out of scope |
 
 ## Hooks
 

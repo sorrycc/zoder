@@ -257,11 +257,24 @@ const CallRun = struct {
         const call = x.call;
         if (Aggregator.toolInputProblem(call.input)) |p| return p;
         if (tool.vtable.normalize) |f| f(tool.ptr, call);
-        const text = (schema.validate(call.arena, tool.spec.input_schema, &call.input) catch return "Out of memory") orelse
+        const schema_err = schema.validate(call.arena, tool.spec.input_schema, &call.input) catch return "Out of memory";
+        const text = (if (schema_err) |se| (if (tool.vtable.steer) |sf| sf(tool.ptr, call) orelse se else se) else null) orelse
             tool.vtable.validate(tool.ptr, call) orelse return if (tool.vtable.refuse) |f| f(tool.ptr, call) else null;
         // QC shows these tools under other names.
-        const name = if (std.mem.eql(u8, tool.spec.name, "TaskStop")) "Stop Task" else if (std.mem.eql(u8, tool.spec.name, "Skill")) "Activate Skill" else if (std.mem.startsWith(u8, tool.spec.name, "mcp_") or tool.vtable.hook_context != null) tool.title orelse tool.spec.name else tool.spec.name;
+        const name = displayNameForValidation(tool);
         return std.fmt.allocPrint(call.arena, "{s} tool parameter validation failed: {s}", .{ name, text }) catch text;
+    }
+
+    fn displayNameForValidation(tool: *const c.Tool) []const u8 {
+        const n = tool.spec.name;
+        if (std.mem.eql(u8, n, "TaskStop")) return "Stop Task";
+        if (std.mem.eql(u8, n, "TaskCreate")) return "Create Task";
+        if (std.mem.eql(u8, n, "TaskGet")) return "Get Task";
+        if (std.mem.eql(u8, n, "TaskUpdate")) return "Update Task";
+        if (std.mem.eql(u8, n, "TaskList")) return "List Tasks";
+        if (std.mem.eql(u8, n, "Skill")) return "Activate Skill";
+        if (std.mem.startsWith(u8, n, "mcp_") or tool.vtable.hook_context != null) return tool.title orelse n;
+        return n;
     }
 
     // ---- identical calls ----------------------------------------------------
