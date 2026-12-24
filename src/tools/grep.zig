@@ -345,10 +345,6 @@ fn fromUtf16(gpa: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
 
 /// `a` must be a thread-safe arena; `gpa` holds file contents for a moment.
 pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, problem: *[]const u8) Error!Found {
-    if (!p.multiline and mentionsNewline(p.pattern)) {
-        problem.* = "the literal \"\\n\" is not allowed in a regex\n\nSet multiline: true to match across lines.";
-        return error.Rejected;
-    }
     var diag: regex.Diagnostic = .{};
     var s: Search = .{
         .a = a,
@@ -362,10 +358,14 @@ pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, probl
             .dot_all = p.multiline,
             // Otherwise line ends are normalized before the search.
             .crlf = p.multiline,
+            .forbid_newline = !p.multiline,
         }, &diag) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidPattern => {
-                problem.* = try patternProblem(a, p.pattern, diag);
+                problem.* = if (diag.newline_not_allowed)
+                    "the literal \"\\n\" is not allowed in a regex\n\nSet multiline: true to match across lines."
+                else
+                    try patternProblem(a, p.pattern, diag);
                 return error.Rejected;
             },
         },
@@ -416,18 +416,6 @@ pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, probl
     }.lt);
     const full = s.collected.load(.monotonic) > max_collected_bytes;
     return .{ .files = s.out.items, .outcome = if (full and outcome == .complete) .too_many else outcome, .single = false, .too_large = s.too_large.load(.monotonic) };
-}
-
-fn mentionsNewline(pattern: []const u8) bool {
-    var i: usize = 0;
-    while (i < pattern.len) : (i += 1) {
-        if (pattern[i] == '\n') return true;
-        if (pattern[i] == '\\') {
-            i += 1;
-            if (i < pattern.len and pattern[i] == 'n') return true;
-        }
-    }
-    return false;
 }
 
 fn patternProblem(a: Allocator, pattern: []const u8, diag: regex.Diagnostic) Allocator.Error![]const u8 {
@@ -636,4 +624,69 @@ test "grep: UTF-16 is searched, and a file that cannot be read is an error" {
     try std.testing.expectEqual(1, found.too_large);
     const big = try std.fs.path.join(a, &.{ root, "big" });
     try std.testing.expectError(error.Unreadable, search(a, std.testing.allocator, io, .{ .pattern = "hi", .root = big }, x, &problem));
+}
+
+test "grep: newline in classes, escapes, alternations, and multiline" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample.txt", .data = "foo bar\nfoo\nbar\n foo\n\\nlit\na\tb\n" });
+    const cancel: c.Cancel = .{};
+    const x: Context = .{ .config_dir_name = ".qoder", .home = "/none", .cancel = &cancel };
+    var problem: []const u8 = "";
+
+    const single_line_hits = [_]struct { []const u8, usize }{
+        .{ "foo[^\\n]*bar", 1 },
+        .{ "[\\n ]foo", 4 },
+        .{ "[\\x09-\\x0b]", 6 },
+        .{ "foo\\s+bar", 1 },
+        .{ "foo\\W+bar", 1 },
+        .{ "foo[^x]*bar", 1 },
+        .{ "\\\\n", 5 },
+    };
+    for (single_line_hits) |tc| {
+        const found = try search(a, std.testing.allocator, io, .{ .pattern = tc[0], .root = root, .mode = .content }, x, &problem);
+        try std.testing.expectEqual(1, found.files.len);
+        try std.testing.expectEqual(1, found.files[0].lines.len);
+        try std.testing.expectEqual(tc[1], found.files[0].lines[0].number);
+    }
+
+    const empty_class = try search(a, std.testing.allocator, io, .{ .pattern = "[a&&[\\n]]", .root = root, .mode = .content }, x, &problem);
+    try std.testing.expectEqual(0, empty_class.files.len);
+
+    const alt_class = try search(a, std.testing.allocator, io, .{ .pattern = "foo|[\\n ]", .root = root, .mode = .content }, x, &problem);
+    try std.testing.expectEqual(1, alt_class.files.len);
+    try std.testing.expectEqual(3, alt_class.files[0].lines.len);
+
+    const nl_msg = "the literal \"\\n\" is not allowed in a regex\n\nSet multiline: true to match across lines.";
+    for ([_][]const u8{ "foo\\nbar", "\\n", "\n", "\\x0a", "\\u{a}", "\\\\\\n", "foo|\\n", "[\\n]" }) |pat| {
+        problem = "";
+        try std.testing.expectError(error.Rejected, search(a, std.testing.allocator, io, .{ .pattern = pat, .root = root }, x, &problem));
+        try std.testing.expectEqualStrings(nl_msg, problem);
+    }
+
+    // Malformed patterns keep their regex parse error.
+    problem = "";
+    try std.testing.expectError(error.Rejected, search(a, std.testing.allocator, io, .{ .pattern = "[\\n", .root = root }, x, &problem));
+    try std.testing.expect(std.mem.find(u8, problem, "unclosed character class") != null);
+
+    problem = "";
+    try std.testing.expectError(error.Rejected, search(a, std.testing.allocator, io, .{ .pattern = "(?=\\n)", .root = root }, x, &problem));
+    try std.testing.expect(std.mem.find(u8, problem, "look-around") != null);
+
+    // multiline: true accepts literal `\n` and `[\n]` and matches across lines.
+    const ml = try search(a, std.testing.allocator, io, .{ .pattern = "foo\\nbar", .root = root, .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml.files.len);
+    try std.testing.expectEqual(2, ml.files[0].lines.len);
+    try std.testing.expectEqual(2, ml.files[0].lines[0].number);
+    try std.testing.expectEqual(3, ml.files[0].lines[1].number);
+
+    const ml_cls = try search(a, std.testing.allocator, io, .{ .pattern = "[\\n]bar", .root = root, .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_cls.files.len);
+    try std.testing.expectEqual(2, ml_cls.files[0].lines[0].number);
+    try std.testing.expectEqual(3, ml_cls.files[0].lines[1].number);
 }

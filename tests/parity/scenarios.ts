@@ -336,6 +336,24 @@ export const scenarios: Scenario[] = [
   { name: 'search', args: ['-p', 'hi'], files: { 'a.ts': 'const x = 1;\nlet y;\n', 'sub/b.ts': 'const z = 2;\n', 'c.md': 'const\n' }, replies: [
     // One match: QC lists files in the order its threads finish.
     use(['Grep', { pattern: 'const x' , type: 'ts', output_mode: 'content', '-n': true }]), use(['Grep', { pattern: 'const', output_mode: 'count', glob: 'sub/*' }]), use(['Grep', { pattern: 'none' }]), use(['Glob', { pattern: 'sub/*.ts' }]), use(['Glob', { pattern: '*.zz' }]), hello], exit: 0 },
+  { name: 'grep-newline-classes', args: ['-p', 'hi'], files: { 'sample.txt': 'foo bar\nfoo\nbar\n foo\n\\nlit\na\tb\n' }, replies: [
+    use(['Grep', { pattern: 'foo[^\\n]*bar', output_mode: 'content' }]),
+    use(['Grep', { pattern: '[\\n ]foo', output_mode: 'content' }]),
+    use(['Grep', { pattern: '[\\x09-\\x0b]', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo\\s+bar', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo\\W+bar', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo[^x]*bar', output_mode: 'content' }]),
+    use(['Grep', { pattern: '\\\\n', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo|[\\n ]', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo\\nbar', output_mode: 'content' }]),
+    use(['Grep', { pattern: '\\x0a', output_mode: 'content' }]),
+    use(['Grep', { pattern: '\\u{a}', output_mode: 'content' }]),
+    use(['Grep', { pattern: '[\\n]', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo|\\n', output_mode: 'content' }]),
+    use(['Grep', { pattern: '[\\n', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'foo\\nbar', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: '[\\n]bar', output_mode: 'content', multiline: true }]),
+    hello], exit: 0 },
   { name: 'bash-exit', args: ['-p', 'hi', '--yolo'], replies: [
     use(['Bash', { command: 'echo out; echo err >&2; exit 3' }]), use(['Bash', { command: 'echo x | grep y' }]), use(['Bash', { command: 'true' }]), use(['Bash', { command: 'printf "\\n a \\n\\n"' }]), use(['Bash', { command: 'kill -9 $$' }]), use(['Bash', { command: 'sleep 30' }]), hello], exit: 0 },
   { name: 'bash-large', args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'seq 1 20000' }]), hello], exit: 0 },

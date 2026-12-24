@@ -75,6 +75,15 @@ const smallRequests: Request[] = ['end', 'end$', '^end', '\\bend\\b', 'e.d', '\\
   { pattern, mode: 'content' as const, multiline: true },
   { pattern, mode: 'count' as const, multiline: true },
 ]);
+for (const pattern of ['[^\\n]*end', '[\\n ]end', '[\\x09-\\x0b]']) {
+  smallRequests.push(
+    { pattern, mode: 'content' },
+    { pattern, mode: 'files_with_matches' },
+    { pattern, mode: 'count' },
+    { pattern, mode: 'content', only_matching: true },
+    { pattern, mode: 'content', multiline: true },
+  );
+}
 for (const glob of ['*.{txt}', '*.{txt,log}', '{dir}/**', '*a*i*n*.txt']) smallRequests.push({ pattern: 'end', mode: 'files_with_matches', glob });
 // After an empty match the search goes on behind a character, not inside it.
 smallRequests.push({ pattern: '\\W*', mode: 'content', only_matching: true, glob: 'cjk.txt' });
