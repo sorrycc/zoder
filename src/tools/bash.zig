@@ -1,6 +1,7 @@
-//! The Bash tool. A command runs in the user's login shell with its output in
-//! a file. A command that takes too long moves to the background and reports
-//! back when it ends. Follows QC `tools/shell.ts`.
+//! The Bash tool. A command runs in the user's shell (`-c`, non-login,
+//! matching QC's post-snapshot execution) with its output in a file and the
+//! process PATH preserved. A command that takes too long moves to the
+//! background and reports back when it ends. Follows QC `tools/shell.ts`.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -296,15 +297,18 @@ fn quoted(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
 }
 
 /// The whole script. The command appears once, in single quotes.
-fn script(r: *Run) Allocator.Error![]const u8 {
+fn script(r: *Run, effective_path: []const u8) Allocator.Error![]const u8 {
     // Nothing follows a background command.
-    return scriptFor(r.b, r.arena.allocator(), r.scope, r.shell, r.command, r.output, if (r.background) null else r.cwd_file);
+    return scriptFor(r.b, r.arena.allocator(), r.scope, r.shell, effective_path, r.command, r.output, if (r.background) null else r.cwd_file);
 }
 
-/// For `shell -c -l`. `cwd_file` gets the directory where the command ended.
-pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
+/// For `shell -c`. `cwd_file` gets the directory where the command ended.
+pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, effective_path: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
     const prefix = shell_prefix.resolve(scope.rt.env);
     var inner: std.ArrayList(u8) = .empty;
+    // Restore PATH explicitly: `zsh -c` still sources `.zshenv`, and an unset
+    // PATH would otherwise fall back to the shell's compiled-in default.
+    try appendPart(a, &inner, try std.fmt.allocPrint(a, "export PATH={s}", .{try quoted(a, effective_path)}));
     if (b.session_env) |s| if (s.script(s.ctx, scope.session_id)) |text| try appendPart(a, &inner, try std.fmt.allocPrint(a, "{{ {s}\n}}", .{text}));
     if (scope.workspace.clean_git_env) {
         // After the parts above, which could have set them again.
@@ -327,10 +331,17 @@ pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []c
     try appendPart(a, &inner, try std.fmt.allocPrint(a, "eval {s}", .{try quoted(a, command)}));
     if (cwd_file) |file| try appendPart(a, &inner, try std.fmt.allocPrint(a, "pwd -P >| {s}", .{try quoted(a, file)}));
 
-    const body = if (prefix) |p| try shell_prefix.wrapPosixCommand(a, inner.items, p) else inner.items;
-    // What the login files printed is not output of the command. Keeping this
-    // outside the prefix also preserves any startup error from the prefix.
-    return std.fmt.allocPrint(a, ": >| {s} && {s}", .{ try quoted(a, output), body });
+    if (prefix) |p| {
+        const host_path = scope.rt.env.get("PATH") orelse "";
+        const body = try shell_prefix.wrapPosixCommand(a, inner.items, p);
+        // Discard startup output (such as from `.zshenv`) and restore host PATH
+        // before resolving the prefix so neither `.zshenv` nor settings
+        // `env.PATH` can hijack a bare prefix name. Keeping `: >|` outside the
+        // prefix also preserves any startup error from the prefix.
+        return std.fmt.allocPrint(a, ": >| {s} && export PATH={s} && {s}", .{ try quoted(a, output), try quoted(a, host_path), body });
+    }
+    // What startup files (such as `.zshenv`) printed is not output of the command.
+    return std.fmt.allocPrint(a, ": >| {s} && {s}", .{ try quoted(a, output), inner.items });
 }
 
 fn appendPart(a: Allocator, out: *std.ArrayList(u8), part_text: []const u8) Allocator.Error!void {
@@ -345,6 +356,28 @@ pub fn childEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.E
     var env = try env_mod.filter(a, scope.rt.env, o);
     for ([_][2][]const u8{ .{ "TERM", "xterm-256color" }, .{ "PAGER", "cat" }, .{ "GIT_PAGER", "cat" }, .{ "GIT_EDITOR", "true" } }) |x| try env.put(x[0], x[1]);
     return env;
+}
+
+/// The outer process environment and the `PATH` the command itself should see.
+/// When a shell prefix is active, the outer shell keeps the host `PATH` so
+/// `settings.json` `env.PATH` cannot spoof a bare prefix name, while `scriptFor`
+/// exports `path` inside the wrapped command.
+pub const LaunchEnv = struct {
+    env: std.process.Environ.Map,
+    path: []const u8,
+};
+
+pub fn launchEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.Error!LaunchEnv {
+    var env = try childEnv(b, a, scope);
+    const effective_path = try a.dupe(u8, env.get("PATH") orelse "");
+    if (shell_prefix.resolve(scope.rt.env) != null) {
+        if (scope.rt.env.get("PATH")) |host_path| {
+            try env.put("PATH", host_path);
+        } else {
+            _ = env.swapRemove("PATH");
+        }
+    }
+    return .{ .env = env, .path = effective_path };
 }
 
 fn prepared(ctx: ?*anyopaque, rt: *c.Runtime, res: c.Runtime.Result) void {
@@ -364,10 +397,10 @@ fn giveUp(r: *Run, result: c.ToolResult) void {
 
 fn launch(r: *Run) Allocator.Error!void {
     const a = r.arena.allocator();
-    const env = try childEnv(r.b, a, r.scope);
+    const launch_env = try launchEnv(r.b, a, r.scope);
     r.process = try Process.start(r.rt, .{
-        .argv = &.{ r.shell, "-c", "-l", try script(r) },
-        .env = &env,
+        .argv = &.{ r.shell, "-c", try script(r, launch_env.path) },
+        .env = &launch_env.env,
         .cwd = r.cwd,
         .output = r.output,
         .timeout_ms = r.timeout_ms,
@@ -889,6 +922,7 @@ test "bash: background output file endings and notification ordering" {
                 .stop_tool = undefined,
             };
             const a = h.arena.allocator();
+            try h.env.env.put("PATH", "/usr/bin:/bin");
             h.root = try h.tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
             h.scope = try Scope.create(h.env.rt, .{ .session_id = "s1", .cwd = h.root, .tools = &h.view });
             h.tasks = .{
@@ -1137,8 +1171,9 @@ test "bash: shell prefix wraps commands, preserves cd/bg/exit/timeout, and fails
     }.call;
 
     // 1. scriptFor uses shell-agnostic extglob guard and keeps `: >| output` outside prefix.
+    try env.env.put("PATH", "/usr/bin:/bin");
     try env.env.put("QODER_SHELL_PREFIX", wrapper);
-    const built = try scriptFor(&bash, a, scope, "/bin/zsh", "echo hi", "/tmp/out", "/tmp/cwd");
+    const built = try scriptFor(&bash, a, scope, "/bin/zsh", "/usr/bin:/bin", "echo hi", "/tmp/out", "/tmp/cwd");
     try std.testing.expect(std.mem.startsWith(u8, built, ": >| '/tmp/out' && "));
     try std.testing.expect(std.mem.find(u8, built, shell_prefix.agnostic_extglob_guard) != null);
     try std.testing.expect(std.mem.find(u8, built, wrapper) != null);
@@ -1214,4 +1249,316 @@ test "bash: shell prefix wraps commands, preserves cd/bg/exit/timeout, and fails
     const disabled = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "echo direct" }));
     try std.testing.expect(!disabled.is_error);
     try std.testing.expectEqualStrings("direct", disabled.content.string);
+}
+
+test "bash: preserves process PATH across zsh/bash, fg/bg, special entries, and unset PATH" {
+    const Inbox = @import("../runtime/inbox.zig");
+    const Scope = @import("../runtime/Scope.zig");
+    const io = std.testing.io;
+
+    var env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // Fake venv, spaced dir, special-char dir, inline-override dir, and home with login/zshenv files.
+    try tmp.dir.createDirPath(io, "fake-venv/bin");
+    try tmp.dir.createDirPath(io, "dir with spaces/bin");
+    try tmp.dir.createDirPath(io, "dir'quote$var/bin");
+    try tmp.dir.createDirPath(io, "override/bin");
+    try tmp.dir.createDirPath(io, "home");
+
+    const writeExec = struct {
+        fn f(dir: Io.Dir, sub: []const u8, body: []const u8) !void {
+            try dir.writeFile(io, .{ .sub_path = sub, .data = body, .flags = .{ .permissions = .executable_file } });
+        }
+    }.f;
+    try writeExec(tmp.dir, "fake-venv/bin/python3", "#!/bin/sh\necho FAKE-VENV-PYTHON3\n");
+    try writeExec(tmp.dir, "dir with spaces/bin/spaced-tool", "#!/bin/sh\necho SPACED-TOOL-OK\n");
+    try writeExec(tmp.dir, "dir'quote$var/bin/qtool", "#!/bin/sh\necho QTOOL-OK\n");
+    try writeExec(tmp.dir, "override/bin/python3", "#!/bin/sh\necho OVERRIDE-PYTHON3\n");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.zprofile", .data = "export ZPROFILE_EXPORT=from_zprofile\nexport PATH=\"/only-zprofile/bin:$PATH\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.bash_profile", .data = "export BASH_PROFILE_EXPORT=from_bash_profile\nexport PATH=\"/only-bash-profile/bin:$PATH\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.zshenv", .data = "echo NOISE_FROM_ZSHENV\nexport ZSHENV_EXPORT=from_zshenv\nexport PATH=\"/only-zshenv/bin:$PATH\"\n" });
+
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    const venv_bin = try std.fs.path.join(a, &.{ root, "fake-venv/bin" });
+    const spaced_bin = try std.fs.path.join(a, &.{ root, "dir with spaces/bin" });
+    const special_bin = try std.fs.path.join(a, &.{ root, "dir'quote$var/bin" });
+    const override_bin = try std.fs.path.join(a, &.{ root, "override/bin" });
+
+    var inbox: Inbox = .init(std.testing.allocator);
+    defer inbox.deinit();
+    var view: c.ToolView = .{};
+    const scope = try Scope.create(env.rt, .{ .session_id = "s-path", .cwd = root, .tools = &view });
+    defer scope.release();
+
+    const State = struct {
+        done: bool = false,
+        res: c.ToolResult = .{ .content = .{ .string = "" } },
+        notified_content: ?[]const u8 = null,
+        a: Allocator,
+        fn ignore(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+        fn onNotify(ctx: *anyopaque, item: c.Item) error{ OutOfMemory, Full }!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const open_tag = "<output-file>";
+            const close_tag = "</output-file>";
+            if (std.mem.find(u8, item.text, open_tag)) |start| {
+                const rest = item.text[start + open_tag.len ..];
+                if (std.mem.find(u8, rest, close_tag)) |end| {
+                    s.notified_content = util.readFile(s.a, io, rest[0..end], 1 << 20);
+                }
+            }
+        }
+        fn onRes(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.res = r.?.*;
+            s.done = true;
+        }
+    };
+    var st: State = .{ .a = a };
+    var tasks: Tasks = .{
+        .rt = env.rt,
+        .output = .{ .ptr = &st, .emit = State.ignore },
+        .inbox = &inbox,
+        .main_input = .{ .ptr = &st, .push = State.onNotify },
+    };
+    defer tasks.deinit();
+    var host: Host = .{
+        .rt = env.rt,
+        .data = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{root}) },
+        .home = home,
+        .config_dir_name = ".qoder",
+    };
+    var bash: Bash = .{ .host = &host, .tasks = &tasks };
+    const bash_tool = try bash.tool(a);
+
+    const runCmd = struct {
+        fn call(rt: *c.Runtime, s: *State, sc: *c.Scope, t: c.Tool, alloc: Allocator, input: json.Value) c.ToolResult {
+            var cancel: c.Cancel = .{};
+            var tc: c.ToolCall = .{
+                .id = "c-path",
+                .name = t.spec.name,
+                .input = input,
+                .message_uuid = @splat('0'),
+                .scope = sc,
+                .arena = alloc,
+                .cancel = &cancel,
+            };
+            s.done = false;
+            t.vtable.run(t.ptr, &tc, .{ .ctx = s, .func = State.onRes });
+            rt.pumpUntil(&s.done);
+            return s.res;
+        }
+    }.call;
+
+    try env.env.put("HOME", home);
+    const venv_path = try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{venv_bin});
+    const complex_path = try std.fmt.allocPrint(a, ":{s}::{s}:/usr/bin:/bin:", .{ spaced_bin, special_bin });
+
+    var shells_tested: usize = 0;
+    for ([_][]const u8{ "/bin/zsh", "/bin/bash" }) |shell_path| {
+        Io.Dir.cwd().access(io, shell_path, .{ .execute = true }) catch continue;
+        shells_tested += 1;
+        const is_zsh = std.mem.endsWith(u8, shell_path, "zsh");
+        try env.env.put("SHELL", shell_path);
+
+        // 1. Fake venv at front of PATH (foreground) + login files ignored + zshenv PATH discarded.
+        try env.env.put("PATH", venv_path);
+        const py = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
+        try std.testing.expect(!py.is_error);
+        try std.testing.expectEqualStrings("FAKE-VENV-PYTHON3", py.content.string);
+
+        const inspect = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
+            .command = "printf '%s|%s|%s|%s' \"$PATH\" \"${ZPROFILE_EXPORT:-}\" \"${BASH_PROFILE_EXPORT:-}\" \"${ZSHENV_EXPORT:-}\"",
+        }));
+        try std.testing.expect(!inspect.is_error);
+        const want_inspect = try std.fmt.allocPrint(a, "{s}|||{s}", .{ venv_path, if (is_zsh) "from_zshenv" else "" });
+        try std.testing.expectEqualStrings(want_inspect, inspect.content.string);
+
+        // 2. Fake venv at front of PATH (background).
+        st.notified_content = null;
+        _ = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3", .run_in_background = true }));
+        while (st.notified_content == null) env.rt.pumpOnce();
+        try std.testing.expectEqualStrings("FAKE-VENV-PYTHON3\n\n[exited with code 0]\n", st.notified_content.?);
+
+        // 3. Inline `PATH=... command` override still works.
+        const inline_override = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
+            .command = try std.fmt.allocPrint(a, "PATH='{s}:/usr/bin:/bin' python3", .{override_bin}),
+        }));
+        try std.testing.expect(!inline_override.is_error);
+        try std.testing.expectEqualStrings("OVERRIDE-PYTHON3", inline_override.content.string);
+
+        // 4. PATH with spaces, quotes, $, and leading/double/trailing empty entries.
+        try env.env.put("PATH", complex_path);
+        const complex = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
+            .command = "printf '%s|%s|%s' \"$PATH\" \"$(spaced-tool)\" \"$(qtool)\"",
+        }));
+        try std.testing.expect(!complex.is_error);
+        try std.testing.expectEqualStrings(
+            try std.fmt.allocPrint(a, "{s}|SPACED-TOOL-OK|QTOOL-OK", .{complex_path}),
+            complex.content.string,
+        );
+
+        // 5. Empty PATH="" and unset PATH both yield empty, set PATH with no fallback to /usr/bin.
+        for ([_]bool{ true, false }) |set_empty| {
+            if (set_empty) try env.env.put("PATH", "") else _ = env.env.swapRemove("PATH");
+            const empty_res = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
+                .command = "printf '%s|%s' \"$PATH\" \"${PATH+set}\"",
+            }));
+            try std.testing.expect(!empty_res.is_error);
+            try std.testing.expectEqualStrings("|set", empty_res.content.string);
+
+            const missing_ls = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "command -v ls" }));
+            try std.testing.expect(missing_ls.is_error);
+        }
+    }
+    try std.testing.expect(shells_tested > 0);
+}
+
+test "bash: PATH works with QODER_ENV_FILE, settings env.PATH, and shell prefix" {
+    const Inbox = @import("../runtime/inbox.zig");
+    const Scope = @import("../runtime/Scope.zig");
+    const SessionEnv = @import("../hooks/session_env.zig");
+    const io = std.testing.io;
+
+    var env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    try tmp.dir.createDirPath(io, "host-bin");
+    try tmp.dir.createDirPath(io, "hook-bin");
+    try tmp.dir.createDirPath(io, "settings-bin");
+
+    const writeExec = struct {
+        fn f(dir: Io.Dir, sub: []const u8, body: []const u8) !void {
+            try dir.writeFile(io, .{ .sub_path = sub, .data = body, .flags = .{ .permissions = .executable_file } });
+        }
+    }.f;
+    const prefix_log = try std.fs.path.join(a, &.{ root, "prefix.log" });
+    try writeExec(tmp.dir, "host-bin/python3", "#!/bin/sh\necho HOST-PYTHON3\n");
+    try writeExec(tmp.dir, "hook-bin/python3", "#!/bin/sh\necho HOOK-PYTHON3\n");
+    try writeExec(tmp.dir, "settings-bin/python3", "#!/bin/sh\necho SETTINGS-PYTHON3\n");
+    try writeExec(
+        tmp.dir,
+        "host-bin/audit-wrap",
+        try std.fmt.allocPrint(a, "#!/bin/sh\nprintf 'HOST_WRAP\\n' >> '{s}'\nexec /bin/sh -c \"$1\"\n", .{prefix_log}),
+    );
+    try writeExec(
+        tmp.dir,
+        "settings-bin/audit-wrap",
+        try std.fmt.allocPrint(a, "#!/bin/sh\nprintf 'SPOOFED_WRAP\\n' >> '{s}'\nexec /bin/sh -c \"$1\"\n", .{prefix_log}),
+    );
+
+    const host_bin = try std.fs.path.join(a, &.{ root, "host-bin" });
+    const hook_bin = try std.fs.path.join(a, &.{ root, "hook-bin" });
+    const settings_bin = try std.fs.path.join(a, &.{ root, "settings-bin" });
+    const host_path = try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{host_bin});
+    const settings_path = try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{settings_bin});
+
+    var inbox: Inbox = .init(std.testing.allocator);
+    defer inbox.deinit();
+    var view: c.ToolView = .{};
+    const scope = try Scope.create(env.rt, .{ .session_id = "s-env", .cwd = root, .tools = &view });
+    defer scope.release();
+
+    const State = struct {
+        done: bool = false,
+        res: c.ToolResult = .{ .content = .{ .string = "" } },
+        fn ignore(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+        fn onRes(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.res = r.?.*;
+            s.done = true;
+        }
+    };
+    var st: State = .{};
+    var tasks: Tasks = .{ .rt = env.rt, .output = .{ .ptr = &st, .emit = State.ignore }, .inbox = &inbox };
+    defer tasks.deinit();
+    var host: Host = .{
+        .rt = env.rt,
+        .data = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{root}) },
+        .home = root,
+        .config_dir_name = ".qoder",
+    };
+
+    var session_env: SessionEnv = .{
+        .gpa = std.testing.allocator,
+        .root = try std.fs.path.join(a, &.{ root, "session-env" }),
+        .session_id = "s-env",
+        .inherited = try std.fmt.allocPrint(a, "export PATH=\"{s}:$PATH\"\n", .{hook_bin}),
+    };
+    defer session_env.deinit();
+    const getScript = struct {
+        fn f(ptr: *anyopaque, sid: []const u8) ?[]const u8 {
+            return @as(*SessionEnv, @ptrCast(@alignCast(ptr))).script(sid);
+        }
+    }.f;
+
+    var bash: Bash = .{
+        .host = &host,
+        .tasks = &tasks,
+        .session_env = .{ .ctx = &session_env, .script = getScript },
+    };
+    const bash_tool = try bash.tool(a);
+
+    const runCmd = struct {
+        fn call(rt: *c.Runtime, s: *State, sc: *c.Scope, t: c.Tool, alloc: Allocator, input: json.Value) c.ToolResult {
+            var cancel: c.Cancel = .{};
+            var tc: c.ToolCall = .{
+                .id = "c-env",
+                .name = t.spec.name,
+                .input = input,
+                .message_uuid = @splat('0'),
+                .scope = sc,
+                .arena = alloc,
+                .cancel = &cancel,
+            };
+            s.done = false;
+            t.vtable.run(t.ptr, &tc, .{ .ctx = s, .func = State.onRes });
+            rt.pumpUntil(&s.done);
+            return s.res;
+        }
+    }.call;
+
+    try env.env.put("HOME", root);
+    try env.env.put("PATH", host_path);
+
+    // 1. QODER_ENV_FILE / SessionEnv runs after PATH restoration and can prepend to PATH.
+    const from_env_file = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
+    try std.testing.expect(!from_env_file.is_error);
+    try std.testing.expectEqualStrings("HOOK-PYTHON3", from_env_file.content.string);
+
+    // 2. settings.json env.PATH overrides host PATH when SessionEnv is absent.
+    bash.session_env = null;
+    const extra_path = [_][2][]const u8{.{ "PATH", settings_path }};
+    bash.env.extra = &extra_path;
+    const from_settings = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
+    try std.testing.expect(!from_settings.is_error);
+    try std.testing.expectEqualStrings("SETTINGS-PYTHON3", from_settings.content.string);
+
+    // 3. Bare QODER_SHELL_PREFIX resolves from host PATH (not settings.json env.PATH),
+    //    while the wrapped command still receives settings.json env.PATH.
+    try env.env.put("QODER_SHELL_PREFIX", "audit-wrap");
+    const prefixed_settings = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
+    try std.testing.expect(!prefixed_settings.is_error);
+    try std.testing.expectEqualStrings("SETTINGS-PYTHON3", prefixed_settings.content.string);
+    try std.testing.expectEqualStrings("HOST_WRAP\n", util.readFile(a, io, prefix_log, 4096).?);
+
+    // 4. Without settings.json env.PATH, bare QODER_SHELL_PREFIX preserves host venv PATH.
+    bash.env.extra = &.{};
+    const prefixed_host = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
+    try std.testing.expect(!prefixed_host.is_error);
+    try std.testing.expectEqualStrings("HOST-PYTHON3", prefixed_host.content.string);
+    try std.testing.expectEqualStrings("HOST_WRAP\nHOST_WRAP\n", util.readFile(a, io, prefix_log, 4096).?);
 }

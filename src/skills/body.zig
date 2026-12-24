@@ -203,10 +203,10 @@ const Command = struct {
         const a = r.arena.allocator();
         const b = r.h.bash;
         x.output_file = try std.fmt.allocPrint(a, "{s}/{s}.output", .{ try b.host.data.tasks(a, r.scope.session_id), Tasks.newShellId(r.h.rt.io) });
-        const env = try bash.childEnv(b, a, r.scope);
+        const launch_env = try bash.launchEnv(b, a, r.scope);
         x.process = try Process.start(r.h.rt, .{
-            .argv = &.{ x.shell, "-c", "-l", try bash.scriptFor(b, a, r.scope, x.shell, x.place.command, x.output_file, null) },
-            .env = &env,
+            .argv = &.{ x.shell, "-c", try bash.scriptFor(b, a, r.scope, x.shell, launch_env.path, x.place.command, x.output_file, null) },
+            .env = &launch_env.env,
             .cwd = r.scope.cwd,
             .output = x.output_file,
             .timeout_ms = command_timeout_ms,
@@ -575,6 +575,23 @@ test "skills body: embedded shell commands honor shell prefix and fail closed" {
     env.rt.pumpUntil(&s2.done);
     try testing.expect(!util.exists(io, marker));
     try testing.expect(std.mem.find(u8, s2.ok, "RAN") == null);
+
+    // Embedded skill shell commands preserve process PATH (fake venv ahead of /usr/bin).
+    _ = env.env.swapRemove("QODER_SHELL_PREFIX");
+    try tmp.dir.createDirPath(io, "venv/bin");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "venv/bin/python3",
+        .data = "#!/bin/sh\necho SKILL-VENV-PYTHON3\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const venv_bin = try std.fs.path.join(a, &.{ root, "venv/bin" });
+    try env.env.put("PATH", try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{venv_bin}));
+    var s3: Sink = .{ .a = a };
+    const skill_venv = testSkill("py: !`python3`");
+    try render(&host, scope, &skill_venv, null, &cancel, .{ .ctx = &s3, .func = Sink.on });
+    env.rt.pumpUntil(&s3.done);
+    try testing.expectEqualStrings("", s3.failed);
+    try testing.expect(std.mem.endsWith(u8, s3.ok, "py: SKILL-VENV-PYTHON3"));
 }
 
 test "fuzz skills body" {

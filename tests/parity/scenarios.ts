@@ -19,7 +19,7 @@ export interface Scenario {
   /** 'settings' omits the flag. */
   format?: 'text' | 'json' | 'stream-json' | 'settings';
   stdin?: string;
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
   /** Files written below the working directory, or below $HOME when they start with "~/". */
   files?: Record<string, string>;
   /** Shell script run in the working directory before the test. */
@@ -1565,6 +1565,111 @@ export const scenarios: Scenario[] = [
           use(['Bash', { command: `cat ${latinNfd}` }]),
           use(['Bash', { command: `cat ${koNfd}` }]),
           use(['Bash', { command: `cat ${viNfc}` }]),
+          hello,
+        ],
+        exit: 0,
+      },
+    ];
+  })(),
+  // ---- B4: Bash PATH preservation
+  ...(() => {
+    const venvSetup = [
+      'mkdir -p fake-venv/bin override/bin "dir with spaces/bin" hook-bin',
+      'printf "#!/bin/sh\\necho FAKE-VENV-PYTHON3\\n" > fake-venv/bin/python3 && chmod +x fake-venv/bin/python3',
+      'printf "#!/bin/sh\\necho OVERRIDE-PYTHON3\\n" > override/bin/python3 && chmod +x override/bin/python3',
+      'printf "#!/bin/sh\\necho SPACED-TOOL-OK\\n" > "dir with spaces/bin/spaced-tool" && chmod +x "dir with spaces/bin/spaced-tool"',
+      'printf "#!/bin/sh\\necho HOOK-PYTHON3\\n" > hook-bin/python3 && chmod +x hook-bin/python3',
+      'printf "export PATH=\\"%s/hook-bin:\\$PATH\\"\\n" "$PWD" > env.sh',
+      'printf "#!/bin/sh\\nprintf \\"WRAPPED\\\\n\\" >> \\"%s/prefix.log\\"\\nexec /bin/sh -c \\"\\$1\\"\\n" "$PWD" > fake-venv/bin/prefix-wrap && chmod +x fake-venv/bin/prefix-wrap',
+    ].join(' && ');
+    return [
+      {
+        name: 'bash-path-venv-zsh',
+        unordered: true,
+        args: ['-p', 'hi', '--yolo'],
+        env: { SHELL: '/bin/zsh', PATH: '<ws>/fake-venv/bin:/usr/bin:/bin' },
+        setup: venvSetup,
+        files: {
+          '~/.zprofile': 'export ZPROFILE_EXPORT=from_zprofile\nexport PATH="/only-zprofile/bin:$PATH"\n',
+          '~/.zshenv': 'export ZSHENV_EXPORT=from_zshenv\nexport PATH="/only-zshenv/bin:$PATH"\n',
+        },
+        replies: [
+          use(['Bash', { command: 'python3' }]),
+          use(['Bash', { command: 'printf "%s|%s|%s" "$PATH" "${ZPROFILE_EXPORT:-}" "${ZSHENV_EXPORT:-}"' }]),
+          use(['Bash', { command: 'PATH="<ws>/override/bin:/usr/bin:/bin" python3' }]),
+          use(['Bash', { command: 'sleep 0.5; python3', run_in_background: true, description: 'Zsh bg venv' }]),
+          hello,
+          use(['Read', { file_path: '<last_output_file>' }]),
+          say('done'),
+        ],
+        exit: 0,
+      },
+      {
+        name: 'bash-path-venv-bash',
+        unordered: true,
+        args: ['-p', 'hi', '--yolo'],
+        env: { SHELL: '/bin/bash', PATH: '<ws>/fake-venv/bin:/usr/bin:/bin' },
+        setup: venvSetup,
+        files: {
+          '~/.bash_profile': 'export BASH_PROFILE_EXPORT=from_bash_profile\nexport PATH="/only-bash-profile/bin:$PATH"\n',
+        },
+        replies: [
+          use(['Bash', { command: 'python3' }]),
+          use(['Bash', { command: 'printf "%s|%s" "$PATH" "${BASH_PROFILE_EXPORT:-}"' }]),
+          use(['Bash', { command: 'sleep 0.5; python3', run_in_background: true, description: 'Bash bg venv' }]),
+          hello,
+          use(['Read', { file_path: '<last_output_file>' }]),
+          say('done'),
+        ],
+        exit: 0,
+      },
+      {
+        name: 'bash-path-spaces-empty-entries',
+        args: ['-p', 'hi', '--yolo'],
+        env: { SHELL: '/bin/zsh', PATH: ':<ws>/dir with spaces/bin::/usr/bin:/bin:' },
+        setup: venvSetup,
+        replies: [
+          use(['Bash', { command: 'printf "%s|%s" "$PATH" "$(spaced-tool)"' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'bash-path-empty',
+        args: ['-p', 'hi', '--yolo'],
+        env: { SHELL: '/bin/zsh', PATH: '' },
+        replies: [
+          use(['Bash', { command: 'printf "%s|%s" "$PATH" "${PATH+set}"' }]),
+          use(['Bash', { command: 'command -v ls' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'bash-path-unset',
+        args: ['-p', 'hi', '--yolo'],
+        env: { SHELL: '/bin/zsh', PATH: undefined },
+        replies: [
+          use(['Bash', { command: 'printf "%s|%s" "$PATH" "${PATH+set}"' }]),
+          use(['Bash', { command: 'command -v ls' }]),
+          hello,
+        ],
+        exit: 0,
+      },
+      {
+        name: 'bash-path-env-file-and-prefix',
+        args: ['-p', 'hi', '--yolo'],
+        env: {
+          SHELL: '/bin/zsh',
+          PATH: '<ws>/fake-venv/bin:/usr/bin:/bin',
+          QODER_ENV_FILE: '<ws>/env.sh',
+          QODER_SHELL_PREFIX: 'prefix-wrap',
+        },
+        setup: venvSetup,
+        replies: [
+          use(['Bash', { command: 'python3' }]),
+          use(['Bash', { command: 'printf "%s" "$PATH"' }]),
+          use(['Read', { file_path: '<ws>/prefix.log' }]),
           hello,
         ],
         exit: 0,

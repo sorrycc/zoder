@@ -54,17 +54,21 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, fill(body));
   }
-  const env: Record<string, string> = {
+  const baseEnv: Record<string, string> = {
     PATH: `${join(base, 'bin')}:${process.env.PATH}`,
     HOME: paths.home,
     TERM: 'dumb',
     NO_COLOR: '1',
     GIT_CONFIG_NOSYSTEM: '1',
-    ...s.env,
   };
+  const env: Record<string, string> = { ...baseEnv };
+  for (const [k, v] of Object.entries(s.env ?? {})) {
+    if (v === undefined) delete env[k];
+    else env[k] = fill(v.replaceAll('<ws>', paths.cwd));
+  }
   if (s.setup) {
     const date = '2026-01-02T03:04:05Z';
-    const r = Bun.spawnSync(['sh', '-c', s.setup], { cwd: paths.cwd, env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+    const r = Bun.spawnSync(['sh', '-c', s.setup], { cwd: paths.cwd, env: { ...env, PATH: env.PATH || baseEnv.PATH, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
     if (r.exitCode !== 0) throw new Error(`${s.name}: setup failed: ${r.stderr}`);
   }
   if (side === 'qc') {
@@ -83,7 +87,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
     const args = run.map((a) => fill(a.replaceAll('<ws>', paths.cwd)));
     if (s.model !== null && !args.includes('-m')) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
     if (!args.includes('-o') && s.format !== 'settings') args.push('--output-format', s.format ?? 'stream-json');
-    const cmd = side === 'zig' ? [binary, ...args] : ['bun', join(qcDir, 'packages/cli/bin.ts'), ...args];
+    const cmd = side === 'zig' ? [binary, ...args] : [process.execPath, join(qcDir, 'packages/cli/bin.ts'), ...args];
     outcomes.push(await runOnce(s, key, cmd, paths, env));
   }
   const norm = (x: string) => x.replaceAll(key, s.name);
