@@ -2,8 +2,30 @@
 
 import base64
 import json
+import struct
+import zlib
 
 from harness import Session, check, equal, lifecycle, text, tools, uid
+
+
+def sized_png(size):
+    """A valid 1x1 PNG of exactly `size` bytes, padded with an ancillary chunk."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    head = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    tail = chunk(b"IDAT", zlib.compress(b"\0\xff\0\0")) + chunk(b"IEND", b"")
+    out = head + chunk(b"paDd", bytes(size - len(head) - len(tail) - 12)) + tail
+    equal(len(out), size)
+    return out
+
+
+def sized_jpeg(size):
+    """A JPEG with a valid container of exactly `size` bytes, padded in its scan data."""
+    head = (b"\xff\xd8" + b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+            + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00")
+    out = head + b"\x11" * (size - len(head) - 2) + b"\xff\xd9"
+    equal(len(out), size)
+    return out
 
 
 def slow(ms=700, reply="echo"):
@@ -125,10 +147,9 @@ def test_repeated_message(model):
 
 def test_oversized_image_keeps_session_alive(model):
     limit = (5 * 1024 * 1024 * 3) // 4  # 3,932,160 raw bytes -> 5 MiB base64
-    png_header = b"\x89PNG\r\n\x1a\n"
-    below_b64 = base64.b64encode(png_header + b"\x00" * (limit - 1 - len(png_header))).decode("ascii")
-    exact_b64 = base64.b64encode(png_header + b"\x00" * (limit - len(png_header))).decode("ascii")
-    over_b64 = base64.b64encode(png_header + b"\x00" * (limit + 1 - len(png_header))).decode("ascii")
+    below_b64 = base64.b64encode(sized_png(limit - 1)).decode("ascii")
+    exact_b64 = base64.b64encode(sized_png(limit)).decode("ascii")
+    over_b64 = base64.b64encode(sized_jpeg(limit + 1)).decode("ascii")
     equal(len(below_b64), 5 * 1024 * 1024)
     equal(len(exact_b64), 5 * 1024 * 1024)
     check(len(over_b64) > 5 * 1024 * 1024, "oversized base64 must exceed 5 MiB")
@@ -141,7 +162,7 @@ def test_oversized_image_keeps_session_alive(model):
                 {"type": "text", "text": "exact"}], uuid=uid(2))
         equal(s.result()["result"], "saw exact")
         before_inits = sum(1 for f in s.frames if f.get("type") == "system" and f.get("subtype") == "init")
-        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": over_b64}},
+        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": over_b64}},
                 {"type": "text", "text": "too big"}], uuid=uid(3))
         r = s.result()
         equal((r["is_error"], r["terminal_reason"], r["error_code"]), (True, "image_processing_failed", "IMAGE_PROCESSING_FAILED"))
@@ -164,10 +185,9 @@ def test_oversized_image_keeps_session_alive(model):
 
 def test_stream_json_oversized_image_keeps_running(model):
     limit = (5 * 1024 * 1024 * 3) // 4  # 3,932,160 raw bytes -> 5 MiB base64
-    png_header = b"\x89PNG\r\n\x1a\n"
-    over_b64 = base64.b64encode(png_header + b"\x00" * (limit + 1 - len(png_header))).decode("ascii")
+    over_b64 = base64.b64encode(sized_jpeg(limit + 1)).decode("ascii")
     with Session(model, [text("kept going")], sdk=False) as s:
-        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": over_b64}}])
+        s.user([{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": over_b64}}])
         r1 = s.result()
         equal((r1["is_error"], r1["terminal_reason"], r1["error_code"]), (True, "image_processing_failed", "IMAGE_PROCESSING_FAILED"))
         msg = " ".join(r1["errors"])
