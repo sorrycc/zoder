@@ -760,10 +760,11 @@ pub const Session = struct {
         for (already, mentions) |*slot, m| {
             slot.* = if (s.scope.read_state.get(m.path)) |st| (if (st.full and !st.not_in_context) st.mtime_ms else null) else null;
         }
-        const effective_key = model_override orelse s.scope.modelKey();
-        const vision = if (s.scope.selection) |sel|
+        const vision = if (model_override) |key|
+            if (s.o.catalog.find(key)) |ref| ref.model.vision else false
+        else if (s.scope.selection) |sel|
             sel.model.vision
-        else if (s.o.catalog.find(effective_key)) |ref|
+        else if (s.o.catalog.find(s.scope.modelKey())) |ref|
             ref.model.vision
         else
             false;

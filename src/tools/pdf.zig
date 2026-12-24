@@ -421,7 +421,7 @@ fn readImages(
     const dir_slot = active.addDir(io, output_dir);
     defer {
         Io.Dir.cwd().deleteTree(io, output_dir) catch {};
-        active.removeDir(io, dir_slot);
+        active.removeDir(io, dir_slot, output_dir);
     }
 
     var first_buf: [16]u8 = undefined;
@@ -488,7 +488,15 @@ fn readImages(
         const page_num: u32 = first_page + @as(u32, @intCast(idx));
         const page_path = try std.fs.path.join(a, &.{ output_dir, name });
         const img = switch (try image_mod.readFileWithOptions(a, io, page_path, .{ .scratch = opts.scratch })) {
-            .ok => |v| v,
+            .ok => |v| blk: {
+                if (!std.mem.eql(u8, v.media_type, "image/jpeg")) {
+                    return .{ .err = .{
+                        .kind = .corrupted,
+                        .message = try std.fmt.allocPrint(a, "Rendered PDF page {d} did not produce a valid JPEG image.", .{page_num}),
+                    } };
+                }
+                break :blk v;
+            },
             .too_large => |info| return .{ .err = .{
                 .kind = .too_large,
                 .message = try std.fmt.allocPrint(a, "Rendered PDF page {d} image is too large: {s}", .{ page_num, try image_mod.tooLargeDetail(a, info) }),
@@ -521,7 +529,17 @@ fn readImages(
 }
 
 fn createTempDir(a: Allocator, io: Io, env: *const Environ.Map) Allocator.Error!?[]const u8 {
-    const base = util.tempDir(env);
+    const candidate_base = util.tempDir(env);
+    if (std.fs.path.isAbsolute(candidate_base)) {
+        if (try createTempDirIn(a, io, candidate_base)) |dir| return dir;
+    }
+    if (!std.mem.eql(u8, candidate_base, "/tmp")) {
+        return createTempDirIn(a, io, "/tmp");
+    }
+    return null;
+}
+
+fn createTempDirIn(a: Allocator, io: Io, base: []const u8) Allocator.Error!?[]const u8 {
     var rand: [8]u8 = undefined;
     for (0..16) |_| {
         io.random(&rand);
@@ -598,11 +616,11 @@ const active = struct {
         return null;
     }
 
-    fn removeDir(io: Io, idx: ?usize) void {
+    fn removeDir(io: Io, idx: ?usize, path: []const u8) void {
         const i = idx orelse return;
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
-        dirs[i].len = 0;
+        if (dirs[i].len == path.len and std.mem.eql(u8, dirs[i].slice(), path)) dirs[i].len = 0;
     }
 };
 
@@ -745,9 +763,9 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
     defer {
         if (!reaped) {
             child.killGroup(io, ch.pid, 0);
+            active.removePid(io, pid_slot, ch.pid);
             _ = child.reap(ch.pid);
         }
-        active.removePid(io, pid_slot, ch.pid);
         ch.closeAll();
     }
     child.closeFd(&ch.stdin);
@@ -774,6 +792,7 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
                         if (stdout.items.len > opts.stdout_limit) {
                             if (opts.truncate_stdout) {
                                 child.killGroup(io, ch.pid, 0);
+                                active.removePid(io, pid_slot, ch.pid);
                                 _ = child.reap(ch.pid);
                                 reaped = true;
                                 return .{ .exited = .{
@@ -816,6 +835,7 @@ fn runCommand(a: Allocator, io: Io, env: *const Environ.Map, argv: []const []con
     }
     // Terminate any lingering helpers in the child's process group before reaping releases the PGID.
     _ = std.c.kill(-ch.pid, .KILL);
+    active.removePid(io, pid_slot, ch.pid);
     const status = child.reap(ch.pid);
     reaped = true;
     return .{ .exited = .{
@@ -1512,13 +1532,20 @@ test "pdf: images mode with stand-in pdftoppm covers limits, validation, missing
     try std.testing.expectEqual(Outcome.canceled, try read(a, io, &f.env, one, .{ .mode = .images, .cancel = &f.cancel }));
     f.cancel = .{};
 
-    // cleanupActive removes any registered active temp directory.
+    // cleanupActive removes any registered active temp directory, and createTempDir falls back to /tmp on relative TMPDIR.
     const manual_dir = (try createTempDir(a, io, &f.env)).?;
     const slot = active.addDir(io, manual_dir);
     try std.testing.expect(slot != null);
     try std.testing.expect(util.exists(io, manual_dir));
     cleanupActive(io);
     try std.testing.expect(!util.exists(io, manual_dir));
+
+    var rel_env = try f.env.clone(a);
+    try rel_env.put("TMPDIR", "relative/tmp");
+    const fallback_dir = (try createTempDir(a, io, &rel_env)).?;
+    defer Io.Dir.cwd().deleteTree(io, fallback_dir) catch {};
+    try std.testing.expect(std.fs.path.isAbsolute(fallback_dir));
+    try std.testing.expect(std.mem.startsWith(u8, fallback_dir, "/tmp/qoder-pdf-"));
 
     // Zero qoder-pdf-* directories remain in TMPDIR after every path above.
     try std.testing.expectEqual(@as(usize, 0), try countTempDirs(io, tmp_path));

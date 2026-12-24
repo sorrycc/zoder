@@ -321,7 +321,7 @@ fn unescapePosix(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
 /// Must run on a worker thread. Caller retains/releases `opts.access`.
 pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Result {
     if (opts.mentions.len == 0) return .{};
-    var remaining_optional_ns: i128 = if (opts.budget_ms > 0) @as(i128, opts.budget_ms) * std.time.ns_per_ms else 0;
+    var remaining_optional_ms: i64 = if (opts.budget_ms > 0) opts.budget_ms else 0;
     var blocks: std.ArrayList(types.Block) = .empty;
     var reads: std.ArrayList(RecordedRead) = .empty;
     var mentioned_paths: std.ArrayList([]const u8) = .empty;
@@ -332,11 +332,12 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
     for (opts.mentions, 0..) |m, idx| {
         if (opts.cancel.requested()) break;
         const is_pdf_ext = pdf_mod.isExtension(std.fs.path.extension(m.path));
-        if (!is_pdf_ext and opts.budget_ms > 0 and remaining_optional_ns <= 0) continue;
-        const item_start_ns = util.nowNs(io);
-        defer if (!is_pdf_ext and opts.budget_ms > 0) {
-            const elapsed = util.nowNs(io) - item_start_ns;
-            if (elapsed > 0) remaining_optional_ns -= elapsed;
+        if (!is_pdf_ext and opts.budget_ms > 0 and remaining_optional_ms <= 0) continue;
+        const item_start_ms = util.monoMs(io);
+        var charge_optional = !is_pdf_ext and opts.budget_ms > 0;
+        defer if (charge_optional) {
+            const elapsed = util.monoMs(io) - item_start_ms;
+            if (elapsed > 0) remaining_optional_ms -= elapsed;
         };
         if (std.mem.findScalar(u8, m.path, 0) != null) continue;
         if (read_tool.isBlockedDevice(m.path)) continue;
@@ -346,6 +347,10 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
 
         const st = Io.Dir.cwd().statFile(io, m.path, .{}) catch continue;
         if (st.kind == .directory) {
+            if (opts.budget_ms > 0) {
+                if (remaining_optional_ms <= 0) continue;
+                charge_optional = true;
+            }
             if (try formatDirectory(a, io, m.path, opts.access)) |block| {
                 try blocks.append(a, textBlock(block));
                 try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
