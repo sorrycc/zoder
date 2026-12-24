@@ -852,9 +852,20 @@ const App = struct {
             app.leave_now = true;
             return code;
         }
-        // Finished Turns free themselves in the next round.
+        // Finished Turns free themselves in the next round. Keep shutdown
+        // bounded when leaving after a signal so a stalled worker cannot hang.
         rt.root_cancel.set();
-        while (rt.busy()) rt.pumpOnce();
+        const signalled = code == exit_code.hangup or code == exit_code.canceled or code == exit_code.terminated;
+        const drain_until = q.util.monoMs(app.io) + 2_500;
+        while (rt.busy()) {
+            if (signalled and q.util.monoMs(app.io) >= drain_until) {
+                app.leave_now = true;
+                return code;
+            }
+            const id = try rt.after(50, .{});
+            rt.pumpOnce();
+            rt.cancelTimer(id);
+        }
         if (controlled) control.deinit();
         session.deinit();
         return code;

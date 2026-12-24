@@ -40,6 +40,7 @@ pub fn remove() void {
         installed = false;
     }
     runtime.store(null, .release);
+    code.store(0, .release);
 }
 
 fn isIgnored(act: std.posix.Sigaction) bool {
@@ -67,9 +68,17 @@ pub fn received() ?u8 {
 // ---- tests ------------------------------------------------------------------
 
 test "signals: SIGHUP sets cancel and exit code 129" {
-    var prev: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.HUP, null, &prev);
-    defer std.posix.sigaction(.HUP, &prev, null);
+    var prev_int: std.posix.Sigaction = undefined;
+    var prev_term: std.posix.Sigaction = undefined;
+    var prev_hup: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, null, &prev_int);
+    std.posix.sigaction(.TERM, null, &prev_term);
+    std.posix.sigaction(.HUP, null, &prev_hup);
+    defer {
+        std.posix.sigaction(.INT, &prev_int, null);
+        std.posix.sigaction(.TERM, &prev_term, null);
+        std.posix.sigaction(.HUP, &prev_hup, null);
+    }
 
     // Ensure SIGHUP starts from default disposition even if the test runner ignored it.
     const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
@@ -78,19 +87,29 @@ test "signals: SIGHUP sets cancel and exit code 129" {
     const t: Runtime.Testing = try .init();
     defer t.deinit();
     install(t.rt);
-    defer remove();
 
     try std.testing.expect(hup_installed);
     try std.testing.expectEqual(@as(?u8, null), received());
     try std.testing.expectEqual(@as(c_int, 0), std.c.kill(std.c.getpid(), .HUP));
     try std.testing.expectEqual(@as(?u8, exit_code.hangup), received());
     try std.testing.expect(t.rt.root_cancel.requested());
+
+    remove();
+    try std.testing.expectEqual(@as(?u8, null), received());
 }
 
 test "signals: SIGHUP stays ignored under nohup" {
-    var prev: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.HUP, null, &prev);
-    defer std.posix.sigaction(.HUP, &prev, null);
+    var prev_int: std.posix.Sigaction = undefined;
+    var prev_term: std.posix.Sigaction = undefined;
+    var prev_hup: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, null, &prev_int);
+    std.posix.sigaction(.TERM, null, &prev_term);
+    std.posix.sigaction(.HUP, null, &prev_hup);
+    defer {
+        std.posix.sigaction(.INT, &prev_int, null);
+        std.posix.sigaction(.TERM, &prev_term, null);
+        std.posix.sigaction(.HUP, &prev_hup, null);
+    }
 
     const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.HUP, &ign, null);
@@ -113,9 +132,9 @@ test "signals: SIGHUP stays ignored under nohup" {
 }
 
 test "signals: remove without install leaves SIGHUP untouched" {
-    var prev: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.HUP, null, &prev);
-    defer std.posix.sigaction(.HUP, &prev, null);
+    var prev_hup: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.HUP, null, &prev_hup);
+    defer std.posix.sigaction(.HUP, &prev_hup, null);
 
     const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.HUP, &ign, null);

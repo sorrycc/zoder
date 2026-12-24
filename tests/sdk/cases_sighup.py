@@ -84,6 +84,27 @@ def _pid_alive(pid):
         return True
 
 
+def _reap(p):
+    if p is None:
+        return
+    if p.poll() is None:
+        p.kill()
+        p.wait(5)
+    for stream in (p.stdin, p.stdout, p.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+
+
+def _kill_pid_file(path):
+    if not os.path.exists(path):
+        return
+    try:
+        pid = int(open(path).read().strip())
+        os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
 def _session_end_hook(marker_path, extra=""):
     cmd = "%scat > %s" % (extra, marker_path)
     return {"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": cmd}]}]}}
@@ -95,6 +116,7 @@ def test_formats_with_pipes(model):
         sid = str(uuid.uuid4())
         key, base, ws, env = _setup_run(model, [text("partial", hang=10)])
         marker = os.path.join(base, "session-end.json")
+        p = None
         try:
             with open(os.path.join(base, "config/settings.json")) as f:
                 cfg = json.load(f)
@@ -125,11 +147,13 @@ def test_formats_with_pipes(model):
             equal((hook_in["hook_event_name"], hook_in["reason"]), ("SessionEnd", "other"), fmt)
             tpath = _transcript_path(base, ws, sid)
             check(os.path.exists(tpath) and os.path.getsize(tpath) > 0, "%s: transcript missing" % fmt)
-            # Transcript must be valid JSONL and resumable.
-            for line in open(tpath):
+            transcript_text = open(tpath).read()
+            check('"hi"' in transcript_text, "%s: prompt missing from transcript" % fmt)
+            for line in transcript_text.splitlines():
                 if line.strip():
                     json.loads(line)
         finally:
+            _reap(p)
             shutil.rmtree(base, ignore_errors=True)
 
 
@@ -140,6 +164,7 @@ def test_foreground_and_background_commands(model):
     fg_pid_file = os.path.join(base, "fg.pid")
     bg_pid_file = os.path.join(base, "bg.pid")
     hook_file = os.path.join(base, "ended.json")
+    p = None
     try:
         model.register(
             key,
@@ -174,12 +199,9 @@ def test_foreground_and_background_commands(model):
         check(len(results) == 1 and results[0]["is_error"], out)
         check(os.path.exists(_transcript_path(base, ws, sid)), "transcript missing")
     finally:
+        _reap(p)
         for pf in (fg_pid_file, bg_pid_file):
-            if os.path.exists(pf):
-                try:
-                    os.kill(int(open(pf).read().strip()), signal.SIGKILL)
-                except Exception:
-                    pass
+            _kill_pid_file(pf)
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -192,6 +214,7 @@ def test_closed_pty(model):
         bg_pid_file = os.path.join(base, "bg.pid")
         hook_file = os.path.join(base, "ended.json")
         master, slave = os.openpty()
+        p = None
         try:
             model.register(
                 key,
@@ -245,12 +268,9 @@ def test_closed_pty(model):
                 os.close(slave)
             if master >= 0:
                 os.close(master)
+            _reap(p)
             for pf in (fg_pid_file, bg_pid_file):
-                if os.path.exists(pf):
-                    try:
-                        os.kill(int(open(pf).read().strip()), signal.SIGKILL)
-                    except Exception:
-                        pass
+                _kill_pid_file(pf)
             shutil.rmtree(base, ignore_errors=True)
 
 
@@ -259,6 +279,7 @@ def test_broken_pipe_with_sighup(model):
     sid = str(uuid.uuid4())
     key, base, ws, env = _setup_run(model, [text("partial", hang=10)])
     hook_file = os.path.join(base, "ended.json")
+    p = None
     try:
         with open(os.path.join(base, "config/settings.json")) as f:
             cfg = json.load(f)
@@ -276,10 +297,10 @@ def test_broken_pipe_with_sighup(model):
         p.stdout.close()
         p.send_signal(signal.SIGHUP)
         equal(p.wait(8), 129)
-        p.stderr.close()
         check(os.path.exists(hook_file), "SessionEnd did not run with EPIPE")
         check(os.path.exists(_transcript_path(base, ws, sid)), "transcript missing")
     finally:
+        _reap(p)
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -287,12 +308,13 @@ def test_second_signal_exits_immediately(model):
     """A second SIGHUP or SIGTERM during cleanup ends the process immediately."""
     for second_sig, want_code in ((signal.SIGHUP, 129), (signal.SIGTERM, 143)):
         key, base, ws, env = _setup_run(model, [text("partial", hang=10)])
-        started_hook = os.path.join(base, "hook-started")
+        hook_pid_file = os.path.join(base, "hook.pid")
+        p = None
         try:
             with open(os.path.join(base, "config/settings.json")) as f:
                 cfg = json.load(f)
             cfg["hooks"] = {
-                "SessionEnd": [{"hooks": [{"type": "command", "command": "touch %s; sleep 10" % started_hook, "timeout": 15}]}],
+                "SessionEnd": [{"hooks": [{"type": "command", "command": "sleep 10 & echo $! > %s; wait" % hook_pid_file, "timeout": 15}]}],
             }
             with open(os.path.join(base, "config/settings.json"), "w") as f:
                 json.dump(cfg, f)
@@ -303,20 +325,21 @@ def test_second_signal_exits_immediately(model):
             _wait_for_requests(model, key, 1)
             time.sleep(0.15)
             p.send_signal(signal.SIGHUP)
-            _wait_for_file(started_hook, timeout=6.0)
+            _wait_for_pid(hook_pid_file, timeout=6.0)
             t0 = time.monotonic()
             p.send_signal(second_sig)
             equal(p.wait(5), want_code)
             check(time.monotonic() - t0 < 2.0, "second signal did not exit immediately")
-            p.stdout.close()
-            p.stderr.close()
         finally:
+            _reap(p)
+            _kill_pid_file(hook_pid_file)
             shutil.rmtree(base, ignore_errors=True)
 
 
 def test_nohup_ignores_sighup(model):
     """A process started with SIGHUP ignored (like nohup) keeps ignoring it."""
     key, base, ws, env = _setup_run(model, [text("survived", delay=0.8)])
+    p = None
     try:
         def ignore_hup():
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -332,15 +355,22 @@ def test_nohup_ignores_sighup(model):
         equal(p.returncode, 0, err)
         equal(out.strip(), "survived")
     finally:
+        _reap(p)
         shutil.rmtree(base, ignore_errors=True)
 
 
 def test_children_keep_default_sighup(model):
-    """Bash tool and hook children observe default SIGHUP disposition (SIG_DFL)."""
+    """Bash tool and hook children observe default, unblocked SIGHUP disposition."""
     key, base, ws, env = _setup_run(model, [])
     hook_disp = os.path.join(base, "hook-disp.txt")
     bash_disp = os.path.join(base, "bash-disp.txt")
-    check_py = "python3 -c 'import signal; print(int(signal.getsignal(signal.SIGHUP) == signal.SIG_DFL))'"
+    check_py = (
+        "python3 -c 'import signal; "
+        "dfl = signal.getsignal(signal.SIGHUP) == signal.SIG_DFL; "
+        "unblocked = signal.SIGHUP not in signal.pthread_sigmask(signal.SIG_BLOCK, set()); "
+        "print(int(dfl and unblocked))'"
+    )
+    p = None
     try:
         model.register(key, [tools(("Bash", {"command": "%s > %s" % (check_py, bash_disp)})), text("done")])
         with open(os.path.join(base, "config/settings.json")) as f:
@@ -354,9 +384,10 @@ def test_children_keep_default_sighup(model):
         )
         out, err = p.communicate(timeout=15)
         equal(p.returncode, 0, err)
-        equal(open(bash_disp).read().strip(), "1", "Bash child did not inherit SIG_DFL for SIGHUP")
-        equal(open(hook_disp).read().strip(), "1", "Hook child did not inherit SIG_DFL for SIGHUP")
+        equal(open(bash_disp).read().strip(), "1", "Bash child did not inherit default unblocked SIGHUP")
+        equal(open(hook_disp).read().strip(), "1", "Hook child did not inherit default unblocked SIGHUP")
     finally:
+        _reap(p)
         shutil.rmtree(base, ignore_errors=True)
 
 

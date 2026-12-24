@@ -99,72 +99,100 @@ def test_interrupted(model):
 def test_login_pty_close_and_nohup(model):
     """Closing the PTY ends `mcp login` with 129; nohup keeps SIGHUP ignored."""
     import fcntl
+    import select
     import termios
 
     web = OAuth(["names=echo"])
     with tempfile.TemporaryDirectory() as d:
         place = place_of(d, web)
         master, slave = os.openpty()
+        p = None
+        try:
+            def attach():
+                os.setsid()
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
-        def attach():
-            os.setsid()
-            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-
-        p = subprocess.Popen(
-            [BINARY, "mcp", "login", "w", "--no-browser"],
-            cwd=os.path.join(place.base, "ws"),
-            env=place.env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            preexec_fn=attach,
-        )
-        os.close(slave)
-        buf = b""
-        deadline = time.monotonic() + 5
-        while b"Open this URL" not in buf and time.monotonic() < deadline:
-            r = os.read(master, 4096)
-            if not r:
-                break
-            buf += r
-        check(b"Open this URL" in buf, "prompt did not appear")
-        begin = time.monotonic()
-        os.close(master)
-        equal(p.wait(5), 129)
-        check(time.monotonic() - begin < 5, "took too long after PTY close")
-        equal(place.saved(), [])
+            p = subprocess.Popen(
+                [BINARY, "mcp", "login", "w", "--no-browser"],
+                cwd=os.path.join(place.base, "ws"),
+                env=place.env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                preexec_fn=attach,
+            )
+            os.close(slave)
+            slave = -1
+            buf = b""
+            deadline = time.monotonic() + 5
+            while b"Open this URL" not in buf and time.monotonic() < deadline:
+                if not select.select([master], [], [], 0.1)[0]:
+                    if p.poll() is not None:
+                        break
+                    continue
+                try:
+                    r = os.read(master, 4096)
+                except OSError:
+                    break
+                if not r:
+                    break
+                buf += r
+            check(b"Open this URL" in buf, "prompt did not appear")
+            begin = time.monotonic()
+            os.close(master)
+            master = -1
+            equal(p.wait(5), 129)
+            check(time.monotonic() - begin < 5, "took too long after PTY close")
+            equal(place.saved(), [])
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            if master >= 0:
+                os.close(master)
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(5)
 
     with tempfile.TemporaryDirectory() as d:
         place = place_of(d, web)
         master, slave = os.openpty()
+        p = None
+        try:
+            def ignore_hup():
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
-        def ignore_hup():
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
-
-        p = subprocess.Popen(
-            [BINARY, "mcp", "login", "w", "--no-browser"],
-            cwd=os.path.join(place.base, "ws"),
-            env=place.env,
-            stdin=slave,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            preexec_fn=ignore_hup,
-        )
-        os.close(slave)
-        url = ""
-        while not url:
-            line = p.stderr.readline().strip()
-            check(line or p.poll() is None, "it ended")
-            url = line if line.startswith("http") else ""
-        p.send_signal(signal.SIGHUP)
-        time.sleep(0.2)
-        check(p.poll() is None, "nohup mcp login exited on SIGHUP")
-        os.write(master, follow(url).encode() + b"\n")
-        err = p.communicate(timeout=15)[1]
-        os.close(master)
-        equal(p.returncode, 0, err)
-        equal(len(place.saved()), 1)
+            p = subprocess.Popen(
+                [BINARY, "mcp", "login", "w", "--no-browser"],
+                cwd=os.path.join(place.base, "ws"),
+                env=place.env,
+                stdin=slave,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=ignore_hup,
+            )
+            os.close(slave)
+            slave = -1
+            url = ""
+            while not url:
+                line = p.stderr.readline().strip()
+                check(line or p.poll() is None, "it ended")
+                url = line if line.startswith("http") else ""
+            p.send_signal(signal.SIGHUP)
+            time.sleep(0.2)
+            check(p.poll() is None, "nohup mcp login exited on SIGHUP")
+            os.write(master, follow(url).encode() + b"\n")
+            err = p.communicate(timeout=15)[1]
+            equal(p.returncode, 0, err)
+            equal(len(place.saved()), 1)
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            if master >= 0:
+                os.close(master)
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(5)
 
 
 def test_pasted(model):
