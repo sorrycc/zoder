@@ -20,6 +20,7 @@ const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
 const text_file = @import("../tools/text_file.zig");
+const pdf_mod = @import("../tools/pdf.zig");
 const unchanged_text = @import("../tools/read.zig").unchanged_text;
 const Store = @import("../session/store.zig").Store;
 const Allocator = std.mem.Allocator;
@@ -298,6 +299,7 @@ fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]cons
         }
         if (std.mem.startsWith(u8, text, jit_instructions.memory_reminder_prefix)) continue;
         if (std.mem.startsWith(u8, text, attachments.invalid_image_prefix)) continue;
+        if (attachments.isPdfReference(text)) continue;
         if (!std.mem.startsWith(u8, text, "<system-reminder>")) break;
         try out.append(a, blocks[i]);
     }
@@ -767,7 +769,8 @@ const Job = struct {
     }
 
     fn readFile(j: *Job, a: Allocator, f: *File) !void {
-        if (image_mod.isExtension(std.fs.path.extension(f.path))) return;
+        const ext = std.fs.path.extension(f.path);
+        if (image_mod.isExtension(ext) or pdf_mod.isExtension(ext)) return;
         const io = j.m.rt.io;
         const facts = try permission_paths.resolve(a, io, f.path);
         if (try j.access.?.read(a, facts) != .automatic) return;

@@ -705,6 +705,7 @@ pub const Session = struct {
                 .mentions = mentions,
                 .already_read = already,
                 .access = access,
+                .env = s.rt.env,
                 .cancel = &s.scope.cancel,
                 .cwd = s.scope.cwd,
             },

@@ -79,7 +79,8 @@ request; anything not listed here is a failure.
 | `--max-model-request-retries` and `general.maxAttempts` limit retries for all custom-provider model requests (including compaction) | QC's `customModelInference.ts` hardcodes 5 attempts and applies `maxAttempts` only to its Qoder provider |
 | Grep lists files in a fixed order in every mode | In QC the order of some modes changes from run to run |
 | In a small context window, automatic compaction reserves at most half of it for the summary, and a quarter of the rest as a buffer | QC's fixed reserves can leave nothing, so that it compacts before every request |
-| PDF files and notebooks cannot be read | Out of scope; `@` references to them attach an unsupported notice instead of file content |
+| Notebooks (`.ipynb`) cannot be read | Out of scope; `@` references to them attach an unsupported notice instead of file content |
+| PDF files always return extracted text via Poppler (`pdfinfo` and `pdftotext`), even for vision-capable models, with no PDFium WASM fallback | Keeps the binary small with no bundled WASM or image rendering pipeline; QC renders PDF pages to JPEG images via `pdftoppm` for vision models and can fall back to PDFium WASM |
 | Images are not scaled down; files or stream-json image blocks larger than 5 MiB are refused | There is no image library |
 | `@` references and `--attachment` apply the full `Read` permission check (allowed directories, symlinks, tool-wide `Read` deny, and `Read` ask rules) and hide denied entries inside `@dir` listings | QC's `isFileReadDenied` only checks lexical `Read(...)` content deny rules, letting `@` and `--attachment` bypass directory boundaries, symlinks, `Read` tool denies, and `ask` rules |
 | An error inside a Gemini stream is reported with its text, and repeated only when it is transient | QC ignores the event and repeats every request until the attempts run out |

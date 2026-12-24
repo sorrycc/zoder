@@ -26,7 +26,7 @@ const save = (file: string, text: string) => writeFileSync(join(src, file), text
 
 /** Lines about features that do not exist here. */
 const dropped = [
-  /read PDF files|Jupyter notebooks/,
+  /Jupyter notebooks/,
   /use Monitor with an until-loop/,
   /agent-team teammate|agent spawned with a name/,
   /^- (To create a teammate|A session has one implicit team|Teammates form)/,

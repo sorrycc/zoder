@@ -1,4 +1,4 @@
-//! The Read tool, for text and image files. Follows QC `tools/read-file.ts`.
+//! The Read tool, for text, image, and PDF files. Follows QC `tools/read-file.ts`.
 
 const std = @import("std");
 const image_mod = @import("../base/image.zig");
@@ -7,6 +7,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const tokens = @import("../model/tokens.zig");
 const Host = @import("Host.zig");
+const pdf_mod = @import("pdf.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
 
@@ -46,7 +47,7 @@ pub const binary_extensions = [_][]const u8{
     ".7z",  ".a",   ".bin", ".bmp", ".bz2", ".class", ".dat", ".dll", ".doc", ".docx", ".dylib", ".exe", ".gz",   ".jar", ".lib",  ".o",
     ".obj", ".odp", ".ods", ".odt", ".ppt", ".pptx",  ".pyc", ".pyo", ".rar", ".so",   ".tar",   ".war", ".wasm", ".xls", ".xlsx", ".zip",
 };
-pub const unsupported_extensions = [_][]const u8{ ".pdf", ".ipynb" };
+pub const unsupported_extensions = [_][]const u8{".ipynb"};
 
 pub fn listed(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
@@ -71,6 +72,14 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
         const lower = std.ascii.allocLowerString(call.arena, ext) catch ext;
         return std.fmt.allocPrint(call.arena, "This tool cannot read binary files. The file appears to be a binary {s} file. Please use appropriate tools for binary file analysis.", .{lower}) catch "This tool cannot read binary files.";
     }
+    const pages = util.trimSpace(json.str(call.input, "pages"));
+    if (pages.len > 0) {
+        if (!pdf_mod.isExtension(ext)) return "The pages parameter is only applicable to PDF files.";
+        const parsed = pdf_mod.parsePageRange(pages) orelse
+            return std.fmt.allocPrint(call.arena, "Invalid pages parameter: \"{s}\". Use formats like \"5\", \"1-10\", or \"3-\".", .{pages}) catch "Invalid pages parameter.";
+        if (parsed.last) |last| if (last - parsed.first >= pdf_mod.max_pages_per_read)
+            return std.fmt.allocPrint(call.arena, "Page range exceeds maximum of {d} pages per request.", .{pdf_mod.max_pages_per_read}) catch "Page range exceeds maximum.";
+    }
     if (listed(&unsupported_extensions, ext))
         return std.fmt.allocPrint(call.arena, "Reading {s} files is not supported by qodercli-zig.", .{ext}) catch "Reading this kind of file is not supported.";
     return null;
@@ -87,6 +96,7 @@ const State = struct {
     /// 1-based
     offset: u32,
     limit: ?u32,
+    pages: ?[]const u8 = null,
     vision: bool,
     before: ?c.FileState.State,
     seen: ?c.FileState.State = null,
@@ -95,6 +105,7 @@ const State = struct {
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const host: *Host = @ptrCast(@alignCast(ptr));
     const path = json.str(call.input, "file_path");
+    const pages_raw = util.trimSpace(json.str(call.input, "pages"));
     if (host.touched) |t| t.func(t.ctx, path);
     Host.background(call, cont, State{
         .host = host,
@@ -102,6 +113,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         .path = path,
         .offset = std.math.lossyCast(u32, @max(json.intOr(call.input, "offset", 1), 1)),
         .limit = if (json.get(call.input, "limit") != null) std.math.lossyCast(u32, json.int(call.input, "limit")) else null,
+        .pages = if (pages_raw.len > 0) pages_raw else null,
         .vision = if (call.scope.selection) |sel| sel.model.vision else false,
         .before = call.scope.read_state.get(path),
     }, work, remember);
@@ -162,9 +174,68 @@ fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolRes
     };
 }
 
+fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
+    const io = s.host.rt.io;
+    const range = if (s.pages) |p| pdf_mod.parsePageRange(p) else null;
+    const outcome = try pdf_mod.read(a, io, s.host.rt.env, s.path, .{
+        .range = range,
+        .cancel = s.call.cancel,
+    });
+    return switch (outcome) {
+        .canceled => Host.failure(a, "[Request interrupted by user for tool use]", false),
+        .not_found, .not_directory => .{
+            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
+            .is_error = true,
+            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
+        },
+        .access_denied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        .stat_failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        .reference => |r| try Host.failed(
+            a,
+            false,
+            "This PDF has {d} pages. Use pages to read a range of at most {d} pages.",
+            .{ r.page_count, pdf_mod.max_pages_per_read },
+        ),
+        .err => |e| Host.failure(a, e.message, e.kind != .unavailable),
+        .text => |r| blk: {
+            const num_lines: u32 = @intCast(std.mem.count(u8, r.content, "\n") + 1);
+            s.seen = .{
+                .hash = text_file.hash(r.content),
+                .mtime_ms = r.mtime_ms,
+                .offset = null,
+                .limit = null,
+                .full = s.pages == null and !r.truncated,
+            };
+            const pdf_meta = try json.object(a, .{
+                .firstPage = r.first_page,
+                .lastPage = r.last_page,
+                .lastCompletePage = if (r.last_complete_page) |p| json.Value{ .integer = p } else json.Value.null,
+                .truncated = r.truncated,
+                .partialPage = r.partial_page,
+                .nextPage = if (r.next_page) |n| json.Value{ .integer = n } else json.Value.null,
+            });
+            break :blk .{
+                .content = .{ .string = r.content },
+                .structured = try json.object(a, .{
+                    .type = "text",
+                    .file = .{
+                        .filePath = try Host.relative(a, s.call.scope, s.path),
+                        .content = r.content,
+                        .numLines = num_lines,
+                        .startLine = @as(u32, 1),
+                        .totalLines = num_lines,
+                        .pdf = pdf_meta,
+                    },
+                }),
+            };
+        },
+    };
+}
+
 fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const ext = std.fs.path.extension(s.path);
     if (image_mod.isExtension(ext)) return try readImage(s, a, ext);
+    if (pdf_mod.isExtension(ext)) return try readPdf(s, a);
     const io = s.host.rt.io;
     if (s.before) |b| if (b.offset == s.offset and (b.limit orelse default_lines) == (s.limit orelse default_lines) and !b.not_in_context) {
         if (std.Io.Dir.cwd().statFile(io, s.path, .{})) |st| {
@@ -339,4 +410,109 @@ test "read: images with and without vision" {
     const bad = (try work(&s, a)).?;
     try std.testing.expect(bad.is_error);
     try std.testing.expect(std.mem.find(u8, bad.content.string, "not a valid PNG") != null);
+}
+
+test "read: pdf validation, pages, structured metadata, and missing tools" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdfinfo", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\[ "$1" = "--" ] && shift
+        \\case "$1" in
+        \\  *many.pdf) printf 'Pages: 12\n' ;;
+        \\  *multi.pdf) printf 'Pages: 3\n' ;;
+        \\  *) printf 'Pages: 1\n' ;;
+        \\esac
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftotext", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\p=1
+        \\while [ $# -gt 0 ]; do
+        \\  case "$1" in
+        \\    -f) p="$2"; shift 2 ;;
+        \\    -l|-enc) shift 2 ;;
+        \\    --) shift; break ;;
+        \\    *) break ;;
+        \\  esac
+        \\done
+        \\printf 'HELLO-P%s\n\f' "$p"
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try t.env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{root}));
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "multi.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "many.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.pdf", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "hi" });
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // Validate rejects pages on non-PDF, invalid syntax, and >20 page ranges, while allowing blank pages.
+    call.input = try json.object(a, .{ .file_path = "note.txt", .pages = "1-2" });
+    try std.testing.expectEqualStrings("The pages parameter is only applicable to PDF files.", validate(&host, &call).?);
+    call.input = try json.object(a, .{ .file_path = "note.txt", .pages = "  " });
+    try std.testing.expect(validate(&host, &call) == null);
+    call.input = try json.object(a, .{ .file_path = "one.pdf", .pages = "abc" });
+    try std.testing.expect(std.mem.find(u8, validate(&host, &call).?, "Invalid pages parameter") != null);
+    call.input = try json.object(a, .{ .file_path = "one.pdf", .pages = "1-25" });
+    try std.testing.expect(std.mem.find(u8, validate(&host, &call).?, "maximum of 20 pages") != null);
+    call.input = try json.object(a, .{ .file_path = "one.pdf", .pages = "1-2" });
+    try std.testing.expect(validate(&host, &call) == null);
+
+    // Single-page PDF returns text + structured metadata with null nextPage.
+    var s: State = .{ .host = &host, .call = &call, .path = try std.fs.path.join(a, &.{ root, "one.pdf" }), .offset = 1, .limit = null, .vision = false, .before = null };
+    const r1 = (try work(&s, a)).?;
+    try std.testing.expect(!r1.is_error);
+    try std.testing.expect(std.mem.find(u8, r1.content.string, "--- Page 1 ---\nHELLO-P1") != null);
+    try std.testing.expect(std.mem.find(u8, r1.content.string, "[PDF requested pages 1-1; last complete page: 1.]") != null);
+    const pdf_meta = json.get(json.get(r1.structured.?, "file").?, "pdf").?;
+    try std.testing.expectEqual(@as(i64, 1), json.int(pdf_meta, "firstPage"));
+    try std.testing.expectEqual(json.Value.null, json.get(pdf_meta, "nextPage").?);
+    try std.testing.expect(s.seen.?.full);
+
+    // Multi-page with pages="2-3" marks partial read state and extracts only requested pages.
+    s.path = try std.fs.path.join(a, &.{ root, "multi.pdf" });
+    s.pages = "2-3";
+    s.seen = null;
+    const r2 = (try work(&s, a)).?;
+    try std.testing.expect(!r2.is_error);
+    try std.testing.expect(std.mem.find(u8, r2.content.string, "HELLO-P1") == null);
+    try std.testing.expect(std.mem.find(u8, r2.content.string, "HELLO-P2") != null);
+    try std.testing.expect(std.mem.find(u8, r2.content.string, "HELLO-P3") != null);
+    try std.testing.expect(!s.seen.?.full);
+
+    // >10 pages without pages returns non-hard failure.
+    s.path = try std.fs.path.join(a, &.{ root, "many.pdf" });
+    s.pages = null;
+    const r3 = (try work(&s, a)).?;
+    try std.testing.expect(r3.is_error and !r3.hard_failure);
+    try std.testing.expect(std.mem.find(u8, r3.content.string, "This PDF has 12 pages.") != null);
+
+    // Empty PDF returns hard failure.
+    s.path = try std.fs.path.join(a, &.{ root, "empty.pdf" });
+    const r4 = (try work(&s, a)).?;
+    try std.testing.expect(r4.is_error and r4.hard_failure);
+    try std.testing.expect(std.mem.find(u8, r4.content.string, "PDF file is empty.") != null);
+
+    // Missing Poppler returns non-hard failure naming what to install.
+    try t.env.put("PATH", "/nonexistent");
+    s.path = try std.fs.path.join(a, &.{ root, "one.pdf" });
+    const r5 = (try work(&s, a)).?;
+    try std.testing.expect(r5.is_error and !r5.hard_failure);
+    try std.testing.expect(std.mem.find(u8, r5.content.string, "poppler-utils") != null);
 }

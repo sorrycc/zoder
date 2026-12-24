@@ -12,6 +12,7 @@ const types = @import("../model/types.zig");
 const tokens = @import("../model/tokens.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
+const pdf_mod = @import("../tools/pdf.zig");
 const read_tool = @import("../tools/read.zig");
 const text_file = @import("../tools/text_file.zig");
 const Allocator = std.mem.Allocator;
@@ -31,6 +32,10 @@ pub const tool_pair_prefix = "<system-reminder>\n[tool_use: ";
 pub const truncated_note_prefix = "Note: The file ";
 pub const image_source_prefix = "[Image: source: ";
 pub const invalid_image_prefix = "The image `";
+
+pub fn isPdfReference(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "Note: `") and std.mem.find(u8, text, "` is a PDF file with ") != null;
+}
 
 pub const Range = struct {
     /// 1-based starting line.
@@ -67,6 +72,7 @@ pub const CollectOptions = struct {
     /// baseline from `scope.read_state`, or null.
     already_read: []const ?i64,
     access: Engine.Access,
+    env: *const std.process.Environ.Map,
     cancel: *const c.Cancel,
     /// Working directory for relative `[Image: source: ...]` display paths.
     cwd: []const u8 = "",
@@ -385,6 +391,51 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
             });
             try newly_full.put(a, m.path, timestamp);
             try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+            continue;
+        }
+        if (pdf_mod.isExtension(ext)) {
+            const pdf_timeout_ms: i64 = if (opts.budget_ms > 0) blk: {
+                const rem_ns = deadline_ns - util.nowNs(io);
+                if (rem_ns <= 0) break;
+                break :blk @max(@as(i64, @intCast(@divTrunc(rem_ns, std.time.ns_per_ms))), 1);
+            } else pdf_mod.default_timeout_ms;
+            switch (try pdf_mod.read(a, io, opts.env, m.path, .{
+                .timeout_ms = pdf_timeout_ms,
+                .cancel = opts.cancel,
+            })) {
+                .canceled => break,
+                .not_found, .not_directory, .access_denied, .stat_failed => continue,
+                .reference => |r| {
+                    const kb = @as(f64, @floatFromInt(r.original_size)) / 1024.0;
+                    try blocks.append(a, textBlock(try std.fmt.allocPrint(
+                        a,
+                        "Note: `{s}` is a PDF file with {d} pages ({d:.1} KB). Please use the FileRead tool with page range parameters to read specific sections.\n",
+                        .{ m.path, r.page_count, kb },
+                    )));
+                    try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+                },
+                .text => |r| {
+                    try blocks.append(a, textBlock(try formatFileBlock(a, m.path, null, r.content)));
+                    try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+                    const timestamp = if (r.mtime_ms != 0) r.mtime_ms else mtime_ms;
+                    try reads.append(a, .{
+                        .path = m.path,
+                        .state = .{
+                            .hash = text_file.hash(r.content),
+                            .mtime_ms = timestamp,
+                            .offset = null,
+                            .limit = null,
+                            .full = !r.truncated,
+                        },
+                    });
+                    if (!r.truncated) try newly_full.put(a, m.path, timestamp);
+                },
+                .err => |e| {
+                    const msg = try std.fmt.allocPrint(a, "Failed to read PDF: {s}", .{e.message});
+                    try blocks.append(a, textBlock(try formatFileBlock(a, m.path, null, msg)));
+                    try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
+                },
+            }
             continue;
         }
         if (read_tool.listed(&read_tool.unsupported_extensions, ext)) {
@@ -748,7 +799,27 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/photo.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/corrupt.png", .data = "not a png" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/spec.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/big.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/empty.pdf", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/nb.ipynb", .data = "{\"cells\":[]}" });
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdfinfo", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\[ "$1" = "--" ] && shift
+        \\case "$1" in
+        \\  *big.pdf) printf 'Pages: 15\n' ;;
+        \\  *) printf 'Pages: 1\n' ;;
+        \\esac
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftotext", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\printf 'PDF-INLINE-OK\n\f'
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try t.env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{base}));
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/archive.zip", .data = "PK\x03\x04" });
     try tmp.dir.writeFile(io, .{ .sub_path = "outside/private.txt", .data = "OUTSIDE-SECRET" });
     try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ outside, "private.txt" }), "ws/escape_link", .{});
@@ -794,7 +865,7 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
             }
             const access = Engine.Access.init(eng, sc);
             defer access.deinit();
-            return collect(al, i_o, .{ .mentions = mentions, .already_read = already, .access = access, .cancel = &sc.cancel, .cwd = sc.cwd });
+            return collect(al, i_o, .{ .mentions = mentions, .already_read = already, .access = access, .env = sc.rt.env, .cancel = &sc.cancel, .cwd = sc.cwd });
         }
     }.run;
 
@@ -845,12 +916,18 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     for (img_res.reads) |r| try scope.read_state.put(r.path, r.state);
     try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@photo.png")).blocks.len);
 
-    // Unsupported PDF/notebooks report an explicit notice and do not enter read_state.
-    const unsup = try runOne(a, io, engine, scope, home, "@spec.pdf @nb.ipynb");
-    try std.testing.expectEqual(2, unsup.blocks.len);
-    try std.testing.expectEqual(0, unsup.reads.len);
-    try std.testing.expect(std.mem.find(u8, unsup.blocks[0].text.text, "Reading .pdf files is not supported by qodercli-zig.") != null);
-    try std.testing.expect(std.mem.find(u8, unsup.blocks[1].text.text, "Reading .ipynb files is not supported by qodercli-zig.") != null);
+    // PDF attaches extracted text (small), reference notice (>10 pages), or error note; notebooks remain unsupported.
+    const pdf_and_nb = try runOne(a, io, engine, scope, home, "@spec.pdf @big.pdf @empty.pdf @nb.ipynb");
+    try std.testing.expectEqual(4, pdf_and_nb.blocks.len);
+    try std.testing.expectEqual(1, pdf_and_nb.reads.len);
+    try std.testing.expect(pdf_and_nb.reads[0].state.full);
+    try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[0].text.text, "PDF-INLINE-OK") != null);
+    try std.testing.expect(isPdfReference(pdf_and_nb.blocks[1].text.text));
+    try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[1].text.text, "15 pages") != null);
+    try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[2].text.text, "Failed to read PDF: PDF file is empty.") != null);
+    try std.testing.expect(std.mem.find(u8, pdf_and_nb.blocks[3].text.text, "Reading .ipynb files is not supported by qodercli-zig.") != null);
+    for (pdf_and_nb.reads) |r| try scope.read_state.put(r.path, r.state);
+    try std.testing.expectEqual(0, (try runOne(a, io, engine, scope, home, "@spec.pdf")).blocks.len);
 
     // Token truncation on bare CJK file matches QC (702 lines of 30 CJK chars).
     var cjk: std.ArrayList(u8) = .empty;

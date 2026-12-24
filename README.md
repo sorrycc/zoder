@@ -53,7 +53,8 @@ and the hooks and MCP servers that a project configures run by themselves (stder
 names them), so do not run it in a repository you do not trust.
 
 Sessions, task lists, long tool output and saved rules are in `~/.qodercli-zig`
-(`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read.
+(`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read. Reading `.pdf` files
+uses Poppler (`pdfinfo` and `pdftotext`) when installed.
 
 | Exit code | Meaning |
 |---|---|

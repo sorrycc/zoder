@@ -60,6 +60,7 @@ pub const schema = @import("tools/schema.zig");
 pub const spill = @import("tools/spill.zig");
 pub const ToolHost = @import("tools/Host.zig");
 pub const text_file = @import("tools/text_file.zig");
+pub const pdf_tool = @import("tools/pdf.zig");
 pub const read_tool = @import("tools/read.zig");
 pub const write_tool = @import("tools/write.zig");
 pub const edit_tool = @import("tools/edit.zig");
