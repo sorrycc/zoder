@@ -104,7 +104,14 @@ pub const Cache = struct {
             try entry.strips.append(c.gpa, strip);
             return;
         }
-        if (c.entries.items.len >= max_scopes) {
+        const owned = try c.gpa.dupe(u8, key);
+        errdefer c.gpa.free(owned);
+        var strips: std.ArrayList(Strip) = .empty;
+        errdefer strips.deinit(c.gpa);
+        try strips.append(c.gpa, strip);
+        if (c.entries.items.len < max_scopes) {
+            try c.entries.ensureUnusedCapacity(c.gpa, 1);
+        } else {
             var victim: usize = 0;
             for (c.entries.items, 0..) |e, i| {
                 if (e.last_used < c.entries.items[victim].last_used) victim = i;
@@ -113,12 +120,7 @@ pub const Cache = struct {
             c.entries.items[victim].strips.deinit(c.gpa);
             _ = c.entries.swapRemove(victim);
         }
-        const owned = try c.gpa.dupe(u8, key);
-        errdefer c.gpa.free(owned);
-        var strips: std.ArrayList(Strip) = .empty;
-        errdefer strips.deinit(c.gpa);
-        try strips.append(c.gpa, strip);
-        try c.entries.append(c.gpa, .{ .key = owned, .last_used = c.clock, .strips = strips });
+        c.entries.appendAssumeCapacity(.{ .key = owned, .last_used = c.clock, .strips = strips });
     }
 
     fn find(c: *Cache, key: []const u8) ?*Entry {
@@ -335,14 +337,14 @@ pub fn thinkingRejection(arena: Allocator, info: ErrorInfo) Allocator.Error!?Rej
         const prefix = raw[0..colon];
         if (messages_wire.parseMessagesContentCoord(prefix) != null) {
             pos_coord = prefix;
-            after_pos = std.mem.trimStart(u8, raw[colon + 1 ..], " \t\r\n");
+            after_pos = std.mem.trimStart(u8, raw[colon + 1 ..], " \t\r\n\x0b\x0c");
         }
     }
 
     const message = try stripQuotes(arena, after_pos);
     if (structured == null and !matchesPlainTextPrefix(message)) return null;
 
-    const header = info.thinking_prefix_mismatch;
+    const header: ?[]const u8 = if (info.thinking_prefix_mismatch) |h| (if (h.len > 0) h else null) else null;
     const location: ?[]const u8 = header orelse if (structured != null and pos_coord != null)
         try std.fmt.allocPrint(arena, "block={s}", .{pos_coord.?})
     else
@@ -366,8 +368,13 @@ fn parseStructuredMessage(arena: Allocator, body: ?[]const u8) ?[]const u8 {
     if (parsed != .object) return null;
     const inner = json.get(parsed, "error") orelse .null;
     const envelope = if (inner == .object) inner else parsed;
-    const msg = json.get(envelope, "message") orelse json.get(parsed, "message") orelse return null;
-    return json.asStr(msg);
+    if (json.get(envelope, "message")) |m| {
+        if (json.asStr(m)) |s| return s;
+    }
+    if (json.get(parsed, "message")) |m| {
+        if (json.asStr(m)) |s| return s;
+    }
+    return null;
 }
 
 fn stripQuotes(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
@@ -682,6 +689,22 @@ test "thinking recovery: classifies recognised errors and ignores unrelated 400s
     })).?;
     try testing.expectEqual(Reason.signature, plain_ok.reason);
     try testing.expect(plain_ok.location == null);
+
+    // Explicit null error.message falls back to root message; empty mismatch header is ignored.
+    const fallback_msg = (try thinkingRejection(a, .{
+        .kind = .invalid_request,
+        .status = 400,
+        .body = "{\"error\":{\"message\":null},\"message\":\"messages.1.content.0: Invalid signature in thinking block\"}",
+        .thinking_prefix_mismatch = "",
+    })).?;
+    try testing.expectEqual(Reason.signature, fallback_msg.reason);
+    try testing.expectEqualStrings("block=messages.1.content.0", fallback_msg.location.?);
+    try testing.expect((try thinkingRejection(a, .{
+        .kind = .invalid_request,
+        .status = 400,
+        .body = "{\"message\":\"The block is bound to a different conversation.\"}",
+        .thinking_prefix_mismatch = "",
+    })) == null);
 
     // Negative cases: echoed debug fields, unrelated 400s, non-400 statuses, multi-line plain text.
     const negatives = [_]ErrorInfo{

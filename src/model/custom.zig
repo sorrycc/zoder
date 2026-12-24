@@ -133,6 +133,7 @@ const Run = struct {
         };
         const rng: std.Random.IoSource = .{ .io = r.http.io };
         var state: retry.AttemptState = .{ .max_attempts = r.max_attempts };
+        var exposed = false;
         while (true) : (state.attempt += 1) {
             var act: transport.Activity = .init(r.http.io);
             var attempt: Attempt = .{
@@ -153,13 +154,15 @@ const Run = struct {
 
             const failure = try attempt.settle(outcome) orelse return;
             var e = failure.describe;
+            if (attempt.had_payload) exposed = true;
             state.had_payload = attempt.had_payload;
             state.unsafe_payload = attempt.unsafe_payload;
             state.delivered_tool = attempt.delivered_tool;
             state.stop_reason = attempt.g.stop_reason;
             const stop_blocks = if (state.stop_reason) |sr| (sr == .refusal or sr == .max_tokens) else false;
             if (!failure.canceled and
-                !attempt.had_payload and
+                !r.req.cancel.requested() and
+                !exposed and
                 !attempt.delivered_tool and
                 !stop_blocks and
                 state.attempt < state.max_attempts)
@@ -984,6 +987,20 @@ test "provider: anthropic thinking recovery strips rejected blocks immediately a
         try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
         try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .message_complete);
         try std.testing.expectEqualStrings(h.mock.bodies.items[0], h.mock.bodies.items[2]);
+    }
+    // reasoning-only EOF on attempt 1 exposes output, so attempt 2 must not run thinking recovery
+    {
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{ .body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"c\"}}\n\n" ++
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" ++
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n" },
+            rej_400,
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s-exp", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
     }
     // oversized (>2048-byte) mismatch header is ignored, so short binding does not recover
     {

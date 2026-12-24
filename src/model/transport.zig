@@ -714,19 +714,21 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
 fn thinkingMismatchHeader(arena: Allocator, head: *const http.Client.Response.Head, status: u16) Allocator.Error!?[]const u8 {
     if (status != 400) return null;
     var out: std.ArrayList(u8) = .empty;
+    var seen = false;
     var it = head.iterateHeaders();
     while (it.next()) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "anthropic-thinking-prefix-mismatch")) continue;
         const val = util.trimSpace(h.value);
-        if (out.items.len > 0) {
+        if (seen) {
             if (out.items.len + 2 + val.len > max_thinking_mismatch_header) return null;
             try out.appendSlice(arena, ", ");
         } else if (val.len > max_thinking_mismatch_header) {
             return null;
         }
+        seen = true;
         try out.appendSlice(arena, val);
     }
-    return if (out.items.len > 0) out.items else null;
+    return if (seen and out.items.len > 0) out.items else null;
 }
 
 // ---- tests -------------------------------------------------------------------
