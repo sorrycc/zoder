@@ -193,6 +193,8 @@ pub const FileState = struct {
         full: bool,
         /// Changed by a hook or the user, or its output was truncated.
         not_in_context: bool = false,
+        /// Restored from a transcript message timestamp where raw bytes/hash were not recorded.
+        from_transcript: bool = false,
     };
 
     pub fn init(gpa: Allocator) FileState {

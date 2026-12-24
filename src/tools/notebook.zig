@@ -120,13 +120,7 @@ fn processCell(a: Allocator, raw: json.Value, index: usize, code_language: []con
         break :blk try std.fmt.allocPrint(a, "cell-{d}", .{index});
     };
     const execution_count: ?i64 = if (is_code) blk: {
-        const ec = json.get(raw, "execution_count") orelse break :blk null;
-        const n: i64 = switch (ec) {
-            .integer => |i| i,
-            .float => |f| if (std.math.isFinite(f)) @intFromFloat(f) else 0,
-            .number_string => |s| std.fmt.parseInt(i64, s, 10) catch 0,
-            else => 0,
-        };
+        const n = json.intOr(raw, "execution_count", 0);
         break :blk if (n != 0) n else null;
     } else null;
 
@@ -341,14 +335,9 @@ pub fn renderContent(a: Allocator, cells: []const Cell, offset_or_limit: bool) A
         if (cell.outputs) |outputs| {
             for (outputs) |o| {
                 if (o.text.len > 0) {
-                    if (has_current) {
-                        try current.append(a, '\n');
-                        try current.appendSlice(a, o.text);
-                    } else {
-                        try current.append(a, '\n');
-                        try current.appendSlice(a, o.text);
-                        has_current = true;
-                    }
+                    try current.append(a, '\n');
+                    try current.appendSlice(a, o.text);
+                    has_current = true;
                 }
             }
             for (outputs) |o| {
@@ -573,6 +562,11 @@ test "notebook: parseForRead, formatting, outputs, and large output threshold" {
         "Outputs are too large to include. Use the available shell tool with: cat <notebook_path> | jq '.cells[0].outputs'",
         big_cells[0].outputs.?[0].text,
     );
+
+    // Huge finite float execution_count clamps without panicking.
+    const huge_ec = try parseForRead(a, "{\"cells\":[{\"cell_type\":\"code\",\"source\":\"x\",\"execution_count\":1e30}]}");
+    try testing.expectEqual(@as(usize, 1), huge_ec.len);
+    try testing.expect(huge_ec[0].execution_count != null);
 }
 
 test "notebook: image outputs validate through base/image.zig" {

@@ -106,7 +106,23 @@ fn remember(s: *State, _: *c.ToolResult) void {
 
 fn checkOnly(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     defer s.access.deinit();
-    return checkBaseline(s, a);
+    if (try checkBaseline(s, a)) |err| return err;
+    return switch (try checkAccess(s, a)) {
+        .problem => |err| err,
+        .real => null,
+    };
+}
+
+const AccessCheck = union(enum) { problem: c.ToolResult, real: []const u8 };
+
+fn checkAccess(s: *State, a: Allocator) Allocator.Error!AccessCheck {
+    const io = s.host.rt.io;
+    const facts = try paths.resolve(a, io, s.path);
+    const real = facts.real orelse return .{ .problem = try Host.failed(a, true, "ELOOP: too many symbolic links encountered, open '{s}'", .{s.path}) };
+    if (try s.access.read(a, facts) == .denied) {
+        return .{ .problem = Host.failure(a, "File is covered by a Read deny rule in your permission settings and cannot be edited.", false) };
+    }
+    return .{ .real = real };
 }
 
 fn checkBaseline(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
@@ -132,13 +148,12 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
 
     if (try checkBaseline(s, a)) |err| return err;
 
-    const facts = try paths.resolve(a, io, s.path);
-    const real = facts.real orelse return try Host.failed(a, true, "ELOOP: too many symbolic links encountered, open '{s}'", .{s.path});
-    if (try s.access.read(a, facts) == .denied) {
-        return Host.failure(a, "File is covered by a Read deny rule in your permission settings and cannot be edited.", false);
-    }
+    const real = switch (try checkAccess(s, a)) {
+        .problem => |err| return err,
+        .real => |r| r,
+    };
 
-    const old = text_file.read(a, io, s.path) catch |e| return switch (e) {
+    const old = text_file.read(a, io, real) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.NotFound, error.NotDirectory => try Host.failed(a, true, "ENOENT: no such file or directory, open '{s}'", .{s.path}),
         error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read", .{}),
@@ -185,27 +200,27 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const cell_type_raw = json.str(s.call.input, "cell_type");
     const cell_type: ?[]const u8 = if (cell_type_raw.len > 0) cell_type_raw else null;
 
-    var cell_index: isize = 0;
+    var target_idx: ?usize = 0;
     if (cell_id) |cid| {
-        var found: isize = -1;
+        var found: ?usize = null;
         for (cells.items, 0..) |cell, idx| {
             if (cell == .object) {
                 if (json.get(cell, "id")) |id_val| {
                     if (id_val == .string and std.mem.eql(u8, id_val.string, cid)) {
-                        found = @intCast(idx);
+                        found = idx;
                         break;
                     }
                 }
             }
         }
-        if (found == -1) {
-            if (notebook.parseCellId(cid)) |parsed| found = @intCast(parsed);
-        }
-        cell_index = found;
-        if (has_explicit_insert) cell_index += 1;
+        if (found == null) found = notebook.parseCellId(cid);
+        target_idx = if (has_explicit_insert)
+            if (found) |idx| idx +| 1 else 0
+        else
+            found;
     }
 
-    if (cell_index < 0 or (!has_explicit_insert and cell_index >= @as(isize, @intCast(cells.items.len)))) {
+    if (target_idx == null or (!has_explicit_insert and target_idx.? >= cells.items.len)) {
         const msg = if (cell_id) |cid| blk: {
             if (notebook.parseCellId(cid)) |parsed| {
                 break :blk try std.fmt.allocPrint(a, "Cell with index {d} does not exist in notebook.", .{parsed});
@@ -227,18 +242,18 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         }
     }
 
-    const target_idx: usize = @intCast(cell_index);
-    const old_cell_source: []const u8 = if (mode != .insert and target_idx < cells.items.len)
-        try notebook.cellSourceText(a, cells.items[target_idx])
+    const resolved_idx: usize = target_idx.?;
+    const old_cell_source: []const u8 = if (mode != .insert and resolved_idx < cells.items.len)
+        try notebook.cellSourceText(a, cells.items[resolved_idx])
     else
         "";
 
     switch (mode) {
         .delete => {
-            _ = cells.orderedRemove(target_idx);
+            _ = cells.orderedRemove(resolved_idx);
         },
         .insert => {
-            const insert_at = @min(target_idx, cells.items.len);
+            const insert_at = @min(resolved_idx, cells.items.len);
             const new_cell = if (cell_type != null and std.mem.eql(u8, cell_type.?, "markdown"))
                 try json.object(a, .{
                     .cell_type = "markdown",
@@ -258,7 +273,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
             try cells.insert(insert_at, new_cell);
         },
         .replace => {
-            const cell = &cells.items[target_idx];
+            const cell = &cells.items[resolved_idx];
             if (cell.* != .object) return Host.failure(a, "Notebook is not valid JSON.", true);
             try cell.object.put(a, "source", .{ .string = new_source });
             if (std.mem.eql(u8, json.str(cell.*, "cell_type"), "code")) {
@@ -276,6 +291,10 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const fmt = notebook.detectFormat(old.content);
     const updated_content = try notebook.stringifyNotebook(a, root, fmt);
     const encoded = try text_file.encode(a, updated_content, old);
+    const now_real = (try paths.resolve(a, io, s.path)).real orelse "";
+    if (!std.mem.eql(u8, now_real, real)) {
+        return Host.failure(a, "File has been modified since read. Read it again before editing.", false);
+    }
     const mtime = text_file.replace(a, io, real, encoded, old) catch |e| {
         const message = try text_file.describeWrite(a, s.path, e);
         return Host.failure(a, message, e != error.Changed);
@@ -478,12 +497,41 @@ test "notebook_edit: replace, insert, delete, preservation, and staleness" {
     try testing.expect(!del.is_error);
     try testing.expectEqualStrings("Deleted cell cell-0", del.content.string);
 
-    // Out-of-bounds cell index fails without changing file.
+    // Out-of-bounds cell index (including > maxInt(isize)) fails cleanly without panic or modifying the file.
     const before_err = try tmp.dir.readFileAlloc(io, "nb.ipynb", a, .limited(64 * 1024));
-    call.input = try json.object(a, .{ .notebook_path = nb_path, .cell_id = "cell-9", .new_source = "x" });
-    s = state(&host, &call);
-    const oob = (try work(&s, a)).?;
-    try testing.expect(oob.is_error);
-    try testing.expect(std.mem.find(u8, oob.content.string, "Cell with index 9 does not exist in notebook.") != null);
+    for ([_][]const u8{ "cell-9", "cell-9223372036854775808", "cell-18446744073709551615" }) |bad_id| {
+        call.input = try json.object(a, .{ .notebook_path = nb_path, .cell_id = bad_id, .new_source = "x" });
+        s = state(&host, &call);
+        const oob = (try work(&s, a)).?;
+        try testing.expect(oob.is_error);
+        try testing.expect(std.mem.find(u8, oob.content.string, "does not exist in notebook.") != null);
+    }
     try testing.expectEqualStrings(before_err, try tmp.dir.readFileAlloc(io, "nb.ipynb", a, .limited(64 * 1024)));
+
+    // Huge cell-N in insert mode saturates to end without overflow panic.
+    call.input = try json.object(a, .{ .notebook_path = nb_path, .cell_id = "cell-18446744073709551615", .edit_mode = "insert", .cell_type = "code", .new_source = "end = 1" });
+    s = state(&host, &call);
+    var ins_end = (try work(&s, a)).?;
+    remember(&s, &ins_end);
+    try testing.expect(!ins_end.is_error);
+
+    // Read-denied notebook is rejected in preflight before permission prompt.
+    const engine = try Engine.init(t.rt, .{
+        .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = root,
+        .data = .{ .root = root, .project = root },
+        .config_dir_name = ".qoder",
+        .disallowed = &.{"Read(/nb.ipynb)"},
+    });
+    defer engine.deinit();
+    host.engine = engine;
+    scope.parent = null;
+    scope.declared_permission_mode = null;
+    scope.session_id = "test";
+    scope.workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+    call.input = try json.object(a, .{ .notebook_path = nb_path, .cell_id = "c1", .new_source = "blocked" });
+    s = state(&host, &call);
+    const denied = (try checkOnly(&s, a)).?;
+    try testing.expect(denied.is_error);
+    try testing.expect(std.mem.find(u8, denied.content.string, "Read deny rule") != null);
 }

@@ -108,8 +108,10 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     // cut by the default limit does not.
     const unread = last == null or (!last.?.full and last.?.limit == null);
     // Only a changed time makes the content worth comparing. It can also be
-    // older: `mv` and `cp -p` bring their own.
-    if (unread or old.mtime_ms != last.?.mtime_ms) {
+    // older: `mv` and `cp -p` bring their own. Transcript-restored notebook
+    // baselines hold message time without raw JSON hash, so <= counts as fresh.
+    const mtime_changed = if (last) |l| (if (l.from_transcript) old.mtime_ms > l.mtime_ms else old.mtime_ms != l.mtime_ms) else true;
+    if (unread or mtime_changed) {
         const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(old.content)) else false;
         const is_ipynb = notebook.isExtension(std.fs.path.extension(s.path));
         if (!same and !(last == null and answer == .automatic and !is_ipynb)) return .{ .problem = if (unread)
@@ -192,4 +194,28 @@ test "write: existing .ipynb requires prior read even when auto-allowed" {
     call.input = try json.object(a, .{ .file_path = fresh, .content = "{\"cells\":[]}" });
     s = state(&host, &call);
     try std.testing.expect((try checkOnly(&s, a)) == null);
+
+    // Transcript-restored notebook Read baseline (message timestamp >= disk mtime, placeholder hash) allows Write.
+    const st_existing = try tmp.dir.statFile(io, "existing.ipynb", .{});
+    try scope.read_state.put(existing, .{
+        .hash = text_file.hash(""),
+        .mtime_ms = st_existing.mtime.toMilliseconds() + 50,
+        .full = true,
+        .from_transcript = true,
+    });
+    call.input = try json.object(a, .{ .file_path = existing, .content = "{\"cells\":[]}" });
+    s = state(&host, &call);
+    try std.testing.expect((try checkOnly(&s, a)) == null);
+
+    // If disk mtime is strictly newer than the transcript timestamp, Write still refuses as stale.
+    try scope.read_state.put(existing, .{
+        .hash = text_file.hash(""),
+        .mtime_ms = st_existing.mtime.toMilliseconds() - 50,
+        .full = true,
+        .from_transcript = true,
+    });
+    s = state(&host, &call);
+    const stale = (try checkOnly(&s, a)).?;
+    try std.testing.expect(stale.is_error);
+    try std.testing.expect(std.mem.find(u8, stale.content.string, "File has been modified since it was last read") != null);
 }

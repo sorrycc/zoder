@@ -48,7 +48,6 @@ pub const binary_extensions = [_][]const u8{
     ".7z",  ".a",   ".bin", ".bmp", ".bz2", ".class", ".dat", ".dll", ".doc", ".docx", ".dylib", ".exe", ".gz",   ".jar", ".lib",  ".o",
     ".obj", ".odp", ".ods", ".odt", ".ppt", ".pptx",  ".pyc", ".pyo", ".rar", ".so",   ".tar",   ".war", ".wasm", ".xls", ".xlsx", ".zip",
 };
-pub const unsupported_extensions = [_][]const u8{};
 
 pub fn listed(list: []const []const u8, s: []const u8) bool {
     for (list) |x| if (std.ascii.eqlIgnoreCase(x, s)) return true;
@@ -81,8 +80,6 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
         if (parsed.last) |last| if (last - parsed.first >= pdf_mod.max_pages_per_read)
             return std.fmt.allocPrint(call.arena, "Page range exceeds maximum of {d} pages per request.", .{pdf_mod.max_pages_per_read}) catch "Page range exceeds maximum.";
     }
-    if (listed(&unsupported_extensions, ext))
-        return std.fmt.allocPrint(call.arena, "Reading {s} files is not supported by qodercli-zig.", .{ext}) catch "Reading this kind of file is not supported.";
     return null;
 }
 

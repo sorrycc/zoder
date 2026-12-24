@@ -438,12 +438,6 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
             }
             continue;
         }
-        if (read_tool.listed(&read_tool.unsupported_extensions, ext)) {
-            const msg = try std.fmt.allocPrint(a, "Reading {s} files is not supported by qodercli-zig.", .{ext});
-            try blocks.append(a, textBlock(try formatFileBlock(a, m.path, null, msg)));
-            try recordMentionedPath(a, &seen_mentioned, &mentioned_paths, m.path);
-            continue;
-        }
         if (read_tool.listed(&read_tool.binary_extensions, ext)) continue;
 
         if (m.range == null and st.size > read_tool.max_output_bytes) continue;

@@ -209,8 +209,8 @@ pub fn restoreFiles(state: *c.FileState, entries: []const c.Entry) error{OutOfMe
                 const structured = r.structured orelse continue;
                 const file = json.get(structured, "file") orelse continue;
                 if (std.mem.eql(u8, json.str(structured, "type"), "notebook")) {
-                    // Notebooks are always read in full.
-                    try state.put(path, .{ .hash = text_file.hash(""), .mtime_ms = r.time_ms, .full = true });
+                    // Notebooks are always read in full; raw JSON bytes are not stored in the transcript.
+                    try state.put(path, .{ .hash = text_file.hash(""), .mtime_ms = r.time_ms, .full = true, .from_transcript = true });
                     continue;
                 }
                 const whole = json.int(file, "startLine") == 1 and json.int(file, "numLines") == json.int(file, "totalLines");
