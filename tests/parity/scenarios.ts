@@ -25,7 +25,7 @@ export interface Scenario {
   /** Shell script run in the working directory before the test. */
   setup?: string;
   /** Sent once the first request has been received. */
-  signal?: 'SIGINT' | 'SIGTERM';
+  signal?: 'SIGINT' | 'SIGTERM' | 'SIGHUP';
   /** Exact number of model requests. */
   requests?: number;
   /** Paths of intended differences, each explained in ALLOWED_DIFFS.md. */
@@ -327,7 +327,12 @@ export const scenarios: Scenario[] = [
   { name: 'cut-complete-tool', differs: ['stdout', 'request'], args: ['-p', 'hi'], provider: claude, replies: [{ body: messages.start() + messages.tool(0, 'toolu_1', 'Nope', '{"a":1}') }, { body: messages.start() + messages.text(0, 'hello') + messages.end() }], exit: 0 },
   { name: 'sigint', args: ['-p', 'hi'], replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGINT', exit: 130 },
   { name: 'sigterm', args: ['-p', 'hi'], replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGTERM', exit: 143 },
+  { name: 'sighup', args: ['-p', 'hi'], replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGHUP', exit: 129 },
   { name: 'sigint-early', args: ['-p', 'hi'], replies: [{ body: '', hang: true }], signal: 'SIGINT', exit: 130 },
+  { name: 'sighup-early', args: ['-p', 'hi'], replies: [{ body: '', hang: true }], signal: 'SIGHUP', exit: 129 },
+  { name: 'sighup-json', args: ['-p', 'hi'], format: 'json', replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGHUP', exit: 129 },
+  { name: 'sighup-text', args: ['-p', 'hi'], format: 'text', replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGHUP', exit: 129 },
+  { name: 'sighup-hook', unordered: true, args: hooked, settings: hooks({ SessionEnd: [sh('cat')] }), replies: [{ body: chat.text('partial'), hang: true }], signal: 'SIGHUP', exit: 129 },
   { name: 'bad-option', args: ['-p', 'hi', '--nope'], replies: [hello], exit: 1, requests: 0 },
   { name: 'bad-flag-value', args: ['-p', 'hi', '--yolo=false'], replies: [hello], exit: 1, requests: 0 },
   { name: 'bad-cwd', differs: ['stderr'], args: ['-p', 'hi', '-w', 'nope'], replies: [hello], exit: 42, requests: 0 },

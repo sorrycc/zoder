@@ -73,7 +73,7 @@ Reading `.pdf` files uses Poppler (`pdfinfo` and `pdftotext`) when installed.
 | 0 | Success |
 | 1 | The run or the arguments failed |
 | 42 | No input, no usable model, no such session, or no such working directory |
-| 130, 143 | Stopped by SIGINT, SIGTERM |
+| 129, 130, 143 | Stopped by SIGHUP, SIGINT, SIGTERM |
 
 ## MCP servers, hooks and skills
 

@@ -848,7 +848,7 @@ const App = struct {
             rt.pumpOnce();
             rt.cancelTimer(id);
         }
-        if (session.abandoned_reader or session.stuck or (controlled and !control.finishInput())) {
+        if (session.abandoned_reader or session.stuck or mcp.running() or (controlled and !control.finishInput())) {
             app.leave_now = true;
             return code;
         }

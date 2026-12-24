@@ -178,6 +178,7 @@ pub const oauth_flow = @import("mcp/oauth/Flow.zig");
 pub const policy = @import("protocol/policy.zig");
 pub const named_asker = @import("cli/named_asker.zig");
 pub const exit_code = @import("cli/exit_code.zig");
+pub const signals = @import("cli/signals.zig");
 pub const mcp_command = @import("cli/mcp_command.zig");
 
 test {

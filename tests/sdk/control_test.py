@@ -19,7 +19,7 @@ for argument in sys.argv[1:]:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import BINARY, FakeModel  # noqa: E402
 
-GROUPS = ("basic", "turns", "permission", "hooks", "policy", "sdk_mcp", "skills", "agents", "background", "oauth")
+GROUPS = ("basic", "turns", "permission", "hooks", "policy", "sdk_mcp", "skills", "agents", "background", "oauth", "sighup")
 WORKERS = 6
 # For the whole run; a case that hangs must not block the report.
 LIMIT = 55

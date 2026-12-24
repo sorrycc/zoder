@@ -240,7 +240,7 @@ def test_input_ends_while_messages_wait(model):
 
 
 def test_signals(model):
-    for number, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+    for number, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
         with Session(model, [tools(("Bash", {"command": "sleep 30 & sleep 30"}))], args=["--yolo"]) as s:
             s.init()
             s.user("go")
@@ -261,10 +261,11 @@ def working_directory(pid):
 
 
 def test_signal_while_idle(model):
-    with Session(model) as s:
-        s.init()
-        os.kill(s.process.pid, signal.SIGTERM)
-        s.exit(143, 4)
+    for number, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+        with Session(model) as s:
+            s.init()
+            os.kill(s.process.pid, number)
+            s.exit(code, 4)
 
 
 def test_reader_leaves(model):

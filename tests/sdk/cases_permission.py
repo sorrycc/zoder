@@ -163,7 +163,8 @@ def test_interrupt_during_the_recheck(model):
 
 
 def test_signal_during_the_recheck(model):
-    recheck_race(model, lambda s: os.kill(s.process.pid, signal.SIGTERM), 143)
+    for number, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+        recheck_race(model, lambda s, n=number: os.kill(s.process.pid, n), code)
 
 
 def test_end_of_input_during_the_recheck(model):

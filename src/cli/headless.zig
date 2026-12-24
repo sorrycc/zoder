@@ -139,6 +139,7 @@ pub const Driver = struct {
 };
 
 const max_title_bytes = 1000;
+const store_flush_ms = 500;
 
 pub const Session = struct {
     rt: *Runtime,
@@ -202,6 +203,8 @@ pub const Session = struct {
     abandoned_reader: bool = false,
     /// Background tasks did not end in time: the same.
     stuck: bool = false,
+    /// Set by the final transcript flush barrier.
+    store_flushed: bool = false,
 
     pub fn init(s: *Session, rt: *Runtime, svc: *const c.Services, emitter: *Emitter, scope: *c.Scope, o: Options) void {
         s.* = .{
@@ -284,8 +287,14 @@ pub const Session = struct {
         } else if (s.o.args.input_format == .@"stream-json") try s.runLines() else try s.runText();
         try s.windDown();
         s.o.hooks.endBackground();
+        try s.flushStore();
         try s.end();
         if (s.emitter.format == .json) if (s.result) |*r| s.emitter.emit(s.scope, .{ .result = r });
+        return s.finalExitCode(signals.received());
+    }
+
+    fn finalExitCode(s: *Session, sig: ?u8) u8 {
+        if (sig) |code| return code;
         if (s.emitter.oversized) {
             s.say("Error: an output line is larger than {d} MiB.", .{Emitter.max_frame_bytes >> 20});
             return exit_code.failure;
@@ -295,8 +304,25 @@ pub const Session = struct {
             return exit_code.failure;
         }
         if (s.emitter.broken) return exit_code.success; // the reader left; nothing went wrong here
-        if (signals.received()) |code| return code;
         return s.fatal orelse if (s.failed) exit_code.failure else exit_code.success;
+    }
+
+    fn onStoreFlushed(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
+        @as(*Session, @ptrCast(@alignCast(ctx.?))).store_flushed = true;
+    }
+
+    /// Bounded transcript flush before SessionEnd hooks and exit, so buffered
+    /// entries are durable even when `app.leave_now` skips `store.deinit()`.
+    fn flushStore(s: *Session) error{OutOfMemory}!void {
+        s.store_flushed = false;
+        const log = s.o.store.log();
+        log.vtable.barrier(log.ptr, .{ .ctx = s, .func = onStoreFlushed });
+        const limit = util.monoMs(s.rt.io) + store_flush_ms;
+        while (!s.store_flushed and util.monoMs(s.rt.io) < limit) {
+            const id = try s.rt.after(50, .{});
+            s.rt.pumpOnce();
+            s.rt.cancelTimer(id);
+        }
     }
 
     pub fn say(s: *Session, comptime fmt: []const u8, args: anytype) void {
@@ -1529,4 +1555,35 @@ test "headless: slash commands" {
     try std.testing.expect(try commandOf(a, io, skills, &blocks) == .rejected);
     const other = [_]Block{ .{ .text = .{ .text = "/compact" } }, .{ .text = .{ .text = " x" } } };
     try std.testing.expect(try commandOf(a, io, skills, &other) == .none);
+}
+
+test "headless: signal exit code wins over EIO and EPIPE output errors" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var out_buf: [64]u8 = undefined;
+    var out_w: Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err_w: Io.Writer = .fixed(&err_buf);
+    var emitter: Emitter = .{ .rt = t.rt, .writer = &out_w, .format = .@"stream-json", .expose_usage = false };
+    var s: Session = undefined;
+    s.emitter = &emitter;
+    s.o.stderr = &err_w;
+    s.fatal = null;
+    s.failed = false;
+
+    // EIO (closed PTY) during SIGHUP still exits 129 without writing to stderr.
+    emitter.broken = true;
+    emitter.lost = error.InputOutput;
+    try std.testing.expectEqual(exit_code.hangup, s.finalExitCode(exit_code.hangup));
+    try std.testing.expectEqualStrings("", err_w.buffered());
+
+    // EPIPE during SIGHUP still exits 129, not 0.
+    emitter.lost = null;
+    try std.testing.expectEqual(exit_code.hangup, s.finalExitCode(exit_code.hangup));
+
+    // Without a signal, EPIPE exits 0 and disk-full exits 1 with a message.
+    try std.testing.expectEqual(exit_code.success, s.finalExitCode(null));
+    emitter.lost = error.NoSpaceLeft;
+    try std.testing.expectEqual(exit_code.failure, s.finalExitCode(null));
+    try std.testing.expect(std.mem.find(u8, err_w.buffered(), "NoSpaceLeft") != null);
 }
