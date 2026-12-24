@@ -423,6 +423,85 @@ export const scenarios: Scenario[] = [
     use(['Grep', { pattern: '[\\r\\n]\\r', path: 'only', output_mode: 'content' }]),
     use(['Grep', { pattern: 'foo\\r\\nbar', path: 'only', output_mode: 'content' }]),
     hello], exit: 0 },
+  { name: 'grep-binary-nul', args: ['-p', 'hi'], setup: `python3 -c '
+import os
+def make_nul(prefix, pos, suffix):
+    body = bytearray(prefix)
+    while len(body) < pos:
+        rem = pos - len(body)
+        if rem >= 80:
+            body.extend(b"a" * 79 + b"\\n")
+        else:
+            body.extend(b"a" * rem)
+    body.append(0)
+    body.extend(suffix)
+    return bytes(body)
+
+os.makedirs("boundary", exist_ok=True)
+open("boundary/before.txt", "wb").write(make_nul(b"needle\\n", 65535, b"\\nneedle_after\\n"))
+open("boundary/at.txt", "wb").write(make_nul(b"needle\\n", 65536, b"\\nneedle_after\\n"))
+open("boundary/eof_before.txt", "wb").write(make_nul(b"needle\\n", 65535, b""))
+open("boundary/eof_at.txt", "wb").write(make_nul(b"needle\\n", 65536, b""))
+open("boundary/real.bin", "wb").write(b"\\x00needle\\n" + b"\\x00" * 1024)
+
+os.makedirs("bom", exist_ok=True)
+open("bom/before.txt", "wb").write(b"\\xef\\xbb\\xbf" + make_nul(b"needle\\n", 65535, b"\\nneedle_after\\n"))
+open("bom/at.txt", "wb").write(b"\\xef\\xbb\\xbf" + make_nul(b"needle\\n", 65536, b"\\nneedle_after\\n"))
+
+os.makedirs("ml", exist_ok=True)
+ml = bytearray(b"START\\nEND\\n")
+ml.extend((b"a" * 99 + b"\\n") * 999)
+ml.extend(b"PRE_NUL\\n")
+ml.extend(b"x" * (100000 - len(ml)))
+ml.extend(b"\\x00ON_NUL\\nAFTER1\\nAFTER2\\n")
+open("ml/late.txt", "wb").write(ml)
+open("ml/early.txt", "wb").write(b"START\\nEND\\n\\x00AFTER1\\nAFTER2\\n")
+open("ml/exp.txt", "wb").write(b"aaa\\x00bbb\\nccc\\nddd\\n")
+
+os.makedirs("u16", exist_ok=True)
+open("u16/le.txt", "wb").write(("needle\\n" + ("a" * 79 + "\\n") * 500).encode("utf-16"))
+open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
+'`, replies: [
+    // Walked boundary: NUL at 65535 is skipped; NUL at 65536 reports matches before NUL + binary note.
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'before.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'at.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'at.txt', output_mode: 'content', '-n': false }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'at.txt', output_mode: 'content', '-C': 1 }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'at.txt', output_mode: 'content', '-o': true }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'at.txt', output_mode: 'files_with_matches' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'at.txt', output_mode: 'count' }]),
+    // NUL at EOF before vs at 64 KiB boundary, and real binary file stays skipped.
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'eof_before.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'eof_at.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary', glob: 'real.bin', output_mode: 'content' }]),
+    // Explicit file with NUL before 64 KiB searches the whole file and reports note without path prefix.
+    use(['Grep', { pattern: 'needle', path: 'boundary/before.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary/before.txt', output_mode: 'files_with_matches' }]),
+    use(['Grep', { pattern: 'needle', path: 'boundary/before.txt', output_mode: 'count' }]),
+    // UTF-8 BOM shifts the 64 KiB boundary and reported offset by 3 bytes.
+    use(['Grep', { pattern: 'needle', path: 'bom', glob: 'before.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'bom', glob: 'at.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'bom/before.txt', output_mode: 'content' }]),
+    // Multiline: single-line pattern vs newline-matching pattern, walked vs explicit, context and -o.
+    use(['Grep', { pattern: 'START\\nEND', path: 'ml', glob: 'early.txt', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: 'START', path: 'ml', glob: 'late.txt', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: 'START', path: 'ml', glob: 'late.txt', output_mode: 'count', multiline: true }]),
+    use(['Grep', { pattern: 'START\\nEND|AFTER1\\nAFTER2', path: 'ml', glob: 'late.txt', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: 'START\\nEND|AFTER1\\nAFTER2', path: 'ml', glob: 'late.txt', output_mode: 'count', multiline: true }]),
+    use(['Grep', { pattern: 'START\\nEND|ON_NUL\\nAFTER1', path: 'ml', glob: 'late.txt', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: 'START\\nEND|ON_NUL\\nAFTER1', path: 'ml', glob: 'late.txt', output_mode: 'count', multiline: true }]),
+    use(['Grep', { pattern: 'PRE_NUL\\n', path: 'ml', glob: 'late.txt', output_mode: 'content', '-A': 2, multiline: true }]),
+    use(['Grep', { pattern: 'AFTER1\\nAFTER2', path: 'ml', glob: 'late.txt', output_mode: 'content', '-B': 2, multiline: true }]),
+    use(['Grep', { pattern: 'START\\nEND|AFTER1\\nAFTER2', path: 'ml', glob: 'late.txt', output_mode: 'content', '-B': 2, multiline: true }]),
+    use(['Grep', { pattern: 'ccc\\nddd', path: 'ml/exp.txt', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: 'bbb\\nccc', path: 'ml/exp.txt', output_mode: 'content', multiline: true }]),
+    use(['Grep', { pattern: 'aaa.*bbb', path: 'ml/exp.txt', output_mode: 'content', '-o': true, multiline: true }]),
+    use(['Grep', { pattern: 'bbb\\nccc', path: 'ml/exp.txt', output_mode: 'content', '-o': true, multiline: true }]),
+    use(['Grep', { pattern: '[\\x09-\\x0b]', path: 'boundary', glob: 'at.txt', output_mode: 'content', '-o': true, multiline: true }]),
+    // UTF-16 LE and BE keep working.
+    use(['Grep', { pattern: 'needle', path: 'u16', glob: 'le.txt', output_mode: 'content' }]),
+    use(['Grep', { pattern: 'needle', path: 'u16', glob: 'be.txt', output_mode: 'content' }]),
+    hello], exit: 0 },
   { name: 'bash-exit', args: ['-p', 'hi', '--yolo'], replies: [
     use(['Bash', { command: 'echo out; echo err >&2; exit 3' }]), use(['Bash', { command: 'echo x | grep y' }]), use(['Bash', { command: 'true' }]), use(['Bash', { command: 'printf "\\n a \\n\\n"' }]), use(['Bash', { command: 'kill -9 $$' }]), use(['Bash', { command: 'sleep 30' }]), hello], exit: 0 },
   { name: 'bash-large', args: ['-p', 'hi', '--yolo'], replies: [use(['Bash', { command: 'seq 1 20000' }]), hello], exit: 0 },

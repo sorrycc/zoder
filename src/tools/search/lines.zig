@@ -28,6 +28,10 @@ pub const Scanner = struct {
     matcher: *regex.Matcher,
     text: []const u8,
     multiline: bool,
+    /// When set in multiline mode, coalesces a match ending in `\n` with a
+    /// match starting on the immediately following line, as ripgrep's
+    /// `MultiLine` searcher does.
+    coalesce_nl: bool = false,
     at: usize = 0,
     /// Line number of `counted`.
     line: usize = 1,
@@ -65,15 +69,18 @@ pub const Scanner = struct {
         var f = s.next() orelse return null;
         const first = s.lineAt(f.start);
         if (s.multiline) {
-            // Another match can start on the last line and reach further.
+            // Another match can start on the last line and reach further (or on
+            // the next line right after a match ending in `\n`).
             while (true) {
+                const ended_nl = s.coalesce_nl and f.m.end > f.m.start and s.text[f.m.end - 1] == '\n';
+                const limit = f.end + @intFromBool(ended_nl);
                 s.at = behind(s.text, f.m);
-                if (s.at > f.end) break;
+                if (s.at > limit) break;
                 const more = s.next() orelse {
                     s.at = s.text.len + 1;
                     break;
                 };
-                if (more.start > f.end) {
+                if (more.start > limit) {
                     s.at = more.m.start;
                     break;
                 }
@@ -84,13 +91,18 @@ pub const Scanner = struct {
         return .{ .first = first, .last = first + std.mem.count(u8, s.text[f.start..f.end], "\n"), .start = f.start, .end = f.end };
     }
 
-    pub const Part = struct { line: usize, text: []const u8 };
+    pub const Part = struct { line: usize, text: []const u8, line_start: usize, line_end: usize };
 
     /// The next match itself; empty ones are left out.
     pub fn part(s: *Scanner) ?Part {
         while (s.next()) |f| {
             s.at = behind(s.text, f.m);
-            if (f.m.end > f.m.start) return .{ .line = s.lineAt(f.m.start), .text = s.text[f.m.start..f.m.end] };
+            if (f.m.end > f.m.start) return .{
+                .line = s.lineAt(f.m.start),
+                .text = s.text[f.m.start..f.m.end],
+                .line_start = f.start,
+                .line_end = f.end,
+            };
         }
         return null;
     }

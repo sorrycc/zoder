@@ -115,6 +115,9 @@ pub const Regex = struct {
     /// When 1..=3 bytes are set in `first`, stored here for SIMD scanning.
     first_small: [3]u8 = .{ 0, 0, 0 },
     first_small_len: u8 = 0,
+    /// Whether ripgrep's `-U` mode runs the multiline searcher for this pattern
+    /// (pattern can match `\n` or contains line/text anchors `^`, `$`, `\A`, `\z`).
+    needs_multiline: bool = false,
 
     /// Parses and compiles `pattern`.
     pub fn compile(gpa: Allocator, pattern: []const u8, opts: Options) CompileError!Regex {
@@ -155,6 +158,7 @@ pub const Regex = struct {
             .anchored = isAnchored(p.nodes.items, p.kids.items, root),
             .has_first = false,
             .first = @splat(0),
+            .needs_multiline = needsMultiline(p.nodes.items, p.kids.items, p.classes.items, root),
         };
         if (!lit.pure and prefix.items.len == 0) {
             re.has_first = try firstBytes(gpa, c.prog.items, p.classes.items, p.ranges.items, &re.first);
@@ -1335,6 +1339,23 @@ const Parser = struct {
     }
 };
 
+fn needsMultiline(nodes: []const Node, kids: []const u32, classes: []const Class, id: u32) bool {
+    return switch (nodes[id]) {
+        .empty => false,
+        .assert => |a| switch (a) {
+            .text_start, .text_end, .line_start, .line_end, .crlf_start, .crlf_end => true,
+            .word, .not_word, .word_start, .word_end, .word_start_half, .word_end_half => false,
+        },
+        .lit => |l| l.cp == '\n',
+        .dot => |nl| nl,
+        .class => |k| (classes[k].ascii & (@as(u128, 1) << '\n')) != 0,
+        .concat, .alt => |s| for (kids[s.off..][0..s.len]) |child| {
+            if (needsMultiline(nodes, kids, classes, child)) break true;
+        } else false,
+        .repeat => |q| q.max != 0 and needsMultiline(nodes, kids, classes, q.sub),
+    };
+}
+
 // ── Compiler ────────────────────────────────────────────────────────────
 
 const Compiler = struct {
@@ -2192,6 +2213,28 @@ test "forbid_newline with crlf filters CR and flags CR-only patterns" {
         var diag: Diagnostic = .{};
         try testing.expectError(error.InvalidPattern, Regex.compileDiag(gpa, "foo\\r\\nbar", lf_no_nl, &diag));
         try testing.expect(diag.newline_not_allowed);
+    }
+}
+
+test "needs_multiline tracks whether ripgrep -U uses the multiline searcher" {
+    const gpa = testing.allocator;
+    const single: Options = .{ .multiline = true, .crlf = true, .forbid_newline = true };
+    const multi: Options = .{ .multiline = true, .dot_all = true, .crlf = true, .forbid_newline = false };
+
+    for ([_][]const u8{ "foo", "foo.", "(?s)foo.", "[\\n ]", "[^\\r]", "\\bfoo\\b" }) |pat| {
+        var re = try Regex.compile(gpa, pat, single);
+        defer re.deinit(gpa);
+        try testing.expect(!re.needs_multiline);
+    }
+    for ([_][]const u8{ "foo", "foo\\d+", "[a-z]+", "\\bfoo\\b", "(?-s)foo.bar", "foo\\r", "a\\n{0}b" }) |pat| {
+        var re = try Regex.compile(gpa, pat, multi);
+        defer re.deinit(gpa);
+        try testing.expect(!re.needs_multiline);
+    }
+    for ([_][]const u8{ "foo\\nbar", "foo.bar", "foo\\sbar", "[\\x09-\\x0b]", "[^x]", "a|b\\nc", "^foo", "foo$", "\\Afoo", "foo\\z" }) |pat| {
+        var re = try Regex.compile(gpa, pat, multi);
+        defer re.deinit(gpa);
+        try testing.expect(re.needs_multiline);
     }
 }
 

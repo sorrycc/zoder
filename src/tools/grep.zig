@@ -17,6 +17,8 @@ pub const timeout_ms = 20_000;
 const default_head_limit = 250;
 const max_result_chars = 20_000;
 const max_file_bytes = 128 << 20;
+/// Matches ripgrep's `grep-searcher` default line buffer size (`64 * 1024`).
+const binary_chunk_bytes = 64 * 1024;
 /// Enough for every page a model asks for; keeps a broad pattern bounded.
 const max_collected_bytes = 64 << 20;
 const max_line_chars = 500;
@@ -158,7 +160,7 @@ pub const FileHits = struct {
     mtime_ns: i96 = 0,
     /// Without file names; see `Line`.
     lines: []const Line = &.{},
-    /// Offset of the first NUL byte in a file that was named directly.
+    /// Post-BOM offset of the first NUL byte encountered, when reported.
     binary_at: ?usize = null,
 
     pub const Line = struct { number: usize, text: []const u8, kind: enum { match, context, separator } };
@@ -209,59 +211,356 @@ const Search = struct {
 
     fn one(s: *Search, dir: Io.Dir, name: []const u8, rel: []const u8, abs: []const u8, explicit: bool) Allocator.Error!void {
         if (s.collected.load(.monotonic) > max_collected_bytes) return;
-        var raw = dir.readFileAlloc(s.io, name, s.gpa, .limited(max_file_bytes)) catch |e| {
-            if (e == error.OutOfMemory) return error.OutOfMemory;
-            if (e == error.StreamTooLong) _ = s.too_large.fetchAdd(1, .monotonic);
-            if (explicit) s.unreadable = switch (e) {
-                error.StreamTooLong => std.fmt.comptimePrint("the file is larger than {d} MB, so it was not searched", .{max_file_bytes >> 20}),
-                error.AccessDenied, error.PermissionDenied => "permission denied",
-                else => @errorName(e),
-            };
+        const f = dir.openFile(s.io, name, .{}) catch |e| {
+            if (explicit) s.unreadable = unreadableReason(e);
             return;
         };
-        defer s.gpa.free(raw);
-        if (try fromUtf16(s.gpa, raw)) |converted| {
-            s.gpa.free(raw);
-            raw = converted;
+        defer f.close(s.io);
+        const fst = f.stat(s.io) catch |e| {
+            if (explicit) s.unreadable = unreadableReason(e);
+            return;
+        };
+        if (fst.size > max_file_bytes) {
+            _ = s.too_large.fetchAdd(1, .monotonic);
+            if (explicit) s.unreadable = unreadableReason(error.StreamTooLong);
+            return;
         }
-        var text: []const u8 = raw;
-        var hits: FileHits = .{ .rel = rel, .abs = abs };
-        if (std.mem.findScalar(u8, raw, 0)) |at| {
-            // Binary files are skipped, unless the caller named this one.
-            if (!explicit) return;
-            hits.binary_at = at;
-            std.mem.replaceScalar(u8, raw, 0, '\n');
-        }
-        if (std.mem.startsWith(u8, raw, "\u{FEFF}")) text = raw[3..];
 
-        const m = try s.matcher();
-        defer {
-            s.mutex.lockUncancelable(s.io);
-            s.idle.append(s.a, m) catch {}; // only costs building another one
-            s.mutex.unlock(s.io);
+        // Read up to 64 KiB + 3 bytes (UTF-8 BOM) first so real binary files are
+        // rejected after one read without loading the rest of the file.
+        const max_probe = binary_chunk_bytes + 3;
+        var probe_buf: []u8 = &.{};
+        defer if (probe_buf.len > 0) s.gpa.free(probe_buf);
+        var init_len: usize = 0;
+        var init_eof: bool = false;
+        if (fst.kind == .file and fst.size == 0) {
+            var tiny: [1]u8 = undefined;
+            const n = readSome(s.io, f, &tiny) catch |e| {
+                if (explicit) s.unreadable = unreadableReason(e);
+                return;
+            };
+            if (n == 0) return;
+            probe_buf = try s.gpa.alloc(u8, max_probe);
+            probe_buf[0] = tiny[0];
+            const more = readSome(s.io, f, probe_buf[1..]) catch |e| {
+                if (explicit) s.unreadable = unreadableReason(e);
+                return;
+            };
+            init_len = 1 + more;
+            init_eof = init_len < probe_buf.len;
+        } else {
+            const probe_cap: usize = if (fst.kind == .file and fst.size < max_probe)
+                @intCast(fst.size + 1)
+            else
+                max_probe;
+            probe_buf = try s.gpa.alloc(u8, probe_cap);
+            init_len = readSome(s.io, f, probe_buf) catch |e| {
+                if (explicit) s.unreadable = unreadableReason(e);
+                return;
+            };
+            init_eof = init_len < probe_buf.len;
+            // If the file grew past `fst.size` before our read, top up to a full
+            // 64 KiB + BOM probe before BOM/NUL classification.
+            if (!init_eof and probe_buf.len < max_probe) {
+                const full = try s.gpa.alloc(u8, max_probe);
+                @memcpy(full[0..init_len], probe_buf[0..init_len]);
+                s.gpa.free(probe_buf);
+                probe_buf = full;
+                const more = readSome(s.io, f, probe_buf[init_len..]) catch |e| {
+                    if (explicit) s.unreadable = unreadableReason(e);
+                    return;
+                };
+                init_len += more;
+                init_eof = init_len < probe_buf.len;
+            }
         }
-        var scan: lines.Scanner = .{ .matcher = m, .text = text, .multiline = s.p.multiline };
-        switch (s.p.mode) {
-            .files_with_matches => hits.count = @intFromBool(scan.hit() != null),
-            .count => while (scan.hit()) |_| {
-                hits.count += 1;
-            },
-            .content => try s.content(&scan, &hits),
+        const init_buf = probe_buf;
+
+        var hits: FileHits = .{ .rel = rel, .abs = abs };
+        const multiline_search = s.p.multiline and s.re.needs_multiline;
+
+        // UTF-16 files carry NUL bytes in normal ASCII text; decode first, then
+        // apply the same post-BOM binary rules to the UTF-8 text.
+        if (isUtf16Bom(init_buf[0..init_len])) {
+            const raw = switch (try readRemainder(s.gpa, s.io, f, init_buf[0..init_len], init_eof, init_len)) {
+                .ok => |v| v,
+                .err => |why| {
+                    if (why == error.StreamTooLong) _ = s.too_large.fetchAdd(1, .monotonic);
+                    if (explicit) s.unreadable = unreadableReason(why);
+                    return;
+                },
+            };
+            defer s.gpa.free(raw);
+            const utf8 = (try fromUtf16(s.gpa, raw)) orelse return;
+            defer s.gpa.free(utf8);
+            try s.searchMemory(utf8, explicit, multiline_search, &hits);
+        } else {
+            const has_bom = std.mem.startsWith(u8, init_buf[0..init_len], "\u{FEFF}");
+            const start_off: usize = if (has_bom) 3 else 0;
+            const c0_end: usize = @min(init_len, start_off + binary_chunk_bytes);
+            const chunk0 = init_buf[start_off..c0_end];
+            const carry = init_buf[c0_end..init_len];
+
+            // Walked files with a NUL in the first 64 KiB (post-BOM) quit immediately.
+            if (!explicit and std.mem.findScalar(u8, chunk0, 0) != null) return;
+
+            if (init_eof and carry.len == 0) {
+                try s.searchMemory(chunk0, explicit, multiline_search, &hits);
+            } else if (!explicit and !multiline_search) {
+                try s.searchWalkStream(f, chunk0, carry, init_eof, init_len, &hits);
+            } else {
+                const body = switch (try readRemainder(s.gpa, s.io, f, init_buf[start_off..init_len], init_eof, init_len)) {
+                    .ok => |v| v,
+                    .err => |why| {
+                        if (why == error.StreamTooLong) _ = s.too_large.fetchAdd(1, .monotonic);
+                        if (explicit) s.unreadable = unreadableReason(why);
+                        return;
+                    },
+                };
+                defer s.gpa.free(body);
+                try s.searchMemory(body, explicit, multiline_search, &hits);
+            }
         }
+
         if (hits.count == 0) return;
-        if (s.p.mode == .files_with_matches) {
-            const st = dir.statFile(s.io, name, .{}) catch return;
-            hits.mtime_ns = st.mtime.toNanoseconds();
-        }
+        if (s.p.mode == .files_with_matches) hits.mtime_ns = fst.mtime.toNanoseconds();
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         try s.out.append(s.a, hits);
     }
 
-    fn content(s: *Search, scan: *lines.Scanner, hits: *FileHits) Allocator.Error!void {
+    /// Searches a walked file in single-line mode using ripgrep's rolling 64 KiB
+    /// line buffer: quits before searching the chunk that contains a NUL byte,
+    /// stops on the first clean chunk match in `files_with_matches`, and drops
+    /// the file on any NUL in `count`.
+    fn searchWalkStream(
+        s: *Search,
+        f: Io.File,
+        chunk0: []const u8,
+        carry: []const u8,
+        init_eof: bool,
+        init_raw_len: usize,
+        hits: *FileHits,
+    ) Allocator.Error!void {
+        const m = try s.matcher();
+        defer s.releaseMatcher(m);
+
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(s.gpa);
+        try data.appendSlice(s.gpa, chunk0);
+
+        var line_end: usize = 0;
+        var buf_cap: usize = binary_chunk_bytes;
+        if (std.mem.findScalarLast(u8, data.items, '\n')) |nl| {
+            line_end = nl + 1;
+            if (s.p.mode == .files_with_matches) {
+                var scan: lines.Scanner = .{ .matcher = m, .text = data.items[0..line_end], .multiline = false };
+                if (scan.hit() != null) {
+                    hits.count = 1;
+                    return;
+                }
+            }
+        }
+
+        var carry_pos: usize = 0;
+        var total_raw: usize = init_raw_len;
+        var eof = init_eof;
+
+        while (true) {
+            const rem = data.items.len - line_end;
+            while (rem >= buf_cap) buf_cap *= 2;
+            const want = buf_cap - rem;
+            const old_len = data.items.len;
+            var got: usize = 0;
+
+            if (carry_pos < carry.len) {
+                const take = @min(want, carry.len - carry_pos);
+                try data.appendSlice(s.gpa, carry[carry_pos .. carry_pos + take]);
+                carry_pos += take;
+                got += take;
+                if (std.mem.findScalar(u8, data.items[old_len .. old_len + got], 0)) |rel_nul| {
+                    hits.binary_at = old_len + rel_nul;
+                    if (s.p.mode == .files_with_matches or s.p.mode == .count) return;
+                    break;
+                }
+            }
+            if (got < want and !eof) {
+                const need = want - got;
+                const room = max_file_bytes - total_raw;
+                const to_read = @min(need, room + 1);
+                try data.ensureUnusedCapacity(s.gpa, to_read);
+                const dest = data.unusedCapacitySlice()[0..to_read];
+                const n = readSome(s.io, f, dest) catch return;
+                data.items.len += n;
+                total_raw += n;
+                got += n;
+                if (total_raw > max_file_bytes) {
+                    _ = s.too_large.fetchAdd(1, .monotonic);
+                    return;
+                }
+                if (n < to_read) eof = true;
+            }
+
+            if (got == 0) {
+                const prev_end = line_end;
+                line_end = data.items.len;
+                if (s.p.mode == .files_with_matches and line_end > prev_end) {
+                    var scan: lines.Scanner = .{ .matcher = m, .text = data.items[0..line_end], .multiline = false, .at = prev_end };
+                    if (scan.hit() != null) hits.count = 1;
+                }
+                break;
+            }
+
+            if (std.mem.findScalar(u8, data.items[old_len .. old_len + got], 0)) |rel_nul| {
+                hits.binary_at = old_len + rel_nul;
+                if (s.p.mode == .files_with_matches or s.p.mode == .count) return;
+                break;
+            }
+
+            if (got < want) {
+                const prev_end = line_end;
+                line_end = data.items.len;
+                if (s.p.mode == .files_with_matches and line_end > prev_end) {
+                    var scan: lines.Scanner = .{ .matcher = m, .text = data.items[0..line_end], .multiline = false, .at = prev_end };
+                    if (scan.hit() != null) hits.count = 1;
+                }
+                break;
+            }
+
+            if (std.mem.findScalarLast(u8, data.items[line_end..], '\n')) |rel_nl| {
+                const prev_end = line_end;
+                line_end += rel_nl + 1;
+                if (s.p.mode == .files_with_matches) {
+                    var scan: lines.Scanner = .{ .matcher = m, .text = data.items[0..line_end], .multiline = false, .at = prev_end };
+                    if (scan.hit() != null) {
+                        hits.count = 1;
+                        return;
+                    }
+                }
+            }
+        }
+
+        if (s.p.mode == .files_with_matches) return;
+        var scan: lines.Scanner = .{ .matcher = m, .text = data.items[0..line_end], .multiline = false };
+        switch (s.p.mode) {
+            .files_with_matches => unreachable,
+            .count => while (scan.hit()) |_| {
+                hits.count += 1;
+            },
+            .content => try s.content(&scan, hits, false, false),
+        }
+    }
+
+    fn searchMemory(s: *Search, text_mut: []u8, explicit: bool, multiline_search: bool, hits: *FileHits) Allocator.Error!void {
+        const m = try s.matcher();
+        defer s.releaseMatcher(m);
+
+        if (!multiline_search) {
+            var text: []const u8 = text_mut;
+            if (explicit) {
+                if (std.mem.findScalar(u8, text_mut, 0)) |at| {
+                    hits.binary_at = at;
+                    std.mem.replaceScalar(u8, text_mut, 0, '\n');
+                }
+            } else {
+                const cut = chunkedWalkCutoff(text_mut);
+                if (cut.binary_at != null and s.p.mode == .count) return;
+                hits.binary_at = cut.binary_at;
+                text = text_mut[0..cut.end];
+            }
+            var scan: lines.Scanner = .{ .matcher = m, .text = text, .multiline = false };
+            switch (s.p.mode) {
+                .files_with_matches => hits.count = @intFromBool(scan.hit() != null),
+                .count => while (scan.hit()) |_| {
+                    hits.count += 1;
+                },
+                .content => try s.content(&scan, hits, false, explicit),
+            }
+            return;
+        }
+
+        // True multiline search: inspect initial 64 KiB prefix, keep NUL intact,
+        // and check matched/context line spans for NUL during scanning.
+        if (std.mem.findScalar(u8, text_mut[0..@min(text_mut.len, binary_chunk_bytes)], 0)) |at| {
+            if (!explicit) return;
+            hits.binary_at = at;
+        }
+        var scan: lines.Scanner = .{
+            .matcher = m,
+            .text = text_mut,
+            .multiline = true,
+            .coalesce_nl = s.p.mode != .count,
+        };
+        switch (s.p.mode) {
+            .files_with_matches => while (scan.hit()) |h| {
+                if (std.mem.findScalar(u8, text_mut[h.start..h.end], 0)) |rel_nul| {
+                    if (!explicit) return;
+                    if (hits.binary_at == null) hits.binary_at = h.start + rel_nul;
+                }
+                hits.count = 1;
+                break;
+            },
+            .count => while (scan.hit()) |h| {
+                if (std.mem.findScalar(u8, text_mut[h.start..h.end], 0)) |rel_nul| {
+                    if (!explicit) {
+                        hits.count = 0;
+                        return;
+                    }
+                    if (hits.binary_at == null) hits.binary_at = h.start + rel_nul;
+                }
+                hits.count += 1;
+            },
+            .content => try s.content(&scan, hits, true, explicit),
+        }
+    }
+
+    fn releaseMatcher(s: *Search, m: *regex.Matcher) void {
+        s.mutex.lockUncancelable(s.io);
+        s.idle.append(s.a, m) catch {}; // only costs building another one
+        s.mutex.unlock(s.io);
+    }
+
+    fn content(s: *Search, scan: *lines.Scanner, hits: *FileHits, check_nul: bool, explicit: bool) Allocator.Error!void {
         var out: std.ArrayList(FileHits.Line) = .empty;
         const text = scan.text;
         if (s.p.only_matching) {
+            if (check_nul) {
+                while (scan.hit()) |h| {
+                    if (std.mem.findScalar(u8, text[h.start..h.end], 0)) |rel_nul| {
+                        if (hits.binary_at == null) hits.binary_at = h.start + rel_nul;
+                        if (!explicit) break;
+                    }
+                    const slice_end = @min(h.end + 1, text.len);
+                    var part_scan: lines.Scanner = .{
+                        .matcher = scan.matcher,
+                        .text = text[0..slice_end],
+                        .multiline = true,
+                        .at = h.start,
+                        .line = h.first,
+                        .counted = h.start,
+                    };
+                    var matched_any = false;
+                    while (part_scan.part()) |x| {
+                        if (x.line_start > h.end) break;
+                        var it = std.mem.splitScalar(u8, x.text, '\n');
+                        var n = x.line;
+                        while (it.next()) |t| : (n += 1) {
+                            if (t.len == 0) continue;
+                            if (std.mem.findScalar(u8, t, 0) != null) {
+                                matched_any = true;
+                                continue;
+                            }
+                            try s.add(&out, n, t, .match);
+                            matched_any = true;
+                        }
+                        if (s.collected.load(.monotonic) > max_collected_bytes) break;
+                    }
+                    if (matched_any) hits.count += 1;
+                    if (s.collected.load(.monotonic) > max_collected_bytes) break;
+                }
+                hits.lines = out.items;
+                return;
+            }
             while (scan.part()) |x| {
                 var it = std.mem.splitScalar(u8, x.text, '\n');
                 var n = x.line;
@@ -280,10 +579,22 @@ const Search = struct {
         var tail_line: usize = 0;
         var after: usize = 0;
         while (scan.hit()) |h| {
-            hits.count += 1;
             // Context behind the previous match, up to this one.
             while (after > 0 and tail_line < h.first and tail < text.len) : (after -= 1) {
                 const l = lines.lineFrom(text, tail);
+                if (check_nul) {
+                    if (std.mem.findScalar(u8, l.text, 0)) |rel_nul| {
+                        if (hits.binary_at == null) hits.binary_at = tail + rel_nul;
+                        if (!explicit) {
+                            hits.lines = out.items;
+                            return;
+                        }
+                        printed = tail_line;
+                        tail = l.next;
+                        tail_line += 1;
+                        continue;
+                    }
+                }
                 try s.add(&out, tail_line, l.text, .context);
                 printed = tail_line;
                 tail = l.next;
@@ -298,12 +609,39 @@ const Search = struct {
             if (context and printed > 0 and first > printed + 1) try out.append(s.a, .{ .number = 0, .text = "--", .kind = .separator });
             while (first < h.first) : (first += 1) {
                 const l = lines.lineFrom(text, start);
+                if (check_nul) {
+                    if (std.mem.findScalar(u8, l.text, 0)) |rel_nul| {
+                        if (hits.binary_at == null) hits.binary_at = start + rel_nul;
+                        if (!explicit) {
+                            if (out.items.len > 0 and out.items[out.items.len - 1].kind == .separator) _ = out.pop();
+                            hits.lines = out.items;
+                            return;
+                        }
+                        start = l.next;
+                        continue;
+                    }
+                }
                 try s.add(&out, first, l.text, .context);
                 start = l.next;
             }
+            if (check_nul) {
+                if (std.mem.findScalar(u8, text[h.start..h.end], 0)) |rel_nul| {
+                    if (hits.binary_at == null) hits.binary_at = h.start + rel_nul;
+                    if (!explicit) {
+                        if (out.items.len > 0 and out.items[out.items.len - 1].kind == .separator) _ = out.pop();
+                        hits.lines = out.items;
+                        return;
+                    }
+                }
+            }
+            hits.count += 1;
             var it = std.mem.splitScalar(u8, text[h.start..h.end], '\n');
             var n = h.first;
-            while (it.next()) |t| : (n += 1) if (n > printed) try s.add(&out, n, t, .match);
+            while (it.next()) |t| : (n += 1) {
+                if (n <= printed) continue;
+                if (check_nul and std.mem.findScalar(u8, t, 0) != null) continue;
+                try s.add(&out, n, t, .match);
+            }
             printed = h.last;
             tail = h.end + 1;
             tail_line = h.last + 1;
@@ -312,6 +650,18 @@ const Search = struct {
         }
         while (after > 0 and tail < text.len) : (after -= 1) {
             const l = lines.lineFrom(text, tail);
+            if (check_nul) {
+                if (std.mem.findScalar(u8, l.text, 0)) |rel_nul| {
+                    if (hits.binary_at == null) hits.binary_at = tail + rel_nul;
+                    if (!explicit) {
+                        hits.lines = out.items;
+                        return;
+                    }
+                    tail = l.next;
+                    tail_line += 1;
+                    continue;
+                }
+            }
             try s.add(&out, tail_line, l.text, .context);
             tail = l.next;
             tail_line += 1;
@@ -335,6 +685,84 @@ fn fromUtf16(gpa: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
     defer gpa.free(units);
     for (units, 0..) |*u, i| u.* = std.mem.nativeToLittle(u16, std.mem.readInt(u16, raw[2 + 2 * i ..][0..2], endian));
     return try std.fmt.allocPrint(gpa, "{f}", .{std.unicode.fmtUtf16Le(units)});
+}
+
+fn isUtf16Bom(raw: []const u8) bool {
+    return std.mem.startsWith(u8, raw, "\xff\xfe") or std.mem.startsWith(u8, raw, "\xfe\xff");
+}
+
+fn unreadableReason(e: anyerror) []const u8 {
+    return switch (e) {
+        error.StreamTooLong => std.fmt.comptimePrint("the file is larger than {d} MB, so it was not searched", .{max_file_bytes >> 20}),
+        error.AccessDenied, error.PermissionDenied => "permission denied",
+        else => @errorName(e),
+    };
+}
+
+fn readSome(io: Io, f: Io.File, dst: []u8) anyerror!usize {
+    var got: usize = 0;
+    while (got < dst.len) {
+        const n = f.readStreaming(io, &.{dst[got..]}) catch |e| switch (e) {
+            error.EndOfStream => break,
+            else => return e,
+        };
+        if (n == 0) break;
+        got += n;
+    }
+    return got;
+}
+
+const ReadResult = union(enum) { ok: []u8, err: anyerror };
+
+fn readRemainder(gpa: Allocator, io: Io, f: Io.File, prefix: []const u8, eof: bool, init_raw_len: usize) Allocator.Error!ReadResult {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, prefix);
+    if (eof) return .{ .ok = try out.toOwnedSlice(gpa) };
+
+    var total_raw: usize = init_raw_len;
+    while (true) {
+        const room = max_file_bytes - total_raw;
+        const step: usize = @min(binary_chunk_bytes, room + 1);
+        try out.ensureUnusedCapacity(gpa, step);
+        const dest = out.unusedCapacitySlice()[0..step];
+        const n = readSome(io, f, dest) catch |e| {
+            out.deinit(gpa);
+            return .{ .err = e };
+        };
+        out.items.len += n;
+        total_raw += n;
+        if (total_raw > max_file_bytes) {
+            out.deinit(gpa);
+            return .{ .err = error.StreamTooLong };
+        }
+        if (n < step) break;
+    }
+    return .{ .ok = try out.toOwnedSlice(gpa) };
+}
+
+const WalkCutoff = struct { end: usize, binary_at: ?usize };
+
+/// Simulates ripgrep's rolling 64 KiB `LineBuffer` over in-memory UTF-8 text.
+fn chunkedWalkCutoff(text: []const u8) WalkCutoff {
+    var line_end: usize = 0;
+    var pos: usize = 0;
+    var buf_cap: usize = binary_chunk_bytes;
+    while (pos < text.len) {
+        const rem = pos - line_end;
+        while (rem >= buf_cap) buf_cap *= 2;
+        const want = buf_cap - rem;
+        const next_pos = @min(pos + want, text.len);
+        if (std.mem.findScalar(u8, text[pos..next_pos], 0)) |rel| {
+            return .{ .end = line_end, .binary_at = pos + rel };
+        }
+        pos = next_pos;
+        if (pos == text.len) return .{ .end = text.len, .binary_at = null };
+        if (std.mem.findScalarLast(u8, text[line_end..pos], '\n')) |nl| {
+            line_end += nl + 1;
+        }
+    }
+    return .{ .end = text.len, .binary_at = null };
 }
 
 /// `a` must be a thread-safe arena; `gpa` holds file contents for a moment.
@@ -545,7 +973,12 @@ fn formatContent(a: Allocator, scope: *const c.Scope, p: Params, found: Found) A
             try out.appendSlice(a, l.text);
         }
         if (f.binary_at) |at| {
-            if (n >= x.from and n < x.to) try line(a, &out, "binary file matches (found \"\\0\" byte around offset {d})", .{at});
+            if (n >= x.from and n < x.to) {
+                if (name.len > 0)
+                    try line(a, &out, "{s}:binary file matches (found \"\\0\" byte around offset {d})", .{ name, at })
+                else
+                    try line(a, &out, "binary file matches (found \"\\0\" byte around offset {d})", .{at});
+            }
             n += 1;
         }
     }
@@ -842,4 +1275,311 @@ test "grep: CR patterns and CRLF, LF, mixed, and lone CR files" {
     const cls_cr = try search(a, std.testing.allocator, io, .{ .pattern = "[\\r\\n]\\r", .root = root, .glob = "two_cr.txt", .mode = .count }, x, &problem);
     try std.testing.expectEqual(1, cls_cr.files.len);
     try std.testing.expectEqual(1, cls_cr.files[0].count);
+}
+
+fn makeNulFile(a: Allocator, prefix: []const u8, nul_pos: usize, suffix: []const u8) ![]u8 {
+    var buf = try a.alloc(u8, nul_pos + 1 + suffix.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    var p = prefix.len;
+    while (p < nul_pos) {
+        const rem = nul_pos - p;
+        if (rem >= 80) {
+            @memset(buf[p .. p + 79], 'a');
+            buf[p + 79] = '\n';
+            p += 80;
+        } else {
+            @memset(buf[p..nul_pos], 'a');
+            p = nul_pos;
+        }
+    }
+    buf[nul_pos] = 0;
+    @memcpy(buf[nul_pos + 1 ..], suffix);
+    return buf;
+}
+
+test "grep: NUL 64 KiB boundary, EOF, BOM, and walked vs explicit across modes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // NUL just before (65535), at (65536), and after (65537) the 64 KiB boundary.
+    try tmp.dir.writeFile(io, .{ .sub_path = "before.txt", .data = try makeNulFile(a, "needle\n", 65535, "\nneedle_after\n") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "at.txt", .data = try makeNulFile(a, "needle\n", 65536, "\nneedle_after\n") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "after.txt", .data = try makeNulFile(a, "needle\n", 65537, "\nneedle_after\n") });
+
+    // NUL at the very end of the file (EOF) before, at, and past the boundary.
+    try tmp.dir.writeFile(io, .{ .sub_path = "eof_before.txt", .data = try makeNulFile(a, "needle\n", 65535, "") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "eof_at.txt", .data = try makeNulFile(a, "needle\n", 65536, "") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "eof_late.txt", .data = try makeNulFile(a, "needle\n", 70000, "") });
+
+    // Single line > 64 KiB with no newline before NUL at 65536 -> skipped walked.
+    const long_line = try a.alloc(u8, 65538);
+    @memcpy(long_line[0..6], "needle");
+    @memset(long_line[6..65536], 'a');
+    long_line[65536] = 0;
+    long_line[65537] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "long_line.txt", .data = long_line });
+
+    // UTF-8 BOM shifts the 64 KiB window and binary_offset by 3 bytes.
+    const bom_before = try std.mem.concat(a, u8, &.{ "\u{FEFF}", try makeNulFile(a, "needle\n", 65535, "\nneedle_after\n") });
+    const bom_at = try std.mem.concat(a, u8, &.{ "\u{FEFF}", try makeNulFile(a, "needle\n", 65536, "\nneedle_after\n") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bom_before.txt", .data = bom_before });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bom_at.txt", .data = bom_at });
+
+    // Exact chunk-1/chunk-2 rolling boundary (80-byte lines: chunk 0 = 65520, leftover 16, chunk 1 reads 65520 -> 131056).
+    var c1_in = try a.alloc(u8, 160000);
+    for (0..2000) |i| {
+        @memset(c1_in[i * 80 .. i * 80 + 79], 'a');
+        c1_in[i * 80 + 79] = '\n';
+    }
+    @memcpy(c1_in[820 * 80 .. 820 * 80 + 13], "chunk1_needle");
+    const c1_out = try a.dupe(u8, c1_in);
+    c1_in[131055] = 0;
+    c1_out[131056] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "chunk1_in.txt", .data = c1_in });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chunk1_out.txt", .data = c1_out });
+
+    const cancel: c.Cancel = .{};
+    const x: Context = .{ .config_dir_name = ".qoder", .home = "/none", .cancel = &cancel };
+    var problem: []const u8 = "";
+
+    // Walked `content`: only files whose first NUL is >= 65536 after BOM and after a newline appear.
+    const walked_content = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .mode = .content }, x, &problem);
+    const want_walked = [_]struct { []const u8, usize }{
+        .{ "after.txt", 65537 },
+        .{ "at.txt", 65536 },
+        .{ "bom_at.txt", 65536 },
+        .{ "chunk1_out.txt", 131056 },
+        .{ "eof_at.txt", 65536 },
+        .{ "eof_late.txt", 70000 },
+    };
+    try std.testing.expectEqual(want_walked.len, walked_content.files.len);
+    for (want_walked, walked_content.files) |want, got| {
+        try std.testing.expectEqualStrings(want[0], got.rel);
+        try std.testing.expectEqual(1, got.lines.len);
+        try std.testing.expectEqual(want[1], got.binary_at.?);
+    }
+
+    // Walked `files_with_matches` matches the exact same 6 files.
+    const walked_files = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .mode = .files_with_matches }, x, &problem);
+    try std.testing.expectEqual(want_walked.len, walked_files.files.len);
+
+    // Walked `count` drops every file where ripgrep's Quit binary detection fires.
+    const walked_count = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .mode = .count }, x, &problem);
+    try std.testing.expectEqual(0, walked_count.files.len);
+
+    // Formatted walked `content` prefixes `<rel>:` before the binary note (even with `-n: false`).
+    var scope: c.Scope = undefined;
+    scope.workspace.root = root;
+    const one_at = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .glob = "at.txt", .mode = .content }, x, &problem);
+    const fmt_n = try format(a, &scope, .{ .pattern = "needle", .root = root, .mode = .content, .numbers = true }, one_at);
+    try std.testing.expectEqualStrings("at.txt:1:needle\nat.txt:binary file matches (found \"\\0\" byte around offset 65536)", fmt_n.content.string);
+    const fmt_no_n = try format(a, &scope, .{ .pattern = "needle", .root = root, .mode = .content, .numbers = false }, one_at);
+    try std.testing.expectEqualStrings("at.txt:needle\nat.txt:binary file matches (found \"\\0\" byte around offset 65536)", fmt_no_n.content.string);
+
+    // Explicit file with NUL before 64 KiB and UTF-8 BOM still searches the whole file and reports post-BOM offset.
+    const exp_path = try std.fs.path.join(a, &.{ root, "bom_before.txt" });
+    const exp_content = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = exp_path, .mode = .content }, x, &problem);
+    try std.testing.expectEqual(1, exp_content.files.len);
+    try std.testing.expectEqual(2, exp_content.files[0].lines.len);
+    try std.testing.expectEqual(65535, exp_content.files[0].binary_at.?);
+    const fmt_exp = try format(a, &scope, .{ .pattern = "needle", .root = exp_path, .mode = .content }, exp_content);
+    try std.testing.expect(std.mem.endsWith(u8, fmt_exp.content.string, "\nbinary file matches (found \"\\0\" byte around offset 65535)"));
+    try std.testing.expect(std.mem.find(u8, fmt_exp.content.string, "bom_before.txt:") == null);
+
+    const exp_count = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = exp_path, .mode = .count }, x, &problem);
+    try std.testing.expectEqual(1, exp_count.files.len);
+    try std.testing.expectEqual(2, exp_count.files[0].count);
+}
+
+test "grep: multiline NUL handling across walked, explicit, context, and -o" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // File with NUL at 100000: clean matches before & after, plus a match/context touching NUL.
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "START\nEND\n");
+    for (0..999) |_| {
+        try buf.appendNTimes(a, 'a', 99);
+        try buf.append(a, '\n');
+    }
+    try buf.appendSlice(a, "PRE_NUL\n");
+    try buf.appendNTimes(a, 'x', 100000 - buf.items.len);
+    try buf.appendSlice(a, "\x00ON_NUL\nAFTER1\nAFTER2\n");
+    try std.testing.expectEqual(0, buf.items[100000]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "late.txt", .data = buf.items });
+    try tmp.dir.writeFile(io, .{ .sub_path = "early.txt", .data = "START\nEND\n\x00LATE\nHIT\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exp.txt", .data = "aaa\x00bbb\nccc\nddd\n" });
+
+    const cancel: c.Cancel = .{};
+    const x: Context = .{ .config_dir_name = ".qoder", .home = "/none", .cancel = &cancel };
+    var problem: []const u8 = "";
+
+    // Walked `multiline` with early NUL (< 64 KiB) is always skipped.
+    const ml_early = try search(a, std.testing.allocator, io, .{ .pattern = "START\\nEND", .root = root, .glob = "early.txt", .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(0, ml_early.files.len);
+
+    // Walked `multiline` with single-line pattern (`START`) uses ReadByLine: emits START + binary_at=100000, drops in count.
+    const ml_single_pat = try search(a, std.testing.allocator, io, .{ .pattern = "START", .root = root, .glob = "late.txt", .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_single_pat.files.len);
+    try std.testing.expectEqual(100000, ml_single_pat.files[0].binary_at.?);
+    const ml_single_cnt = try search(a, std.testing.allocator, io, .{ .pattern = "START", .root = root, .glob = "late.txt", .mode = .count, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(0, ml_single_cnt.files.len);
+
+    // Walked `multiline` with newline-matching pattern that avoids NUL matches cleanly (even after NUL) with no binary_at!
+    const ml_clean = try search(a, std.testing.allocator, io, .{ .pattern = "START\\nEND|AFTER1\\nAFTER2", .root = root, .glob = "late.txt", .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_clean.files.len);
+    try std.testing.expectEqual(null, ml_clean.files[0].binary_at);
+    try std.testing.expectEqual(4, ml_clean.files[0].lines.len);
+    const ml_clean_cnt = try search(a, std.testing.allocator, io, .{ .pattern = "START\\nEND|AFTER1\\nAFTER2", .root = root, .glob = "late.txt", .mode = .count, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_clean_cnt.files.len);
+    try std.testing.expectEqual(2, ml_clean_cnt.files[0].count);
+
+    // Walked `multiline` hitting a NUL line stops and emits earlier matches + binary note, and drops in count.
+    const ml_hit_nul = try search(a, std.testing.allocator, io, .{ .pattern = "START\\nEND|ON_NUL\\nAFTER1", .root = root, .glob = "late.txt", .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_hit_nul.files.len);
+    try std.testing.expectEqual(2, ml_hit_nul.files[0].lines.len);
+    try std.testing.expectEqual(100000, ml_hit_nul.files[0].binary_at.?);
+    const ml_hit_nul_cnt = try search(a, std.testing.allocator, io, .{ .pattern = "START\\nEND|ON_NUL\\nAFTER1", .root = root, .glob = "late.txt", .mode = .count, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(0, ml_hit_nul_cnt.files.len);
+
+    // Walked `multiline` `-A 2` stops before the NUL context line and emits binary_at.
+    const ml_after = try search(a, std.testing.allocator, io, .{ .pattern = "PRE_NUL\\n", .root = root, .glob = "late.txt", .mode = .content, .after = 2, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_after.files.len);
+    try std.testing.expectEqual(1, ml_after.files[0].lines.len);
+    try std.testing.expectEqualStrings("PRE_NUL", ml_after.files[0].lines[0].text);
+    try std.testing.expectEqual(100000, ml_after.files[0].binary_at.?);
+
+    // Walked `multiline` `-B 2` hitting NUL with no prior match emits nothing (matching rg exit 1 / QC).
+    const ml_before_none = try search(a, std.testing.allocator, io, .{ .pattern = "AFTER1\\nAFTER2", .root = root, .glob = "late.txt", .mode = .content, .before = 2, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(0, ml_before_none.files.len);
+
+    // Walked `multiline` `-B 2` with a prior match emits the prior match, clean context before NUL, and binary_at.
+    const ml_before = try search(a, std.testing.allocator, io, .{ .pattern = "START\\nEND|AFTER1\\nAFTER2", .root = root, .glob = "late.txt", .mode = .content, .before = 2, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, ml_before.files.len);
+    try std.testing.expectEqual(4, ml_before.files[0].lines.len); // START, END, --, PRE_NUL
+    try std.testing.expectEqualStrings("PRE_NUL", ml_before.files[0].lines[3].text);
+    try std.testing.expectEqual(.context, ml_before.files[0].lines[3].kind);
+    try std.testing.expectEqual(100000, ml_before.files[0].binary_at.?);
+
+    // Explicit `multiline` keeps `\0` intact (line numbers don't shift), omits NUL lines, keeps clean lines & binary note.
+    const exp_path = try std.fs.path.join(a, &.{ root, "exp.txt" });
+    const exp_ccc = try search(a, std.testing.allocator, io, .{ .pattern = "ccc\\nddd", .root = exp_path, .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, exp_ccc.files.len);
+    try std.testing.expectEqual(2, exp_ccc.files[0].lines[0].number);
+    try std.testing.expectEqual(3, exp_ccc.files[0].binary_at.?);
+
+    const exp_span = try search(a, std.testing.allocator, io, .{ .pattern = "bbb\\nccc", .root = exp_path, .mode = .content, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, exp_span.files.len);
+    try std.testing.expectEqual(1, exp_span.files[0].lines.len);
+    try std.testing.expectEqualStrings("ccc", exp_span.files[0].lines[0].text);
+    try std.testing.expectEqual(3, exp_span.files[0].binary_at.?);
+
+    const exp_only_nul = try search(a, std.testing.allocator, io, .{ .pattern = "aaa.*bbb", .root = exp_path, .mode = .content, .only_matching = true, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, exp_only_nul.files.len);
+    try std.testing.expectEqual(0, exp_only_nul.files[0].lines.len);
+    try std.testing.expectEqual(3, exp_only_nul.files[0].binary_at.?);
+    var scope: c.Scope = undefined;
+    scope.workspace.root = root;
+    const fmt_only_nul = try format(a, &scope, .{ .pattern = "aaa.*bbb", .root = exp_path, .mode = .content, .only_matching = true, .multiline = true }, exp_only_nul);
+    try std.testing.expectEqualStrings("binary file matches (found \"\\0\" byte around offset 3)", fmt_only_nul.content.string);
+
+    const exp_o_clean = try search(a, std.testing.allocator, io, .{ .pattern = "bbb\\nccc", .root = exp_path, .mode = .content, .only_matching = true, .multiline = true }, x, &problem);
+    try std.testing.expectEqual(1, exp_o_clean.files.len);
+    try std.testing.expectEqual(2, exp_o_clean.files[0].lines.len);
+    try std.testing.expectEqualStrings("bbb", exp_o_clean.files[0].lines[0].text);
+    try std.testing.expectEqualStrings("ccc", exp_o_clean.files[0].lines[1].text);
+    try std.testing.expectEqual(3, exp_o_clean.files[0].binary_at.?);
+
+    // Walked `multiline` + `-o` coalesces adjacent `\n`-terminated matches before NUL check.
+    var coal = try a.alloc(u8, 65542);
+    @memcpy(coal[0..4], "end\n");
+    @memset(coal[4..65536], 'a');
+    @memcpy(coal[65536..65542], "\x00\nend\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "coal.bin", .data = coal });
+    for ([_][]const u8{ "[\\x09-\\x0b]", "end\\n|\\n" }) |pat| {
+        const res = try search(a, std.testing.allocator, io, .{ .pattern = pat, .root = root, .glob = "coal.bin", .mode = .content, .only_matching = true, .multiline = true }, x, &problem);
+        try std.testing.expectEqual(0, res.files.len);
+    }
+}
+
+test "grep: UTF-16 large files keep working, embedded U+0000 and real binary trees" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // Large UTF-16 LE (> 64 KiB raw, full of zero high bytes) and UTF-16 BE both match cleanly.
+    const le_plain = try a.alloc(u8, 2 + 2 * 40000);
+    le_plain[0] = 0xff;
+    le_plain[1] = 0xfe;
+    const head = "needle\n";
+    for (head, 0..) |ch, i| {
+        le_plain[2 + 2 * i] = ch;
+        le_plain[2 + 2 * i + 1] = 0;
+    }
+    for (head.len..40000) |i| {
+        le_plain[2 + 2 * i] = if (i % 80 == 79) '\n' else 'a';
+        le_plain[2 + 2 * i + 1] = 0;
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf16_le.txt", .data = le_plain });
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf16_be.txt", .data = "\xfe\xff\x00n\x00e\x00e\x00d\x00l\x00e\x00\n" });
+
+    // UTF-16 LE with an embedded U+0000 late (at UTF-8 offset 70000) matches before NUL with binary_at=70000.
+    const le_late = try a.alloc(u8, 2 + 2 * 70002);
+    le_late[0] = 0xff;
+    le_late[1] = 0xfe;
+    for (head, 0..) |ch, i| {
+        le_late[2 + 2 * i] = ch;
+        le_late[2 + 2 * i + 1] = 0;
+    }
+    for (head.len..70000) |i| {
+        le_late[2 + 2 * i] = if (i % 80 == 79) '\n' else 'a';
+        le_late[2 + 2 * i + 1] = 0;
+    }
+    le_late[2 + 2 * 70000] = 0;
+    le_late[2 + 2 * 70000 + 1] = 0;
+    le_late[2 + 2 * 70001] = '\n';
+    le_late[2 + 2 * 70001 + 1] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf16_late_nul.txt", .data = le_late });
+
+    // Many large real binary files (early NUL) stay excluded without reading past 64 KiB.
+    const bin_data = try a.alloc(u8, 512 * 1024);
+    @memset(bin_data, 'a');
+    @memcpy(bin_data[0..7], "needle\n");
+    bin_data[16] = 0;
+    for (0..24) |i| {
+        const sub = try std.fmt.allocPrint(a, "bin_{d:02}.dat", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = bin_data });
+    }
+
+    const cancel: c.Cancel = .{};
+    const x: Context = .{ .config_dir_name = ".qoder", .home = "/none", .cancel = &cancel };
+    var problem: []const u8 = "";
+
+    const found_content = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .mode = .content }, x, &problem);
+    try std.testing.expectEqual(3, found_content.files.len);
+    try std.testing.expectEqualStrings("utf16_be.txt", found_content.files[0].rel);
+    try std.testing.expectEqual(null, found_content.files[0].binary_at);
+    try std.testing.expectEqualStrings("utf16_late_nul.txt", found_content.files[1].rel);
+    try std.testing.expectEqual(70000, found_content.files[1].binary_at.?);
+    try std.testing.expectEqualStrings("utf16_le.txt", found_content.files[2].rel);
+    try std.testing.expectEqual(null, found_content.files[2].binary_at);
+
+    const found_count = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .mode = .count }, x, &problem);
+    try std.testing.expectEqual(2, found_count.files.len);
+    try std.testing.expectEqualStrings("utf16_be.txt", found_count.files[0].rel);
+    try std.testing.expectEqualStrings("utf16_le.txt", found_count.files[1].rel);
 }

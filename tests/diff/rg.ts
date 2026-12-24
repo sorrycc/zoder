@@ -53,6 +53,9 @@ const small: Record<string, string | Uint8Array> = {
   'bom.txt': '\uFEFFend\nx\n',
   'binary-start.bin': new Uint8Array([0, 101, 110, 100, 10]),
   'binary-later.bin': new TextEncoder().encode('end\nmore\n\0end\n'),
+  'binary-64k-before.bin': new TextEncoder().encode(`end\n${'a'.repeat(65531)}\0\nend\n`),
+  'binary-64k-at.bin': new TextEncoder().encode(`end\n${'a'.repeat(65532)}\0\nend\n`),
+  'binary-64k-eof.bin': new TextEncoder().encode(`end\n${'a'.repeat(65532)}\0`),
   'latin.txt': new Uint8Array([101, 110, 100, 0xe9, 10]),
   'cjk.txt': '中文 end\n日本 ende\n',
   '.hidden': 'end\n',
@@ -108,9 +111,6 @@ smallRequests.push({ pattern: '\\W*', mode: 'content', only_matching: true, glob
 
 /** Reasons to skip a request in a comparison. */
 const accepted = (r: Request, file: string): boolean =>
-  // Matches in front of the first NUL byte: `rg` shows them when it reaches
-  // the byte later, here a binary file is skipped as a whole.
-  file.endsWith('.bin') ||
   // UTF-16 files are searched by `rg` after conversion.
   utf16.has(file);
 const utf16 = new Set<string>();
