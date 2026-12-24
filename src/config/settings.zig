@@ -232,6 +232,7 @@ const strategies: std.StaticStringMap(Strategy) = .initComptime(.{
     .{ "tools.exclude", .union_list },
     .{ "mcp.enabledProjectMcpServers", .union_list },
     .{ "mcp.disabledProjectMcpServers", .union_list },
+    .{ "allowedHttpHookUrls", .union_list },
 });
 
 fn hasUnionDescendant(field: []const u8) bool {
@@ -256,9 +257,9 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
         const previous = target.object.get(key);
         const strategy = strategies.get(field);
         const preserve_parent = previous != null and previous.? == .object and hasUnionDescendant(field);
+        if (strategy == .union_list and value != .array) continue;
         const next: Value = switch (value) {
             .object => |o| blk: {
-                if (strategy == .union_list and previous != null and previous.? == .array) break :blk previous.?;
                 var merged = if (previous != null and previous.? == .object) previous.? else json.emptyObject();
                 if (strategy == .shallow_merge) {
                     var names = o.iterator();
@@ -270,14 +271,15 @@ fn mergeInto(arena: Allocator, target: *Value, source: Value, prefix: []const u8
             },
             .array => |xs| blk: {
                 if (preserve_parent) break :blk previous.?;
-                if (strategy != .union_list or previous == null or previous.? != .array) break :blk try json.clone(arena, value);
+                if (strategy != .union_list) break :blk try json.clone(arena, value);
                 var merged = json.emptyArray(arena);
-                for ([_][]Value{ previous.?.array.items, xs.items }) |list| {
-                    for (list) |x| if (!contains(merged.array.items, x)) try merged.array.append(x);
+                if (previous != null and previous.? == .array) {
+                    for (previous.?.array.items) |x| if (!contains(merged.array.items, x)) try merged.array.append(x);
                 }
+                for (xs.items) |x| if (!contains(merged.array.items, x)) try merged.array.append(try json.clone(arena, x));
                 break :blk merged;
             },
-            else => if ((strategy == .union_list and previous != null and previous.? == .array) or preserve_parent) previous.? else value,
+            else => if (preserve_parent) previous.? else value,
         };
         try target.object.put(arena, key, next);
     }
@@ -452,4 +454,108 @@ test "settings: layer_files records file paths and inline --settings" {
     const with_file = try f.load(&.{.user}, "flag.json");
     try std.testing.expect(with_file.layer_files.get(.project) == null);
     try std.testing.expect(std.mem.endsWith(u8, with_file.layer_files.get(.flag).?, "/flag.json"));
+}
+
+test "settings: allowedHttpHookUrls unions across layers in order without duplicates" {
+    // Omitted in all layers -> null (no restriction).
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const s = try f.load(null, null);
+        try std.testing.expect(s.get(&.{"allowedHttpHookUrls"}) == null);
+    }
+
+    // One layer only, including duplicates within that layer.
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://user.example/*\",\"https://user.example/*\",\"http://127.0.0.1:*\"]}");
+        const s = try f.load(null, null);
+        const list = s.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(2, list.len);
+        try std.testing.expectEqualStrings("https://user.example/*", list[0].string);
+        try std.testing.expectEqualStrings("http://127.0.0.1:*", list[1].string);
+    }
+
+    // Two layers (user + project).
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://user.example/*\"]}");
+        try f.write("ws/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://project.example/*\",\"https://user.example/*\"]}");
+        const s = try f.load(null, null);
+        const list = s.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(2, list.len);
+        try std.testing.expectEqualStrings("https://user.example/*", list[0].string);
+        try std.testing.expectEqualStrings("https://project.example/*", list[1].string);
+    }
+
+    // All four layers: user, project, local, --settings, preserving first-seen order.
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://u.example/*\",\"https://dup.example/*\"]}");
+        try f.write("ws/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://p.example/*\",\"https://u.example/*\"]}");
+        try f.write("ws/.qoder/settings.local.json", "{\"allowedHttpHookUrls\":[\"https://l.example/*\",\"https://p.example/*\"]}");
+        const s = try f.load(null, "{\"allowedHttpHookUrls\":[\"https://dup.example/*\",\"https://f.example/*\"]}");
+        const list = s.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(5, list.len);
+        try std.testing.expectEqualStrings("https://u.example/*", list[0].string);
+        try std.testing.expectEqualStrings("https://dup.example/*", list[1].string);
+        try std.testing.expectEqualStrings("https://p.example/*", list[2].string);
+        try std.testing.expectEqualStrings("https://l.example/*", list[3].string);
+        try std.testing.expectEqualStrings("https://f.example/*", list[4].string);
+    }
+
+    // Empty list [] alone stays an empty array (blocks all HTTP hooks).
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[]}");
+        const s = try f.load(null, null);
+        try std.testing.expectEqual(0, s.get(&.{"allowedHttpHookUrls"}).?.array.items.len);
+    }
+
+    // Empty list [] in one layer combined with entries in another (both orders).
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[]}");
+        try f.write("ws/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://p.example/*\"]}");
+        const s1 = try f.load(null, null);
+        const list1 = s1.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(1, list1.len);
+        try std.testing.expectEqualStrings("https://p.example/*", list1[0].string);
+
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://u.example/*\"]}");
+        try f.write("ws/.qoder/settings.json", "{\"allowedHttpHookUrls\":[]}");
+        const s2 = try f.load(null, null);
+        const list2 = s2.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(1, list2.len);
+        try std.testing.expectEqualStrings("https://u.example/*", list2[0].string);
+    }
+
+    // Non-array values are ignored like QC's recoverable settings validation.
+    {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":\"https://u.example/*\"}");
+        try f.write("ws/.qoder/settings.json", "{\"allowedHttpHookUrls\":123}");
+        try f.write("ws/.qoder/settings.local.json", "{\"allowedHttpHookUrls\":null}");
+        const s_none = try f.load(null, "{\"allowedHttpHookUrls\":{}}");
+        try std.testing.expect(s_none.get(&.{"allowedHttpHookUrls"}) == null);
+
+        // Non-array in a lower layer does not block an array in a higher layer.
+        const s_higher = try f.load(null, "{\"allowedHttpHookUrls\":[\"https://flag.example/*\"]}");
+        const higher = s_higher.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(1, higher.len);
+        try std.testing.expectEqualStrings("https://flag.example/*", higher[0].string);
+
+        // Non-array in higher layers does not erase a lower layer's array.
+        try f.write("home/.qoder/settings.json", "{\"allowedHttpHookUrls\":[\"https://user.example/*\"]}");
+        const s_lower = try f.load(null, "{\"allowedHttpHookUrls\":true}");
+        const lower = s_lower.get(&.{"allowedHttpHookUrls"}).?.array.items;
+        try std.testing.expectEqual(1, lower.len);
+        try std.testing.expectEqualStrings("https://user.example/*", lower[0].string);
+    }
 }

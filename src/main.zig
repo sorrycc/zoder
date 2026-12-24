@@ -1019,7 +1019,7 @@ const App = struct {
         if (s.get(&.{ "hooksConfig", "enabled" })) |v| if (v == .bool and !v.bool) {
             hooks.enabled = false;
         };
-        if (s.get(&.{"allowedHttpHookUrls"}) != null) hooks.allowed_urls = try app.settingList(s, &.{"allowedHttpHookUrls"});
+        hooks.allowed_urls = try allowedHttpHookUrls(a, s);
 
         var loaded: q.hook_config.Loaded = .{};
         for ([_]q.settings.Layer{ .project, .local, .user, .flag }, [_]q.hook_types.Source{ .project, .local, .user, .flag }) |layer, source| {
@@ -1139,3 +1139,60 @@ const App = struct {
         };
     }
 };
+
+fn allowedHttpHookUrls(a: Allocator, s: q.settings.Settings) Allocator.Error!?[]const []const u8 {
+    const v = s.get(&.{"allowedHttpHookUrls"}) orelse return null;
+    if (v != .array) return null;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (v.array.items) |x| if (x == .string) try out.append(a, x.string);
+    return out.items;
+}
+
+test "allowedHttpHookUrls resolution matches QC allowlist semantics" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mk = struct {
+        fn mk(alloc: Allocator, raw: []const u8) !q.settings.Settings {
+            return .{
+                .merged = try q.json.parse(alloc, raw),
+                .layers = .initFill(q.json.emptyObject()),
+                .warnings = &.{},
+            };
+        }
+    }.mk;
+
+    // Omitted -> null (allows all HTTP/HTTPS URLs).
+    const absent = try allowedHttpHookUrls(a, try mk(a, "{}"));
+    try std.testing.expect(absent == null);
+    try std.testing.expect(try q.hook_http.problem(a, "http://127.0.0.1:8080/hook", absent) == null);
+
+    // Non-array -> null (same as QC after recoverable validation).
+    for ([_][]const u8{
+        "{\"allowedHttpHookUrls\":\"http://127.0.0.1:*\"}",
+        "{\"allowedHttpHookUrls\":null}",
+        "{\"allowedHttpHookUrls\":123}",
+        "{\"allowedHttpHookUrls\":{}}",
+    }) |raw| {
+        const bad = try allowedHttpHookUrls(a, try mk(a, raw));
+        try std.testing.expect(bad == null);
+        try std.testing.expect(try q.hook_http.problem(a, "http://127.0.0.1:8080/hook", bad) == null);
+    }
+
+    // Empty list [] -> blocks every HTTP hook.
+    const empty = (try allowedHttpHookUrls(a, try mk(a, "{\"allowedHttpHookUrls\":[]}"))).?;
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    const blocked = (try q.hook_http.problem(a, "http://127.0.0.1:8080/hook", empty)).?;
+    try std.testing.expect(std.mem.startsWith(u8, blocked, "HTTP hook blocked: "));
+
+    // Array with non-string items only -> empty slice (matches QC pruning non-strings to []).
+    const non_strings = (try allowedHttpHookUrls(a, try mk(a, "{\"allowedHttpHookUrls\":[123,null]}"))).?;
+    try std.testing.expectEqual(@as(usize, 0), non_strings.len);
+    try std.testing.expect(try q.hook_http.problem(a, "http://127.0.0.1:8080/hook", non_strings) != null);
+
+    // Mixed valid strings and non-strings -> keeps string patterns.
+    const mixed = (try allowedHttpHookUrls(a, try mk(a, "{\"allowedHttpHookUrls\":[\"http://127.0.0.1:8080/*\",123]}"))).?;
+    try std.testing.expectEqual(@as(usize, 1), mixed.len);
+    try std.testing.expect(try q.hook_http.problem(a, "http://127.0.0.1:8080/hook", mixed) == null);
+    try std.testing.expect(try q.hook_http.problem(a, "http://127.0.0.1:9090/hook", mixed) != null);
+}

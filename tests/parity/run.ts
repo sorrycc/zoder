@@ -47,11 +47,12 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
   const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider, ...(s.other && { [`${s.name}-other`]: { ...provider, ...s.other } }) } }), ...s.settings };
-  writeFileSync(join(paths.home, '.qoder/settings.json'), JSON.stringify(settings).replaceAll('<fixtures>', join(import.meta.dir, '../fixtures')));
+  const fill = (s: string) => s.replaceAll('<fixtures>', join(import.meta.dir, '../fixtures')).replaceAll('<mock>', `127.0.0.1:${mock.port}`);
+  writeFileSync(join(paths.home, '.qoder/settings.json'), fill(JSON.stringify(settings)));
   for (const [name, body] of Object.entries(s.files ?? {})) {
     const file = name.startsWith('~/') ? join(paths.home, name.slice(2)) : join(paths.cwd, name);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, body.replaceAll('<fixtures>', join(import.meta.dir, '../fixtures')));
+    writeFileSync(file, fill(body));
   }
   const env: Record<string, string> = {
     PATH: `${join(base, 'bin')}:${process.env.PATH}`,
@@ -79,7 +80,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   // The runs of one scenario share their directories and the reply script.
   const outcomes: { exit: number | null; stdout: string; stderr: string }[] = [];
   for (const run of [s.args, ...(s.then ?? [])]) {
-    const args = run.map((a) => a.replaceAll('<ws>', paths.cwd));
+    const args = run.map((a) => fill(a.replaceAll('<ws>', paths.cwd)));
     if (s.model !== null && !args.includes('-m')) args.push('-m', `${s.name}/${s.model ?? 'm1'}`);
     if (!args.includes('-o') && s.format !== 'settings') args.push('--output-format', s.format ?? 'stream-json');
     const cmd = side === 'zig' ? [binary, ...args] : ['bun', join(qcDir, 'packages/cli/bin.ts'), ...args];

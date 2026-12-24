@@ -52,6 +52,19 @@ export function startMock() {
     idleTimeout: 120,
     async fetch(req) {
       const url = new URL(req.url);
+      if (url.pathname === '/_hook/deny') {
+        await req.text();
+        return new Response(
+          JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: 'blocked by http hook',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
       const key = url.pathname.split('/')[1] ?? '';
       const seen = requests.get(key);
       const routes = scripts.get(key);
