@@ -16,7 +16,7 @@ if [ -z "${PROBE:-}" ]; then
   PROBE=$PWD/zig-out/bin/worktree-probe
 fi
 export PROBE
-export ZIG_SDK_BIN=${ZIG_SDK_BIN:-$PWD/zig-out/bin/qodercli-zig}
+export ZIG_SDK_BIN=${ZIG_SDK_BIN:-$PWD/zig-out/bin/zoder}
 
 if [ "${WORKTREE_GIT:-}" = "" ]; then
   gits=("$@")
@@ -87,7 +87,7 @@ begin() {
   D="$root/$2"
   W=$D/repo
   mkdir -p "$W/packages/core"
-  export QODERCLI_ZIG_HOME=$D/data
+  export QODER_CONFIG_DIR=$D/data
   cd "$W" || exit 1
   git init -q .
   echo a >a

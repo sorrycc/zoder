@@ -159,9 +159,10 @@ fn roundsToDropAfterPreserved(a: Allocator, all: []const Message, dropped: usize
 fn dropRounds(a: Allocator, messages: []const Message, n: usize) Allocator.Error![]const Message {
     const starts = try rounds(a, messages);
     if (n == 0 or starts.len < 2) return messages;
-    const rest = messages[starts[@min(n, starts.len - 1)]..];
+    const from = starts[@min(n, starts.len - 1)];
+    const rest = messages[from..];
     // The agent still has to know where it is.
-    const first = try std.mem.concat(a, Block, &.{ try contextBlocks(a, messages, true), &.{.{ .text = .{ .text = truncated_text } }} });
+    const first = try std.mem.concat(a, Block, &.{ try keptContext(a, messages, from, true), &.{.{ .text = .{ .text = truncated_text } }} });
     return std.mem.concat(a, Message, &.{ &.{.{ .role = .user, .blocks = first }}, rest });
 }
 
@@ -331,6 +332,20 @@ fn contextBlocks(a: Allocator, messages: []const Message, keep_startup: bool) Al
         try out.append(a, blocks[i]);
     }
     return out.items;
+}
+
+/// `contextBlocks` before the first `gone` messages are left out. A session
+/// that QC began says where it is only after the first prompt that it got here.
+fn keptContext(a: Allocator, messages: []const Message, gone: usize, keep_startup: bool) Allocator.Error![]const Block {
+    const first = try contextBlocks(a, messages, keep_startup);
+    if (messages.len == 0 or instructions_mod.describesEnvironment(messages[0])) return first;
+    var i = gone;
+    while (i > 1) {
+        i -= 1;
+        if (instructions_mod.describesEnvironment(messages[i]))
+            return std.mem.concat(a, Block, &.{ first, try contextBlocks(a, messages[i..], keep_startup) });
+    }
+    return first;
 }
 
 /// Whether the user messages already say `text`.
@@ -528,6 +543,8 @@ const Job = struct {
     // The new conversation.
     summary: []const u8 = "",
     messages: std.ArrayList(Message) = .empty,
+    /// How many blocks of the first message were kept.
+    context_len: usize = 0,
     note: ?[]const u8 = null,
     files: []File = &.{},
     /// Files whose content the preserved messages show.
@@ -726,7 +743,8 @@ const Job = struct {
         const transcript = if (j.m.store) |s| s.path() else null;
         var first: std.ArrayList(Block) = .empty;
         const keep_startup = j.m.project_messages == null;
-        try first.appendSlice(a, try contextBlocks(a, j.all, keep_startup));
+        try first.appendSlice(a, try keptContext(a, j.all, j.parts.old.len, keep_startup));
+        j.context_len = first.items.len;
         if (first.items.len > 0) {
             const last = &first.items[first.items.len - 1];
             if (last.* == .text and std.mem.endsWith(u8, last.text.text, "\n</system-reminder>")) {
@@ -891,8 +909,7 @@ const Job = struct {
             }) });
         }
         const first = j.messages.items[0].blocks;
-        const keep_startup = j.m.project_messages == null;
-        for (first[(try contextBlocks(a, j.all, keep_startup)).len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
+        for (first[j.context_len..], 0..) |b, i| j.emit(.{ .user = .{ .block = b, .uuid = ids.derive(uuids[0], @intCast(i)), .timestamp_ms = now, .synthetic = true } });
         log.vtable.barrier(log.ptr, j.cont(written));
     }
 
@@ -1140,6 +1157,26 @@ test "compact: contextBlocks skips per-turn @ attachments and keeps bypass remin
     try std.testing.expect(std.mem.startsWith(u8, without_startup[1].text.text, "<system-reminder>\nToday's date"));
     const with_kept = try contextBlocks(arena.allocator(), &legacy_msgs, true);
     try expectEqual(4, with_kept.len);
+}
+
+test "compact: a session of QC still says where it is" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const where = "<system-reminder>\n# Environment\n</system-reminder>\n";
+    const msgs = [_]Message{
+        say(.user, "from QC"),
+        say(.assistant, "one"),
+        .{ .role = .user, .blocks = &.{ .{ .text = .{ .text = where } }, .{ .text = .{ .text = "from here" } } } },
+        say(.assistant, "two"),
+        say(.user, "more"),
+    };
+    const kept = try keptContext(a, &msgs, 4, false);
+    try expectEqual(1, kept.len);
+    try expectEqualStrings(where, kept[0].text.text);
+    try expectEqual(0, (try keptContext(a, &msgs, 2, false)).len); // it stays by itself
+    const rest = try dropRounds(a, &msgs, 2);
+    try expectEqualStrings(where, rest[0].blocks[0].text.text);
 }
 
 test "compact: roundsToDropAfterPreserved excludes preserved startup context from round 0" {

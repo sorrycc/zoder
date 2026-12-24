@@ -631,7 +631,7 @@ pub const ControlSession = struct {
             if (std.mem.eql(u8, m.wireName(), raw)) break m;
         } else return try std.fmt.allocPrint(a, "unknown permission_mode: {s}", .{raw});
         s.session.o.engine.setMode(mode) catch |e| return switch (e) {
-            error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by qodercli-zig", .{raw}),
+            error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by headless qodercli", .{raw}),
             error.Disabled => Engine.disabled_text,
             error.PlanDisabled => Engine.plan_disabled_text,
             error.PlanBlocked => Engine.plan_blocked_text,
@@ -968,7 +968,7 @@ pub const ControlSession = struct {
             if (v != .array) return "invalid skills allowlist";
             for (v.array.items) |x| if (x != .string) return "invalid skills allowlist";
         };
-        if (json.boolean(body, "enableFileCheckpointing")) return "File checkpointing is not supported by qodercli-zig";
+        if (json.boolean(body, "enableFileCheckpointing")) return "File checkpointing is not supported by headless qodercli";
         for ([_][]const u8{ "memory", "evolution", "hostActions", "goalMaxTurns", "resolveSessionArtifacts", "asyncUserInteraction", "modelRequestPatches" }) |name| {
             if (json.get(body, name)) |v| if (filled(v)) return try std.fmt.allocPrint(a, "Unsupported initialize option: {s}", .{name});
         }

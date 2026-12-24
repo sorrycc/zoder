@@ -29,7 +29,7 @@ pub const SystemTmp = struct {
         defer env.deinit();
         var random: [8]u8 = undefined;
         io.random(&random);
-        const name = try std.fmt.allocPrint(a, "{s}/qodercli-zig-test-{x}", .{ std.mem.trimEnd(u8, util.tempDir(&env), "/"), random });
+        const name = try std.fmt.allocPrint(a, "{s}/zoder-test-{x}", .{ std.mem.trimEnd(u8, util.tempDir(&env), "/"), random });
         defer a.free(name);
         try Io.Dir.cwd().createDirPath(io, name);
         var t: SystemTmp = .{ .dir = try Io.Dir.cwd().openDir(io, name, .{}), .buf = undefined, .len = 0 };

@@ -1,4 +1,4 @@
-"""Runs qodercli-zig against a local fake model and talks to it over its pipes.
+"""Runs zoder against a local fake model and talks to it over its pipes.
 
 Standard library only. Every session has its own directories and its own
 process group, which is killed at the end whatever happened.
@@ -16,7 +16,7 @@ import threading
 import time
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
-BINARY = os.environ.get("ZIG_SDK_BIN", os.path.join(ROOT, "zig-out/bin/qodercli-zig"))
+BINARY = os.environ.get("ZIG_SDK_BIN", os.path.join(ROOT, "zig-out/bin/zoder"))
 WAIT = 15.0
 
 
@@ -132,7 +132,8 @@ class Session:
     counter = 0
     counter_lock = threading.Lock()
 
-    def __init__(self, model, script=(), args=(), env=None, sdk=True, settings=None, model_flag=True, text_prompt=None, reader=True, files=None):
+    def __init__(self, model, script=(), args=(), env=None, sdk=True, settings=None, model_flag=True, text_prompt=None, reader=True, files=None, config=None):
+        """`config`: a configuration directory to share; it holds sessions and credentials too."""
         with Session.counter_lock:
             Session.counter += 1
             self.key = "s%d" % Session.counter
@@ -140,7 +141,7 @@ class Session:
         model.register(self.key, script)
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="qz-control-"))
         self.cwd = os.path.join(self.base, "ws")
-        for name in ("ws", "home", "config", "state"):
+        for name in ("ws", "home", "config"):
             os.mkdir(os.path.join(self.base, name))
         provider = {"baseUrl": "http://127.0.0.1:%d/%s/v1" % (model.port, self.key), "apiKey": "test-key-1", "models": [{"model": "m1"}, {"model": "m2"}]}
         with open(os.path.join(self.base, "config/settings.json"), "w") as f:
@@ -151,8 +152,7 @@ class Session:
             with open(path, "w") as f:
                 f.write(body)
         full = {"PATH": os.environ["PATH"], "HOME": os.path.join(self.base, "home"), "SHELL": "/bin/sh", "TMPDIR": self.base,
-                "QODER_CONFIG_DIR": os.path.join(self.base, "config"), "QODERCLI_ZIG_HOME": os.path.join(self.base, "state"),
-                "QODERCLI_ZIG_TEST_TOOLS": "1", "GIT_CONFIG_NOSYSTEM": "1"}
+                "QODER_CONFIG_DIR": config or os.path.join(self.base, "config"), "ZODER_TEST_TOOLS": "1", "GIT_CONFIG_NOSYSTEM": "1"}
         if sdk:
             full["QODER_AGENT_SDK_ENTRYPOINT"] = "sdk-py"
         full.update(env or {})
@@ -160,6 +160,8 @@ class Session:
         command += [text_prompt] if text_prompt is not None else ["--input-format", "stream-json"]
         if model_flag:
             command += ["--model", "p/m1"]
+        if config:
+            command += ["--settings", os.path.join(self.base, "config/settings.json")]
         self.stderr_path = os.path.join(self.base, "stderr")
         with open(self.stderr_path, "wb") as err:
             self.process = subprocess.Popen(command + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,

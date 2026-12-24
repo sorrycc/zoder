@@ -1,6 +1,6 @@
 //! Persistent task list storage. Follows QC `tasks/task-store.ts`,
 //! `tasks/task-list-id.ts`, and `tasks/task-list-types.ts`, keeping files
-//! under `~/.qodercli-zig/tasks/<taskListId>` (`QODERCLI_ZIG_HOME`).
+//! under `~/.qoder/tasks/<taskListId>`, which both programs may use at once.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -8,6 +8,7 @@ const ids = @import("../base/ids.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
+const DirLock = @import("../runtime/DirLock.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -16,6 +17,8 @@ const max_highwatermark_bytes = 1024;
 const max_safe_integer: u64 = (1 << 53) - 1;
 const lock_retries = 30;
 const task_lease_poll_ms = 25;
+/// The default of `proper-lockfile`, which QC does not change here.
+const stale_ms = 10_000;
 
 pub const Status = enum {
     pending,
@@ -170,11 +173,11 @@ pub const TaskStore = struct {
     pub const Lease = struct {
         store: *TaskStore,
         key: []const u8,
-        file: Io.File,
+        lock: DirLock,
 
         pub fn release(l: *Lease) void {
             const s = l.store;
-            l.file.close(s.io);
+            l.lock.release();
             s.leases_mu.lockUncancelable(s.io);
             defer s.leases_mu.unlock(s.io);
             if (s.held_leases.fetchRemove(l.key)) |e| s.gpa.free(e.key);
@@ -221,20 +224,26 @@ pub const TaskStore = struct {
         _ = Io.Dir.cwd().createDirPathStatus(s.io, s.task_locks_dir, .fromMode(0o700)) catch return error.IoFailed;
         const lease_path = try std.fmt.allocPrint(s.gpa, "{s}/{s}.lease", .{ s.task_locks_dir, sanitized });
         defer s.gpa.free(lease_path);
-        const file = Io.Dir.cwd().createFile(s.io, lease_path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return error.IoFailed;
-        errdefer file.close(s.io);
+        // Hooks run while it is held, so it can take long.
+        const lock = try s.lockFile(lease_path, true) orelse return error.Busy;
+        return .{ .store = s, .key = sanitized, .lock = lock };
+    }
 
-        const locked = file.tryLock(s.io, .exclusive) catch true;
-        if (!locked) return error.Busy;
-        return .{ .store = s, .key = sanitized, .file = file };
+    /// QC locks only files that exist.
+    fn lockFile(s: *TaskStore, path: []const u8, heartbeat: bool) Error!?DirLock {
+        (Io.Dir.cwd().createFile(s.io, path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return error.IoFailed).close(s.io);
+        return DirLock.tryAcquire(s.gpa, s.io, path, .{ .stale_ms = stale_ms, .heartbeat = heartbeat }) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Failed => error.IoFailed,
+        };
     }
 
     const ListLock = struct {
         store: *TaskStore,
-        file: Io.File,
+        lock: DirLock,
 
         fn unlock(l: *ListLock) void {
-            l.file.close(l.store.io);
+            l.lock.release();
             l.store.list_mu.unlock(l.store.io);
         }
     };
@@ -244,14 +253,10 @@ pub const TaskStore = struct {
         errdefer s.list_mu.unlock(s.io);
 
         _ = Io.Dir.cwd().createDirPathStatus(s.io, s.dir, .fromMode(0o700)) catch return error.IoFailed;
-        const file = Io.Dir.cwd().createFile(s.io, s.lock_path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return error.IoFailed;
-        errdefer file.close(s.io);
-
         var delay_ms: i64 = 5;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            const locked = file.tryLock(s.io, .exclusive) catch true;
-            if (locked) return .{ .store = s, .file = file };
+            if (try s.lockFile(s.lock_path, false)) |lock| return .{ .store = s, .lock = lock };
             if (attempt >= lock_retries) return error.Busy;
             Io.sleep(s.io, .fromMilliseconds(delay_ms), .awake) catch {};
             delay_ms = @min(delay_ms * 2, 100);

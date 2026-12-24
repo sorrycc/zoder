@@ -174,7 +174,16 @@ fn protected(s: *const Snapshot, w: c.Workspace, path: []const u8) bool {
 }
 
 fn protectedWithOpts(s: *const Snapshot, w: c.Workspace, path: []const u8, opts: nfc.EqlOptions) bool {
-    if (belowWithOpts(s.data_root, path, opts) != null) return true;
+    // The user's configuration, whatever its directory is called, holds
+    // sessions, credentials and settings. When the home directory is the
+    // project, worktrees of agents are there too.
+    if (belowWithOpts(s.data_root, path, opts)) |rest| {
+        const first = std.mem.sliceTo(rest, '/');
+        const open = first.len < rest.len and for (open_subdirs ++ .{"worktrees"}) |d| {
+            if (std.ascii.eqlIgnoreCase(d, first)) break true;
+        } else false;
+        if (!open) return true;
+    }
     const part = belowWithOpts(w.root, path, opts) orelse path;
     var it = std.mem.tokenizeScalar(u8, part, '/');
     while (it.next()) |seg| {
@@ -445,7 +454,7 @@ const Fixture = struct {
     s: Snapshot = undefined,
 
     fn init(f: *Fixture, allow: []const []const u8, deny: []const []const u8, asks: []const []const u8) !void {
-        f.s = .{ .arena = f.arena, .home = "/h", .data_root = "/h/.qodercli-zig", .config_dir_name = ".qoder" };
+        f.s = .{ .arena = f.arena, .home = "/h", .data_root = "/h/.qoder", .config_dir_name = ".qoder" };
         const a = f.arena.allocator();
         inline for (.{ "allow", "deny", "ask" }, .{ allow, deny, asks }) |name, list| {
             const out = try a.alloc(rules.Rule, list.len);
@@ -465,7 +474,7 @@ const Fixture = struct {
         };
     }
     fn read(f: *Fixture, w: c.Workspace, facts: Facts) ![]const u8 {
-        const d = try checkRead(f.arena.allocator(), &f.s, w, &.{"/h/.qodercli-zig/projects/p/s/tool-results"}, facts);
+        const d = try checkRead(f.arena.allocator(), &f.s, w, &.{"/h/.qoder/projects/p/s/tool-results"}, facts);
         return @tagName(d);
     }
 };
@@ -477,12 +486,12 @@ test "permission paths: writes" {
     defer f.arena.deinit();
     try f.init(&.{ "Edit(/ok/**)", "Edit(/.git/**)", "Edit(//out/**)" }, &.{ "Edit(/secrets/**)", "Edit(*.key)", "Edit(~/x)" }, &.{"Edit(/ask/**)"});
     const cases = [_][2][]const u8{
-        .{ "/P/a", "ask" },                              .{ "/P/ok/a", "allow" },                                    .{ "/P/secrets/k", "deny" },
-        .{ "/P/b/c.key", "deny" },                       .{ "/h/x", "deny" },                                        .{ "/P/ask/q", "rule" },
-        .{ "/P/.git/hooks/x", "protected" },             .{ "/P/.git", "protected" },                                .{ "/P/sub/.bashrc", "protected" },
-        .{ "/P/.mcp.json", "protected" },                .{ "/P/.qoder/settings.json", "protected" },                .{ "/P/.qoder/skills/x", "ask" },
-        .{ "/P/.qoder/worktrees/a/src/x", "protected" }, .{ "/P2/a", "outside" },                                    .{ "/out/a", "allow" },
-        .{ "/extra/a", "ask" },                          .{ "/h/.qodercli-zig/permissions/user.json", "protected" }, .{ "/P/..cache", "ask" },
+        .{ "/P/a", "ask" },                              .{ "/P/ok/a", "allow" },                             .{ "/P/secrets/k", "deny" },
+        .{ "/P/b/c.key", "deny" },                       .{ "/h/x", "deny" },                                 .{ "/P/ask/q", "rule" },
+        .{ "/P/.git/hooks/x", "protected" },             .{ "/P/.git", "protected" },                         .{ "/P/sub/.bashrc", "protected" },
+        .{ "/P/.mcp.json", "protected" },                .{ "/P/.qoder/settings.json", "protected" },         .{ "/P/.qoder/skills/x", "ask" },
+        .{ "/P/.qoder/worktrees/a/src/x", "protected" }, .{ "/P2/a", "outside" },                             .{ "/out/a", "allow" },
+        .{ "/extra/a", "ask" },                          .{ "/h/.qoder/permissions/user.json", "protected" }, .{ "/P/..cache", "ask" },
         .{ "/P/.GIT/hooks/x", "protected" },             .{ "/P/a/.husky/pre-commit", "protected" },
     };
     for (cases) |x| {
@@ -500,14 +509,34 @@ test "permission paths: writes" {
     try std.testing.expectEqualStrings("protected", try f.write(main_ws, .{ .lexical = "/P/x", .real = null }));
 }
 
+test "permission paths: the configuration of the user" {
+    var f: Fixture = .{};
+    defer f.arena.deinit();
+    try f.init(&.{}, &.{}, &.{});
+    // It may have any name, and may be inside the workspace.
+    f.s.data_root = "/P/conf";
+    for ([_][2][]const u8{
+        .{ "/P/conf/settings.json", "protected" }, .{ "/P/conf/mcp-oauth-tokens.json", "protected" }, .{ "/P/conf/projects/p/x.jsonl", "protected" },
+        .{ "/P/conf/skills", "protected" },        .{ "/P/conf/skills/a/SKILL.md", "ask" },           .{ "/P/conf/agents/a.md", "ask" },
+        .{ "/P/conf/commands/a.md", "ask" },       .{ "/P/conf/worktree-index/r/a", "protected" },    .{ "/P/config/x", "ask" },
+    }) |x| try std.testing.expectEqualStrings(x[1], try f.write(main_ws, plain(x[0])));
+    // The home directory is the project: an agent works in a worktree there.
+    f.s.data_root = "/h/.qoder";
+    const agent: c.Workspace = .{ .root = "/h/.qoder/worktrees/a", .project_root = "/h", .write_roots = &.{"/h/.qoder/worktrees/a"}, .read_roots = &.{"/h/.qoder/worktrees/a"} };
+    try std.testing.expectEqualStrings("ask", try f.write(agent, plain("/h/.qoder/worktrees/a/src/x")));
+    try std.testing.expectEqualStrings("protected", try f.write(agent, plain("/h/.qoder/worktrees/a/.qoder/settings.json")));
+    try std.testing.expectEqualStrings("protected", try f.write(agent, plain("/h/.qoder/settings.json")));
+    try std.testing.expectEqualStrings("protected", try f.write(main_ws, plain("/h/.qoder/worktrees/a/src/x")));
+}
+
 test "permission paths: reads" {
     var f: Fixture = .{};
     defer f.arena.deinit();
     try f.init(&.{"Read(//data/**)"}, &.{ "Read(/secret)", "Read(.env)", "Read(src/a.ts)" }, &.{"Read(/q/**)"});
     const cases = [_][2][]const u8{
-        .{ "/P/a", "allow" },                                             .{ "/P/secret", "deny" },                          .{ "/P/secret/x", "deny" }, .{ "/P/sub/.env", "deny" },
-        .{ "/P/src/a.ts", "allow" },                                      .{ "/P/q/x", "ask" },                              .{ "/etc/hosts", "ask" },   .{ "/data/x", "allow" },
-        .{ "/h/.qodercli-zig/projects/p/s/tool-results/x.txt", "allow" }, .{ "/h/.qodercli-zig/projects/p/t.jsonl", "ask" },
+        .{ "/P/a", "allow" },                                      .{ "/P/secret", "deny" },                   .{ "/P/secret/x", "deny" }, .{ "/P/sub/.env", "deny" },
+        .{ "/P/src/a.ts", "allow" },                               .{ "/P/q/x", "ask" },                       .{ "/etc/hosts", "ask" },   .{ "/data/x", "allow" },
+        .{ "/h/.qoder/projects/p/s/tool-results/x.txt", "allow" }, .{ "/h/.qoder/projects/p/t.jsonl", "ask" },
     };
     for (cases) |x| try std.testing.expectEqualStrings(x[1], try f.read(main_ws, plain(x[0])));
     try std.testing.expectEqualStrings("ask", try f.read(main_ws, .{ .lexical = "/P/link", .real = "/etc/hosts" }));

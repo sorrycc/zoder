@@ -18,8 +18,8 @@ def config(*words, **more):
     return {"command": sys.executable, "args": [SERVER, *words], **more}
 
 
-def begin(model, servers, *script, args=("--yolo",), settings=None, env=None, init=True):
-    s = Session(model, list(script) or [text("done")], args=args, settings={**EAGER, "mcpServers": servers, **(settings or {})}, env=env)
+def begin(model, servers, *script, args=("--yolo",), settings=None, env=None, init=True, **more):
+    s = Session(model, list(script) or [text("done")], args=args, settings={**EAGER, "mcpServers": servers, **(settings or {})}, env=env, **more)
     if init:
         s.init()
     return s
@@ -214,7 +214,7 @@ def test_secrets_stay_inside(model):
         s.result()
         s.ok("mcp_status")
         check("sesame-99" not in json.dumps(s.frames) + s.stderr() + json.dumps([r["body"] for r in s.requests()]), "a secret leaked")
-        for folder, _, names in os.walk(os.path.join(s.base, "state")):
+        for folder, _, names in os.walk(os.path.join(s.base, "config")):
             for n in names:
                 check(b"sesame-99" not in open(os.path.join(folder, n), "rb").read(), "a secret is in " + n)
 

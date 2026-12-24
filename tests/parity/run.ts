@@ -1,7 +1,7 @@
-// Runs every scenario against QC (from source) and qodercli-zig with the same
+// Runs every scenario against QC (from source) and zoder with the same
 // mock provider, and reports differences. See ALLOWED_DIFFS.md.
 //
-//   bun tests/parity/run.ts <qodercli-zig binary> [name-filter...]
+//   bun tests/parity/run.ts <zoder binary> [name-filter...]
 //
 // QC_DIR points at the QC checkout. PARITY_CACHE=<file> reuses QC results from
 // an earlier run; PARITY_DUMP=<dir> writes both normalized sides.

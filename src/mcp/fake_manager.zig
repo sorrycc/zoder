@@ -1,5 +1,5 @@
 //! A stand-in for the MCP manager in tests of the control protocol. Used only
-//! when `QODERCLI_ZIG_TEST_MCP_MANAGER=1`, next to the other test tools. It
+//! when `ZODER_TEST_MCP_MANAGER=1`, next to the other test tools. It
 //! knows a few servers whose names say how they behave:
 //!
 //! github, gitlab  need a person; the state of a callback must be "abc"

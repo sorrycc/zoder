@@ -505,7 +505,7 @@ fn fireStop(t: *Turn, comptime next: AfterHook) void {
 fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
     const reason = t.last_stop;
     if (o.unsupported_agent and !t.canceled()) {
-        const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by qodercli-zig yet.");
+        const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by headless qodercli yet.");
         return t.fail(.{ .kind = .unknown, .message = msg });
     }
     if (o.stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .terminal = "hook_stopped" });

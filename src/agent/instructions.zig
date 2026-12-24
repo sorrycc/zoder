@@ -34,6 +34,14 @@ const model_decision_prefix =
     "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# modelDecisionRules\n";
 const environment_prefix = "<system-reminder>\n# Environment\n";
 
+/// Whether a user message describes the environment. In sessions of QC none
+/// does: it keeps that beside the messages.
+pub fn describesEnvironment(m: types.Message) bool {
+    if (m.role != .user) return false;
+    for (m.blocks) |b| if (b == .text and std.mem.startsWith(u8, b.text.text, environment_prefix)) return true;
+    return false;
+}
+
 /// Ephemeral startup instruction blocks projected onto the leading user
 /// message of outbound model requests (never persisted to new transcripts).
 pub const StartupBlocks = struct {

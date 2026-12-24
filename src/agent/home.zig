@@ -309,7 +309,7 @@ pub const Homes = struct {
     fn explainHooks(s: *Homes) void {
         const e = s.hooks orelse return;
         for (e.registered.items) |h| if (h.event == .WorktreeCreate or h.event == .WorktreeRemove)
-            return s.say("WorktreeCreate/WorktreeRemove hooks are not run by qodercli-zig; using git worktree.");
+            return s.say("WorktreeCreate/WorktreeRemove hooks are not run by headless qodercli; using git worktree.");
     }
 
     fn tellAbout(s: *Homes, home: *Home) void {

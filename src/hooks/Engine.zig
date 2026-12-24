@@ -174,7 +174,7 @@ pub fn registerCallbacks(e: *Engine, v: json.Value) Allocator.Error!void {
                 }});
             }
         }
-        if (e.registered.items.len > before and !event.fired()) try e.tell("Warning: {s} hooks are not supported yet by qodercli-zig and will not run.", .{name});
+        if (e.registered.items.len > before and !event.fired()) try e.tell("Warning: {s} hooks are not supported yet by headless qodercli and will not run.", .{name});
     }
 }
 

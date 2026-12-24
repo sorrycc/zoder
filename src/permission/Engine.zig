@@ -36,6 +36,8 @@ arena: std.heap.ArenaAllocator,
 snapshot: *Snapshot,
 sources: std.EnumArray(c.RuleSource, Lists),
 data: DataPaths,
+/// Where rules may be saved.
+savable: updates_mod.Sources,
 /// More directories that Read never asks about.
 readable: []const []const u8,
 mode: c.PermissionMode,
@@ -68,6 +70,9 @@ pub const Options = struct {
     settings: settings_mod.Settings,
     home: []const u8,
     data: DataPaths,
+    /// The sources whose files the settings come from; rules for others last
+    /// until the end of the session.
+    savable: updates_mod.Sources = .full,
     /// Usually `.qoder`.
     config_dir_name: []const u8,
     /// Rules of `--allowed-tools` and `--disallowed-tools`, split.
@@ -90,6 +95,7 @@ pub fn init(rt: *c.Runtime, o: Options) error{OutOfMemory}!*Engine {
         .snapshot = undefined,
         .sources = .initFill(.initFill(&.{})),
         .data = o.data,
+        .savable = o.savable,
         .readable = o.readable,
         .mode = o.mode,
         .pre_plan_mode = if (o.mode == .plan) .default else o.mode,
@@ -106,14 +112,6 @@ pub fn init(rt: *c.Runtime, o: Options) error{OutOfMemory}!*Engine {
     for ([_]Pair{ .{ .user, .user }, .{ .project, .project }, .{ .local, .local }, .{ .flag, .flag } }) |x| {
         const section = json.get(o.settings.layers.get(x[1]), "permissions") orelse continue;
         for (std.enums.values(c.RuleBehavior)) |b| e.sources.getPtr(x[0]).set(b, try strings(a, json.get(section, @tagName(b)) orelse continue));
-    }
-    // Updates that were saved earlier add to their sources.
-    for ([_]c.RuleSource{ .user, .project, .local }) |source| {
-        const saved = try updates_mod.load(a, rt.io, o.data, source);
-        for (std.enums.values(c.RuleBehavior)) |b| {
-            const list = e.sources.getPtr(source).getPtr(b);
-            list.* = try std.mem.concat(a, []const u8, &.{ list.*, saved.get(b) });
-        }
     }
     const local = e.sources.getPtr(.local).getPtr(.allow);
     local.* = try std.mem.concat(a, []const u8, &.{ local.*, try dupe(a, o.local) });
@@ -466,7 +464,7 @@ pub fn applyUpdates(e: *Engine, list: []const c.PermissionUpdate) error{ OutOfMe
     };
     if (mode_changed) if (e.on_mode_change) |cb| cb.func(cb.ptr, e.mode);
     for (list) |u| if (updates_mod.persistent(u)) |_| {
-        updates_mod.save(a, e.rt.io, e.data, list) catch return error.Persist;
+        updates_mod.save(a, e.rt.io, e.data, e.savable, list) catch return error.Persist;
         break;
     };
 }

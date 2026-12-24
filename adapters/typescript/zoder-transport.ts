@@ -1,16 +1,16 @@
 /**
- * Runs qodercli-zig from the Qoder Agent SDK for TypeScript.
+ * Runs zoder from the Qoder Agent SDK for TypeScript.
  *
- * The SDK sends its sessions to a shared daemon, which qodercli-zig does not
+ * The SDK sends its sessions to a shared daemon, which zoder does not
  * have. Only a custom transport starts one process per session:
  *
  *   import { query, qodercliAuth } from '@qoder-ai/qoder-agent-sdk';
- *   import { qodercliZig } from './qodercli-zig-transport.ts';
+ *   import { zoder } from './zoder-transport.ts';
  *
- *   query({ prompt, options: { auth: qodercliAuth(), transport: qodercliZig('/path/to/qodercli-zig') } });
+ *   query({ prompt, options: { auth: qodercliAuth(), transport: zoder('/path/to/zoder') } });
  *
  * Models come from `settings.providers` in the Qoder settings. Options that
- * qodercli-zig does not support throw instead of being ignored. Tested with
+ * zoder does not support throw instead of being ignored. Tested with
  * SDK commit 5daa410e (v1.1.114).
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -26,7 +26,7 @@ type Message = Awaited<ReturnType<ReturnType<Transport['readMessages']>['next']>
 type Options = ProcessTransportOptions & Record<string, any>;
 
 /** Creates a transport for every session. */
-export function qodercliZig(cliPath: string): QueryTransportProvider<ProcessTransportOptions> {
+export function zoder(cliPath: string): QueryTransportProvider<ProcessTransportOptions> {
   return { create: (options) => new ZigTransport(cliPath, options) };
 }
 
@@ -36,7 +36,7 @@ class ExitError extends Error {
   signal: string | null;
   constructor(exitCode: number | null, signal: string | null, stderr: string) {
     const how = signal ? `was killed by ${signal}` : `exited with code ${exitCode}`;
-    super(`qodercli-zig ${how}${stderr ? `\n${stderr}` : ''}`);
+    super(`zoder ${how}${stderr ? `\n${stderr}` : ''}`);
     this.name = 'QoderCliProcessError';
     this.exitCode = exitCode;
     this.signal = signal;
@@ -92,7 +92,7 @@ class ZigTransport implements Transport {
     for await (const chunk of this.#child!.stdout) {
       const lines = (rest + decoder.decode(chunk, { stream: true })).split('\n');
       rest = lines.pop()!;
-      if (rest.length > MAX_LINE) throw new Error('qodercli-zig sent a line that is too long');
+      if (rest.length > MAX_LINE) throw new Error('zoder sent a line that is too long');
       for (const line of lines) if (line.trim()) yield parse(line);
     }
     if (rest.trim()) yield parse(rest);
@@ -145,7 +145,7 @@ function parse(line: string): Message {
   try {
     return JSON.parse(line);
   } catch {
-    throw new Error(`qodercli-zig sent a line that is not JSON (${line.length} characters)`);
+    throw new Error(`zoder sent a line that is not JSON (${line.length} characters)`);
   }
 }
 
@@ -163,7 +163,7 @@ const UNSUPPORTED = [
 
 /** Follows `RuntimeLaunchOptionsBuilder.buildArgs` of the SDK, which is not exported. */
 export function buildArgs(o: Options): string[] {
-  for (const name of UNSUPPORTED) if (given(o[name])) throw new Error(`The option "${name}" is not supported by qodercli-zig`);
+  for (const name of UNSUPPORTED) if (given(o[name])) throw new Error(`The option "${name}" is not supported by headless qodercli`);
   if (o.canUseTool && o.permissionPromptToolName) throw new Error('canUseTool cannot be used with permissionPromptToolName');
 
   const args = ['--print', '--output-format', 'stream-json', '--input-format', 'stream-json'];
@@ -229,7 +229,7 @@ function settings(o: Options): string | undefined {
   for (const [server, config] of Object.entries(o.mcpServers ?? {})) if (Array.isArray((config as any).tools)) add(server, (config as any).tools);
   const any = Object.values(rules).some((list) => list.length > 0);
   if (typeof o.settings === 'string') {
-    if (any) throw new Error('MCP tool policies need `settings` to be an object with qodercli-zig, not a file');
+    if (any) throw new Error('MCP tool policies need `settings` to be an object with zoder, not a file');
     return o.settings || undefined;
   }
   const merged: Record<string, any> = { ...o.settings };
@@ -259,7 +259,7 @@ function segment(name: string): string {
   return `${slug || 'u'}_${createHash('sha256').update(name).digest('hex').slice(0, 12)}`;
 }
 
-/** No credentials of a Qoder account: qodercli-zig has no use for them. */
+/** No credentials of a Qoder account: zoder has no use for them. */
 function buildEnv(o: Options): NodeJS.ProcessEnv {
   const env = { ...(o.env ?? process.env), QODER_AGENT_SDK_ENTRYPOINT: 'sdk-ts-zig' } as NodeJS.ProcessEnv;
   for (const name of ['QODER_SDK_AUTH_PAYLOAD_FILE', 'QODER_PERSONAL_ACCESS_TOKEN', 'QODER_SERVICE_ACCOUNT_KEY', 'NODE_OPTIONS']) delete env[name];

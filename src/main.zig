@@ -1,4 +1,4 @@
-//! The `qodercli-zig` command: parse arguments, load configuration, build the
+//! The `zoder` command: parse arguments, load configuration, build the
 //! runtime and its services, run one headless session.
 
 const std = @import("std");
@@ -109,7 +109,7 @@ const App = struct {
             error.InvalidFlag => return app.fail(1, "{s}\n", .{diagnostic}),
         };
         if (!args.list_models or args.debug) for (settings.warnings) |w| app.warn("{s}", .{w});
-        const data: q.paths.DataPaths = try .init(a, app.env, process_cwd, cwd);
+        const data: q.paths.DataPaths = try .init(a, paths, cwd);
         if (args.proxy) |url| for ([_][]const u8{ "http_proxy", "https_proxy" }) |name| try app.env.put(name, url);
         if (app.mcp) |o| return app.runMcp(.{ .args = args, .settings = settings, .format = .text, .cwd = cwd, .paths = paths, .data = data }, o);
         if (args.list_sessions) return app.writeStdout(try q.choose.listing(a, app.io, data, cwd));
@@ -213,7 +213,7 @@ const App = struct {
             return .default;
         };
         if (mode == .auto) {
-            app.warn("Permission mode \"{s}\" is not supported by qodercli-zig. Falling back to \"default\".", .{raw});
+            app.warn("Permission mode \"{s}\" is not supported by headless qodercli. Falling back to \"default\".", .{raw});
             return .default;
         }
         if (mode == .plan and plan_disabled) {
@@ -302,8 +302,25 @@ const App = struct {
         return out.items;
     }
 
+    /// The settings files that this run reads.
+    fn savable(app: *App, plan: Plan) Error!std.EnumSet(q.contracts.RuleSource) {
+        const listed = plan.args.setting_sources;
+        const own = try q.settings.ownsProject(app.arena, app.io, .{ .cwd = plan.cwd, .home = plan.paths.home, .project_dir = plan.data.project_config, .user_root = plan.paths.user_root });
+        var out: std.EnumSet(q.contracts.RuleSource) = .empty;
+        for ([_]q.settings.Source{ .user, .project, .local }) |s| {
+            if (listed) |l| if (std.mem.findScalar(q.settings.Source, l, s) == null) continue;
+            if (own and s != .user) continue; // the home directory is no project
+            out.insert(switch (s) {
+                .user => .user,
+                .project => .project,
+                .local => .local,
+            });
+        }
+        return out;
+    }
+
     fn oauthStore(app: *App, data: q.paths.DataPaths) Error!q.oauth_store {
-        return .{ .io = app.io, .dir = try std.fmt.allocPrint(app.arena, "{s}/mcp-oauth", .{data.root}) };
+        return .init(app.arena, app.io, data, app.env);
     }
 
     fn callbackPort(app: *App) ?u16 {
@@ -427,7 +444,13 @@ const App = struct {
             var warnings: std.ArrayList([]const u8) = .empty;
             catalog = try q.providers.load(a, app.env, &app.trusted_env, plan.settings, &warnings);
             for (warnings.items) |w| app.warn("{s}", .{w});
-            model_key = args.model orelse loaded.model orelse plan.settings.string(&.{ "model", "name" }) orelse "";
+            const configured = plan.settings.string(&.{ "model", "name" }) orelse "";
+            // A session of qodercli can have used a model of a Qoder account,
+            // whose name has no provider.
+            const resumed = if (loaded.model) |m| (if (catalog.find(m) != null or std.mem.findScalar(u8, m, '/') != null) m else null) else null;
+            model_key = args.model orelse resumed orelse configured;
+            if (args.model == null and resumed == null) if (loaded.model) |m| if (catalog.find(configured) != null)
+                app.warn("Warning: the session used the model \"{s}\" of a Qoder account, which is not available here. It continues with {s}.", .{ m, configured });
             if (catalog.find(model_key)) |ref| {
                 display = ref.model.display_name;
                 wire_model = ref.model.id;
@@ -449,12 +472,12 @@ const App = struct {
         // For everything but the model.
         var net: q.fetch.HttpClient = undefined;
         net.init(app.gpa, app.io, app.env);
-        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_TOOLS"), "1");
+        const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "ZODER_TEST_TOOLS"), "1");
         var host: q.ToolHost = .{ .rt = rt, .data = plan.data, .home = plan.paths.home, .config_dir_name = plan.paths.dir_name };
         var web_fetch: q.web_fetch_tool = .{
             .host = &host,
             .client = &net,
-            .allow_loopback = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_WEBFETCH_ALLOW_LOOPBACK"), "1"),
+            .allow_loopback = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "ZODER_TEST_WEBFETCH_ALLOW_LOOPBACK"), "1"),
         };
         const task_store_inst: ?*q.task_store.TaskStore = if (q.task_store.tasksEnabled(app.env))
             try q.task_store.TaskStore.init(app.gpa, app.io, plan.data, app.env, choice.id)
@@ -550,6 +573,7 @@ const App = struct {
             .settings = plan.settings,
             .home = plan.paths.home,
             .data = plan.data,
+            .savable = try app.savable(plan),
             .config_dir_name = plan.paths.dir_name,
             .allowed = args.allowed_tools,
             .disallowed = try std.mem.concat(a, []const u8, &.{ args.disallowed_tools, try app.leftOut(plan, builtin.items) }),
@@ -563,7 +587,7 @@ const App = struct {
         plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state };
         host.engine = engine;
         skill_body.engine = engine;
-        if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_RECHECK_MS"), 10) catch 0;
+        if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "ZODER_TEST_RECHECK_MS"), 10) catch 0;
         const names = try a.alloc([]const u8, builtin.items.len);
         for (names, builtin.items) |*n, t| n.* = t.spec.name;
         for (try engine.warnings(a, names)) |w| app.warn("{s}", .{w});
@@ -640,6 +664,7 @@ const App = struct {
                 .cwd = plan.cwd,
                 .version = q.version,
                 .git_branch = try q.instructions.gitBranch(a, app.io, plan.cwd),
+                .names = loaded.names,
             },
             .path = if (args.no_session_persistence) null else try plan.data.transcript(a, choice.id),
             .lock_path = try plan.data.lock(a, choice.id),
@@ -800,6 +825,9 @@ const App = struct {
             .tasks = &tasks,
             .task_store = task_store_inst,
             .resumed = loaded.entries.len > 0,
+            .introduced = for (loaded.entries) |e| {
+                if (q.instructions.describesEnvironment(e.message)) break true;
+            } else false,
             .custom_title = args.name orelse loaded.custom_title,
             .mcp = mcp,
             .mcp_budget_ms = app.mcpBudget(),
@@ -827,7 +855,7 @@ const App = struct {
         // Only then can another Turn follow.
         if (lines) hooks.rewake = .{ .ptr = &session, .func = q.headless.Session.rewake };
         var fake_manager: q.fake_manager.FakeManager = .{ .rt = rt };
-        const with_manager = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_MCP_MANAGER"), "1");
+        const with_manager = test_tools and std.mem.eql(u8, q.util.getenv(app.env, "ZODER_TEST_MCP_MANAGER"), "1");
         var control: q.control_session.ControlSession = undefined;
         if (controlled) control.init(&session, &executor, .{
             .sdk = sdk and lines,
@@ -840,7 +868,7 @@ const App = struct {
             .custom = if (fake == null) &custom else null,
             .manager = if (with_manager) fake_manager.manager() else sign_in.vtable(),
             .fake_manager = with_manager,
-            .oauth_limit_ms = (if (test_tools) std.fmt.parseInt(u64, q.util.getenv(app.env, "QODERCLI_ZIG_TEST_OAUTH_LIMIT_MS"), 10) catch null else null) orelse q.OAuth.default_limit_ms,
+            .oauth_limit_ms = (if (test_tools) std.fmt.parseInt(u64, q.util.getenv(app.env, "ZODER_TEST_OAUTH_LIMIT_MS"), 10) catch null else null) orelse q.OAuth.default_limit_ms,
             .python = std.mem.eql(u8, q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT"), "sdk-py"),
             .declared_servers = declared.items,
             .output_style = style_name,
@@ -1062,7 +1090,7 @@ const App = struct {
             if (runnable > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ runnable, if (runnable == 1) "" else "s", layer });
         }
         try hooks.add(loaded.hooks.items);
-        if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] qodercli-zig never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
+        if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] headless qodercli never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
         for (loaded.diagnostics.items) |d| app.warnHookDiagnostic(d);
         for (loaded.late.items) |d| app.warnHookDiagnostic(d);
         for (loaded.hooks.items) |h| {

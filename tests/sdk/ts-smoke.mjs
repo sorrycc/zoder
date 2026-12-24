@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const VERSION = '5daa410e';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const binary = process.env.ZIG_SDK_BIN ?? join(root, 'zig-out/bin/qodercli-zig');
+const binary = process.env.ZIG_SDK_BIN ?? join(root, 'zig-out/bin/zoder');
 const source = process.env.TSSDK_DIR ?? join(homedir(), 'Projects/qoder-agent-sdk-typescript');
 if (!existsSync(binary)) throw new Error(`${binary} is missing; run \`zig build\` first`);
 
@@ -61,18 +61,18 @@ await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
 const url = `http://127.0.0.1:${server.address().port}/v1`;
 
 const place = realpathSync(mkdtempSync(join(tmpdir(), 'qz-ts-')));
-for (const name of ['ws', 'config', 'state', 'home']) mkdirSync(join(place, name));
+for (const name of ['ws', 'config', 'home']) mkdirSync(join(place, name));
 writeFileSync(join(place, 'config/settings.json'), JSON.stringify({ model: { name: 'p/m1' }, providers: { p: { baseUrl: url, apiKey: 'test-key', models: [{ model: 'm1' }] } } }));
 
 const sdk = await import(pathToFileURL(prepare()).href);
-const { qodercliZig, buildArgs } = await import(pathToFileURL(join(root, 'adapters/typescript/qodercli-zig-transport.ts')).href);
+const { zoder, buildArgs } = await import(pathToFileURL(join(root, 'adapters/typescript/zoder-transport.ts')).href);
 const { z } = await import(pathToFileURL(join(source, 'node_modules/zod/index.js')).href);
 
 const base = {
   auth: sdk.qodercliAuth(),
-  transport: qodercliZig(binary),
+  transport: zoder(binary),
   cwd: join(place, 'ws'),
-  env: { PATH: process.env.PATH, HOME: join(place, 'home'), QODER_CONFIG_DIR: join(place, 'config'), QODERCLI_ZIG_HOME: join(place, 'state') },
+  env: { PATH: process.env.PATH, HOME: join(place, 'home'), QODER_CONFIG_DIR: join(place, 'config') },
 };
 const calls = [];
 let hold = null;
@@ -179,7 +179,7 @@ const cases = {
 
   async 'a program that cannot start'() {
     await assert.rejects(async () => {
-      for await (const _ of sdk.query({ prompt: 'x', options: { ...base, transport: qodercliZig('/no/such/program') } }));
+      for await (const _ of sdk.query({ prompt: 'x', options: { ...base, transport: zoder('/no/such/program') } }));
     });
   },
 

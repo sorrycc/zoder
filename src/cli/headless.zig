@@ -96,6 +96,8 @@ pub const Options = struct {
     tasks: *Tasks,
     task_store: ?*const task_store_mod.TaskStore = null,
     resumed: bool = false,
+    /// The conversation so far says where it takes place.
+    introduced: bool = false,
     /// Custom display name from `-n`/`--name` or restored/inherited from the transcript.
     custom_title: ?[]const u8 = null,
     /// For `init` frames.
@@ -229,7 +231,7 @@ pub const Session = struct {
                 .engine = o.engine,
                 .scope = scope,
             }),
-            .first = !o.resumed,
+            .first = !o.introduced,
             .custom_title = o.custom_title,
             .queue = .init(rt.gpa),
             .result_arena = .init(rt.gpa),
@@ -909,7 +911,7 @@ pub const Session = struct {
             },
             .server_unavailable => |info| {
                 const msg = switch (info.status) {
-                    .auth_required => try std.fmt.allocPrint(a, "MCP server '{s}' requires authentication; run: qodercli-zig mcp login {s}", .{ info.server, info.server }),
+                    .auth_required => try std.fmt.allocPrint(a, "MCP server '{s}' requires authentication; run: zoder mcp login {s}", .{ info.server, info.server }),
                     .disabled => try std.fmt.allocPrint(a, "MCP server '{s}' is disabled.", .{info.server}),
                     .blocked => if (info.reason.len > 0) info.reason else try std.fmt.allocPrint(a, "MCP server '{s}' is blocked.", .{info.server}),
                     .pending, .connecting => try std.fmt.allocPrint(a, "MCP server '{s}' is still connecting.", .{info.server}),
@@ -1580,7 +1582,7 @@ const Context = struct {
         const io = s.rt.io;
         const sources = s.o.args.setting_sources;
         const add_dirs = if (s.scope.workspace.write_roots.len > 1) s.scope.workspace.write_roots[1..] else &.{};
-        if (!s.o.resumed) {
+        if (!s.o.introduced) {
             if (instructions.gitRoot(a, io, s.o.cwd) catch null) |root| {
                 x.is_git = true;
                 x.is_worktree = instructions.isWorktree(a, io, root) catch false;

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ids = @import("../base/ids.zig");
+const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const resume_mod = @import("resume.zig");
@@ -60,7 +61,7 @@ pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options
     };
     // A copy only reads, so another process may go on with the original.
     const lock = if (o.fork or !o.persist) null else store.takeLock(io, try data.lock(a, id)) catch |e| switch (e) {
-        error.Busy => return .{ .fail = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli-zig process.", .{id}) },
+        error.Busy => return .{ .fail = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{id}) },
         error.Failed => null,
     };
     const loaded = resume_mod.load(a, io, try data.transcript(a, id)) catch |e| {
@@ -145,13 +146,23 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
     if (Io.Dir.cwd().readLink(io, lock_path, &lock_link_buf)) |_| {
         return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: invalid lock path for {s}", .{chosen.id}) };
     } else |_| {}
+    if (try openElsewhere(a, io, data, chosen.id)) return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{chosen.id}) };
+    // QC does not lock its sessions, and only some of them are registered.
+    if (!util.exists(io, lock_path) and Io.Clock.real.now(io).toMilliseconds() - chosen.mtime_ms < settled_ms) return .{ .busy = try std.fmt.allocPrint(
+        a,
+        "Session {s} changed less than {d} minutes ago and may still be open in qodercli. Try again later.",
+        .{ chosen.id, settled_ms / 60_000 },
+    ) };
     const lock_file = store.takeLock(io, lock_path) catch |e| switch (e) {
-        error.Busy => return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli-zig process.", .{chosen.id}) },
+        error.Busy => return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{chosen.id}) },
         error.Failed => return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: could not lock session {s}", .{chosen.id}) },
     };
     defer lock_file.close(io);
 
     const transcript_path = try data.transcript(a, chosen.id);
+    if (try ownsWorktree(a, io, transcript_path)) {
+        return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {s} still has a worktree of qodercli. Delete it with qodercli, which releases the worktree.", .{chosen.id}) };
+    }
     Io.Dir.cwd().deleteFile(io, transcript_path) catch |e| switch (e) {
         error.FileNotFound => {
             // Another process already deleted this session between list() and takeLock().
@@ -187,6 +198,40 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
     try appendTitle(a, &out, chosen.title);
     try out.print(a, " ({s})", .{try age(a, now - chosen.mtime_ms)});
     return .{ .deleted = out.items };
+}
+
+/// Whether the last `worktree-state` says that the session has a checkout of
+/// QC, or is about to hand one over. Only the session's file says so.
+fn ownsWorktree(a: Allocator, io: Io, path: []const u8) Allocator.Error!bool {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(resume_mod.max_file_bytes)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
+    var lines = std.mem.splitBackwardsScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "\"worktree-state\"") == null) continue;
+        const v = json.parseOrNull(a, line) orelse continue;
+        if (!std.mem.eql(u8, json.str(v, "type"), "worktree-state")) continue;
+        const state = json.get(v, "worktreeSession") orelse return false;
+        return state == .object and (std.mem.eql(u8, json.str(state, "lifecycle"), "owner") or json.str(state, "pendingOwnerReleasePath").len > 0);
+    }
+    return false;
+}
+
+const settled_ms = 5 * 60_000;
+
+/// Whether a live process of QC says in `sessions/<pid>.json` that it has `id`.
+fn openElsewhere(a: Allocator, io: Io, data: DataPaths, id: []const u8) Allocator.Error!bool {
+    var dir = Io.Dir.cwd().openDir(io, try std.fs.path.join(a, &.{ data.root, "sessions" }), .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".json")) continue;
+        const pid = std.fmt.parseInt(std.c.pid_t, e.name[0 .. e.name.len - ".json".len], 10) catch continue;
+        if (pid <= 0) continue;
+        const text = dir.readFileAlloc(io, e.name, a, .limited(256 << 10)) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else continue;
+        if (!std.mem.eql(u8, json.str(json.parseOrNull(a, text) orelse continue, "sessionId"), id)) continue;
+        const r = std.c.kill(pid, @fromBackingInt(@intCast(0)));
+        if (r == 0 or std.c.errno(r) == .PERM) return true;
+    }
+    return false;
 }
 
 fn withinRoot(path: []const u8, root: []const u8) bool {
@@ -319,7 +364,7 @@ test "delete-session: removes only the target session and refuses open sessions"
         try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/hook.txt", .{try data.tmpDir(a, sp.id)}), "hook");
         try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/sessionstart-hook-0.sh", .{try data.sessionEnvDir(a, sp.id)}), "export A=1\n");
     }
-    const shared_perm = try data.permissions(a, .user);
+    const shared_perm = (try data.settingsFile(a, .user)).?;
     try util.writeFile(io, shared_perm, "{}");
     const qoder_file = try std.fs.path.join(a, &.{ root, ".qoder", "settings.json" });
     try util.writeFile(io, qoder_file, "{}");
@@ -335,9 +380,39 @@ test "delete-session: removes only the target session and refuses open sessions"
         const held = try store.takeLock(io, try data.lock(a, three));
         defer held.close(io);
         const busy = try deleteSession(a, io, data, "/w", "1");
-        try std.testing.expectEqualStrings("Session " ++ three ++ " is in use by another qodercli-zig process.", busy.busy);
+        try std.testing.expectEqualStrings("Session " ++ three ++ " is in use by another qodercli process.", busy.busy);
         try std.testing.expect(util.exists(io, try data.transcript(a, three)));
         try std.testing.expect(util.exists(io, try data.toolResults(a, three)));
+    }
+
+    // Refuse one that QC has open: this process stands in for it.
+    {
+        const entry = try std.fmt.allocPrint(a, "{s}/sessions/{d}.json", .{ data.root, std.c.getpid() });
+        try util.writeFile(io, entry, "{\"sessionId\":\"" ++ two ++ "\"}");
+        try std.testing.expectEqualStrings("Session " ++ two ++ " is in use by another qodercli process.", (try deleteSession(a, io, data, "/w", "2")).busy);
+        try util.writeFile(io, entry, "{\"sessionId\":\"" ++ one ++ "\"}");
+        // A dead process, and one that only just wrote.
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/sessions/99999999.json", .{data.root}), "{\"sessionId\":\"" ++ two ++ "\"}");
+        const tr = try data.transcript(a, two);
+        try Io.Dir.cwd().setTimestamps(io, tr, .{ .modify_timestamp = .now });
+        try std.testing.expect(std.mem.find(u8, (try deleteSession(a, io, data, "/w", two)).busy, "changed less than 5 minutes ago") != null);
+        try std.testing.expect(util.exists(io, tr) and !util.exists(io, try data.lock(a, two)));
+        try Io.Dir.cwd().setTimestamps(io, tr, .{ .modify_timestamp = .init(.{ .nanoseconds = 200 * std.time.ns_per_s }) });
+        try Io.Dir.cwd().deleteFile(io, entry);
+    }
+
+    // Refuse one that has a worktree of QC, until that is over.
+    {
+        const tr = try data.transcript(a, two);
+        const before = util.readFile(a, io, tr, 1 << 20).?;
+        const owner = "{\"type\":\"worktree-state\",\"worktreeSession\":{\"lifecycle\":\"owner\"}}\n";
+        for ([_][]const u8{ owner, owner ++ "{\"type\":\"worktree-state\",\"worktreeSession\":null}\n" }, [_]bool{ true, false }) |more, want| {
+            try util.writeFile(io, tr, try std.mem.concat(a, u8, &.{ before, more }));
+            try std.testing.expectEqual(want, try ownsWorktree(a, io, tr));
+            try Io.Dir.cwd().setTimestamps(io, tr, .{ .modify_timestamp = .init(.{ .nanoseconds = 200 * std.time.ns_per_s }) });
+            if (want) try std.testing.expect(std.mem.find(u8, (try deleteSession(a, io, data, "/w", "2")).failed, "still has a worktree") != null);
+        }
+        try std.testing.expect(util.exists(io, tr));
     }
 
     // Delete session #2 ("middle") by index.

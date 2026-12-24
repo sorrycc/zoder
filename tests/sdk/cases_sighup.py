@@ -22,7 +22,7 @@ def _setup_run(model, script, settings=None, env=None):
     model.register(key, script)
     base = os.path.realpath(tempfile.mkdtemp(prefix="qz-sighup-"))
     ws = os.path.join(base, "ws")
-    for name in ("ws", "home", "config", "state"):
+    for name in ("ws", "home", "config"):
         os.mkdir(os.path.join(base, name))
     provider = {
         "baseUrl": "http://127.0.0.1:%d/%s/v1" % (model.port, key),
@@ -37,7 +37,6 @@ def _setup_run(model, script, settings=None, env=None):
         "SHELL": "/bin/sh",
         "TMPDIR": base,
         "QODER_CONFIG_DIR": os.path.join(base, "config"),
-        "QODERCLI_ZIG_HOME": os.path.join(base, "state"),
         "GIT_CONFIG_NOSYSTEM": "1",
     }
     full_env.update(env or {})
@@ -46,7 +45,7 @@ def _setup_run(model, script, settings=None, env=None):
 
 def _transcript_path(base, ws, session_id):
     slug = re.sub(r"[^A-Za-z0-9]", "-", ws)
-    return os.path.join(base, "state", "projects", slug, "%s.jsonl" % session_id)
+    return os.path.join(base, "config", "projects", slug, "%s.jsonl" % session_id)
 
 
 def _wait_for_requests(model, key, count=1, timeout=10.0):

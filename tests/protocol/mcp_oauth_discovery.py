@@ -25,7 +25,7 @@ def test_everything_by_itself(model):
     equal([web.registered[0][k] for k in ("token_endpoint_auth_method", "grant_types", "response_types")], ["none", ["authorization_code", "refresh_token"], ["code"]])
     equal(web.authorized[0]["scope"], "read")  # of the challenge, not all there are
     equal(saved["issuer"], web.origin)
-    equal((saved["client_id"], saved["auth_method"], saved["resource"]), ("client-1", "none", web.url))
+    equal((saved["clientId"], saved.get("_zoder"), saved["resource"]), ("client-1", None, web.url))
     check('Signed in to "w"; 1 tool is available.' in err, err)
 
 
@@ -48,9 +48,9 @@ def test_refusals(model):
 
 def test_known_client(model):
     web, saved, _ = login(["no-registration"], {"clientId": "known", "scopes": ["a", "b"], "audiences": ["x"]})
-    equal((web.authorized[0]["scope"], web.authorized[0]["audience"], saved["client_id"]), ("a b", "x", "known"))
+    equal((web.authorized[0]["scope"], web.authorized[0]["audience"], saved["clientId"]), ("a b", "x", "known"))
     web, saved, _ = login(["no-registration"], {"clientId": "secretive", "clientSecret": "s3cret-client"})
-    equal((web.grants[0]["client_secret"], saved["auth_method"]), ("s3cret-client", "post"))
+    equal((web.grants[0]["client_secret"], saved["_zoder"]["authMethod"]), ("s3cret-client", "post"))
 
 
 def test_known_endpoints(model):
@@ -67,7 +67,7 @@ def test_known_endpoints(model):
 def test_basic(model):
     web, saved, _ = login(["basic-only"])
     check("client_secret" not in web.grants[0], "the secret is in the body")
-    equal(saved["auth_method"], "basic")
+    equal(saved["_zoder"]["authMethod"], "basic")
 
 
 def test_token_endpoint_redirects(model):

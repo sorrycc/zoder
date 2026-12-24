@@ -1,4 +1,4 @@
-//! `qodercli-zig mcp login | logout | status`: signing in to MCP servers from
+//! `zoder mcp login | logout | status`: signing in to MCP servers from
 //! a terminal. Uses the same flow as a session. Starts no program and talks
 //! to no server but the one that is named.
 
@@ -22,9 +22,9 @@ const Io = std.Io;
 const Runtime = c.Runtime;
 
 pub const usage =
-    \\Usage: qodercli-zig mcp login <name> [--no-browser] [--scope <scope>]...
-    \\       qodercli-zig mcp logout <name> [--all]
-    \\       qodercli-zig mcp status [--json]
+    \\Usage: zoder mcp login <name> [--no-browser] [--scope <scope>]...
+    \\       zoder mcp logout <name> [--all]
+    \\       zoder mcp status [--json]
     \\
     \\Servers come from the same places as in a session: settings files, .mcp.json,
     \\--settings and --mcp-config.
@@ -109,16 +109,35 @@ pub fn run(x: *Context) Allocator.Error!u8 {
 fn logout(x: *Context, name: []const u8) Allocator.Error!u8 {
     const store = &x.sign_in.store;
     const own = if (x.find(name)) |s| (if (s.isRemote()) s else null) else null;
-    const keys = if (own != null and !x.o.all) try x.a.dupe([]const u8, &.{try Store.key(x.a, own.?)}) else try store.list(x.a, name);
+    if (store.encrypted) {
+        x.say("Error: cannot sign out of \"{s}\": {s}.", .{ name, Store.encrypted_message });
+        return exit_code.failure;
+    }
+    var saved: []const Store.Identity = if (own != null and !x.o.all) &.{} else try store.list(x.a, name);
+    // Also when nothing is listed: that can mean that the file is not readable.
+    if (saved.len == 0) if (own) |srv| {
+        saved = try x.a.dupe(Store.Identity, &.{try Store.identity(x.a, srv)});
+    };
     var removed: usize = 0;
     const never: c.Cancel = .{};
-    for (keys) |k| {
+    for (saved) |*k| {
         const l = try store.lock(x.a, k, Store.lock_wait_ms, &never) orelse {
             x.say("Error: the credentials of \"{s}\" are in use by another process.", .{name});
             return exit_code.failure;
         };
         defer l.release();
-        if (try store.remove(x.a, k)) removed += 1;
+        switch (try store.remove(x.a, k, null)) {
+            .ok => removed += 1,
+            .none => {},
+            .changed, .failed => {
+                const why = switch (try store.load(x.a, k)) {
+                    .refused => |why| why,
+                    else => try std.fmt.allocPrint(x.a, "{s} cannot be changed", .{store.file}),
+                };
+                x.say("Error: cannot sign out of \"{s}\": {s}.", .{ name, why });
+                return exit_code.failure;
+            },
+        }
     }
     if (removed > 0) {
         x.say("Signed out of \"{s}\".", .{name});
@@ -131,6 +150,7 @@ fn logout(x: *Context, name: []const u8) Allocator.Error!u8 {
 
 fn status(x: *Context) Allocator.Error!u8 {
     const now = Io.Clock.real.now(x.rt.io).toMilliseconds();
+    if (x.sign_in.store.encrypted) x.say("Warning: {s}.", .{Store.encrypted_message});
     var list = json.emptyArray(x.a);
     var out: std.ArrayList(u8) = .empty;
     for (x.servers) |*s| {
@@ -141,7 +161,7 @@ fn status(x: *Context) Allocator.Error!u8 {
         var saved: ?Store.Credential = null;
         if (s.header("authorization") != null) {
             state = "uses a header from the configuration";
-        } else switch (try x.sign_in.store.load(x.a, try Store.key(x.a, s))) {
+        } else switch (try x.sign_in.store.load(x.a, &try Store.identity(x.a, s))) {
             .none => {},
             .refused => |why| x.say("Warning: {s}", .{why}),
             .ok => |v| if (v.access_token.len > 0) {
@@ -150,7 +170,7 @@ fn status(x: *Context) Allocator.Error!u8 {
             },
         }
         try out.print(x.a, "{s} ({s}): {s}\n", .{ s.name, origin, state });
-        if (saved) |v| if (v.pending_scope.len > 0) try out.print(x.a, "  needs more permissions; run: qodercli-zig mcp login {s}\n", .{s.name});
+        if (saved) |v| if (v.pending_scope.len > 0) try out.print(x.a, "  needs more permissions; run: zoder mcp login {s}\n", .{s.name});
         try json.push(&list, try json.object(x.a, .{
             .name = s.name,
             .origin = origin,
@@ -229,8 +249,8 @@ const Login = struct {
     /// Whether a session will find the token.
     fn saved(l: *Login) bool {
         const x = l.x;
-        const k = Store.key(x.a, x.find(l.name).?) catch return false;
-        const got = x.sign_in.store.load(x.a, k) catch return false;
+        const id = Store.identity(x.a, x.find(l.name).?) catch return false;
+        const got = x.sign_in.store.load(x.a, &id) catch return false;
         return got == .ok and got.ok.access_token.len > 0;
     }
 
@@ -281,7 +301,7 @@ fn login(x: *Context, name: []const u8) Allocator.Error!u8 {
     const tty = Io.File.stdin().isTty(x.rt.io) catch false;
     const browser = !x.o.no_browser and hasBrowser(x.env);
     if (!tty and !browser and s.isRemote() and s.header("authorization") == null) {
-        const known = try x.sign_in.store.load(x.a, try Store.key(x.a, s));
+        const known = try x.sign_in.store.load(x.a, &try Store.identity(x.a, s));
         if (known != .ok or x.o.scope.len > 0) {
             x.nobody(name);
             return exit_code.failure;

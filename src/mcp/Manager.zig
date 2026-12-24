@@ -316,7 +316,7 @@ fn onNeedsAuth(ptr: *anyopaque, x: *Client, scope: bool, challenge: []const u8) 
     for (m.entries.items) |e| if (e.client == x) {
         if (scope) if (m.on_scope) |f| if (!f.func(f.ptr, e.client, challenge)) return;
         if (!e.session) return; // the agent reports it
-        if (!scope and !m.closed) m.tell("[mcp] \"{s}\" requires authentication; run: qodercli-zig mcp login {s}", .{ e.name(), e.name() });
+        if (!scope and !m.closed) m.tell("[mcp] \"{s}\" requires authentication; run: zoder mcp login {s}", .{ e.name(), e.name() });
         if (m.needs_auth) |cb| cb.func(cb.ctx, m.rt, e.name(), if (scope) .insufficient_scope else .unauthorized);
     };
 }
@@ -554,7 +554,7 @@ const Acquire = struct {
                     i += 1;
                     continue;
                 },
-                .auth_required => try std.fmt.allocPrint(a, "MCP server \"{s}\" requires authentication; add it to settings.json and run: qodercli-zig mcp login {s}", .{ e.name(), e.name() }),
+                .auth_required => try std.fmt.allocPrint(a, "MCP server \"{s}\" requires authentication; add it to settings.json and run: zoder mcp login {s}", .{ e.name(), e.name() }),
                 .blocked => e.refusal,
                 .disabled => "The MCP server is disabled",
                 else => if (e.client.problem.len > 0) e.client.problem else "Connection failed",

@@ -15,9 +15,9 @@ const Allocator = std.mem.Allocator;
 
 const method = "generateContentStream";
 
-/// `QODERCLI_ZIG_FAKE_ROUTES`: a JSON object with files of responses. The keys
+/// `ZODER_FAKE_ROUTES`: a JSON object with files of responses. The keys
 /// are `main` and the whole prompts of agents, which ask at the same time.
-pub const routes_env = "QODERCLI_ZIG_FAKE_ROUTES";
+pub const routes_env = "ZODER_FAKE_ROUTES";
 
 /// Answers one conversation in order.
 const Script = struct {

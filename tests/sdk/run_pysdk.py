@@ -102,15 +102,14 @@ def prepare(version):
 def fixture(model):
     """A configuration directory and the program the SDK starts."""
     base = os.path.realpath(tempfile.mkdtemp(prefix="qz-pysdk-"))
-    for name in ("config", "state"):
-        os.mkdir(os.path.join(base, name))
+    os.mkdir(os.path.join(base, "config"))
     provider = {"baseUrl": "http://127.0.0.1:%d/sdk/v1" % model.port, "apiKey": "test-key", "models": [{"model": "m1"}]}
     with open(os.path.join(base, "config/settings.json"), "w") as f:
         json.dump({"providers": {"p": provider}, "model": {"name": "p/m1"}}, f)
     wrapper = os.path.join(base, "qodercli")
     # Some tests pass a minimal environment, so the values are written out.
     with open(wrapper, "w") as f:
-        f.write("#!/bin/sh\nexport QODER_CONFIG_DIR='%s/config'\nexport QODERCLI_ZIG_HOME='%s/state'\nexec '%s' \"$@\"\n" % (base, base, BINARY))
+        f.write("#!/bin/sh\nexport QODER_CONFIG_DIR='%s/config'\nexec '%s' \"$@\"\n" % (base, BINARY))
     os.chmod(wrapper, 0o755)
     return base, wrapper
 

@@ -1,5 +1,5 @@
 //! `StubEcho`, a tool for tests: returns its text after an optional delay.
-//! Registered only when `QODERCLI_ZIG_TEST_TOOLS=1`.
+//! Registered only when `ZODER_TEST_TOOLS=1`.
 
 const std = @import("std");
 const json = @import("../base/json.zig");

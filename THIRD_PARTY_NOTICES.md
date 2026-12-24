@@ -12,14 +12,14 @@
 
 ## oi
 
-`qodercli-zig` contains code from oi (https://github.com/egoist/oi), commit
+`zoder` contains code from oi (https://github.com/egoist/oi), commit
 `dafb92a`.
 
 | File here | oi file | Change |
 |---|---|---|
 | `src/base/json.zig` | `src/json.zig` | The last of several equal object keys wins; nesting has a limit |
 | `src/base/util.zig` | `src/util.zig` | None |
-| `src/base/platform.zig` | `src/platform.zig` | `OI_SHELL` renamed to `QODERCLI_ZIG_SHELL` |
+| `src/base/platform.zig` | `src/platform.zig` | `OI_SHELL` renamed to `ZODER_SHELL` |
 | `src/base/regex.zig` | `src/regex.zig` | `\w`, `\d`, `\s` and `\b` know Unicode; CRLF line ends |
 | `src/base/glob.zig` | `src/glob.zig` | A possible leak in `IgnoreFile.parse` fixed |
 | `src/base/diff.zig` | `src/diff.zig` | None |
@@ -53,7 +53,7 @@ SOFTWARE.
 
 ## fx
 
-`qodercli-zig` contains code from fx (https://github.com/vercel-labs/fx), commit
+`zoder` contains code from fx (https://github.com/vercel-labs/fx), commit
 `53bbfeb1c4`.
 
 | File here | fx file | Change |

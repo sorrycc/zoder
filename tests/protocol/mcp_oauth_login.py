@@ -55,14 +55,25 @@ def test_command(model):
         equal(place.run(BINARY, "status")[1], "w (%s): signed in\n" % web.origin)
         [s] = json.loads(place.run(BINARY, "status", "--json")[1])
         equal((s["signed_in"], s["refreshable"], s["granted_scope"]), (True, True, "read extra"))
-        folder = os.path.join(place.state, "mcp-oauth")
-        equal(oct(os.stat(folder).st_mode & 0o777), "0o700")
-        equal([oct(os.stat(os.path.join(folder, n)).st_mode & 0o777) for n in os.listdir(folder) if n.endswith(".json")], ["0o600"])
+        equal(oct(os.stat(place.tokens).st_mode & 0o777), "0o600")
+        equal(os.listdir(os.path.join(place.config, "mcp-oauth-locks")), [])
         equal(place.run(BINARY, "logout", "w")[2], 'Signed out of "w".\n')
         equal(place.saved(), [])
         equal(place.run(BINARY, "logout", "w")[0], 0)
         equal(os.listdir(os.path.join(place.base, "home")), [])
-        equal(os.listdir(os.path.join(place.base, "config")), ["settings.json"])
+        equal(sorted(os.listdir(place.config)), ["mcp-oauth-locks", "settings.json"])
+
+
+def test_encrypted(model):
+    """qodercli can keep credentials where this program cannot read them."""
+    web = OAuth(["names=echo"])
+    with tempfile.TemporaryDirectory() as d:
+        place = place_of(d, web)
+        for command in ("login", "logout"):
+            code, _, err = place.run(BINARY, command, "w", env={"QODER_FORCE_ENCRYPTED_FILE_STORAGE": "true"})
+            equal(code, 1, err)
+            check("are encrypted" in err, err)
+        equal((web.authorized, sorted(os.listdir(place.config))), ([], ["settings.json"]))
 
 
 def test_command_errors(model):
@@ -243,11 +254,11 @@ def test_not_saved(model):
     web = OAuth(["names=echo"])
     with tempfile.TemporaryDirectory() as d:
         place = place_of(d, web)
-        os.chmod(place.state, 0o500)
+        os.chmod(place.config, 0o500)
         try:
             code, _, err = place.run(BINARY, "login", "w")
         finally:
-            os.chmod(place.state, 0o700)
+            os.chmod(place.config, 0o700)
         equal((code, place.saved()), (1, []), err)
         check("could not be saved" in err and "available" not in err, err)
 
@@ -361,10 +372,10 @@ def test_nobody_there(model):
                 settings={"mcp": {"lazyLoad": False}, "mcpServers": {"w": {"url": web.url}}})
     with s:
         r = s.tool_result()
-        equal((r["is_error"], "qodercli-zig mcp login w" in r["content"]), (True, True))
+        equal((r["is_error"], "zoder mcp login w" in r["content"]), (True, True))
         s.result()
         s.exit(0)
-        check('[mcp] "w" requires authentication; run: qodercli-zig mcp login w' in s.stderr(), s.stderr())
+        check('[mcp] "w" requires authentication; run: zoder mcp login w' in s.stderr(), s.stderr())
         equal(web.registered, [])
 
 
@@ -375,7 +386,7 @@ def test_missing_rights(model):
         place = place_of(d, web)
         equal(place.run(BINARY, "login", "w")[0], 0)
         script = [tools(("mcp__w__scope", {})), tools(("mcp__w__scope", {})), tools(("mcp__w__echo", {"text": "hi"})), text("done")]
-        with begin(model, {"w": {"url": web.url}}, *script, env={"QODERCLI_ZIG_HOME": place.state}) as s:
+        with begin(model, {"w": {"url": web.url}}, *script, config=place.config) as s:
             s.user("go")
             for _ in range(2):
                 check("needs additional permissions: admin" in s.tool_result()["content"], "the reason is missing")
@@ -383,8 +394,8 @@ def test_missing_rights(model):
             s.result()
             s.end()
             s.exit(0)
-        equal(place.saved()[0]["pending_scope"], "read admin")
+        equal(place.saved()[0]["_zoder"]["pendingScope"], "read admin")
         check("needs more permissions" in place.run(BINARY, "status")[1], "not in the status")
         equal(place.run(BINARY, "login", "w")[0], 0)
         equal(web.authorized[1]["scope"], "read admin")
-        equal((place.saved()[0]["scope"], place.saved()[0].get("pending_scope", "")), ("read admin", ""))
+        equal((place.saved()[0]["token"]["scope"], place.saved()[0].get("_zoder")), ("read admin", None))

@@ -125,7 +125,7 @@ fn requestTarget(head: []const u8) ?[]const u8 {
 /// Nothing of the request is repeated.
 fn answer(fd: Fd, status: []const u8, text: []const u8) void {
     var body: [512]u8 = undefined;
-    const page = std.fmt.bufPrint(&body, "<!doctype html><meta charset=\"utf-8\"><title>qodercli-zig</title><p>{s}</p>\n", .{text}) catch return;
+    const page = std.fmt.bufPrint(&body, "<!doctype html><meta charset=\"utf-8\"><title>qodercli</title><p>{s}</p>\n", .{text}) catch return;
     var all: [1024]u8 = undefined;
     const out = std.fmt.bufPrint(&all, "HTTP/1.1 {s}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {d}\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n\r\n{s}", .{ status, page.len, page }) catch return;
     _ = sys.write(fd, out.ptr, out.len); // fits into the buffer of any socket

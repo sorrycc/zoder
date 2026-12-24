@@ -37,6 +37,7 @@ class Repo:
         self.path = os.path.join(self.base, "repo")
         self.data = os.path.join(self.base, "data")
         os.makedirs(os.path.join(self.path, "packages/core"))
+        os.mkdir(self.data)
         git(self.path, "init", "-q", ".")
         self.write("a", "one\n")
         self.write("packages/core/c", "c\n")
@@ -58,8 +59,8 @@ class Repo:
             f.write(body)
 
     def session(self, model, script, args=("--yolo",), env=None, cwd=None, **more):
-        env = {"QODERCLI_ZIG_HOME": self.data, **{k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")}, **(env or {})}
-        return Session(model, script, args=["-w", cwd or self.path, *args], env=env, **more)
+        env = {**{k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")}, **(env or {})}
+        return Session(model, script, args=["-w", cwd or self.path, *args], env=env, config=self.data, **more)
 
     def trees(self, name=".qoder"):
         return sorted(glob.glob(os.path.join(self.path, name, "worktrees/*")))
@@ -436,7 +437,7 @@ def test_13_commands_that_outlive_the_agent(model):
 
 
 def held(tree):
-    out = subprocess.run([os.environ["PROBE"], "reopen", tree, "nobody"], capture_output=True, text=True, env={**os.environ, "QODERCLI_ZIG_HOME": tree.split("/repo/")[0] + "/data"}).stdout
+    out = subprocess.run([os.environ["PROBE"], "reopen", tree, "nobody"], capture_output=True, text=True, env={**os.environ, "QODER_CONFIG_DIR": tree.split("/repo/")[0] + "/data"}).stdout
     return "error=Busy" in out
 
 

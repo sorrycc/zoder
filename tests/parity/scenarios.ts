@@ -31,9 +31,9 @@ export interface Scenario {
   requests?: number;
   /** Paths of intended differences, each explained in ALLOWED_DIFFS.md. */
   differs?: string[];
-  /** Expected exit code of `qodercli-zig` when `'exit'` is in `differs`. */
+  /** Expected exit code of `zoder` when `'exit'` is in `differs`. */
   zigExit?: number;
-  /** Extra assertions on the normalized `qodercli-zig` outcome when `differs` skips QC comparison. */
+  /** Extra assertions on the normalized `zoder` outcome when `differs` skips QC comparison. */
   zigCheck?: (zig: { exit: number | null; stdout: any; stderr: string; requests: any[]; opening: string[] }) => string[];
   /** Starts of prompt lines that only this scenario leaves out. */
   omitted?: string[];
@@ -97,7 +97,7 @@ const writeHalfJpeg = (name: string) => `python3 -c "import base64; b = base64.b
 const writeTrailingImages =
   `python3 -c "import base64; open('png_tail.png','wb').write(base64.b64decode('${png16}') + b'clipboard footer'); open('cam_tail.jpg','wb').write(base64.b64decode('${jpeg11}') + b'\\x00\\x00ftypmp42CAMERA')"`;
 const writeOldRefusedSession = (sid: string) =>
-  `python3 -c "import json, os, re, pathlib; cwd = os.getcwd(); enc = re.sub(r'[^A-Za-z0-9]', '-', cwd); rec = {'type':'user','message':{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/png','data':'iVBORw0KGgo='}},{'type':'text','text':'old photo'}]},'uuid':'11111111-1111-4111-8111-111111111111','parentUuid':None,'timestamp':'2026-01-02T03:04:05.000Z','isSidechain':False,'cwd':cwd,'sessionId':'${sid}','userType':'external','entrypoint':'cli','version':'1.5.0'}; ans = {'type':'assistant','message':{'id':'m0','type':'message','role':'assistant','model':'m1','content':[{'type':'text','text':'prior'}],'stop_reason':'end_turn','stop_sequence':None},'uuid':'22222222-2222-4222-8222-222222222222','parentUuid':'11111111-1111-4111-8111-111111111111','timestamp':'2026-01-02T03:04:06.000Z','isSidechain':False,'cwd':cwd,'sessionId':'${sid}','userType':'external','entrypoint':'cli','version':'1.5.0'}; [((p := pathlib.Path(os.environ['HOME']) / root / 'projects' / enc), p.mkdir(parents=True, exist_ok=True), (p / '${sid}.jsonl').write_text(json.dumps(rec) + '\\n' + json.dumps(ans) + '\\n')) for root in ('.qoder', '.qodercli-zig')]"`;
+  `python3 -c "import json, os, re, pathlib; cwd = os.getcwd(); enc = re.sub(r'[^A-Za-z0-9]', '-', cwd); rec = {'type':'user','message':{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/png','data':'iVBORw0KGgo='}},{'type':'text','text':'old photo'}]},'uuid':'11111111-1111-4111-8111-111111111111','parentUuid':None,'timestamp':'2026-01-02T03:04:05.000Z','isSidechain':False,'cwd':cwd,'sessionId':'${sid}','userType':'external','entrypoint':'cli','version':'1.5.0'}; ans = {'type':'assistant','message':{'id':'m0','type':'message','role':'assistant','model':'m1','content':[{'type':'text','text':'prior'}],'stop_reason':'end_turn','stop_sequence':None},'uuid':'22222222-2222-4222-8222-222222222222','parentUuid':'11111111-1111-4111-8111-111111111111','timestamp':'2026-01-02T03:04:06.000Z','isSidechain':False,'cwd':cwd,'sessionId':'${sid}','userType':'external','entrypoint':'cli','version':'1.5.0'}; [((p := pathlib.Path(os.environ['HOME']) / root / 'projects' / enc), p.mkdir(parents=True, exist_ok=True), (p / '${sid}.jsonl').write_text(json.dumps(rec) + '\\n' + json.dumps(ans) + '\\n')) for root in ('.qoder',)]"`;
 const refusedImage400 = (msg = 'Could not process image') => httpError(400, { type: 'invalid_request_error', message: msg });
 const checkOmittedRecovery = (expectedRequests: number, opts: { warn?: boolean; systemFrame?: boolean; placeholderReqIndices?: number[]; noImageReqIndices?: number[] } = {}) =>
   (zig: { stdout: any; stderr: string; requests: any[] }): string[] => {
@@ -3000,8 +3000,9 @@ PY`;
         `import json, os, re, pathlib\n` +
         `cwd = os.getcwd()\n` +
         `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
-        `p = pathlib.Path(os.environ['HOME']) / '.qodercli-zig' / 'projects' / enc / '${sessionId}.jsonl'\n` +
-        `if p.exists():\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        // Only zoder wrote sessions like this, so QC (BRAND_NAME) keeps its own.
+        `if p.exists() and 'BRAND_NAME' not in os.environ:\n` +
         `    lines = p.read_text().splitlines()\n` +
         `    old_i = {'type': 'text', 'text': '<system-reminder>\\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\\n\\nContents of ' + cwd + '/AGENTS.md (project instructions, checked into the codebase):\\n\\nLEGACY_STALE\\n</system-reminder>\\n'}\n` +
         `    old_m = {'type': 'text', 'text': "<system-reminder>\\nAs you answer the user's questions, you can use the following context:\\n# modelDecisionRules\\n- /old: stale\\n</system-reminder>\\n\\n"}\n` +
@@ -3022,8 +3023,8 @@ PY`;
         `import os, re, pathlib, sys\n` +
         `cwd = os.getcwd()\n` +
         `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
-        `p = pathlib.Path(os.environ['HOME']) / '.qodercli-zig' / 'projects' / enc / '${sessionId}.jsonl'\n` +
-        `if p.exists() and 'LEGACY_STALE' not in p.read_text():\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `if p.exists() and 'BRAND_NAME' not in os.environ and 'LEGACY_STALE' not in p.read_text():\n` +
         `    sys.exit('old transcript entry was rewritten')\n` +
         `PY`,
     ],

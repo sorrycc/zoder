@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try a.alloc([]const u8, argv.len);
     for (args, argv) |*x, y| x.* = y;
     const p = try q.paths.resolve(a, init.environ_map, null, "/");
-    const data: q.paths.DataPaths = try .init(a, init.environ_map, "/", "/");
+    const data: q.paths.DataPaths = try .init(a, p, "/");
     var probe: Probe = .{
         .a = a,
         .gpa = init.gpa,

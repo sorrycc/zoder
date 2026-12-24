@@ -141,7 +141,7 @@ const Run = struct {
         const a = r.call.arena;
         const name = r.tool.client.server.name;
         return switch (f.kind) {
-            .unauthorized => if (r.tool.client.server.header("authorization") != null) f.text else std.fmt.allocPrint(a, "MCP server \"{s}\" requires OAuth authentication. Ask the user to run: qodercli-zig mcp login {s}", .{ name, name }),
+            .unauthorized => if (r.tool.client.server.header("authorization") != null) f.text else std.fmt.allocPrint(a, "MCP server \"{s}\" requires OAuth authentication. Ask the user to run: zoder mcp login {s}", .{ name, name }),
             .insufficient_scope => std.fmt.allocPrint(a, "MCP server \"{s}\" needs additional permissions: {s}", .{ name, @import("oauth/challenge.zig").param(a, f.challenge, "scope") catch null orelse "unknown" }),
             else => f.text,
         };

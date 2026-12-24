@@ -1,6 +1,6 @@
-// Kills qodercli-zig at random moments and checks what a later --resume sees:
+// Kills zoder at random moments and checks what a later --resume sees:
 //
-//   bun tests/crash/kill9.ts <qodercli-zig binary> [rounds]
+//   bun tests/crash/kill9.ts <zoder binary> [rounds]
 //
 // A command that was started before the kill must never run a second time, the
 // conversation must stay a single chain, and every call must have one result.
@@ -43,7 +43,7 @@ const start = (d: Dirs, ...args: string[]) =>
     stderr: 'pipe',
   });
 
-const projectDir = (d: Dirs) => join(d.home, '.qodercli-zig/projects', d.ws.replace(/[^A-Za-z0-9]/g, '-'));
+const projectDir = (d: Dirs) => join(d.home, '.qoder/projects', d.ws.replace(/[^A-Za-z0-9]/g, '-'));
 const transcript = (d: Dirs) => join(projectDir(d), `${d.id}.jsonl`);
 
 /** Every message of a request that has a call must be followed by its result. */

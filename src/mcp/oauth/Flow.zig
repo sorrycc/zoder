@@ -151,6 +151,7 @@ pub const SignIn = struct {
         if (!server.isRemote()) return try auth.noOAuth(a, name);
         if (e.refusal.len > 0) return try a.dupe(u8, e.refusal);
         if (server.header("authorization") != null) return try std.fmt.allocPrint(a, "MCP server '{s}' rejected its static Authorization header; OAuth is not used for a server that sets one.", .{name});
+        if (s.store.encrypted) return try std.fmt.allocPrint(a, "Cannot sign in to MCP server \"{s}\": {s}", .{ name, Store.encrypted_message });
         return null;
     }
 
@@ -343,10 +344,10 @@ const Change = struct {
         const store = &x.s.store;
         const never: c.Cancel = .{ .parent = &x.s.rt.root_cancel };
         const source = x.source orelse {
-            for (try store.list(a, x.name)) |k| {
-                const l = try store.lock(a, k, Store.lock_wait_ms, &never);
+            for (try store.list(a, x.name)) |*id| {
+                const l = try store.lock(a, id, Store.lock_wait_ms, &never);
                 defer if (l) |y| y.release();
-                _ = try store.remove(a, k);
+                _ = try store.remove(a, id, null);
             }
             return;
         };
@@ -376,7 +377,8 @@ const Change = struct {
         }
         next.server_name = x.name;
         next.server_url = x.url;
-        try held.put(a, &next);
+        // Rights are noted with a token, or not at all.
+        if (next.access_token.len > 0) _ = try held.put(a, &next, null);
     }
 
     fn applied(ctx: ?*anyopaque, rt: *Runtime, r: Runtime.Result) void {
@@ -774,12 +776,12 @@ const Flow = struct {
         defer held.release();
         const now: Store.Credential = try held.current(a) orelse .{};
         const old: Store.Credential = f.before orelse .{};
-        if (!std.mem.eql(u8, now.access_token, old.access_token) or !std.mem.eql(u8, now.refresh_token, old.refresh_token)) {
+        if (!now.sameToken(&old)) {
             f.problem = "OAuth credentials changed during authorization";
             return;
         }
         if (f.cancel.requested()) return;
-        try held.put(a, &.{
+        const saved = try held.put(a, &.{
             .server_name = f.server.name,
             .server_url = f.server.url,
             .issuer = f.meta.issuer,
@@ -793,7 +795,8 @@ const Flow = struct {
             .refresh_token = t.refresh_token,
             .token_type = t.token_type,
             .expires_at = t.expires_at,
-        });
+        }, &old);
+        if (!saved) f.problem = "OAuth credentials changed during authorization";
     }
 
     fn exchanged(f: *Flow) void {
@@ -918,7 +921,7 @@ fn toolRun(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const x = call.arena.create(ToolRun) catch @panic("out of memory"); // the batch would wait for ever
     // The entry may go away while the flow is prepared.
     x.* = .{ .server = call.arena.dupe(u8, t.server) catch "", .call = call, .cont = cont };
-    if (t.s.one_shot) return x.fail(std.fmt.allocPrint(call.arena, "MCP server \"{s}\" requires OAuth authentication. Ask the user to run: qodercli-zig mcp login {s}", .{ x.server, x.server }) catch "Out of memory");
+    if (t.s.one_shot) return x.fail(std.fmt.allocPrint(call.arena, "MCP server \"{s}\" requires OAuth authentication. Ask the user to run: zoder mcp login {s}", .{ x.server, x.server }) catch "Out of memory");
     if (t.s.flowOf(x.server)) |f| if (f.phase == .waiting) return x.offer(f.url);
     t.s.start(x.server, .{}, call.cancel, .{ .ctx = x, .func = ToolRun.started });
 }

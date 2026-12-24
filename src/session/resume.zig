@@ -31,6 +31,8 @@ pub const Loaded = struct {
     broken_chain: bool = false,
     /// Persisted request-recovery watermarks active on the loaded chain.
     recovery: c.RequestRecovery = .{},
+    /// For whoever adds to the file.
+    names: []const transcript.Name = &.{},
 };
 
 pub const LoadError = error{ OutOfMemory, NotFound, TooLarge };
@@ -48,9 +50,12 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     var out: Loaded = .{};
     var records: std.ArrayList(transcript.Record) = .empty;
     var by_uuid: std.AutoHashMapUnmanaged(c.Uuid, usize) = .empty;
+    var names: std.ArrayList(transcript.Name) = .empty;
     // The last explicit end of the conversation, and what came after it.
     var leaf: ?c.Uuid = null;
     var after_leaf: usize = 0;
+    // The whole conversation was taken back when there were so many records.
+    var cleared: ?usize = null;
 
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
@@ -63,10 +68,15 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         };
         const kind = json.str(v, "type");
         if (std.mem.eql(u8, kind, "active-leaf")) {
-            const id = json.str(v, "leafUuid");
-            if (ids.isUuid(id)) if (by_uuid.contains(id[0..36].*)) {
-                leaf = id[0..36].*;
-                after_leaf = records.items.len;
+            if (transcript.toUuid(json.str(v, "leafUuid"))) |id| {
+                if (by_uuid.contains(id)) {
+                    leaf = id;
+                    after_leaf = records.items.len;
+                    cleared = null;
+                }
+            } else if (json.get(v, "leafUuid")) |x| if (x == .null) {
+                leaf = null;
+                cleared = records.items.len;
             };
             continue;
         }
@@ -92,8 +102,12 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         if (slot.found_existing) continue; // the first one counts
         slot.value_ptr.* = records.items.len;
         try records.append(a, r);
+        const id = json.str(v, "uuid");
+        if (!std.mem.eql(u8, id, &r.uuid)) try names.append(a, .{ .uuid = r.uuid, .text = id });
     }
-    if (records.items.len == 0) return out;
+    out.names = names.items;
+    if (records.items.len == 0 or cleared == records.items.len) return out;
+    try relink(a, records.items, &by_uuid);
 
     var tip = leaf orelse records.items[records.items.len - 1].uuid;
     if (leaf != null) for (records.items[after_leaf..]) |r| if (r.parent) |p| if (std.mem.eql(u8, &p, &tip)) {
@@ -112,12 +126,12 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
             out.broken_chain = true;
             break;
         }
-        try chain.append(a, records.items[at]);
+        if (!records.items[at].link) try chain.append(a, records.items[at]);
         next = records.items[at].parent;
     }
     std.mem.reverse(transcript.Record, chain.items);
-    out.entries = try join(a, chain.items);
-    if (out.broken_chain and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
+    out.entries = try join(a, try withSiblings(a, records.items, chain.items, &seen));
+    if (out.broken_chain and out.entries.len > 0 and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
     if (out.recovery.strip_images_through) |through| {
         const present = for (out.entries) |e| {
             if (std.mem.eql(u8, &e.uuid, &through)) break true;
@@ -125,6 +139,95 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         if (!present) out.recovery.strip_images_through = null;
     }
     return out;
+}
+
+/// QC does not write again what a compaction keeps word for word. The last
+/// boundary says which messages follow its summary.
+fn relink(a: Allocator, records: []transcript.Record, by_uuid: *const std.AutoHashMapUnmanaged(c.Uuid, usize)) Allocator.Error!void {
+    var last = records.len;
+    while (last > 0) {
+        last -= 1;
+        if (records[last].entry.meta.kind == .compact_boundary) break;
+    } else return;
+    const segment = json.get(records[last].entry.meta.boundary orelse return, "preservedSegment") orelse return;
+    const head = by_uuid.get(transcript.toUuid(json.str(segment, "headUuid")) orelse return) orelse return;
+    const tail = by_uuid.get(transcript.toUuid(json.str(segment, "tailUuid")) orelse return) orelse return;
+    const anchor = transcript.toUuid(json.str(segment, "anchorUuid")) orelse return;
+    if (!by_uuid.contains(anchor)) return;
+
+    // Checked first: a segment that is damaged changes nothing.
+    var kept: std.ArrayList(usize) = .empty;
+    var known: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    if (json.get(segment, "messageUuids")) |uuids| {
+        if (uuids != .array) return;
+        for (uuids.array.items) |x| {
+            const at = by_uuid.get(transcript.toUuid(if (x == .string) x.string else null) orelse return) orelse return;
+            if ((try known.getOrPut(a, at)).found_existing or std.mem.eql(u8, &records[at].uuid, &anchor)) return;
+            try kept.append(a, at);
+        }
+        if (kept.items.len == 0 or kept.items[0] != head or kept.items[kept.items.len - 1] != tail) return;
+    } else {
+        var at = tail;
+        while (at != head) {
+            if ((try known.getOrPut(a, at)).found_existing) return;
+            at = by_uuid.get(records[at].parent orelse return) orelse return;
+        }
+        try kept.append(a, head);
+    }
+    // What came after the summary comes after the messages that were kept.
+    for (records) |*r| if (r.parent) |p| if (std.mem.eql(u8, &p, &anchor)) {
+        r.parent = records[tail].uuid;
+    };
+    var parent = anchor;
+    for (kept.items) |at| {
+        records[at].parent = parent;
+        parent = records[at].uuid;
+    }
+}
+
+/// `chain` with the other results of tools that ran at the same time. In files
+/// of QC each has the block with its call as parent, so only one is on the way
+/// from the last message to the first.
+fn withSiblings(a: Allocator, records: []const transcript.Record, chain: []const transcript.Record, on_chain: *const std.AutoHashMapUnmanaged(c.Uuid, void)) Allocator.Error![]const transcript.Record {
+    var children: std.AutoHashMapUnmanaged(c.Uuid, std.ArrayList(usize)) = .empty;
+    for (records, 0..) |r, i| {
+        if (r.link or on_chain.contains(r.uuid)) continue;
+        const m = r.entry.message;
+        if (m.role == .user and (m.blocks.len == 0 or !transcript.allResults(m.blocks))) continue;
+        const slot = try children.getOrPut(a, r.parent orelse continue);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(a, i);
+    }
+    if (children.count() == 0) return chain;
+
+    var out: std.ArrayList(transcript.Record) = .empty;
+    var i: usize = 0;
+    while (i < chain.len) {
+        const first = chain[i];
+        const from = out.items.len;
+        try out.append(a, first);
+        i += 1;
+        if (first.entry.message.role != .assistant) continue;
+        while (i < chain.len and sameAnswer(first, chain[i])) : (i += 1) try out.append(a, chain[i]);
+        // More blocks of the answer, then all results.
+        var at = from;
+        while (at < out.items.len) : (at += 1) {
+            for (if (children.get(out.items[at].uuid)) |l| l.items else &.{}) |k| if (sameAnswer(first, records[k])) try out.append(a, records[k]);
+        }
+        const blocks = out.items.len;
+        var results: std.ArrayList(usize) = .empty;
+        for (out.items[from..blocks]) |r| {
+            for (if (children.get(r.uuid)) |l| l.items else &.{}) |k| if (records[k].entry.message.role == .user) try results.append(a, k);
+        }
+        std.mem.sort(usize, results.items, {}, std.sort.asc(usize));
+        for (results.items) |k| try out.append(a, records[k]);
+    }
+    return out.items;
+}
+
+fn sameAnswer(x: transcript.Record, y: transcript.Record) bool {
+    return x.message_id.len > 0 and y.entry.message.role == .assistant and
+        std.mem.eql(u8, x.message_id, y.message_id) and std.mem.eql(u8, x.request_id, y.request_id);
 }
 
 /// Stands in for the lost message `uuid`: a request has to start with the user.
@@ -283,14 +386,16 @@ pub fn list(a: Allocator, io: Io, data: DataPaths, cwd: []const u8) Allocator.Er
     return out.items;
 }
 
-/// The custom title or last prompt; null when the session is empty or of another directory.
+/// The custom title, the one QC made up, or the last prompt; null when the session is empty or of another directory.
 fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8, session_id: []const u8) Allocator.Error!?[]const u8 {
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const buf = try arena.allocator().alloc(u8, probe_bytes);
     var custom_title: ?[]const u8 = null;
+    var ai_title: ?[]const u8 = null;
     var last_prompt: ?[]const u8 = null;
     var usable = false;
+    var placed = false;
     for ([_]u64{ 0, size -| probe_bytes }, 0..) |from, round| {
         if (round == 1 and from == 0) break; // seen already
         const n = file.readPositionalAll(io, buf, from) catch return null;
@@ -309,18 +414,24 @@ fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8, sess
                 }
                 continue;
             }
+            if (std.mem.eql(u8, kind, "ai-title")) {
+                if (try normalizeLabel(a, json.str(v, "aiTitle"))) |label| ai_title = label;
+                continue;
+            }
             if (std.mem.eql(u8, kind, "last-prompt")) {
                 last_prompt = try a.dupe(u8, json.str(v, "lastPrompt"));
                 continue;
             }
             if (!std.mem.eql(u8, kind, "user") and !std.mem.eql(u8, kind, "assistant")) continue;
             // Names of directories can collide, so the file has the last word.
-            if (json.boolean(v, "isSidechain") or !std.mem.eql(u8, json.str(v, "cwd"), cwd)) return null;
+            // The first one: QC records where a command went to later.
+            if (json.boolean(v, "isSidechain") or (!placed and !std.mem.eql(u8, json.str(v, "cwd"), cwd))) return null;
+            placed = true;
             if (!json.boolean(v, "isMeta")) usable = true;
         }
     }
     if (!usable) return null;
-    return custom_title orelse last_prompt orelse "(no prompt)";
+    return custom_title orelse ai_title orelse last_prompt orelse "(no prompt)";
 }
 
 const max_label_codepoints = 400;
@@ -559,6 +670,103 @@ test "resume: listing sessions" {
     try std.testing.expectEqualStrings("Shared Name", listed[0].title);
     // Names are not accepted by find (--resume matches only UUID or list index).
     try std.testing.expect(try find(a, io, data, "/w", "Shared Name") == null);
+}
+
+test "resume: a session of QC" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const u = "1111111-1111-4111-8111-111111111111\"";
+    // Records of its own are between the messages, and between parts of one.
+    const text = "{\"type\":\"attachment\",\"uuid\":\"1" ++ u ++ ",\"parentUuid\":null,\"cwd\":\"/w\",\"attachment\":{\"type\":\"environment\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"2" ++ u ++ ",\"parentUuid\":\"1" ++ u ++ ",\"cwd\":\"/w\",\"message\":{\"content\":\"hi\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"3" ++ u ++ ",\"parentUuid\":\"2" ++ u ++ ",\"cwd\":\"/w\",\"message\":{\"id\":\"m\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"s\"}]}}\n" ++
+        "{\"type\":\"system\",\"subtype\":\"informational\",\"uuid\":\"4" ++ u ++ ",\"parentUuid\":\"3" ++ u ++ ",\"cwd\":\"/w\"}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"5" ++ u ++ ",\"parentUuid\":\"4" ++ u ++ ",\"cwd\":\"/w/sub\",\"message\":{\"id\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n" ++
+        "{\"type\":\"active-leaf\",\"leafUuid\":\"5" ++ u ++ "}\n{\"type\":\"last-prompt\",\"lastPrompt\":\"hi\"}\n{\"type\":\"ai-title\",\"aiTitle\":\"Greeting\"}\n";
+    const loaded = try parse(a, text);
+    try std.testing.expect(!loaded.broken_chain and loaded.bad_lines == 0);
+    try std.testing.expectEqual(2, loaded.entries.len);
+    const answer = loaded.entries[1];
+    try std.testing.expectEqual(2, answer.message.blocks.len);
+    try std.testing.expectEqualStrings(&loaded.entries[0].uuid, &answer.parent.?);
+    // Signatures of a Qoder model are of no use to another provider.
+    const sent = try @import("../model/history.zig").normalize(a, &.{ loaded.entries[0].message, answer.message }, "p");
+    try std.testing.expectEqualStrings("hm", sent[1].blocks[0].text.text);
+    var out: std.ArrayList(u8) = .empty;
+    try transcript.encode(a, .{ .session_id = "s", .cwd = "/w", .version = "0" }, answer, null, &out);
+    try std.testing.expect(std.mem.find(u8, out.items, "customProviderId") == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "11111111-2222-4333-8444-555555555555.jsonl", .data = text });
+    const listed = try list(a, io, .{ .root = root, .project = root }, "/w");
+    try std.testing.expectEqual(1, listed.len);
+    try std.testing.expectEqualStrings("Greeting", listed[0].title);
+    // Ids that are not UUIDs are kept for whoever goes on in the file.
+    const odd = try parse(a, "{\"type\":\"user\",\"uuid\":\"usr:x\",\"parentUuid\":null,\"message\":{\"content\":\"one\"}}\n" ++
+        "{\"type\":\"attachment\",\"uuid\":\"2" ++ u ++ ",\"parentUuid\":\"usr:x\"}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"my turn\",\"parentUuid\":\"2" ++ u ++ ",\"message\":{\"content\":\"two\"}}\n{\"type\":\"active-leaf\",\"leafUuid\":\"my turn\"}\n");
+    try std.testing.expect(!odd.broken_chain and odd.entries.len == 2 and odd.names.len == 2);
+    out = .empty;
+    try transcript.encode(a, .{ .session_id = "s", .cwd = "/w", .version = "0", .names = odd.names }, .{
+        .uuid = ids.newUuid(io),
+        .parent = odd.entries[1].uuid,
+        .timestamp_ms = 0,
+        .message = .{ .role = .user, .blocks = &.{} },
+    }, null, &out);
+    try std.testing.expect(std.mem.find(u8, out.items, "\"parentUuid\":\"my turn\"") != null);
+    // Nothing but such records, with the start missing.
+    const links = try parse(a, "{\"type\":\"attachment\",\"uuid\":\"2" ++ u ++ ",\"parentUuid\":\"1" ++ u ++ "}\n");
+    try std.testing.expect(links.broken_chain and links.entries.len == 0);
+}
+
+test "resume: what QC does not keep in a single line of parents" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two tools at once: each result belongs to the block with its call.
+    const both = "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"message\":{\"content\":\"go\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"message\":{\"id\":\"m\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"Bash\",\"input\":{}}]}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"a1\",\"message\":{\"id\":\"m\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"Bash\",\"input\":{}}]}}\n";
+    const r1 = "{\"type\":\"user\",\"uuid\":\"r1\",\"parentUuid\":\"a1\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"one\"}]}}\n";
+    const r2 = "{\"type\":\"user\",\"uuid\":\"r2\",\"parentUuid\":\"a2\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c2\",\"content\":\"two\"}]}}\n";
+    for ([_][]const u8{ both ++ r1 ++ r2, both ++ r2 ++ r1 }, [_][]const u8{ "r2", "r1" }) |text, end| {
+        const queued = try std.fmt.allocPrint(a, "{s}{{\"type\":\"attachment\",\"uuid\":\"q\",\"parentUuid\":\"{s}\",\"attachment\":{{\"type\":\"queued_command\",\"prompt\":\"and this\"}}}}\n", .{ text, end });
+        const x = try parse(a, queued);
+        try std.testing.expectEqual(5, x.entries.len);
+        try std.testing.expectEqual(2, x.entries[1].message.blocks.len);
+        var messages: [5]c.Message = undefined;
+        for (&messages, x.entries) |*m, e| m.* = e.message;
+        const paired = try repairPairs(a, &messages);
+        try std.testing.expectEqualStrings("one", paired[2].blocks[0].tool_result.content.string);
+        try std.testing.expectEqualStrings("two", paired[2].blocks[1].tool_result.content.string);
+        // Written while the tools ran.
+        try std.testing.expectEqualStrings("and this", paired[3].blocks[0].text.text);
+        // Taken back.
+        try std.testing.expectEqual(0, (try parse(a, try std.fmt.allocPrint(a, "{s}{{\"type\":\"active-leaf\",\"leafUuid\":null}}\n", .{queued}))).entries.len);
+    }
+
+    // A request that failed is not an answer.
+    const failed = try parse(a, "{\"type\":\"user\",\"uuid\":\"f1\",\"parentUuid\":null,\"message\":{\"content\":\"go\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"f2\",\"parentUuid\":\"f1\",\"isApiErrorMessage\":true,\"message\":{\"id\":\"e\",\"content\":[{\"type\":\"text\",\"text\":\"HTTP 400\"}]}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"f3\",\"parentUuid\":\"f2\",\"message\":{\"content\":\"again\"}}\n");
+    try std.testing.expect(!failed.broken_chain and failed.entries.len == 2 and failed.entries[1].message.role == .user);
+
+    // The end of the conversation was kept by a compaction.
+    const compacted = "{\"type\":\"user\",\"uuid\":\"old\",\"parentUuid\":null,\"message\":{\"content\":\"old\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"k1\",\"parentUuid\":\"old\",\"message\":{\"content\":\"k1\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"k2\",\"parentUuid\":\"k1\",\"message\":{\"id\":\"n\",\"content\":[{\"type\":\"text\",\"text\":\"k2\"}]}}\n" ++
+        "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b\",\"parentUuid\":null,\"compactMetadata\":{\"preservedSegment\":{\"headUuid\":\"k1\",\"anchorUuid\":\"s\",\"tailUuid\":\"k2\"MORE}}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"s\",\"parentUuid\":\"b\",\"isCompactSummary\":true,\"message\":{\"content\":\"summary\"}}\n";
+    for ([_][]const u8{ "", ",\"messageUuids\":[\"k1\",\"k2\"]" }) |more| for ([_][]const u8{ "k2", "s" }) |parent| {
+        const text = try std.mem.replaceOwned(u8, a, compacted, "MORE", more);
+        const x = try parse(a, try std.fmt.allocPrint(a, "{s}{{\"type\":\"user\",\"uuid\":\"n\",\"parentUuid\":\"{s}\",\"message\":{{\"content\":\"new\"}}}}\n", .{ text, parent }));
+        try std.testing.expectEqual(5, x.entries.len);
+        for (x.entries[1..], [_][]const u8{ "summary", "k1", "k2", "new" }) |e, want| try std.testing.expectEqualStrings(want, e.message.blocks[0].text.text);
+    };
 }
 
 test "resume: session line with lone surrogate loads with U+FFFD" {

@@ -43,7 +43,7 @@ const World = struct {
         w.engine = try Engine.init(w.t.rt, .{
             .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
             .home = try w.at("home"),
-            .data = .{ .root = try w.at("home/.qodercli-zig"), .project = try w.at("home/.qodercli-zig/projects/p") },
+            .data = .{ .root = try w.at("home/.qoder"), .project = try w.at("home/.qoder/projects/p") },
             .config_dir_name = ".qoder",
             .allowed = allow,
             .disallowed = deny,
@@ -344,7 +344,7 @@ test "permission engine: modes, hooks and tool rules" {
         .{ ".qoder/worktrees/a/src/x", ask_first },
         .{ "../x", ask_first },
         .{ "link", ask_first },
-        .{ "../home/.qodercli-zig/permissions/user.json", ask_first },
+        .{ "../home/.qoder/permissions/user.json", ask_first },
     }) |row| for (row[1], all_modes) |want, mode| std.testing.expectEqualStrings(want, try w.write(mode, row[0])) catch |e| {
         std.debug.print("mode {t}, path {s}\n", .{ mode, row[0] });
         return e;
@@ -352,8 +352,8 @@ test "permission engine: modes, hooks and tool rules" {
     try std.testing.expectEqualStrings("allow", try w.read(.default, "<P>/a"));
     try std.testing.expectEqualStrings("ask", try w.read(.default, "<P>/link"));
     try std.testing.expectEqualStrings("ask", try w.read(.default, "/etc/hosts"));
-    try std.testing.expectEqualStrings("allow", try w.read(.default, "<T>/home/.qodercli-zig/projects/p/s/tool-results/x"));
-    try std.testing.expectEqualStrings("ask", try w.read(.default, "<T>/home/.qodercli-zig/projects/p/other/tool-results/x"));
+    try std.testing.expectEqualStrings("allow", try w.read(.default, "<T>/home/.qoder/projects/p/s/tool-results/x"));
+    try std.testing.expectEqualStrings("ask", try w.read(.default, "<T>/home/.qoder/projects/p/other/tool-results/x"));
 
     const file: c.PermissionTarget = .{ .tool = "Write", .kind = .{ .write_path = try w.at("P/new") } };
     const sensitive: c.PermissionTarget = .{ .tool = "Write", .kind = .{ .write_path = try w.at("P/.git/x") } };
@@ -494,13 +494,13 @@ test "plan mode: write, edit, bash, mcp, agent, hooks and allow rules" {
     });
     defer w.deinit();
     const io = std.testing.io;
-    try w.tmp.dir.createDirPath(io, "home/.qodercli-zig/plans");
-    const plan_file = try w.at("home/.qodercli-zig/plans/swift-river.md");
-    const other_plan = try w.at("home/.qodercli-zig/plans/other.md");
-    const link_in_plans = try w.at("home/.qodercli-zig/plans/link.md");
-    try w.tmp.dir.writeFile(io, .{ .sub_path = "home/.qodercli-zig/plans/other.md", .data = "other\n" });
-    try w.tmp.dir.symLink(io, "../../../P/a", "home/.qodercli-zig/plans/link.md", .{});
-    try w.tmp.dir.symLink(io, "../home/.qodercli-zig/plans/swift-river.md", "P/plan-link.md", .{});
+    try w.tmp.dir.createDirPath(io, "home/.qoder/plans");
+    const plan_file = try w.at("home/.qoder/plans/swift-river.md");
+    const other_plan = try w.at("home/.qoder/plans/other.md");
+    const link_in_plans = try w.at("home/.qoder/plans/link.md");
+    try w.tmp.dir.writeFile(io, .{ .sub_path = "home/.qoder/plans/other.md", .data = "other\n" });
+    try w.tmp.dir.symLink(io, "../../../P/a", "home/.qoder/plans/link.md", .{});
+    try w.tmp.dir.symLink(io, "../home/.qoder/plans/swift-river.md", "P/plan-link.md", .{});
     try w.engine.setPlanFile(plan_file);
 
     // Project files, other plan files, and symlinks are always denied for Write/Edit,
@@ -569,7 +569,7 @@ test "plan mode: write, edit, bash, mcp, agent, hooks and allow rules" {
         "xargs rm < a",
         "cd src && touch x",
         "eval 'touch x'",
-        "ls > <T>/home/.qodercli-zig/plans/swift-river.md",
+        "ls > <T>/home/.qoder/plans/swift-river.md",
     }) |cmd| {
         const target: c.PermissionTarget = .{ .tool = "Bash", .kind = .{ .shell = .{ .command = try w.text(cmd), .cwd = w.scope.cwd } } };
         try std.testing.expectEqualStrings("deny", try w.decide(.plan, target, .none, false));
@@ -592,7 +592,7 @@ test "plan mode: write, edit, bash, mcp, agent, hooks and allow rules" {
     try std.testing.expectEqualStrings("deny", try w.decide(.plan, agent_target, .none, true));
 
     // Deny rules still block writing the session plan file.
-    const deny_plans = try w.text("Edit(/<T>/home/.qodercli-zig/plans/**)");
+    const deny_plans = try w.text("Edit(/<T>/home/.qoder/plans/**)");
     try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{deny_plans}, .behavior = .deny, .destination = .session } }});
     try std.testing.expectEqualStrings("deny", try w.decide(.plan, .{ .tool = "Write", .kind = .{ .write_path = plan_file } }, .allow, false));
 
@@ -731,8 +731,8 @@ test "tools.exclude: hides tools, honors aliases and case, blocks allow and yolo
         .warnings = &.{},
     };
     const data: DataPaths = .{
-        .root = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig" }),
-        .project = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig/projects/p" }),
+        .root = try std.fs.path.join(a, &.{ root, "home/.qoder" }),
+        .project = try std.fs.path.join(a, &.{ root, "home/.qoder/projects/p" }),
     };
     const engine = try Engine.init(t.rt, .{
         .settings = settings,
@@ -1036,7 +1036,7 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
         const engine = try Engine.init(t.rt, .{
             .settings = .{ .merged = layers.get(layer), .layers = layers, .warnings = &.{} },
             .home = try std.fs.path.join(a, &.{ root, "home" }),
-            .data = .{ .root = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig" }), .project = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig/projects/p" }) },
+            .data = .{ .root = try std.fs.path.join(a, &.{ root, "home/.qoder" }), .project = try std.fs.path.join(a, &.{ root, "home/.qoder/projects/p" }) },
             .config_dir_name = ".qoder",
         });
         defer engine.deinit();
@@ -1069,7 +1069,7 @@ test "shell_permission tool-level Bash allow covers unparsed syntax while keepin
         const engine = try Engine.init(t.rt, .{
             .settings = .{ .merged = merged, .layers = layers, .expanded = layers, .warnings = &.{} },
             .home = try std.fs.path.join(a, &.{ root, "home" }),
-            .data = .{ .root = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig" }), .project = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig/projects/p" }) },
+            .data = .{ .root = try std.fs.path.join(a, &.{ root, "home/.qoder" }), .project = try std.fs.path.join(a, &.{ root, "home/.qoder/projects/p" }) },
             .config_dir_name = ".qoder",
             .allowed = &.{"Bash"},
         });

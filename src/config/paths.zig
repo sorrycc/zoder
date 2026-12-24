@@ -66,21 +66,24 @@ fn validDirName(s: []const u8) bool {
     return true;
 }
 
-/// Where this program keeps its own data: `~/.qodercli-zig`, or
-/// `QODERCLI_ZIG_HOME`. QC's directories are never written.
+/// Where sessions, tasks, plans and saved rules are: the user configuration
+/// root, which QC uses for the same. Whatever is written there must be
+/// something that QC can read, or have a name that it does not use.
 pub const DataPaths = struct {
+    /// Usually `~/.qoder`.
     root: []const u8,
     /// `<root>/projects/<encoded working directory>`
     project: []const u8,
+    /// The configuration directory of the project; "" when there is none.
+    project_config: []const u8 = "",
 
     /// `cwd` must be a real path.
-    pub fn init(arena: Allocator, env: *const Environ.Map, process_cwd: []const u8, cwd: []const u8) Allocator.Error!DataPaths {
-        const explicit = util.getenv(env, "QODERCLI_ZIG_HOME");
-        const root = if (explicit.len > 0)
-            try path.resolve(arena, &.{ process_cwd, explicit })
-        else
-            try path.resolve(arena, &.{ process_cwd, util.homeDir(env), ".qodercli-zig" });
-        return .{ .root = root, .project = try path.join(arena, &.{ root, "projects", try encodeProject(arena, cwd) }) };
+    pub fn init(arena: Allocator, paths: Paths, cwd: []const u8) Allocator.Error!DataPaths {
+        return .{
+            .root = paths.user_root,
+            .project = try path.join(arena, &.{ paths.user_root, "projects", try encodeProject(arena, cwd) }),
+            .project_config = try paths.projectDir(arena, cwd),
+        };
     }
 
     pub fn transcript(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
@@ -123,12 +126,24 @@ pub const DataPaths = struct {
         return std.fmt.allocPrint(a, "{s}/tasks/{s}", .{ p.root, task_list_id });
     }
 
-    pub fn permissions(p: DataPaths, a: Allocator, scope: enum { user, project }) Allocator.Error![]const u8 {
-        const name = if (scope == .user) "user" else path.basename(p.project);
-        return std.fmt.allocPrint(a, "{s}/permissions/{s}.json", .{ p.root, name });
+    /// The settings file that rules for `scope` are saved in; null when the
+    /// project has no configuration directory.
+    pub fn settingsFile(p: DataPaths, a: Allocator, scope: enum { user, project, local }) Allocator.Error!?[]const u8 {
+        if (scope == .user) return try path.join(a, &.{ p.root, "settings.json" });
+        if (p.project_config.len == 0) return null;
+        return try path.join(a, &.{ p.project_config, if (scope == .local) "settings.local.json" else "settings.json" });
     }
 
-    /// Global shared plans directory (`~/.qodercli-zig/plans`); never writes to `~/.qoder`.
+    /// Credentials for MCP servers, of all sessions.
+    pub fn oauthTokens(p: DataPaths, a: Allocator) Allocator.Error![]const u8 {
+        return path.join(a, &.{ p.root, "mcp-oauth-tokens.json" });
+    }
+
+    pub fn oauthLocks(p: DataPaths, a: Allocator) Allocator.Error![]const u8 {
+        return path.join(a, &.{ p.root, "mcp-oauth-locks" });
+    }
+
+    /// Global shared plans directory (`~/.qoder/plans`).
     pub fn plansDir(p: DataPaths, a: Allocator) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(a, "{s}/plans", .{p.root});
     }
@@ -200,6 +215,18 @@ test "settings paths: precedence" {
     try env.put("QODER_CONFIG_DIR", "rel/dir");
     try std.testing.expectEqualStrings("/w/rel/dir", (try resolve(a, &env, null, "/w")).user_root);
     try std.testing.expectEqualStrings("/x", (try resolve(a, &env, "/x", "/w")).user_root);
+}
+
+test "settings paths: data is where QC has it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d: DataPaths = try .init(a, .{ .user_root = "/c", .dir_name = ".qoder", .home = "/h" }, "/w/x");
+    try std.testing.expectEqualStrings("/c/projects/-w-x/S.jsonl", try d.transcript(a, "S"));
+    try std.testing.expectEqualStrings("/c/settings.json", (try d.settingsFile(a, .user)).?);
+    try std.testing.expectEqualStrings("/w/x/.qoder/settings.json", (try d.settingsFile(a, .project)).?);
+    try std.testing.expectEqualStrings("/w/x/.qoder/settings.local.json", (try d.settingsFile(a, .local)).?);
+    try std.testing.expectEqualStrings("/c/mcp-oauth-tokens.json", try d.oauthTokens(a));
 }
 
 test "settings paths: directory names" {

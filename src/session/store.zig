@@ -295,11 +295,14 @@ pub const Store = struct {
     fn mark(ptr: *anyopaque, boundary: ?c.Uuid) c.SessionLog.Error!void {
         const s = cast(ptr);
         const leaf = tip(ptr) orelse return;
+        var buf: [leaf.len]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buf);
         try s.note(.{
             .type = "active-leaf",
             .sessionId = s.header.session_id,
-            .leafUuid = @as([]const u8, &leaf),
-            .explicit = true,
+            .leafUuid = try s.header.nameOf(fixed.allocator(), leaf),
+            // QC accepts the mark of a compaction only like this.
+            .explicit = boundary == null,
             .compactBoundaryUuid = @as(?[]const u8, if (boundary) |*b| b else null),
             .timestamp = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
         });

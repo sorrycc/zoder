@@ -50,7 +50,7 @@ pub const Host = struct {
     io: Io,
     /// Finds git; `base/git.zig` cleans it.
     env: *const Environ.Map,
-    /// `~/.qodercli-zig`
+    /// `~/.qoder`
     data_root: []const u8,
     /// Usually `.qoder`.
     config_dir_name: []const u8,

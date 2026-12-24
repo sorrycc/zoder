@@ -25,14 +25,14 @@ export interface Paths {
 /** Where each side keeps its own files. */
 const OWN_FILES: [RegExp, string][] = [
   [/\/tmp\/(?:qwen-code-mcp-blobs|qwen-mcp-outputs)\/[^.\s]+/g, '<blob>'],
-  [/<home>\/\.qodercli-zig\/projects\/[^/\s]+\/<uuid>\/tool-results\/mcp__[^.\s]+/g, '<blob>'],
+  [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\/tool-results\/mcp__[^.\s]+/g, '<blob>'],
   [/(?:\.\.\/)+(?:(?:private\/)?tmp\/)?qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
   [/(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
-  [/(?:<home>|(?:\.\.\/)+home)\/\.qodercli-zig\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
-  [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
+  [/(?:<home>|(?:\.\.\/)+home)\/\.qoder\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
+  [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
   [/<home>\/\.qoder\/tmp\/[^/\s]+\/tool-outputs\/session-<uuid>\//g, '<results>/'],
-  [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
-  [/<home>\/\.(?:qoder|qodercli-zig)\/projects\/[^/\s]+\/<uuid>\/subagents\//g, '<subagents>/'],
+  [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
+  [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\/subagents\//g, '<subagents>/'],
   // The Monitor tool does not exist here.
   [/To wait for a condition, use Monitor with [^)]*\)\. /g, ''],
   // Worktrees have the end of the agent id in their names.
@@ -81,7 +81,7 @@ function text(raw0: string, p: Paths): string {
     .replaceAll(p.home, '<home>')
     .replaceAll(`127.0.0.1:${p.port}`, '<mock>')
     .replace(UUID, '<uuid>')
-    .replace(/\bqodercli-zig\b/g, '<cli>')
+    .replace(/\b(?:headless qodercli|zoder)\b/g, '<cli>')
     .replace(/( not found\.) Did you mean (one of: )?"[^?]*\?/g, '$1');
 }
 

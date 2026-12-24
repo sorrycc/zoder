@@ -5,7 +5,7 @@ import time
 
 from harness import Session, check, equal, text
 
-MANAGER = {"QODERCLI_ZIG_TEST_MCP_MANAGER": "1"}
+MANAGER = {"ZODER_TEST_MCP_MANAGER": "1"}
 NO_CALLBACK = "MCP OAuth required but no on_mcp_oauth_required callback registered"
 CALLBACK = "http://localhost:3118/callback?code=secret-code&state=abc"
 
@@ -99,7 +99,7 @@ def test_switch_and_reconnect(model):
 
 
 def test_time_limits(model):
-    with begin(model, env={"QODERCLI_ZIG_TEST_OAUTH_LIMIT_MS": "300"}) as s:
+    with begin(model, env={"ZODER_TEST_OAUTH_LIMIT_MS": "300"}) as s:
         started = time.monotonic()
         equal(s.error("mcp_authenticate", serverName="slow"), 'MCP OAuth request timed out for "slow"')
         equal(s.error("mcp_reconnect", serverName="slow"), 'MCP request timed out for "slow"')

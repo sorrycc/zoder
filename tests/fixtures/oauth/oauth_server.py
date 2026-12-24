@@ -234,13 +234,14 @@ class Place:
 
     def __init__(self, directory, servers):
         self.base = os.path.realpath(directory)
-        self.state = os.path.join(self.base, "state")
-        for name in ("home", "config", "state", "ws"):
+        self.config = os.path.join(self.base, "config")
+        self.tokens = os.path.join(self.config, "mcp-oauth-tokens.json")
+        for name in ("home", "config", "ws"):
             os.makedirs(os.path.join(self.base, name), exist_ok=True)
         with open(os.path.join(self.base, "config/settings.json"), "w") as f:
             json.dump({"mcpServers": servers}, f)
         self.env = {"PATH": os.environ["PATH"], "HOME": os.path.join(self.base, "home"), "TMPDIR": self.base,
-                    "QODER_CONFIG_DIR": os.path.join(self.base, "config"), "QODERCLI_ZIG_HOME": self.state, "BROWSER": browser(self.base)}
+                    "QODER_CONFIG_DIR": self.config, "BROWSER": browser(self.base)}
 
     def start(self, binary, *args, env=None, **more):
         return subprocess.Popen([binary, "mcp", *args], cwd=os.path.join(self.base, "ws"), env={**self.env, **(env or {})},
@@ -255,18 +256,18 @@ class Place:
         return p.returncode, out, err
 
     def saved(self):
-        d = os.path.join(self.state, "mcp-oauth")
-        names = [n for n in os.listdir(d) if n.endswith(".json")] if os.path.isdir(d) else []
-        return [json.load(open(os.path.join(d, n))) for n in sorted(names)]
+        """The entries of the file that qodercli has, too."""
+        if not os.path.exists(self.tokens):
+            return []
+        with open(self.tokens) as f:
+            return json.load(f)
 
     def change(self, **fields):
-        """Changes the only credential."""
-        d = os.path.join(self.state, "mcp-oauth")
-        [name] = [n for n in os.listdir(d) if n.endswith(".json")]
-        path = os.path.join(d, name)
-        value = {**json.load(open(path)), **fields}
-        with open(path, "w") as f:
-            json.dump(value, f)
+        """Changes the token of the only credential."""
+        [entry] = self.saved()
+        entry["token"].update(fields)
+        with open(self.tokens, "w") as f:
+            json.dump([entry], f)
 
 
 if __name__ == "__main__":

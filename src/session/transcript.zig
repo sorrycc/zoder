@@ -23,10 +23,30 @@ pub const Header = struct {
     git_branch: ?[]const u8 = null,
     /// Set for the transcript of a child agent.
     agent_id: ?[]const u8 = null,
+    /// How messages with other ids are called in the file.
+    names: []const Name = &.{},
+
+    /// `u` as it is in the file.
+    pub fn nameOf(h: *const Header, a: Allocator, u: Uuid) Allocator.Error![]const u8 {
+        for (h.names) |*n| if (std.mem.eql(u8, &n.uuid, &u)) return n.text;
+        return a.dupe(u8, &u);
+    }
 };
 
-fn uuidText(a: Allocator, u: Uuid) Allocator.Error![]const u8 {
-    return a.dupe(u8, &u);
+/// QC and its hosts also use ids that are not UUIDs, such as `usr:<uuid>`.
+/// Here they have a UUID that depends on nothing else.
+pub const Name = struct { uuid: Uuid, text: []const u8 };
+
+/// null when there is no id.
+pub fn toUuid(s: ?[]const u8) ?Uuid {
+    const text = s orelse return null;
+    if (text.len == 0) return null;
+    if (ids.isUuid(text)) return text[0..36].*;
+    var b: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(text, &b, .{});
+    var out: Uuid = undefined;
+    _ = std.fmt.bufPrint(&out, "{x}-{x}-{x}-{x}-{x}", .{ b[0..4], b[4..6], b[6..8], b[8..10], b[10..16] }) catch unreachable; // exactly 36 bytes
+    return out;
 }
 
 /// Appends the lines of `e` to `out`. The last line has the uuid of the entry.
@@ -34,7 +54,7 @@ pub fn encode(a: Allocator, h: Header, e: c.Entry, forked_from: ?struct { sessio
     const m = e.message;
     if (e.meta.kind == .compact_boundary) {
         var v = try json.object(a, .{ .type = "system", .subtype = "compact_boundary", .content = "Conversation compacted", .level = "info", .compactMetadata = e.meta.boundary });
-        return line(a, h, e, &v, try uuidText(a, e.uuid), e.parent, out);
+        return line(a, h, e, &v, e.uuid, e.parent, out);
     }
     // Only tool results and answers are split.
     const split = m.blocks.len > 1 and (m.role == .assistant or allResults(m.blocks));
@@ -66,33 +86,33 @@ pub fn encode(a: Allocator, h: Header, e: c.Entry, forked_from: ?struct { sessio
         }
         var v = try json.object(a, .{ .type = @as([]const u8, @tagName(m.role)), .message = message });
         if (e.meta.request_id) |id| if (m.role == .assistant) try json.put(a, &v, "requestId", .{ .string = id });
-        if (m.provider) |id| {
+        if (m.provider) |id| if (id.len > 0) {
             try json.put(a, &v, "modelSource", .{ .string = "custom" });
             try json.put(a, &v, "customProviderId", .{ .string = id });
-        }
+        };
         if (e.meta.synthetic) try json.put(a, &v, "isMeta", .{ .bool = true });
         if (e.meta.kind == .compact_summary) {
             try json.put(a, &v, "isCompactSummary", .{ .bool = true });
             try json.put(a, &v, "isVisibleInTranscriptOnly", .{ .bool = true });
         }
         if (blocks.len > 0 and blocks[0] == .tool_result) {
-            if (e.parent) |p| try json.put(a, &v, "sourceToolAssistantUUID", .{ .string = try uuidText(a, p) });
+            if (e.parent) |p| try json.put(a, &v, "sourceToolAssistantUUID", .{ .string = try h.nameOf(a, p) });
             if (i < e.meta.structured.len) if (e.meta.structured[i]) |s| try json.put(a, &v, "toolUseResult", s);
         }
-        if (forked_from) |f| try json.put(a, &v, "forkedFrom", try json.object(a, .{ .sessionId = f.session_id, .messageUuid = try uuidText(a, f.uuid) }));
-        try line(a, h, e, &v, try uuidText(a, uuid), parent, out);
+        if (forked_from) |f| try json.put(a, &v, "forkedFrom", try json.object(a, .{ .sessionId = f.session_id, .messageUuid = try h.nameOf(a, f.uuid) }));
+        try line(a, h, e, &v, uuid, parent, out);
         parent = uuid;
     }
 }
 
-fn allResults(blocks: []const types.Block) bool {
+pub fn allResults(blocks: []const types.Block) bool {
     for (blocks) |b| if (b != .tool_result) return false;
     return true;
 }
 
-fn line(a: Allocator, h: Header, e: c.Entry, v: *Value, uuid: []const u8, parent: ?Uuid, out: *std.ArrayList(u8)) Allocator.Error!void {
-    try json.put(a, v, "uuid", .{ .string = uuid });
-    try json.put(a, v, "parentUuid", if (parent) |p| .{ .string = try uuidText(a, p) } else .null);
+fn line(a: Allocator, h: Header, e: c.Entry, v: *Value, uuid: Uuid, parent: ?Uuid, out: *std.ArrayList(u8)) Allocator.Error!void {
+    try json.put(a, v, "uuid", .{ .string = try h.nameOf(a, uuid) });
+    try json.put(a, v, "parentUuid", if (parent) |p| .{ .string = try h.nameOf(a, p) } else .null);
     if (e.meta.kind == .compact_boundary) if (e.meta.boundary) |b| if (json.get(b, "logicalParentUuid")) |p| try json.put(a, v, "logicalParentUuid", p);
     try json.put(a, v, "timestamp", .{ .string = try time.iso(a, e.timestamp_ms) });
     try json.put(a, v, "isSidechain", .{ .bool = h.agent_id != null });
@@ -183,32 +203,40 @@ pub const Record = struct {
     message_id: []const u8 = "",
     request_id: []const u8 = "",
     sidechain: bool = false,
+    /// Something of QC between two messages: only its place counts.
+    link: bool = false,
 };
-
-fn toUuid(s: ?[]const u8) ?Uuid {
-    const text = s orelse return null;
-    if (!ids.isUuid(text)) return null;
-    return text[0..36].*;
-}
 
 /// null for records that hold no message. Strings point into `v`.
 pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
     const kind = json.str(v, "type");
     const boundary = std.mem.eql(u8, kind, "system") and std.mem.eql(u8, json.str(v, "subtype"), "compact_boundary");
     const assistant = std.mem.eql(u8, kind, "assistant");
-    if (!boundary and !assistant and !std.mem.eql(u8, kind, "user")) return null;
+    // What the user wrote while an answer was on its way.
+    const queued = if (std.mem.eql(u8, kind, "attachment")) json.get(v, "attachment") else null;
+    const prompt = if (queued) |q| (if (std.mem.eql(u8, json.str(q, "type"), "queued_command")) json.get(q, "prompt") else null) else null;
+    // QC shows a failed request as an answer, but never sends it.
+    const problem = assistant and json.boolean(v, "isApiErrorMessage");
+    const link = problem or (!boundary and !assistant and prompt == null and !std.mem.eql(u8, kind, "user"));
+    if (link and !problem and !std.mem.eql(u8, kind, "attachment") and !std.mem.eql(u8, kind, "system")) return null;
     const uuid = toUuid(optional(v, "uuid")) orelse return null;
     const parent = toUuid(optional(v, "parentUuid"));
+    if (link) return .{
+        .uuid = uuid,
+        .parent = parent,
+        .entry = .{ .uuid = uuid, .parent = parent, .timestamp_ms = 0, .message = .{ .role = .user, .blocks = &.{} } },
+        .link = true,
+    };
     const message = json.get(v, "message") orelse .null;
     var blocks: std.ArrayList(types.Block) = .empty;
-    if (json.get(message, "content")) |content| switch (content) {
+    if (prompt orelse json.get(message, "content")) |content| switch (content) {
         .string => |s| try blocks.append(a, .{ .text = .{ .text = s } }),
         .array => |list| for (list.items) |x| if (x == .string) {
             try blocks.append(a, .{ .text = .{ .text = x.string } });
         } else if (decodeBlock(x)) |b| try blocks.append(a, b),
         else => {},
     };
-    var meta: c.Entry.Meta = .{ .synthetic = json.boolean(v, "isMeta") };
+    var meta: c.Entry.Meta = .{ .synthetic = json.boolean(v, "isMeta") or (prompt != null and json.boolean(queued.?, "isMeta")) };
     if (boundary) {
         meta.kind = .compact_boundary;
         meta.boundary = json.get(v, "compactMetadata");
@@ -240,7 +268,9 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
             .message = .{
                 .role = if (assistant) .assistant else .user,
                 .blocks = blocks.items,
-                .provider = if (assistant) optional(v, "customProviderId") else null,
+                // Without one it was a model of a Qoder account: "" is nobody
+                // here, so its signatures are not sent to anyone.
+                .provider = if (assistant) optional(v, "customProviderId") orelse "" else null,
             },
             .meta = meta,
         },

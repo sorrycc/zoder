@@ -1070,7 +1070,7 @@ test "turn: unsupported Stop agent hook fails the turn once without looping" {
                     .decision = .deny,
                     .stop = true,
                     .unsupported_agent = true,
-                    .reason = "Stop agent hook (matcher \"*\") refused: Agent hooks are not supported by qodercli-zig yet.",
+                    .reason = "Stop agent hook (matcher \"*\") refused: Agent hooks are not supported by headless qodercli yet.",
                 };
                 return cont.func(cont.ctx, undefined, &o);
             }

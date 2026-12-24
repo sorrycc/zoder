@@ -745,7 +745,7 @@ test "subagent: permission rules see the type that runs" {
 // ---- many -------------------------------------------------------------------
 // `zig build stress-subagents` runs this one. It takes too long for every day.
 
-const stress_env = "QODERCLI_ZIG_STRESS";
+const stress_env = "ZODER_STRESS";
 const stress_agents = 200;
 const stress_at_once = 20;
 

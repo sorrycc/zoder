@@ -31,11 +31,11 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     exe_mod.addImport("qodercli", lib);
-    const exe = b.addExecutable(.{ .name = "qodercli-zig", .root_module = exe_mod });
+    const exe = b.addExecutable(.{ .name = "zoder", .root_module = exe_mod });
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
-    b.step("run", "Run qodercli-zig").dependOn(&run.step);
+    b.step("run", "Run zoder").dependOn(&run.step);
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib, .filters = filters })).step);
@@ -46,6 +46,12 @@ pub fn build(b: *std.Build) void {
     parity.addArtifactArg(exe);
     parity.has_side_effects = true;
     b.step("parity", "Compare with qodercli against a mock provider").dependOn(&parity.step);
+
+    // Both programs in one configuration directory.
+    const shared = b.addSystemCommand(&.{ "bun", "tests/parity/shared.ts" });
+    shared.addArtifactArg(exe);
+    shared.has_side_effects = true;
+    b.step("shared", "Share sessions, tasks and credentials with qodercli").dependOn(&shared.step);
 
     // Differential tests against ripgrep and tree-sitter-bash.
     const probe_mod = b.createModule(.{
@@ -97,7 +103,7 @@ pub fn build(b: *std.Build) void {
     // then in the program while a host reads and asks.
     const stress = b.step("stress-subagents", "Run hundreds of agents and look for what they leave behind");
     const stress_test = b.addRunArtifact(b.addTest(.{ .root_module = lib, .filters = &.{"stress: "} }));
-    stress_test.setEnvironmentVariable("QODERCLI_ZIG_STRESS", "1");
+    stress_test.setEnvironmentVariable("ZODER_STRESS", "1");
     stress_test.has_side_effects = true;
     stress.dependOn(&stress_test.step);
     const streams = b.addSystemCommand(&.{ "python3", "tests/sdk/stress_agents.py" });

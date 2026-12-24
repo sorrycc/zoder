@@ -1,7 +1,9 @@
-# qodercli-zig
+# zoder
 
-A headless qodercli in Zig: one small binary for scripts, CI, evaluations and
-the Agent SDK. It behaves like qodercli in `-p` mode and has no terminal UI.
+A headless rewrite of qodercli in Zig: one small binary for scripts, CI,
+evaluations and the Agent SDK. It behaves like qodercli in `-p` mode, uses the
+same configuration and sessions, and has no terminal UI. The command is `zoder`,
+so both can be installed.
 
 **Status: all 5 phases are done.** The agent loop, configuration, four model
 protocols, all output formats, the tools Read, Write, Edit, NotebookEdit, Glob,
@@ -33,15 +35,15 @@ Models come from `settings.providers` in `~/.qoder/settings.json`:
 `anthropic` or `gemini`.
 
 ```sh
-qodercli-zig --list-models
-qodercli-zig -p "say hi" -m my/some-model
-git diff | qodercli-zig -p "review this" -m my/some-model -o json
-qodercli-zig -p --input-format stream-json -o stream-json -m my/some-model
-qodercli-zig -p "plan how to fix src/sum.js" --permission-mode plan
-qodercli-zig -p "fix the failing test" --allowed-tools "Bash(npm test *)" --permission-mode accept_edits
-qodercli-zig -p "now commit it" --continue --yolo -n "release prep"
-qodercli-zig --list-sessions
-qodercli-zig --delete-session 1
+zoder --list-models
+zoder -p "say hi" -m my/some-model
+git diff | zoder -p "review this" -m my/some-model -o json
+zoder -p --input-format stream-json -o stream-json -m my/some-model
+zoder -p "plan how to fix src/sum.js" --permission-mode plan
+zoder -p "fix the failing test" --allowed-tools "Bash(npm test *)" --permission-mode accept_edits
+zoder -p "now commit it" --continue --yolo -n "release prep"
+zoder --list-sessions
+zoder --delete-session 1
 ```
 
 `--help` lists the options, including `--list-models`,
@@ -53,15 +55,35 @@ need one is denied: by default the agent can read the working directory and run
 read-only commands. With `--permission-mode plan` (or `general.defaultPermissionMode: "plan"`),
 project files cannot be modified and non-read-only commands, non-read-only MCP
 tools and `Agent` are refused even when allow rules or `--allowed-tools` name
-them; only the session plan file below `~/.qodercli-zig/plans/` may be written.
+them; only the session plan file below `~/.qoder/plans/` may be written.
 Allow more in other modes with `--allowed-tools`, `permissions` in the settings,
 or a permission mode (`--yolo` overrides `--permission-mode plan`). Rules in a
 project's own settings count too, and the hooks and MCP servers that a project
 configures run by themselves (stderr names them), so do not run it in a
 repository you do not trust.
 
-Sessions, task lists, plan files, long tool output and saved rules are in
-`~/.qodercli-zig` (`QODERCLI_ZIG_HOME` moves it); `~/.qoder` is only read.
+Sessions, task lists, plan files, saved rules and credentials for MCP servers
+are in `~/.qoder` (`QODER_CONFIG_DIR` or `--config-dir` moves it), where qodercli
+has them, too:
+
+- Either program lists and resumes the sessions of the other. `--continue` takes
+  the latest one, whoever wrote it. Do not use one session in both at the same
+  time: qodercli does not look at the lock that keeps two `zoder` processes apart.
+- `--delete-session` also deletes sessions of qodercli. It refuses while one is
+  registered as open there, and for five minutes after a change to a session that
+  `zoder` never opened.
+- A session that used a model of a Qoder account goes on with the model in the
+  settings, because such models are not available here.
+- Rules that an SDK host saves go to `permissions` in `~/.qoder/settings.json`,
+  or in `.qoder/settings.json` and `.qoder/settings.local.json` of the project.
+  The rest of the file stays as it is, with its comments. Rules for a file that
+  the run does not read last until its end: for a project in the home directory,
+  or with `--setting-sources`.
+
+Versions that were called `qodercli-zig` kept all this in `~/.qodercli-zig`. That
+directory and the variables `QODERCLI_ZIG_*` are not used any more, and nothing
+is moved from there.
+
 `QODER_SHELL_PREFIX` (or `CLAUDE_CODE_SHELL_PREFIX` when the former is unset)
 wraps Bash commands, embedded skill shell commands, POSIX shell command hooks
 and stdio MCP servers; project `.qoder/.env` and `settings.json` `env` cannot
@@ -101,15 +123,16 @@ Prompts of servers that declare the `prompts` capability run as
 A server that wants OAuth shows up as `needs-auth`. Sign in once from a terminal:
 
 ```sh
-qodercli-zig mcp login tracker     # opens the browser, or takes a pasted address
-qodercli-zig mcp status
-qodercli-zig mcp logout tracker
+zoder mcp login tracker     # opens the browser, or takes a pasted address
+zoder mcp status
+zoder mcp logout tracker
 ```
 
-Tokens are in `~/.qodercli-zig/mcp-oauth`, readable only by you, and are
-refreshed when needed. Those of qodercli are not used. In CI, set an
-`Authorization` header with `headers`, or bring along a directory that is signed
-in.
+Tokens are in `~/.qoder/mcp-oauth-tokens.json`, readable only by you, and are
+refreshed when needed. A sign-in counts for qodercli, too, and so does signing
+out. Credentials that qodercli encrypts (`QODER_FORCE_ENCRYPTED_FILE_STORAGE`)
+cannot be used. In CI, set an `Authorization` header with `headers`, or bring
+along a directory that is signed in.
 
 Hooks of these events run: SessionStart, SessionEnd, UserPromptSubmit,
 PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Notification,
@@ -193,9 +216,9 @@ Models come from the settings above or from `resolve_model`; the Qoder account t
 
 | SDK | How |
 |---|---|
-| Python, up to v1.0.17 | `QoderAgentOptions(cli_path=".../qodercli-zig")` |
-| Python, v1.0.18 and later | [`adapters/python`](adapters/python/qodercli_zig_transport.py), a transport of a few lines |
-| TypeScript | [`adapters/typescript`](adapters/typescript/qodercli-zig-transport.ts), a transport |
+| Python, up to v1.0.17 | `QoderAgentOptions(cli_path=".../zoder")` |
+| Python, v1.0.18 and later | [`adapters/python`](adapters/python/zoder_transport.py), a transport of a few lines |
+| TypeScript | [`adapters/typescript`](adapters/typescript/zoder-transport.ts), a transport |
 
 Requests and options that are not supported fail at once with a message.
 
@@ -214,6 +237,7 @@ Needs Zig 0.17.1 on macOS or Linux.
 | `zig build test [-Dtest-filter=...]` | Unit tests |
 | `zig build test --fuzz=300K -Dtest-filter="fuzz sse"` | One fuzz target; the others are named `fuzz ...` too |
 | `zig build parity` | Comparison with qodercli; needs bun and `QC_DIR` (default `~/Projects/qodercli`) |
+| `zig build shared` | Both programs in one configuration directory: sessions, tasks and credentials; needs bun, python3 and `QC_DIR` |
 | `zig build rg-diff` | Comparison of Grep and Glob with ripgrep |
 | `zig build shell-diff` | Comparison of the command parser with the one in qodercli |
 | `zig build crash` | Kills sessions at random moments and resumes them |
@@ -231,16 +255,16 @@ The parity suite runs both programs against the same mock provider and compares
 exit codes, output and requests. Intended differences are in
 [`tests/parity/ALLOWED_DIFFS.md`](tests/parity/ALLOWED_DIFFS.md).
 
-`QODERCLI_ZIG_TEST_TOOLS=1` registers `StubEcho`, a tool for testing the loop,
-and enables the other `QODERCLI_ZIG_TEST_*` variables that the protocol tests use.
-`QODERCLI_ZIG_FAKE_ROUTES` gives each agent its own file of `--fake-responses`: a
-JSON object from prompts, or `main`, to files.
+`ZODER_TEST_TOOLS=1` registers `StubEcho`, a tool for testing the loop, and
+enables the other `ZODER_TEST_*` variables that the protocol tests use.
+`ZODER_FAKE_ROUTES` gives each agent its own file of `--fake-responses`: a JSON
+object from prompts, or `main`, to files.
 
 ## Size and speed
 
 Release build on an Apple silicon Mac, next to the figures for qodercli 1.2.2:
 
-| | qodercli-zig | qodercli |
+| | zoder | qodercli |
 |---|---|---|
 | Binary | 2.1 MB | 185 MB |
 | `--version` | under 10 ms | 110 ms |

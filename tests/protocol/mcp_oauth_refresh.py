@@ -28,13 +28,13 @@ class signed_in:
         self.folder.cleanup()
 
     def session(self, model, *script):
-        return begin(model, {"w": {"url": self.web.url}}, *script, env={"QODERCLI_ZIG_HOME": self.place.state})
+        return begin(model, {"w": {"url": self.web.url}}, *script, config=self.place.config)
 
     def expire(self, revoke=True):
         """What was issued so far does not work any more."""
         if revoke:
             self.web.tokens.clear()
-        self.place.change(expires_at=int(time.time() * 1000) - 1000)
+        self.place.change(expiresAt=int(time.time() * 1000) - 1000)
 
 
 def test_stored(model):
@@ -55,7 +55,7 @@ def test_expired(model):
             equal(s.tool_result()["content"], "hi")
             s.result()
         equal(len(x.web.refreshed()), 1)
-        equal(x.place.saved()[0]["refresh_token"], "r3fresh-2")
+        equal(x.place.saved()[0]["token"]["refreshToken"], "r3fresh-2")
 
 
 def test_short_lived(model):
@@ -109,7 +109,7 @@ def test_lost_answer(model):
 def test_still_good(model):
     """A refresh that fails early leaves the old token in use."""
     with signed_in("busy") as x:
-        x.place.change(expires_at=int(time.time() * 1000) + 60_000)
+        x.place.change(expiresAt=int(time.time() * 1000) + 60_000)
         with x.session(model, ECHO, text("done")) as s:
             s.user("go")
             equal(s.tool_result()["content"], "hi")
@@ -166,7 +166,7 @@ def test_sign_in_again(model):
                 x.expire()
             code, _, err = x.place.run(BINARY, "login", "w")
             equal(code, 0, err)
-            equal((len(x.web.authorized), x.place.saved()[0]["access_token"]), (2, "acc3ss-2"))
+            equal((len(x.web.authorized), x.place.saved()[0]["token"]["accessToken"]), (2, "acc3ss-2"))
 
 
 def test_sign_in_after_refresh(model):

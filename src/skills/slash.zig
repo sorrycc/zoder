@@ -49,7 +49,7 @@ pub fn parse(a: Allocator, io: std.Io, catalog: *const Catalog, prompt: []const 
     const skills = try catalog.commands(a);
     for (skills) |x| if (std.mem.eql(u8, x.name, name)) return .{ .skill = .{ .skill = x, .args = args } };
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "_-:", ch) == null) return .none;
-    for (missing) |s| if (std.mem.eql(u8, s, name)) return .{ .rejected = try std.fmt.allocPrint(a, "/{s} is not supported by qodercli-zig", .{name}) };
+    for (missing) |s| if (std.mem.eql(u8, s, name)) return .{ .rejected = try std.fmt.allocPrint(a, "/{s} is not supported by headless qodercli", .{name}) };
     // A path that somebody pasted.
     if (util.exists(io, try std.fmt.allocPrint(a, "/{s}", .{name}))) return .none;
     return .{ .unknown = try explain(a, name, skills) };
@@ -118,7 +118,7 @@ test "skills slash" {
     try testing.expectEqualStrings("be short", (try parse(a, io, catalog, " /compress  be short ")).compact);
     const x = (try parse(a, io, catalog, "/skill-creator make\nit")).skill;
     try testing.expectEqualStrings("make\nit", x.args);
-    try testing.expectEqualStrings("/clear is not supported by qodercli-zig", (try parse(a, io, catalog, "/clear")).rejected);
+    try testing.expectEqualStrings("/clear is not supported by headless qodercli", (try parse(a, io, catalog, "/clear")).rejected);
     const text = (try parse(a, io, catalog, "/skil-creator x")).unknown;
     try testing.expect(std.mem.find(u8, text, "The closest available command is /skill-creator. Ask the user before running it. Slash commands available in this session: /agent-creator, /hook-config, /skill-creator, and 1 more. Treat") != null);
     try testing.expectEqualStrings("<command-message>a</command-message>\n<command-name>/a</command-name>\n<command-args>b</command-args>", try metadata(a, "a", "b"));

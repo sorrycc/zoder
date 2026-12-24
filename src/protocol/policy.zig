@@ -39,7 +39,7 @@ pub fn decode(v: ?json.Value) Reply {
     var parameters: Parameters = .{};
     if (present(x, "parameters")) |p| {
         if (p != .object) return .{ .invalid = invalid_text };
-        if (present(p, "outerProvider") != null) return .{ .invalid = "outerProvider is not supported by qodercli-zig" };
+        if (present(p, "outerProvider") != null) return .{ .invalid = "outerProvider is not supported by headless qodercli" };
         const window = json.int(p, "contextWindow");
         if (window > 0) parameters.context_window = std.math.lossyCast(u32, window);
         parameters.effort = providers.parseEffort(json.str(p, "reasoningEffort"));

@@ -17,7 +17,7 @@ Object.assign(process.env, {
   HOME: join(base, 'home'),
   GIT_CONFIG_GLOBAL: join(base, 'gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1',
-  QODERCLI_ZIG_HOME: join(base, 'data'),
+  QODER_CONFIG_DIR: join(base, 'home/.qoder'),
   BRAND_NAME: 'Qoder',
   BRAND_USER_CONFIG_DIR_NAME: '.qoder',
   BRAND_PROJECT_CONFIG_DIR_NAME: '.qoder',

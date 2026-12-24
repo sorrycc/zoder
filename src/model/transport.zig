@@ -15,7 +15,7 @@ const version = @import("build_options").version;
 
 pub const Header = http.Header;
 
-pub const user_agent = "qodercli-zig/" ++ version;
+pub const user_agent = "qodercli/" ++ version;
 const max_error_body = 1 << 20;
 const max_thinking_mismatch_header = 2048;
 

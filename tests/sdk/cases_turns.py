@@ -360,8 +360,7 @@ def test_resume(model):
         session_id = first.result()["session_id"]
         first.end()
         first.exit(0)
-        state = os.path.join(first.base, "state")
-        with Session(model, [text("two")], args=["--resume", session_id, "--cwd", first.cwd], env={"QODERCLI_ZIG_HOME": state}) as s:
+        with Session(model, [text("two")], args=["--resume", session_id, "--cwd", first.cwd], config=os.path.join(first.base, "config")) as s:
             s.init()
             s.user("which word?")
             r = s.result()
@@ -385,8 +384,7 @@ def test_title_after_long_answer(model):
         s.result()
         s.end()
         s.exit(0)
-        env = {"PATH": os.environ["PATH"], "HOME": os.path.join(s.base, "home"), "QODER_CONFIG_DIR": os.path.join(s.base, "config"),
-               "QODERCLI_ZIG_HOME": os.path.join(s.base, "state")}
+        env = {"PATH": os.environ["PATH"], "HOME": os.path.join(s.base, "home"), "QODER_CONFIG_DIR": os.path.join(s.base, "config")}
         listed = subprocess.run([BINARY, "--list-sessions"], cwd=s.cwd, env=env, capture_output=True, text=True, timeout=20).stdout
         check("the second prompt" in listed and "the first prompt" not in listed, listed)
 

@@ -28,10 +28,14 @@ gpa: Allocator,
 arena: std.heap.ArenaAllocator,
 store: *const Store,
 client: *fetch.HttpClient,
+id: Store.Identity,
 key: []const u8,
 name: []const u8,
 url: []const u8,
 trusted: []const []const u8,
+/// From the configuration. QC does not save the secret.
+client_id: []const u8 = "",
+client_secret: []const u8 = "",
 /// Says something on stderr. Called in jobs.
 warn: ?Warn = null,
 
@@ -57,16 +61,19 @@ pub const Warn = struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const 
 pub fn create(gpa: Allocator, store: *const Store, client: *fetch.HttpClient, server: *const Server) Allocator.Error!*TokenSource {
     const s = try gpa.create(TokenSource);
     errdefer gpa.destroy(s);
-    s.* = .{ .gpa = gpa, .arena = .init(gpa), .held = .init(gpa), .store = store, .client = client, .key = "", .name = "", .url = "", .trusted = &.{} };
+    s.* = .{ .gpa = gpa, .arena = .init(gpa), .held = .init(gpa), .store = store, .client = client, .id = undefined, .key = "", .name = "", .url = "", .trusted = &.{} };
     errdefer s.arena.deinit();
     const a = s.arena.allocator();
-    s.key = try Store.key(a, server);
+    s.id = try Store.identity(a, server);
+    s.key = s.id.key;
     s.name = try a.dupe(u8, server.name);
     s.url = try a.dupe(u8, server.url);
     const c = try discovery.Config.read(a, server.oauth);
     const hosts = try a.dupe([]const u8, try c.hosts(a));
     for (hosts) |*h| h.* = try a.dupe(u8, h.*);
     s.trusted = hosts;
+    s.client_id = try a.dupe(u8, c.client_id);
+    s.client_secret = try a.dupe(u8, c.client_secret);
     return s;
 }
 
@@ -133,8 +140,15 @@ fn giveUp(s: *TokenSource, access: []const u8) Allocator.Error!void {
 
 /// Takes over what the store has now.
 fn reload(s: *TokenSource, a: Allocator) Allocator.Error!void {
-    switch (try s.store.load(a, s.key)) {
-        .ok => |c| try s.keep(&c),
+    switch (try s.store.load(a, &s.id)) {
+        .ok => |saved| {
+            var c = saved;
+            if (c.client_secret.len == 0 and s.client_secret.len > 0 and std.mem.eql(u8, c.client_id, s.client_id)) {
+                c.client_secret = s.client_secret;
+                c.auth_method = "post";
+            }
+            try s.keep(&c);
+        },
         .none => s.now = null,
         .refused => |why| {
             s.now = null;
@@ -171,7 +185,7 @@ const Refreshed = union(enum) { ok, dead, failed: []const u8 };
 /// `old` is what the store had a moment ago, in `a`. The new token is in `now`.
 fn refresh(s: *TokenSource, a: Allocator, old: *const Credential, cancel: *const Cancel) Allocator.Error!Refreshed {
     const was = old.*;
-    const l = try s.store.lock(a, s.key, Store.lock_wait_ms, cancel);
+    const l = try s.store.lock(a, &s.id, Store.lock_wait_ms, cancel);
     defer if (l) |x| x.release();
     if (!s.only_here) {
         // Another process may have been faster.
@@ -180,7 +194,8 @@ fn refresh(s: *TokenSource, a: Allocator, old: *const Credential, cancel: *const
         if (!std.mem.eql(u8, c.access_token, was.access_token)) return .ok;
         for ([_][2][]const u8{ .{ c.issuer, was.issuer }, .{ c.client_id, was.client_id }, .{ c.token_url, was.token_url } }) |p| if (!std.mem.eql(u8, p[0], p[1])) return .dead;
     }
-    if (l == null) return .{ .failed = "token refresh is busy in another process" };
+    // Whoever took it over may be using this refresh token now.
+    if (l == null or !l.?.held()) return .{ .failed = "token refresh is busy in another process" };
     const n: net.Net = .{ .http = s.client, .cancel = cancel, .server = try url_mod.parse(a, s.url) orelse return .{ .failed = "the URL of the server is not valid" }, .trusted = s.trusted };
     const client: token.Client = .{ .id = was.client_id, .secret = was.client_secret, .basic = std.mem.eql(u8, was.auth_method, "basic") };
     switch (try token.request(&n, a, was.token_url, client, &.{ .{ "grant_type", "refresh_token" }, .{ "refresh_token", was.refresh_token }, .{ "resource", was.resource } })) {
@@ -190,14 +205,22 @@ fn refresh(s: *TokenSource, a: Allocator, old: *const Credential, cancel: *const
             if (t.refresh_token.len > 0) next.refresh_token = t.refresh_token;
             if (t.scope.len > 0) next.scope = t.scope;
             next.expires_at = t.expires_at;
-            s.only_here = !try s.store.save(a, s.key, &next);
+            switch (try s.store.save(a, &s.id, &next, if (s.only_here) null else &was)) {
+                .ok => s.only_here = false,
+                .failed, .none => s.only_here = true,
+                // Somebody signed in or out meanwhile; QC does not wait for that.
+                .changed => {
+                    try s.reload(a);
+                    return if (s.now != null) .ok else .dead;
+                },
+            }
             try s.keep(&next);
             if (s.only_here) if (s.warn) |w| w.func(w.ptr, try std.fmt.allocPrint(a, "[mcp] The new token of \"{s}\" could not be saved; it is kept until the end of this session.", .{s.name}));
             return .ok;
         },
         .dead => {
-            // Only this one: the lock is held, and nobody changed it.
-            if (!s.only_here) _ = try s.store.remove(a, s.key);
+            // Only this one, not what somebody else put there.
+            if (!s.only_here) _ = try s.store.remove(a, &s.id, &was);
             s.only_here = false;
             s.now = null;
             return .dead;
@@ -226,7 +249,7 @@ pub fn hold(s: *TokenSource, a: Allocator, cancel: *const Cancel) Allocator.Erro
     // In the same order as a refresh, or each would wait for the other.
     s.mutex.lockUncancelable(s.store.io);
     errdefer s.mutex.unlock(s.store.io);
-    return .{ .s = s, .file = try s.store.lock(a, s.key, Store.lock_wait_ms, cancel) };
+    return .{ .s = s, .file = try s.store.lock(a, &s.id, Store.lock_wait_ms, cancel) };
 }
 
 pub const Held = struct {
@@ -245,21 +268,25 @@ pub const Held = struct {
 
     pub fn remove(h: Held, a: Allocator) Allocator.Error!void {
         const s = h.s;
-        _ = try s.store.remove(a, s.key);
+        _ = try s.store.remove(a, &s.id, null);
         s.now = null;
         s.fresh_until = 0;
         s.only_here = false;
         s.refused = "";
     }
 
-    /// Puts a credential in place, also when it cannot be saved.
-    pub fn put(h: Held, a: Allocator, c: *const Credential) Allocator.Error!void {
+    /// Puts a credential in place, also when it cannot be saved. False: the
+    /// store has something else than `expected`, which stays.
+    pub fn put(h: Held, a: Allocator, c: *const Credential, expected: ?*const Credential) Allocator.Error!bool {
         const s = h.s;
-        s.only_here = !try s.store.save(a, s.key, c);
+        const saved = try s.store.save(a, &s.id, c, if (s.only_here) null else expected);
+        if (saved == .changed) return false;
+        s.only_here = saved == .failed;
         try s.keep(c);
         s.refused = "";
         s.fresh_until = 0;
         if (s.only_here) if (s.warn) |w| w.func(w.ptr, try std.fmt.allocPrint(a, "[mcp] The credentials of \"{s}\" could not be saved; they are kept until the end of this session.", .{s.name}));
+        return true;
     }
 };
 
@@ -297,7 +324,8 @@ test "oauth tokens: refresh, refusal and what is left" {
     defer web.deinit();
     try web.start();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{web.port()});
-    const store: Store = .{ .io = io, .dir = try std.fmt.allocPrint(a, "{s}/o", .{try tmp.dir.realPathFileAlloc(io, ".", a)}) };
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const store: Store = .{ .io = io, .file = try std.fmt.allocPrint(a, "{s}/o.json", .{root}), .locks = try std.fmt.allocPrint(a, "{s}/o", .{root}) };
     const s = try create(testing.allocator, &store, &hc, &.{ .name = "x", .scope = .user, .source = "", .kind = .http, .url = url });
     defer s.destroy();
     const never: Cancel = .{};
@@ -306,11 +334,10 @@ test "oauth tokens: refresh, refusal and what is left" {
 
     const now = s.wall();
     var c: Credential = .{ .server_name = "x", .issuer = url, .token_url = url, .client_id = "id", .resource = "R", .access_token = "old-0", .refresh_token = "r-0", .expires_at = now + 60_000 };
-    (try store.lock(a, s.key, 0, &never)).?.release(); // creates the directories
-    try testing.expect(try store.save(a, s.key, &c));
+    try testing.expectEqual(.ok, try store.save(a, &s.id, &c, null));
     try testing.expectEqualStrings("new-1", x.get(x.ptr, a, null, &never).token);
     try testing.expect(std.mem.endsWith(u8, web.seen.items, "grant_type=refresh_token&refresh_token=r-0&resource=R&client_id=id"));
-    const saved = (try store.load(a, s.key)).ok;
+    const saved = (try store.load(a, &s.id)).ok;
     try testing.expect(std.mem.eql(u8, saved.refresh_token, "r-0") and saved.expires_at > now + 800_000);
     // Now from memory.
     try testing.expectEqualStrings("new-1", x.get(x.ptr, a, null, &never).token);
@@ -318,17 +345,17 @@ test "oauth tokens: refresh, refusal and what is left" {
     // Somebody else was faster: no request.
     c = saved;
     c.access_token = "other";
-    try testing.expect(try store.save(a, s.key, &c));
+    try testing.expectEqual(.ok, try store.save(a, &s.id, &c, null));
     try testing.expectEqualStrings("other", x.get(x.ptr, a, "new-1", &never).token);
     try testing.expectEqual(1, web.n);
     // The server is busy: this call fails, the credentials stay.
     try testing.expect(std.mem.endsWith(u8, x.get(x.ptr, a, "other", &never).failed, "HTTP 503"));
-    try testing.expect(try store.load(a, s.key) == .ok);
+    try testing.expect(try store.load(a, &s.id) == .ok);
     try testing.expect(x.get(x.ptr, a, "other", &never) == .none);
-    try testing.expect(try store.load(a, s.key) == .none);
+    try testing.expect(try store.load(a, &s.id) == .none);
     // Without a refresh token it is used until its end.
     c = .{ .access_token = "plain", .expires_at = now + 60_000 };
-    try testing.expect(try store.save(a, s.key, &c));
+    try testing.expectEqual(.ok, try store.save(a, &s.id, &c, null));
     try testing.expectEqualStrings("plain", x.get(x.ptr, a, null, &never).token);
     try testing.expect(x.get(x.ptr, a, "plain", &never) == .none);
     try testing.expect(x.get(x.ptr, a, null, &never) == .none); // not tried again
@@ -336,7 +363,8 @@ test "oauth tokens: refresh, refusal and what is left" {
     {
         const h = try s.hold(a, &never);
         defer h.release();
-        try h.put(a, &c);
+        try testing.expect(!try h.put(a, &.{ .access_token = "x" }, &.{})); // there is one
+        try testing.expect(try h.put(a, &c, &c));
     }
     try testing.expectEqualStrings("plain", x.get(x.ptr, a, null, &never).token);
     var list: std.ArrayList([]const u8) = .empty;
@@ -363,14 +391,14 @@ test "oauth tokens: a change and a refresh do not wait for each other" {
     var hc: fetch.HttpClient = undefined;
     hc.init(testing.allocator, io, &env);
     defer hc.deinit();
-    const store: Store = .{ .io = io, .dir = try std.fmt.allocPrint(a, "{s}/o", .{try tmp.dir.realPathFileAlloc(io, ".", a)}) };
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const store: Store = .{ .io = io, .file = try std.fmt.allocPrint(a, "{s}/o.json", .{root}), .locks = try std.fmt.allocPrint(a, "{s}/o", .{root}) };
     // Nobody listens there: a refresh would fail.
     const s = try create(testing.allocator, &store, &hc, &.{ .name = "x", .scope = .user, .source = "", .kind = .http, .url = "http://127.0.0.1:1" });
     defer s.destroy();
     const never: Cancel = .{};
     const old: Credential = .{ .issuer = "i", .token_url = "http://127.0.0.1:1", .client_id = "c", .access_token = "old", .refresh_token = "r", .expires_at = 1 };
-    (try store.lock(a, s.key, 0, &never)).?.release(); // creates the directories
-    try testing.expect(try store.save(a, s.key, &old));
+    try testing.expectEqual(.ok, try store.save(a, &s.id, &old, null));
 
     const Request = struct {
         s: *TokenSource,
@@ -391,7 +419,7 @@ test "oauth tokens: a change and a refresh do not wait for each other" {
         errdefer t.join();
         try never.sleep(io, 200);
         try testing.expectEqualStrings("old", (try h.current(a)).?.access_token);
-        try h.put(a, &.{ .access_token = "new" });
+        try testing.expect(try h.put(a, &.{ .access_token = "new" }, null));
         break :blk t;
     };
     thread.join();

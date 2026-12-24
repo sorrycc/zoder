@@ -88,7 +88,8 @@ def test_custom_model(model):
         equal((s.requests()[1]["body"]["model"], s.requests()[1]["auth"]), ("m1", "Bearer test-key-1"))
         s.end()
         s.exit(0)
-        transcripts = "".join(open(p, errors="replace").read() for p in files(s.base + "/state"))
+        transcripts = "".join(open(p, errors="replace").read() for p in files(s.base + "/config"))
+        check("again" in transcripts, "there is no transcript")
         check("secret-key" not in transcripts + json.dumps(s.frames) + s.stderr(), "the key was kept")
 
 

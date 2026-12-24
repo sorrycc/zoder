@@ -142,7 +142,7 @@ def test_input_ended_before_the_question(model):
 
 def recheck_race(model, act, code=None, ran=False):
     """`act` happens after the approval and before the call is checked again."""
-    with begin(model, tools(bash("touch made")), text("done"), env={"QODERCLI_ZIG_TEST_RECHECK_MS": "600"}) as s:
+    with begin(model, tools(bash("touch made")), text("done"), env={"ZODER_TEST_RECHECK_MS": "600"}) as s:
         s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow"})
         time.sleep(0.15)
         act(s)
@@ -186,7 +186,7 @@ def test_mode_change_during_the_recheck(model):
 def test_rule_that_denies_during_the_recheck(model):
     """The approval itself brings a rule against the call."""
     rule = {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch made"}], "behavior": "deny", "destination": "session"}
-    with begin(model, tools(bash("touch made")), text("done"), env={"QODERCLI_ZIG_TEST_RECHECK_MS": "300"}) as s:
+    with begin(model, tools(bash("touch made")), text("done"), env={"ZODER_TEST_RECHECK_MS": "300"}) as s:
         s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [rule]})
         r = s.tool_result()
         check(r["is_error"] and "denied" in r["content"], r["content"])
@@ -200,21 +200,54 @@ def test_new_rule_applies_to_later_calls(model):
         s.result()
         equal(sorted(os.listdir(s.cwd)), ["a", "b"])
         equal(len([f for f in s.frames if is_question(f)]), 1)
-        saved = [f for _, _, files in os.walk(os.path.join(s.base, "state", "permissions")) for f in files]
-        equal(saved, [], "a session rule was saved")
+        with open(os.path.join(s.base, "config/settings.json")) as f:
+            check("touch" not in f.read(), "a session rule was saved")
 
 
-def test_saved_rule_stays_out_of_the_settings(model):
-    rule = {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}], "behavior": "allow", "destination": "userSettings"}
+def test_saved_rule_is_in_the_settings(model):
+    """Where qodercli finds it too; everything else in the file stays."""
+    def rule(where):
+        return {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}], "behavior": "allow", "destination": where}
+
     with begin(model, tools(bash("touch a")), text("done")) as s:
-        with open(os.path.join(s.base, "config/settings.json")) as f:
-            before = f.read()
-        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [rule]})
+        path = os.path.join(s.base, "config/settings.json")
+        with open(path) as f:
+            before = json.load(f)
+        with open(path, "w") as f:
+            f.write("// mine\n" + json.dumps(before, indent=2))
+        s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": [rule("userSettings"), rule("localSettings")]})
         s.result()
-        with open(os.path.join(s.base, "config/settings.json")) as f:
-            equal(f.read(), before)
-        saved = os.popen("grep -rl 'touch:' '%s/state/permissions'" % s.base).read()
-        check(saved, "the rule was not saved")
+        with open(path) as f:
+            now = f.read()
+        check(now.startswith("// mine\n"), now)
+        equal(json.loads(now[len("// mine\n"):]), {"permissions": {"allow": ["Bash(touch:*)"]}, **before})
+        with open(s.path(".qoder/settings.local.json")) as f:
+            equal(json.load(f), {"permissions": {"allow": ["Bash(touch:*)"]}})
+        # A later run knows it.
+        with Session(model, [tools(bash("touch b")), text("done")], args=STDIO, config=os.path.join(s.base, "config")) as later:
+            later.init()
+            later.user("go")
+            later.result()
+            check(os.path.exists(later.path("b")) and not any(is_question(f) for f in later.frames), "asked again")
+
+
+def test_rules_stay_out_of_files_that_are_not_read(model):
+    """The home directory is no project, and a host can leave out sources."""
+    update = [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}], "behavior": "allow", "destination": d} for d in ("userSettings", "projectSettings", "localSettings")]
+    for where, more, want in (("home", [], True), ("ws", ["--setting-sources", "project"], False)):
+        with Session(model, args=STDIO) as s:
+            config, cwd = os.path.join(s.base, "config/settings.json"), os.path.join(s.base, where)
+            args = [*STDIO, *more, "--cwd", cwd]
+            with Session(model, [tools(bash("touch a")), tools(bash("touch b")), text("done")], args=args, config=os.path.join(s.base, "config"), env={"HOME": os.path.join(s.base, "home")}) as x:
+                x.init()
+                x.user("go")
+                x.reply(x.incoming_request("can_use_tool"), {"behavior": "allow", "updatedPermissions": update})
+                x.result()
+                check(os.path.exists(os.path.join(cwd, "b")), "the rule was not active")
+            with open(config) as f:
+                equal("touch" in f.read(), want)
+            equal(os.path.exists(os.path.join(cwd, ".qoder/settings.local.json")), False)
+            equal(os.path.exists(os.path.join(cwd, ".qoder/settings.json")), not want)
 
 
 def test_added_directory(model):
@@ -339,7 +372,7 @@ def test_named_tool(model):
 def test_plan_mode_enter_and_exit_via_can_use_tool(model):
     """EnterPlanMode and ExitPlanMode approve through can_use_tool, protect project files, and switch modes."""
     with Session(model, args=STDIO + ["--allowed-tools", "Write,Edit,Bash,Agent"]) as s:
-        plans_dir = os.path.join(s.base, "state", "plans")
+        plans_dir = os.path.join(s.base, "config", "plans")
         model.scripts[s.key] = [
             tools(("EnterPlanMode", {})),
             tools(write(s.path("project.txt"), "nope"), bash("touch hacked"), ("Agent", {"description": "sub", "prompt": "hi", "run_in_background": False})),

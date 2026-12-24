@@ -176,19 +176,19 @@ pub fn parse(a: Allocator, name: []const u8, v: json.Value, env: *const Environ.
         s.url = try expand(a, env, if (http_url.len > 0) http_url else url);
         if (s.url.len == 0) return .{ .bad = "config needs a command (stdio) or a url." };
     } else if (std.mem.eql(u8, kind, "ws")) {
-        s.problem = "WebSocket servers are not supported by qodercli-zig";
+        s.problem = "WebSocket servers are not supported by headless qodercli";
     } else if (command.len > 0) {
         s.command = try expand(a, env, command);
         s.args = try strings(a, v, "args");
         if (std.mem.eql(u8, s.command, "xcrun")) for (s.args) |x| if (std.mem.eql(u8, x, "mcpbridge")) {
-            s.problem = "The Xcode bridge is not supported by qodercli-zig";
+            s.problem = "The Xcode bridge is not supported by headless qodercli";
         };
     } else if (json.get(v, "tcp") != null) {
-        s.problem = "WebSocket servers are not supported by qodercli-zig";
+        s.problem = "WebSocket servers are not supported by headless qodercli";
     } else return .{ .bad = "config needs a command (stdio) or a url." };
-    if (std.mem.eql(u8, kind, "ws")) s.problem = "WebSocket servers are not supported by qodercli-zig";
-    if (json.get(v, "headersHelper") != null) s.problem = "`headersHelper` is not supported by qodercli-zig";
-    if (json.get(v, "tcp") != null) s.problem = "`tcp` is not supported by qodercli-zig";
+    if (std.mem.eql(u8, kind, "ws")) s.problem = "WebSocket servers are not supported by headless qodercli";
+    if (json.get(v, "headersHelper") != null) s.problem = "`headersHelper` is not supported by headless qodercli";
+    if (json.get(v, "tcp") != null) s.problem = "`tcp` is not supported by headless qodercli";
 
     if (s.kind == .stdio) s.env = try expandedPairs(a, env, json.get(v, "env") orelse .null);
     if (s.isRemote()) s.headers = try expandedPairs(a, env, json.get(v, "headers") orelse .null);
