@@ -41,7 +41,10 @@ request; anything not listed here is a failure.
 | `skills-slash-builtin` | Variables in the text of the skill are filled in | QC run from source leaves them; a release does not |
 | `cut-complete-tool` | A finished tool call of a cut stream is not run, but recorded as not executed | Tools start only after the whole message arrived (01 §9.4) |
 | `conn-refused` | Wording after `ECONNREFUSED:` | QC repeats Bun's text |
-| `effort-invalid`, `thinking-no-budget`, `max-retries-invalid` | No "unexpected critical error" prefix and stack trace | They are usage errors |
+| `effort-invalid`, `thinking-no-budget`, `max-retries-invalid`, `proxy-flag-bad` | No "unexpected critical error" prefix and stack trace | They are usage errors |
+| `proxy-flag-socks5` | `opening`, `stdout` and `stderr` | Only `http://` and `https://` proxies are supported; `--proxy` with a SOCKS value fails at startup instead of connecting |
+| `proxy-env-socks5` | Error text in `stdout` | Only `http://` and `https://` proxies are supported; SOCKS environment values fail closed before sending instead of connecting |
+| `proxy-env-bad` | `opening`, `stdout` and `stderr` | Invalid proxy environment variables fail per request when they apply and are not bypassed by `NO_PROXY`, rather than failing eagerly at startup |
 | `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
 | `tools-flag`, `tools-exclude-yolo`, `tools-exclude-allow-rule`, `tools-exclude-layers`, `tools-exclude-aliases`, `tools-exclude-combine`, `tools-exclude-subagent` | The prompt does not mention Bash | `--tools` or `tools.exclude` left it out |
@@ -91,6 +94,7 @@ request; anything not listed here is a failure.
 | An answer with nothing but blank text is left out of the next request | QC sends "[No message content]" when the text was empty, not only blank |
 | Thinking of sessions written before the provider was recorded is sent to every provider | Where it came from is not known; QC turns it into text |
 | A TLS failure is never retried | `std.http` does not tell a bad certificate from other handshake errors |
+| Only `http://` and `https://` proxies are supported; unsupported schemes (such as `socks5://`) and invalid proxy URLs fail closed (at startup for `--proxy`, per request for environment variables when not bypassed by `NO_PROXY`), naming the option or variable and supported schemes without credentials | SOCKS5 is not implemented; failing closed prevents silent direct leaks while leaving runs with unused bad environment variables (for example localhost covered by `NO_PROXY`) unaffected; QC supports SOCKS5, ignores `ALL_PROXY`, and validates proxy environment variables eagerly at startup |
 | Output style files in one directory are read in byte order, so the last of two files with the same name always wins | QC takes them as the file system returns them |
 | Conditional rules in `~/.qoder/rules` and at an ancestor git root above the working directory load on demand while honoring `Read` deny rules | QC discovers them but drops them in its working-directory guard |
 | `WebFetch` refuses loopback, link-local, private, and reserved IP addresses on the actual connected address (including after DNS lookup and on redirect hops) | QC does not check target IPs in `WebFetch` |

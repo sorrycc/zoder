@@ -33,6 +33,8 @@ pub const Result = union(enum) {
     ok: fetch.Response,
     /// For people: no part of the answer, and of addresses only the origin.
     failed: []const u8,
+    /// Configured proxy cannot be used; callers must stop rather than fall back.
+    proxy_error: []const u8,
     canceled,
 };
 
@@ -64,6 +66,7 @@ fn send(n: *const Net, a: Allocator, first: fetch.Request, timeout_ms: i64, redi
         const origin = try at.origin(a);
         const places = switch (try check(n, a, at)) {
             .refused => |why| return .{ .failed = try std.fmt.allocPrint(a, "{s} is not allowed: {s}", .{ origin, why }) },
+            .proxy_error => |why| return .{ .proxy_error = why },
             .places => |list| list,
         };
         const o = for (places, 0..) |place, i| {
@@ -76,7 +79,7 @@ fn send(n: *const Net, a: Allocator, first: fetch.Request, timeout_ms: i64, redi
         switch (o) {
             .canceled => return .canceled,
             .timeout => return .{ .failed = try std.fmt.allocPrint(a, "{s} did not answer in time", .{origin}) },
-            .failed => |f| return .{ .failed = try std.fmt.allocPrint(a, "cannot reach {s} ({s})", .{ origin, f.detail }) },
+            .failed => |f| return if (f.permanent) .{ .proxy_error = f.detail } else .{ .failed = try std.fmt.allocPrint(a, "cannot reach {s} ({s})", .{ origin, f.detail }) },
             .ok => |x| {
                 if (x.head.status < 300 or x.head.status > 399) return .{ .ok = x };
                 if (hops >= redirects) return .{ .failed = try std.fmt.allocPrint(a, "{s} redirects, which is not allowed here", .{origin}) };
@@ -88,6 +91,7 @@ fn send(n: *const Net, a: Allocator, first: fetch.Request, timeout_ms: i64, redi
 
 const Checked = union(enum) {
     refused: []const u8,
+    proxy_error: []const u8,
     /// Where to connect. null: a proxy looks the name up.
     places: []const ?[]const u8,
 };
@@ -98,7 +102,11 @@ fn check(n: *const Net, a: Allocator, at: url_mod.Parts) Allocator.Error!Checked
     const trusted = std.mem.eql(u8, at.host, n.server.host) or for (n.trusted) |h| {
         if (std.ascii.eqlIgnoreCase(h, at.host)) break true;
     } else false;
-    if (try net_guard.isProxied(n.http, a, at.scheme, at.host, at.port)) return .{ .places = try a.dupe(?[]const u8, &.{null}) };
+    switch (try net_guard.proxyState(n.http, a, at.scheme, at.host, at.port)) {
+        .invalid => |problem| return .{ .proxy_error = try problem.formatMessage(a) },
+        .proxied => return .{ .places = try a.dupe(?[]const u8, &.{null}) },
+        .direct => {},
+    }
     const found = try net_guard.lookup(n.http.io, a, at.hostName(), at.port);
     if (found.len == 0) return .{ .refused = "its name is not known" };
     if (!trusted) for (found) |ip| {
@@ -227,4 +235,48 @@ test "oauth net: only allowed places are asked" {
     n.trusted = &.{"127.0.0.1"};
     try testing.expect(std.mem.find(u8, (try get(&n, a, "https://127.0.0.1:1/", 5000)).failed, "cannot reach https://127.0.0.1:1 ") != null);
     try testing.expectEqualStrings("a:b:0:0:0:0:0:1", try net_guard.formatIp(a, try .parse("a:b::1", 0)));
+}
+
+test "oauth net: unusable proxy blocks request and NO_PROXY allows bypass" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var s: fetch.TestServer = try .init(io, &.{"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"});
+    defer s.deinit();
+    try s.start();
+    const url = try std.fmt.allocPrint(a, "http://localhost:{d}/meta", .{s.port()});
+    const never: Cancel = .{};
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    var hc: fetch.HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+
+    const n: Net = .{ .http = &hc, .cancel = &never, .server = (try url_mod.parse(a, url)).? };
+    for ([_]Result{
+        try get(&n, a, url, 5000),
+        try post(&n, a, url, "application/x-www-form-urlencoded", "grant_type=refresh_token", null),
+        try probe(&n, a, url),
+    }) |res| {
+        try testing.expect(res == .proxy_error);
+        try testing.expect(std.mem.find(u8, res.proxy_error, "HTTP_PROXY") != null);
+        try testing.expect(std.mem.find(u8, res.proxy_error, "http://") != null);
+        try testing.expect(std.mem.find(u8, res.proxy_error, "https://") != null);
+        try testing.expect(std.mem.find(u8, res.proxy_error, "alice") == null);
+        try testing.expect(std.mem.find(u8, res.proxy_error, "s3cr3t") == null);
+    }
+    try testing.expectEqual(@as(usize, 0), s.n);
+
+    try env.put("NO_PROXY", "localhost");
+    var bypassed: fetch.HttpClient = undefined;
+    bypassed.init(testing.allocator, io, &env);
+    defer bypassed.deinit();
+    const n2: Net = .{ .http = &bypassed, .cancel = &never, .server = (try url_mod.parse(a, url)).? };
+    try testing.expectEqualStrings("{}", (try get(&n2, a, url, 5000)).ok.body);
+    try testing.expectEqual(@as(usize, 1), s.n);
 }

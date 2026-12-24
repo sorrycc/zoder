@@ -5,6 +5,7 @@ const std = @import("std");
 const settings = @import("../config/settings.zig");
 const providers = @import("../config/providers.zig");
 const retry = @import("../model/retry.zig");
+const transport = @import("../model/transport.zig");
 const util = @import("../base/util.zig");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
@@ -477,6 +478,12 @@ const Parser = struct {
             return p.fail("qodercli-zig only supports non-interactive mode. Use -p/--print.", .{});
 
         try p.modelOverrides();
+        if (o.proxy) |raw| {
+            if (transport.validateProxy("--proxy", raw, true)) |problem| {
+                return p.fail("Error: {s}", .{try problem.formatMessage(p.arena)});
+            }
+            o.proxy = util.trimSpace(raw);
+        }
         if (p.max_model_request_retries) |raw| o.max_model_request_retries = retry.parseRetries(raw) orelse
             return p.fail("Error: Invalid max model request retries: {s}. Must be a finite number.", .{raw});
         if (o.cwd == null) o.cwd = p.workspace orelse envValue(env, "QODER_WORKING_DIR");
@@ -798,4 +805,34 @@ test "args: model overrides" {
     try std.testing.expectEqual(9, a.overrides.preferences.thinking.?.enabled);
     try std.testing.expect((try t.ok(&.{ "-p", "--max-output-tokens", "100" })).overrides.preferences.max_output_tokens == null);
     try std.testing.expect((try t.ok(&.{ "-p", "--reasoning-effort", "auto" })).overrides.reset_effort);
+}
+
+test "args: --proxy validation" {
+    var t: TestArgs = .{};
+    defer t.arena.deinit();
+
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080", (try t.ok(&.{ "-p", "--proxy", "  http://127.0.0.1:8080  " })).proxy.?);
+    try std.testing.expectEqualStrings("HTTP://127.0.0.1:8080", (try t.ok(&.{ "-p", "--proxy", "HTTP://127.0.0.1:8080" })).proxy.?);
+    try std.testing.expectEqualStrings("https://alice:secret@proxy.local:8443", (try t.ok(&.{ "-p", "--proxy", "https://alice:secret@proxy.local:8443" })).proxy.?);
+
+    for ([_][]const u8{
+        "socks5://alice:s3cr3t@127.0.0.1:1080",
+        "socks5h://alice:s3cr3t@127.0.0.1:1080",
+        "socks://alice:s3cr3t@127.0.0.1:1080",
+        "ftp://alice:s3cr3t@nope:21",
+        "",
+        "   ",
+        "127.0.0.1:8080",
+        "http://",
+        "http://alice:s3cr3t@",
+        "://alice:s3cr3t@bad",
+    }) |bad| {
+        const res = try t.run(&.{ "-p", "--proxy", bad });
+        try std.testing.expect(res == .fail);
+        try std.testing.expect(std.mem.find(u8, res.fail, "--proxy") != null);
+        try std.testing.expect(std.mem.find(u8, res.fail, "http://") != null);
+        try std.testing.expect(std.mem.find(u8, res.fail, "https://") != null);
+        try std.testing.expect(std.mem.find(u8, res.fail, "alice") == null);
+        try std.testing.expect(std.mem.find(u8, res.fail, "s3cr3t") == null);
+    }
 }

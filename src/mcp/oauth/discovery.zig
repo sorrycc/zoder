@@ -87,6 +87,7 @@ pub fn discover(n: *const net.Net, a: Allocator, server_url: []const u8, header_
     var header = header_;
     if (header.len == 0) switch (try net.probe(n, a, server_url)) {
         .ok => |r| header = r.head.get("www-authenticate") orelse "",
+        .proxy_error => |why| return .{ .failed = why },
         .failed => {},
         .canceled => return .canceled,
     };
@@ -106,6 +107,7 @@ pub fn discover(n: *const net.Net, a: Allocator, server_url: []const u8, header_
             resource = v;
             break;
         },
+        .proxy_error => |why| return .{ .failed = why },
         // Another place may still be fine, but not one that was refused.
         .failed => |why| if (hint.len > 0 and u.ptr == hint.ptr and std.mem.find(u8, why, "not allowed") != null) return .{ .failed = why },
         .canceled => return .canceled,
@@ -131,6 +133,7 @@ pub fn discover(n: *const net.Net, a: Allocator, server_url: []const u8, header_
     const at = try url_mod.parse(a, issuer) orelse return .{ .failed = "the address of its authorization server is not valid" };
     const meta = for (try serverUrls(a, at)) |u| switch (try net.get(n, a, u, net.request_ms)) {
         .ok => |r| if (r.head.ok()) if (net.object(a, r.body)) |v| break v,
+        .proxy_error => |why| return .{ .failed = why },
         .failed => |why| if (std.mem.find(u8, why, "not allowed") != null) return .{ .failed = why },
         .canceled => return .canceled,
     } else {
@@ -243,7 +246,7 @@ pub fn register(n: *const net.Net, a: Allocator, m: *const Metadata, server: []c
     }), .{ .sort_keys = false });
     const r = switch (try net.post(n, a, m.registration_url, "application/json", body, null)) {
         .ok => |r| r,
-        .failed => |why| return .{ .failed = why },
+        .failed, .proxy_error => |why| return .{ .failed = why },
         .canceled => return .canceled,
     };
     const v = net.object(a, r.body) orelse json.emptyObject();
@@ -311,4 +314,41 @@ test "oauth discovery: places and resources" {
     try testing.expectEqualStrings("auth.example", (try c.hosts(a))[0]);
     try testing.expectEqualStrings(" (invalid_grant)", try errorCode(a, try json.parse(a, "{\"error\":\"invalid_grant\"}")));
     try testing.expectEqualStrings("", try errorCode(a, try json.parse(a, "{\"error\":\"token abc is bad\"}")));
+}
+
+test "oauth discovery: unusable proxy fails immediately instead of falling back" {
+    const fetch = @import("../../model/fetch.zig");
+    const Cancel = @import("../../runtime/Cancel.zig");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var s: fetch.TestServer = try .init(io, &.{"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"});
+    defer s.deinit();
+    try s.start();
+    const url = try std.fmt.allocPrint(a, "http://localhost:{d}/mcp", .{s.port()});
+    const never: Cancel = .{};
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    var hc: fetch.HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+
+    const n: net.Net = .{ .http = &hc, .cancel = &never, .server = (try url_mod.parse(a, url)).? };
+    const cfg: Config = .{};
+    // Both without a challenge header (fails at probe) and with one (fails at metadata fetch).
+    for ([_][]const u8{ "", "Bearer realm=\"mcp\"" }) |hdr| {
+        const res = try discover(&n, a, url, hdr, &cfg);
+        try testing.expect(res == .failed);
+        try testing.expect(std.mem.find(u8, res.failed, "HTTP_PROXY") != null);
+        try testing.expect(std.mem.find(u8, res.failed, "http://") != null);
+        try testing.expect(std.mem.find(u8, res.failed, "https://") != null);
+        try testing.expect(std.mem.find(u8, res.failed, "alice") == null);
+        try testing.expect(std.mem.find(u8, res.failed, "s3cr3t") == null);
+    }
+    try testing.expectEqual(@as(usize, 0), s.n);
 }

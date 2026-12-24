@@ -600,7 +600,10 @@ const Listener = struct {
                     l.problem = if (r.head.status == 401) unauthorized_text else if (r.head.status == 200) "SSE error: The server sent something other than a stream of events" else try std.fmt.allocPrint(a, "SSE error: Non-200 status code ({d})", .{r.head.status});
                     return false;
                 },
-                .failed => |f| l.problem = try std.fmt.allocPrint(a, "SSE error: {s}", .{f.detail}),
+                .failed => |f| {
+                    l.problem = try std.fmt.allocPrint(a, "SSE error: {s}", .{f.detail});
+                    if (f.permanent) return false;
+                },
                 .canceled, .timeout => {},
             }
             return true;
@@ -684,4 +687,108 @@ test "mcp http: header values" {
     try overlay(a, &list, &.{ .{ .name = "accept", .value = "y" }, .{ .name = "z", .value = "1" } });
     try std.testing.expectEqualStrings("y", list.items[0].value);
     try std.testing.expectEqual(2, list.items.len);
+}
+
+test "mcp http: unusable proxy stops Streamable HTTP and legacy SSE without direct connection" {
+    const testing = std.testing;
+    var t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var server: fetch.TestServer = try .init(threaded.io(), &.{"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 36\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"});
+    defer server.deinit();
+    try server.start();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{server.port()});
+    const srv_cfg: Server = .{ .name = "s", .scope = .user, .source = "", .kind = .http, .url = url };
+
+    const Probe = struct {
+        done: bool = false,
+        got_message: bool = false,
+        text: []const u8 = "",
+        a: Allocator,
+        fn onMessage(ctx: *anyopaque, _: json.Value) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.got_message = true;
+            p.done = true;
+        }
+        fn onFailed(ctx: *anyopaque, _: i64, f: Failure) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.text = p.a.dupe(u8, f.text) catch "";
+            p.done = true;
+        }
+        fn onClosed(ctx: *anyopaque, why: []const u8) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.text = p.a.dupe(u8, why) catch "";
+            p.done = true;
+        }
+        fn sink(p: *@This()) transport.Sink {
+            return .{ .ptr = p, .message = onMessage, .failed = onFailed, .closed = onClosed };
+        }
+    };
+
+    // 1. Streamable HTTP fails closed without touching the direct server.
+    {
+        var env: std.process.Environ.Map = .init(a);
+        try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+        var hc: fetch.HttpClient = undefined;
+        hc.init(testing.allocator, threaded.io(), &env);
+        defer hc.deinit();
+        var probe: Probe = .{ .a = a };
+        const tr = try open(t.rt, .{ .client = &hc, .server = &srv_cfg, .legacy = false }, probe.sink());
+        tr.vtable.send(tr.ptr, .{ .id = 1, .message = try json.object(a, .{ .jsonrpc = "2.0", .id = @as(i64, 1), .method = "ping" }) });
+        t.rt.pumpUntil(&probe.done);
+        tr.vtable.close(tr.ptr);
+        while (t.rt.busy()) t.rt.pumpOnce();
+        try testing.expect(!probe.got_message);
+        try testing.expect(std.mem.find(u8, probe.text, "HTTP_PROXY") != null);
+        try testing.expect(std.mem.find(u8, probe.text, "http://") != null);
+        try testing.expect(std.mem.find(u8, probe.text, "https://") != null);
+        try testing.expect(std.mem.find(u8, probe.text, "alice") == null);
+        try testing.expect(std.mem.find(u8, probe.text, "s3cr3t") == null);
+        try testing.expectEqual(@as(usize, 0), server.n);
+    }
+
+    // 2. Legacy SSE fails closed on the GET stream without retrying or touching the server.
+    {
+        var env: std.process.Environ.Map = .init(a);
+        try env.put("ALL_PROXY", "ftp://bob:pw999@nope:21");
+        var hc: fetch.HttpClient = undefined;
+        hc.init(testing.allocator, threaded.io(), &env);
+        defer hc.deinit();
+        var probe: Probe = .{ .a = a };
+        const start_ms = util.monoMs(threaded.io());
+        const tr = try open(t.rt, .{ .client = &hc, .server = &srv_cfg, .legacy = true }, probe.sink());
+        t.rt.pumpUntil(&probe.done);
+        tr.vtable.close(tr.ptr);
+        while (t.rt.busy()) t.rt.pumpOnce();
+        try testing.expect(util.monoMs(threaded.io()) - start_ms < 1000);
+        try testing.expect(std.mem.find(u8, probe.text, "ALL_PROXY") != null);
+        try testing.expect(std.mem.find(u8, probe.text, "http://") != null);
+        try testing.expect(std.mem.find(u8, probe.text, "https://") != null);
+        try testing.expect(std.mem.find(u8, probe.text, "bob") == null);
+        try testing.expect(std.mem.find(u8, probe.text, "pw999") == null);
+        try testing.expectEqual(@as(usize, 0), server.n);
+    }
+
+    // 3. NO_PROXY allows direct connection.
+    {
+        var env: std.process.Environ.Map = .init(a);
+        try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+        try env.put("NO_PROXY", "127.0.0.1");
+        var hc: fetch.HttpClient = undefined;
+        hc.init(testing.allocator, threaded.io(), &env);
+        defer hc.deinit();
+        var probe: Probe = .{ .a = a };
+        const tr = try open(t.rt, .{ .client = &hc, .server = &srv_cfg, .legacy = false }, probe.sink());
+        tr.vtable.send(tr.ptr, .{ .id = 1, .message = try json.object(a, .{ .jsonrpc = "2.0", .id = @as(i64, 1), .method = "ping" }) });
+        t.rt.pumpUntil(&probe.done);
+        tr.vtable.close(tr.ptr);
+        while (t.rt.busy()) t.rt.pumpOnce();
+        try testing.expect(probe.got_message);
+        try testing.expectEqual(@as(usize, 1), server.n);
+    }
 }

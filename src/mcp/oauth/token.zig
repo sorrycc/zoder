@@ -53,7 +53,7 @@ pub fn request(n: *const net.Net, a: Allocator, url: []const u8, client: Client,
     } else try all.appendSlice(a, &.{ .{ "client_id", client.id }, .{ "client_secret", client.secret } });
     const r = switch (try net.post(n, a, url, "application/x-www-form-urlencoded", try net.form(a, all.items), authorization)) {
         .ok => |r| r,
-        .failed => |why| return .{ .failed = why },
+        .failed, .proxy_error => |why| return .{ .failed = why },
         .canceled => return .canceled,
     };
     const now = Io.Clock.real.now(n.http.io).toMilliseconds();

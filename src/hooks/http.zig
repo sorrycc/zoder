@@ -324,3 +324,55 @@ test "hooks http: requests and answers" {
     }
     try testing.expect(std.mem.find(u8, server.seen.items, "{\"event\":\"PreToolUse\",\"tool_name\":\"Bash\"}") != null);
 }
+
+test "hooks http: unusable proxy blocks request and NO_PROXY allows bypass" {
+    var t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var server: fetch.TestServer = try .init(threaded.io(), &.{"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"});
+    defer server.deinit();
+    try server.start();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/hook", .{server.port()});
+
+    const Probe = struct {
+        done: bool = false,
+        failure: []const u8 = "",
+        arena: Allocator,
+        fn on(ctx: *anyopaque, _: *c.Runtime, e: *const types.Ended) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.done = true;
+            p.failure = p.arena.dupe(u8, e.failure) catch "";
+        }
+    };
+
+    try t.env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    var client: fetch.HttpClient = undefined;
+    client.init(testing.allocator, threaded.io(), t.env);
+    defer client.deinit();
+
+    const cancel: c.Cancel = .{};
+    var p: Probe = .{ .arena = a };
+    try start(t.rt, .{ .client = &client, .http = .{ .url = url }, .event = .PreToolUse, .input = try json.object(a, .{ .tool_name = "Bash" }), .timeout_ms = 5000, .cancel = &cancel, .env = t.env }, .{ .ctx = &p, .func = Probe.on });
+    t.rt.pumpUntil(&p.done);
+    try testing.expect(std.mem.find(u8, p.failure, "HTTP_PROXY") != null);
+    try testing.expect(std.mem.find(u8, p.failure, "http://") != null);
+    try testing.expect(std.mem.find(u8, p.failure, "https://") != null);
+    try testing.expect(std.mem.find(u8, p.failure, "alice") == null);
+    try testing.expect(std.mem.find(u8, p.failure, "s3cr3t") == null);
+    try testing.expectEqual(@as(usize, 0), server.n);
+
+    try t.env.put("NO_PROXY", "127.0.0.1");
+    var bypassed: fetch.HttpClient = undefined;
+    bypassed.init(testing.allocator, threaded.io(), t.env);
+    defer bypassed.deinit();
+    var p2: Probe = .{ .arena = a };
+    try start(t.rt, .{ .client = &bypassed, .http = .{ .url = url }, .event = .PreToolUse, .input = try json.object(a, .{ .tool_name = "Bash" }), .timeout_ms = 5000, .cancel = &cancel, .env = t.env }, .{ .ctx = &p2, .func = Probe.on });
+    t.rt.pumpUntil(&p2.done);
+    try testing.expectEqualStrings("", p2.failure);
+    try testing.expectEqual(@as(usize, 1), server.n);
+}

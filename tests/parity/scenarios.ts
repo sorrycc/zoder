@@ -1177,4 +1177,10 @@ export const scenarios: Scenario[] = [
       },
     ];
   })(),
+  // ---- N4 proxy fail-closed
+  { name: 'proxy-flag-bad', differs: ['stderr'], args: ['-p', 'hi', '--proxy', 'ftp://alice:secret@nope:21'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'proxy-flag-socks5', differs: ['opening', 'stdout', 'stderr'], args: ['-p', 'hi', '--proxy', 'socks5://alice:secret@127.0.0.1:1', '--max-model-request-retries', '0'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'proxy-env-socks5', differs: ['stdout[1].message.content[0].text', 'stdout[2].errors[0]'], args: ['-p', 'hi', '--max-model-request-retries', '0'], env: { HTTP_PROXY: 'socks5://alice:secret@127.0.0.1:1' }, replies: [hello], exit: 1, requests: 0 },
+  { name: 'proxy-env-bad', differs: ['opening', 'stdout', 'stderr'], args: ['-p', 'hi'], env: { HTTP_PROXY: 'ftp://alice:secret@nope:21' }, replies: [hello], exit: 1, requests: 0 },
+  { name: 'proxy-env-socks5-no-proxy', args: ['-p', 'hi'], env: { HTTP_PROXY: 'socks5://alice:secret@127.0.0.1:1', NO_PROXY: '127.0.0.1' }, replies: [hello], exit: 0, requests: 1 },
 ];

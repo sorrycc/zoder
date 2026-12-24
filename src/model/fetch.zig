@@ -61,8 +61,9 @@ pub const Outcome = union(enum) {
     ok: Response,
     canceled,
     timeout,
-    /// The name of an error; nothing secret. `refused`: nobody listens there.
-    failed: struct { detail: []const u8, refused: bool = false },
+    /// The name of an error or a safe configuration diagnostic; nothing secret.
+    /// `refused`: nobody listens there. `permanent`: repeating will not help.
+    failed: struct { detail: []const u8, refused: bool = false, permanent: bool = false },
 };
 
 /// Allocations go to `arena`, which must be thread-safe.
@@ -111,6 +112,9 @@ fn worker(hc: *HttpClient, arena: Allocator, r: Request, cancel: *const Cancel) 
 
 fn exchange(hc: *HttpClient, arena: Allocator, r: Request) !Outcome {
     const uri = try std.Uri.parse(r.url);
+    if (hc.proxyProblemFor(uri)) |problem| {
+        return .{ .failed = .{ .detail = try problem.formatMessage(arena), .permanent = true } };
+    }
     var extra: std.ArrayList(Header) = .empty;
     var standard: http.Client.Request.Headers = .{ .user_agent = .{ .override = transport.user_agent } };
     for (r.headers) |h| {
@@ -290,4 +294,48 @@ test "fetch: status, headers, limits and a pinned address" {
     const soon: std.atomic.Value(i64) = .init(util.monoMs(io) + 100);
     try testing.expect(fetch(&hc, a, .{ .method = .GET, .url = url, .deadline_ms = &soon }, &never) == .timeout);
     try testing.expectEqualStrings("ab", try cleanHeader(a, "a\r\n\x00b"));
+}
+
+test "fetch: unusable proxy fails closed even with pinned address, NO_PROXY bypasses" {
+    const testing = std.testing;
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var s: TestServer = try .init(io, &.{"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"});
+    defer s.deinit();
+    try s.start();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/p", .{s.port()});
+    const never: Cancel = .{};
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    var hc: HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+
+    // Direct request and pinned-IP request both stop before connecting.
+    for ([_]?[]const u8{ null, "127.0.0.1" }) |addr| {
+        const out = fetch(&hc, a, .{ .method = .GET, .url = url, .address = addr }, &never);
+        try testing.expect(out == .failed);
+        try testing.expect(out.failed.permanent);
+        try testing.expect(std.mem.find(u8, out.failed.detail, "HTTP_PROXY") != null);
+        try testing.expect(std.mem.find(u8, out.failed.detail, "http://") != null);
+        try testing.expect(std.mem.find(u8, out.failed.detail, "https://") != null);
+        try testing.expect(std.mem.find(u8, out.failed.detail, "alice") == null);
+        try testing.expect(std.mem.find(u8, out.failed.detail, "s3cr3t") == null);
+    }
+    try testing.expectEqual(@as(usize, 0), s.n);
+
+    // NO_PROXY allows direct connection.
+    try env.put("NO_PROXY", "127.0.0.1");
+    var bypassed: HttpClient = undefined;
+    bypassed.init(testing.allocator, io, &env);
+    defer bypassed.deinit();
+    const ok = fetch(&bypassed, a, .{ .method = .GET, .url = url }, &never);
+    try testing.expectEqualStrings("ok", ok.ok.body);
+    try testing.expectEqual(@as(usize, 1), s.n);
 }

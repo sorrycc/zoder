@@ -894,3 +894,37 @@ test "web_fetch: redirect limit and cache LRU eviction" {
     try testing.expectEqualStrings("abcdef", (try cache.get(h.threaded.io(), testing.allocator, a, "k2")).?.content);
     try testing.expect(cache.total_bytes <= cache.max_bytes);
 }
+
+test "web_fetch: unusable proxy blocks direct fetch and NO_PROXY allows bypass" {
+    const h = try Harness.init(true);
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const never: c.Cancel = .{};
+
+    var srv: fetch.TestServer = try .init(h.threaded.io(), &.{"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"});
+    defer srv.deinit();
+    try srv.start();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/page", .{srv.port()});
+
+    try h.t.env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    h.hc.deinit();
+    h.hc.init(testing.allocator, h.threaded.io(), h.t.env);
+
+    const blocked = try h.call(url, "read", &never);
+    try testing.expect(blocked.is_error);
+    try testing.expect(std.mem.find(u8, blocked.content.string, "HTTP_PROXY") != null);
+    try testing.expect(std.mem.find(u8, blocked.content.string, "http://") != null);
+    try testing.expect(std.mem.find(u8, blocked.content.string, "https://") != null);
+    try testing.expect(std.mem.find(u8, blocked.content.string, "alice") == null);
+    try testing.expect(std.mem.find(u8, blocked.content.string, "s3cr3t") == null);
+    try testing.expectEqual(@as(usize, 0), srv.n);
+
+    try h.t.env.put("NO_PROXY", "127.0.0.1");
+    h.hc.deinit();
+    h.hc.init(testing.allocator, h.threaded.io(), h.t.env);
+
+    const ok = try h.call(url, "read", &never);
+    try testing.expect(!ok.is_error);
+    try testing.expect(std.mem.find(u8, ok.content.string, "hello") != null);
+    try testing.expectEqual(@as(usize, 1), srv.n);
+}

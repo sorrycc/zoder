@@ -19,18 +19,43 @@ pub fn notConnected(detail: []const u8) bool {
     return false;
 }
 
-/// True when `hc` has a proxy configured for `scheme` and `NO_PROXY` does not
-/// bypass `host:port`.
-pub fn isProxied(hc: *const fetch.HttpClient, a: Allocator, scheme: []const u8, host: []const u8, port: u16) Allocator.Error!bool {
-    const secure = std.ascii.eqlIgnoreCase(scheme, "https");
-    if ((if (secure) hc.client.https_proxy else hc.client.http_proxy) == null) return false;
-    const default_port: u16 = if (secure) 443 else 80;
-    const raw = if (port == default_port)
-        try std.fmt.allocPrint(a, "{s}://{s}/", .{ scheme, host })
+pub const ProxyState = union(enum) {
+    direct,
+    proxied,
+    invalid: transport.ProxyProblem,
+};
+
+/// Evaluates proxy status for `scheme://host:port`, respecting `NO_PROXY`.
+pub fn proxyState(hc: *const fetch.HttpClient, a: Allocator, scheme: []const u8, host: []const u8, port: u16) Allocator.Error!ProxyState {
+    const secure = if (std.ascii.eqlIgnoreCase(scheme, "https"))
+        true
+    else if (std.ascii.eqlIgnoreCase(scheme, "http"))
+        false
     else
-        try std.fmt.allocPrint(a, "{s}://{s}:{d}/", .{ scheme, host, port });
-    const uri = std.Uri.parse(raw) catch return false;
-    return !transport.shouldBypassProxy(hc.env, uri);
+        return .direct;
+    const canon_scheme = if (secure) "https" else "http";
+    const default_port: u16 = if (secure) 443 else 80;
+    const bracketed = if (std.mem.findScalar(u8, host, ':') != null and (host.len == 0 or host[0] != '['))
+        try std.fmt.allocPrint(a, "[{s}]", .{host})
+    else
+        host;
+    const raw = if (port == default_port)
+        try std.fmt.allocPrint(a, "{s}://{s}/", .{ canon_scheme, bracketed })
+    else
+        try std.fmt.allocPrint(a, "{s}://{s}:{d}/", .{ canon_scheme, bracketed, port });
+    const uri = std.Uri.parse(raw) catch {
+        if (if (secure) hc.https_proxy_problem else hc.http_proxy_problem) |problem| return .{ .invalid = problem };
+        return .direct;
+    };
+    if (hc.proxyProblemFor(uri)) |problem| return .{ .invalid = problem };
+    if ((if (secure) hc.client.https_proxy else hc.client.http_proxy) == null) return .direct;
+    return if (transport.shouldBypassProxy(hc.env, uri)) .direct else .proxied;
+}
+
+/// True when `hc` has a valid proxy configured for `scheme` and `NO_PROXY` does
+/// not bypass `host:port`.
+pub fn isProxied(hc: *const fetch.HttpClient, a: Allocator, scheme: []const u8, host: []const u8, port: u16) Allocator.Error!bool {
+    return (try proxyState(hc, a, scheme, host, port)) == .proxied;
 }
 
 /// Resolves `host` (without IPv6 brackets) to IP addresses.
@@ -194,15 +219,22 @@ pub fn resolvePublic(
     const bare = std.mem.trim(u8, host, "[]");
     if (isLocalName(bare) and !allow_loopback) return .{ .refused = blockedReason(.loopback) };
 
-    const proxied = try isProxied(hc, a, scheme, host, port);
+    const proxy_state = try proxyState(hc, a, scheme, host, port);
     if (parseIpLiteral(bare, port)) |ip| {
         const kind = classify(ip);
         if (!allowed(kind, allow_loopback)) return .{ .refused = blockedReason(kind) };
-        if (proxied) return .{ .places = try a.dupe(?[]const u8, &.{null}) };
-        return .{ .places = try a.dupe(?[]const u8, &.{try formatIp(a, ip)}) };
+        return switch (proxy_state) {
+            .invalid => |problem| .{ .refused = try problem.formatMessage(a) },
+            .proxied => .{ .places = try a.dupe(?[]const u8, &.{null}) },
+            .direct => .{ .places = try a.dupe(?[]const u8, &.{try formatIp(a, ip)}) },
+        };
     }
 
-    if (proxied) return .{ .places = try a.dupe(?[]const u8, &.{null}) };
+    switch (proxy_state) {
+        .invalid => |problem| return .{ .refused = try problem.formatMessage(a) },
+        .proxied => return .{ .places = try a.dupe(?[]const u8, &.{null}) },
+        .direct => {},
+    }
 
     const found = try lookup(hc.io, a, bare, port);
     if (found.len == 0) return .unresolved;
@@ -315,4 +347,59 @@ test "net_guard: resolvePublic blocks private and loopback addresses" {
     // Proxied hostnames let the proxy resolve DNS (e.g. corporate or TUN fake-IP networks).
     const host_via_proxy = try resolvePublic(&proxied_hc, a, "https", "no-such-host.invalid", 443, false);
     try testing.expect(host_via_proxy == .places and host_via_proxy.places.len == 1 and host_via_proxy.places[0] == null);
+}
+
+test "net_guard: unusable proxy fails closed before DNS and respects NO_PROXY" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HTTPS_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    var hc: fetch.HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+
+    const st = try proxyState(&hc, a, "https", "no-such-host.invalid", 443);
+    try testing.expect(st == .invalid);
+    try testing.expectEqualStrings("HTTPS_PROXY", st.invalid.source);
+
+    // Uppercase scheme and unbracketed IPv6 literal also fail closed.
+    try testing.expect((try proxyState(&hc, a, "HTTPS", "no-such-host.invalid", 443)) == .invalid);
+    try testing.expect((try proxyState(&hc, a, "https", "::1", 443)) == .invalid);
+    const v6_proxy_err = try resolvePublic(&hc, a, "https", "::1", 443, true);
+    try testing.expect(v6_proxy_err == .refused);
+    try testing.expect(std.mem.find(u8, v6_proxy_err.refused, "HTTPS_PROXY") != null);
+
+    // Hostname fails with proxy error before any DNS lookup (.refused, not .unresolved).
+    const host_res = try resolvePublic(&hc, a, "https", "no-such-host.invalid", 443, false);
+    try testing.expect(host_res == .refused);
+    try testing.expect(std.mem.find(u8, host_res.refused, "HTTPS_PROXY") != null);
+    try testing.expect(std.mem.find(u8, host_res.refused, "alice") == null);
+    try testing.expect(std.mem.find(u8, host_res.refused, "s3cr3t") == null);
+
+    // Loopback SSRF check still applies when allow_loopback is false.
+    const lb_blocked = try resolvePublic(&hc, a, "https", "127.0.0.1", 443, false);
+    try testing.expectEqualStrings(blockedReason(.loopback), lb_blocked.refused);
+
+    // Even when allow_loopback is true, an applicable bad proxy fails closed.
+    const lb_proxy_err = try resolvePublic(&hc, a, "https", "127.0.0.1", 443, true);
+    try testing.expect(lb_proxy_err == .refused);
+    try testing.expect(std.mem.find(u8, lb_proxy_err.refused, "HTTPS_PROXY") != null);
+
+    // Unused bad HTTPS_PROXY does not block HTTP targets.
+    const http_ok = try resolvePublic(&hc, a, "http", "127.0.0.1", 8080, true);
+    try testing.expect(http_ok == .places and http_ok.places.len == 1);
+
+    // NO_PROXY bypasses the bad HTTPS_PROXY.
+    try env.put("NO_PROXY", "127.0.0.1");
+    var bypassed: fetch.HttpClient = undefined;
+    bypassed.init(testing.allocator, io, &env);
+    defer bypassed.deinit();
+    const lb_ok = try resolvePublic(&bypassed, a, "https", "127.0.0.1", 443, true);
+    try testing.expect(lb_ok == .places and lb_ok.places.len == 1);
+    try testing.expectEqualStrings("127.0.0.1", lb_ok.places[0].?);
 }

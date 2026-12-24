@@ -231,13 +231,14 @@ const Attempt = struct {
             .canceled => return .{ .describe = canceled_error, .canceled = true },
             .status => |x| .{ .http = .{ .operation = op, .status = x.code, .body = x.body } },
             .failed => |f| blk: {
-                permanent = f.kind == .tls;
+                permanent = f.kind == .tls or f.kind == .proxy_config;
                 break :blk switch (f.kind) {
                     .protocol_limit => .{ .malformed = try std.fmt.allocPrint(a, "{s}: response event is too large", .{op}) },
                     .first_payload_timeout => .{ .network = .{ .message = "inference.custom.stream: first payload timeout", .interruption = .read_timeout } },
                     .idle_timeout => .{ .network = .{ .message = try std.fmt.allocPrint(a, "Model stream idle timeout after {d}s without data", .{(@as(u64, sel.provider.stream_idle_timeout_ms) + 500) / 1000}), .interruption = .read_timeout } },
                     .connection_refused => .{ .network = .{ .message = try std.fmt.allocPrint(a, "ECONNREFUSED: Unable to connect to {s}", .{sel.provider.base_url}) } },
                     .tls => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: TLS connection failed ({s})", .{ op, f.detail }) } },
+                    .proxy_config => .{ .network = .{ .message = f.detail } },
                     .connect, .closed => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: network error ({s})", .{ op, f.detail }) } },
                 };
             },
@@ -596,4 +597,34 @@ test "provider: max_attempts caps retries for main and compact requests" {
         try std.testing.expectEqual(types.ErrorKind.server, h.events.items[h.events.items.len - 1].failed.kind);
         try std.testing.expectEqual(case.want_hits, h.mock.hits.load(.monotonic));
     }
+}
+
+test "provider: unusable proxy fails immediately without retrying or direct connection" {
+    var h: Harness = undefined;
+    try h.init(&.{.{ .body = ok_body }});
+    defer h.deinit();
+    try h.t.env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    h.custom.deinit();
+    h.custom.init(h.t.rt, h.t.env, .{ .catalog = .{} });
+    h.custom.backoff_divisor = 1; // would sleep >= 500ms if retried
+
+    const start = util.monoMs(h.t.rt.io);
+    const e = (try h.run(0, 0)).failed;
+    try std.testing.expect(util.monoMs(h.t.rt.io) - start < 400);
+    try std.testing.expectEqual(types.ErrorKind.network, e.kind);
+    try std.testing.expect(std.mem.find(u8, e.message, "HTTP_PROXY") != null);
+    try std.testing.expect(std.mem.find(u8, e.message, "http://") != null);
+    try std.testing.expect(std.mem.find(u8, e.message, "https://") != null);
+    try std.testing.expect(std.mem.find(u8, e.message, "alice") == null);
+    try std.testing.expect(std.mem.find(u8, e.message, "s3cr3t") == null);
+    try std.testing.expectEqual(@as(u32, 0), h.mock.hits.load(.monotonic));
+
+    // NO_PROXY bypasses the unusable proxy and succeeds.
+    try h.t.env.put("NO_PROXY", "127.0.0.1");
+    h.custom.deinit();
+    h.custom.init(h.t.rt, h.t.env, .{ .catalog = .{} });
+    h.events.clearRetainingCapacity();
+    h.done = false;
+    try std.testing.expect((try h.run(0, 0)) == .message_complete);
+    try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
 }
