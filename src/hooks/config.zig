@@ -44,7 +44,10 @@ pub fn read(a: Allocator, out: *Loaded, v: json.Value, source: types.Source) All
         }
         const before = out.hooks.items.len;
         for (groups.array.items, 0..) |group, i| try readGroup(a, out, event, source, group, i);
-        if (out.hooks.items.len > before and !event.fired() and !listed(out.unfired.items, name)) try out.unfired.append(a, name);
+        const added_runnable = for (out.hooks.items[before..]) |h| {
+            if (h.action != .agent) break true;
+        } else false;
+        if (added_runnable and !event.fired() and !listed(out.unfired.items, name)) try out.unfired.append(a, name);
     }
 }
 
@@ -254,4 +257,10 @@ test "hooks config: agent hooks keep diagnostic and register guard when prompt i
     try testing.expectEqualStrings(unsupported_agent_reason, out.diagnostics.items[0].message);
     try testing.expect(out.diagnostics.items[0].hook_ref != null);
     try testing.expectEqualStrings("Agent hook missing prompt field", out.diagnostics.items[1].message);
+
+    // An agent hook on an unfired event does not also trigger `unfired` warnings.
+    var unfired: Loaded = .{};
+    try read(a, &unfired, json.parseOrNull(a, "{\"FileChanged\":[{\"hooks\":[{\"type\":\"agent\",\"prompt\":\"watch\"}]}]}").?, .user);
+    try testing.expectEqual(0, unfired.unfired.items.len);
+    try testing.expectEqual(1, unfired.diagnostics.items.len);
 }

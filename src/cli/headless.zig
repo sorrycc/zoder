@@ -1081,13 +1081,21 @@ pub const Session = struct {
     fn refuse(s: *Session, a: Allocator, o: *const c.HookOutcome) error{OutOfMemory}!void {
         const why = if (o.stop_reason.len > 0) o.stop_reason else if (o.reason.len > 0) o.reason else "No reason provided";
         if (s.emitter.format == .text and o.reason.len > 0) s.say("UserPromptSubmit hook: {s}", .{o.reason});
+        const msg = if (o.stop and o.unsupported_agent and o.stop_reason.len > 0 and o.reason.len > 0)
+            try std.fmt.allocPrint(a, "Operation stopped by hook: {s}\n{s}", .{ o.stop_reason, o.reason })
+        else if (o.stop)
+            try std.fmt.allocPrint(a, "Operation stopped by hook: {s}", .{why})
+        else if (o.unsupported_agent)
+            why
+        else
+            "Agent execution blocked by hook";
         s.finish(.{
             .outcome = .err,
             .not_started = true,
             .refused = true,
             .numeric_code = hook_blocked_code,
             .terminal = if (o.stop) "hook_stopped" else null,
-            .err = .{ .kind = .invalid_request, .message = if (o.stop) try std.fmt.allocPrint(a, "Operation stopped by hook: {s}", .{why}) else if (o.unsupported_agent) why else "Agent execution blocked by hook" },
+            .err = .{ .kind = .invalid_request, .message = msg },
         });
         s.failed = true;
     }

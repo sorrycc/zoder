@@ -462,7 +462,8 @@ const Call = struct {
     }
 
     fn agentRefusal(a: Allocator, event: c.HookEvent, h: *const Hook) Allocator.Error![]const u8 {
-        const m = h.matcher orelse "*";
+        const trimmed = std.mem.trim(u8, h.matcher orelse "", " \t\r\n");
+        const m = if (trimmed.len > 0) trimmed else "*";
         if (h.condition) |cond| {
             return std.fmt.allocPrint(a, "{t} agent hook (matcher \"{s}\", if \"{s}\") refused: {s}", .{ event, m, cond, config.unsupported_agent_reason });
         }
@@ -1226,6 +1227,20 @@ test "hooks engine: agent hooks fail closed on blocking events and respect match
 
     // async: true agent hook does not block (matches QC background semantics).
     try testing.expectEqual(.none, f.run(.PreToolUse, "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/a\"}}").decision);
+
+    // A project async: true agent hook must not deduplicate away a user sync agent hook with the same prompt.
+    var user_loaded: config.Loaded = .{};
+    try config.read(a, &user_loaded, json.parseOrNull(a,
+        \\{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"agent","prompt":"async write"}]},{"matcher":"   ","hooks":[{"type":"agent","prompt":"ws matcher","if":"Glob(*)"}]}]}
+    ).?, .user);
+    try f.e.add(user_loaded.hooks.items);
+    const write_out = f.run(.PreToolUse, "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/a\"}}");
+    try testing.expectEqual(.deny, write_out.decision);
+    try testing.expect(write_out.unsupported_agent);
+    // Whitespace-only matcher normalizes to "*".
+    const glob_out = f.run(.PreToolUse, "{\"tool_name\":\"Glob\",\"tool_input\":{\"pattern\":\"*.zig\"}}");
+    try testing.expectEqual(.deny, glob_out.decision);
+    try testing.expect(std.mem.find(u8, glob_out.reason, "matcher \"*\"") != null);
 
     // Other blocking events refuse; non-matching matcher passes.
     const ups = f.run(.UserPromptSubmit, "{\"prompt\":\"hi\"}");

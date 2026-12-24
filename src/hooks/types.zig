@@ -69,7 +69,7 @@ pub const Hook = struct {
             } else std.fmt.allocPrint(a, "command\x00{t}\x00{s}\x00{s}", .{ x.shell, x.command, condition }),
             .http => |x| std.fmt.allocPrint(a, "http\x00{s}\x00{s}", .{ x.url, condition }),
             .prompt => |x| std.fmt.allocPrint(a, "prompt\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
-            .agent => |x| std.fmt.allocPrint(a, "agent\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
+            .agent => |x| std.fmt.allocPrint(a, "{s}\x00{s}\x00{s}", .{ if (h.background) "agent-bg" else "agent", @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
             .callback => std.fmt.allocPrint(a, "runtime\x00{s}", .{h.name}),
         };
     }
