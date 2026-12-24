@@ -181,7 +181,7 @@ pub const Tracker = struct {
 
         const allowed_roots = try expandAllowedRoots(a, t.io, workspace_roots);
         const best_root = findBestRoot(accessed_path, allowed_roots) orelse return;
-        const ceiling = try instructions.gitRoot(a, t.io, best_root) orelse best_root;
+        const ceiling = try instructions.gitRootBefore(a, t.io, best_root, t.opts.user_root) orelse best_root;
 
         // Match QC's candidate order:
         // 1. Project rules at ceiling (always_on for added dirs whose ceiling
@@ -190,9 +190,9 @@ pub const Tracker = struct {
         // 3. Subdirectory AGENTS.local.md (shallowest -> deepest)
         // 4. User conditional rules
         var candidates: std.ArrayList(Candidate) = .empty;
-        if (t.opts.project) {
+        if (t.opts.project and !permission_paths.same(best_root, t.opts.user_root)) {
             const proj_rules_dir = try fs_path.join(a, &.{ ceiling, t.opts.config_dir_name, instructions.rules_dir_name });
-            const include_always_on = try isDifferentCeiling(a, t.io, workspace_roots, ceiling);
+            const include_always_on = try isDifferentCeiling(a, t.io, workspace_roots, ceiling, t.opts.user_root);
             try collectRulesFromDir(a, t.io, proj_rules_dir, ceiling, accessed_path, include_always_on, &candidates);
             try t.collectSubdirAgentsMd(a, accessed_path, best_root, ceiling, &candidates);
         }
@@ -242,7 +242,7 @@ pub const Tracker = struct {
 
             // Discover transitive @import targets (matching QC loadJitSubdirectoryMemory).
             const dir = fs_path.dirname(cand.path) orelse "/";
-            const imp_root = try instructions.gitRoot(a, t.io, dir) orelse dir;
+            const imp_root = try instructions.gitRootBefore(a, t.io, dir, t.opts.user_root) orelse dir;
             const imports = try instructions.collectImportPaths(a, t.io, cand.path, body, imp_root, import_filter);
             for (imports) |imp| try discovered_imports.append(a, imp);
 
@@ -617,9 +617,10 @@ fn isDifferentCeiling(
     io: Io,
     workspace_roots: []const []const u8,
     ceiling: []const u8,
+    user_root: []const u8,
 ) Allocator.Error!bool {
     if (workspace_roots.len == 0) return false;
-    const primary = try instructions.gitRoot(a, io, workspace_roots[0]) orelse workspace_roots[0];
+    const primary = try instructions.gitRootBefore(a, io, workspace_roots[0], user_root) orelse workspace_roots[0];
     if (permission_paths.same(ceiling, primary)) return false;
     const real_ceiling = Io.Dir.cwd().realPathFileAlloc(io, ceiling, a) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1547,4 +1548,18 @@ test "jit_instructions: add_dirs startup files are not doubled and extra rules l
     // Second access produces nothing.
     try tracker.noteAccess(try e.pathOf("extra/sub/file.txt"), &roots);
     try std.testing.expect((try tracker.drain(a)) == null);
+
+    // Added dir below user_root when home has `.git` must not load user rules as project rules when user=false.
+    try e.write("home/.git/HEAD", "");
+    try e.write("home/.qoder/rules/u-always.md", "USER_ALWAYS_SECRET\n");
+    try e.write("home/.qoder/sub/f.txt", "x\n");
+    const sub_in_user = try e.pathOf("home/.qoder/sub");
+    var proj_only: Tracker = .init(std.testing.allocator, std.testing.io, .{
+        .user_root = user_root,
+        .user = false,
+        .project = true,
+    });
+    defer proj_only.deinit();
+    try proj_only.noteAccess(try e.pathOf("home/.qoder/sub/f.txt"), &.{ repo, sub_in_user });
+    try std.testing.expect((try proj_only.drain(a)) == null);
 }

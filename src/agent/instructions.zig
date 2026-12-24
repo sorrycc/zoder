@@ -188,7 +188,7 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
     var files: std.ArrayList(File) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var model_decisions: std.ArrayList(ModelDecisionEntry) = .empty;
-    var loader: Loader = .{ .arena = arena, .io = io, .warnings = o.warnings, .seen = &seen };
+    var loader: Loader = .{ .arena = arena, .io = io, .warnings = o.warnings, .seen = &seen, .user_root = o.user_root };
 
     if (o.user) {
         try loader.add(&files, try path.join(arena, &.{ o.user_root, file_name }), .user, false);
@@ -231,9 +231,7 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
         var allowed_roots: std.ArrayList([]const u8) = .empty;
 
         for (workspace_dirs.items, 0..) |ws_dir, ws_idx| {
-            const top = try gitRoot(arena, io, ws_dir) orelse ws_dir;
-            try appendAllowedRoot(arena, io, &allowed_roots, ws_dir);
-            try appendAllowedRoot(arena, io, &allowed_roots, top);
+            const top = try gitRootBefore(arena, io, ws_dir, o.user_root) orelse ws_dir;
 
             var dirs: std.ArrayList([]const u8) = .empty;
             var dir: []const u8 = ws_dir;
@@ -250,6 +248,10 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
             }
             // From the repository root down to the workspace directory.
             std.mem.reverse([]const u8, dirs.items);
+            if (dirs.items.len > 0) {
+                try appendAllowedRoot(arena, io, &allowed_roots, ws_dir);
+                try appendAllowedRoot(arena, io, &allowed_roots, dirs.items[0]);
+            }
 
             for (dirs.items) |d| {
                 const candidate = try path.join(arena, &.{ d, file_name });
@@ -374,10 +376,19 @@ fn renderModelDecisionBlock(arena: Allocator, entries: []const ModelDecisionEntr
 
 /// The closest ancestor of `dir`, itself included, that has a `.git` entry.
 pub fn gitRoot(arena: Allocator, io: Io, dir: []const u8) Allocator.Error!?[]const u8 {
+    return gitRootBefore(arena, io, dir, "");
+}
+
+/// Like `gitRoot`, but stops and returns null before crossing `stop_before`
+/// (typically `user_root`).
+pub fn gitRootBefore(arena: Allocator, io: Io, dir: []const u8, stop_before: []const u8) Allocator.Error!?[]const u8 {
     var d: []const u8 = dir;
     while (true) {
+        if (stop_before.len > 0 and permission_paths.same(d, stop_before)) return null;
         if (util.exists(io, try path.join(arena, &.{ d, ".git" }))) return d;
-        d = path.dirname(d) orelse return null;
+        const parent = path.dirname(d) orelse return null;
+        if (permission_paths.same(parent, d)) return null;
+        d = parent;
     }
 }
 
@@ -910,6 +921,8 @@ const Loader = struct {
     io: Io,
     warnings: *std.ArrayList([]const u8),
     seen: *std.StringHashMapUnmanaged(void),
+    /// User config root (`~/.qoder`); project `@import` roots must not cross it.
+    user_root: []const u8 = "",
     /// Allowed canonical roots for project and local `AGENTS.md` / `AGENTS.local.md` files.
     allowed_roots: []const []const u8 = &.{},
 
@@ -933,11 +946,12 @@ const Loader = struct {
                 else => file,
             };
         };
-        if ((try l.seen.getOrPut(l.arena, real)).found_existing) return;
+        if (l.seen.contains(real)) return;
         const raw = try l.read(file) orelse return;
+        try l.seen.put(l.arena, real, {});
         const text = if (is_rule) stripRuleFrontmatter(raw) else raw;
         const dir = path.dirname(file) orelse "/";
-        const root = try gitRoot(l.arena, l.io, dir) orelse dir;
+        const root = try gitRootBefore(l.arena, l.io, dir, l.user_root) orelse dir;
         const expanded = try l.expandImports(text, .{
             .file = file,
             // The user's own file may import from anywhere.
@@ -1120,10 +1134,11 @@ fn inAnyRoot(roots: []const []const u8, file_path: []const u8) bool {
 /// Checks both lexical containment under `root` and, when `full` resolves on
 /// disk, that its real path does not escape `root` (or `realpath(root)`) via symlink.
 fn importEscapesRoot(a: Allocator, io: Io, root: []const u8, full: []const u8) Allocator.Error!bool {
-    if (!isBelow(root, full)) return true;
+    if (permission_paths.below(root, full) == null) return true;
     const real_full = Io.Dir.cwd().realPathFileAlloc(io, full, a) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
     };
     if (permission_paths.below(root, real_full) != null) return false;
     const real_root = Io.Dir.cwd().realPathFileAlloc(io, root, a) catch |e| switch (e) {
@@ -1131,15 +1146,6 @@ fn importEscapesRoot(a: Allocator, io: Io, root: []const u8, full: []const u8) A
         else => return true,
     };
     return permission_paths.below(real_root, real_full) == null;
-}
-
-fn isBelow(root: []const u8, file: []const u8) bool {
-    const match_prefix = if (builtin.os.tag.isDarwin())
-        std.ascii.startsWithIgnoreCase(file, root)
-    else
-        std.mem.startsWith(u8, file, root);
-    if (!match_prefix) return false;
-    return file.len == root.len or std.mem.endsWith(u8, root, "/") or file[root.len] == '/';
 }
 
 /// Tells file references from mentions such as `@someone`.
@@ -1841,4 +1847,43 @@ test "instructions: blocks symlink escapes in startup AGENTS.md and @import" {
     for (collected.loaded_paths) |p| {
         try std.testing.expect(std.mem.find(u8, p, "outside/secret") == null);
     }
+
+    // Passing user_root (or a subdir below user_root when home has `.git`) must not
+    // widen allowed_roots or @import roots into user_root or home.
+    try f.write("home/.git/HEAD", "");
+    try f.write("home/secret.md", "HOME_SECRET\n");
+    try f.write("home/.qoder/settings.json", "{\"apiKey\":\"FAKE\"}\n");
+    try f.write("home/.qoder/sub/AGENTS.md", "SUB_OK\n@../../secret.md\n");
+    try f.write("peek/placeholder.txt", "x");
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "home/.qoder/settings.json" }), try path.join(a, &.{ f.root, "peek/AGENTS.md" }), .{});
+    try f.write("peek2/placeholder.txt", "x");
+    try Io.Dir.cwd().symLink(std.testing.io, try path.join(a, &.{ f.root, "home/secret.md" }), try path.join(a, &.{ f.root, "peek2/AGENTS.md" }), .{});
+    const bounded = try collectDetailed(a, std.testing.io, .{
+        .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+        .cwd = try path.join(a, &.{ f.root, "ws" }),
+        .add_dirs = &.{
+            try path.join(a, &.{ f.root, "home/.qoder" }),
+            try path.join(a, &.{ f.root, "home/.qoder/sub" }),
+            try path.join(a, &.{ f.root, "peek" }),
+            try path.join(a, &.{ f.root, "peek2" }),
+        },
+        .user = false,
+        .project = true,
+        .warnings = &f.warnings,
+    });
+    const btext = bounded.instructions.?;
+    try std.testing.expect(std.mem.find(u8, btext, "SUB_OK") != null);
+    try std.testing.expect(std.mem.find(u8, btext, "HOME_SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, btext, "FAKE") == null);
+
+    // Invalid UTF-8 (failed read) must not be recorded in loaded_paths.
+    try f.write("bad-utf8/AGENTS.md", "\xff\xfe");
+    const bad = try collectDetailed(a, std.testing.io, .{
+        .user_root = try path.join(a, &.{ f.root, "home/.qoder" }),
+        .cwd = try path.join(a, &.{ f.root, "bad-utf8" }),
+        .user = false,
+        .project = true,
+        .warnings = &f.warnings,
+    });
+    try std.testing.expectEqual(@as(usize, 0), bad.loaded_paths.len);
 }

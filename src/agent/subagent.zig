@@ -1036,7 +1036,8 @@ const Child = struct {
         } else {
             var ignored: std.ArrayList([]const u8) = .empty; // `--resume` said it when the session was new
             const f = s.instruction_files;
-            x.ready.instructions = instructions.collect(a, io, .{ .user_root = f.user_root, .cwd = f.cwd, .config_dir_name = f.config_dir_name, .user = f.user, .project = f.project, .warnings = &ignored }) catch null;
+            const add_dirs = if (x.scope.?.workspace.write_roots.len > 1) x.scope.?.workspace.write_roots[1..] else &.{};
+            x.ready.instructions = instructions.collect(a, io, .{ .user_root = f.user_root, .cwd = f.cwd, .add_dirs = add_dirs, .config_dir_name = f.config_dir_name, .user = f.user, .project = f.project, .warnings = &ignored }) catch null;
         }
         return .{};
     }
