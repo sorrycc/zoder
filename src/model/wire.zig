@@ -146,13 +146,18 @@ test "wire: image limit applies across all four protocols and skips non-vision m
         try std.testing.expect(std.mem.find(u8, body, "IMG2") != null);
         try std.testing.expect(std.mem.find(u8, body, "IMG3") != null);
         try std.testing.expect(std.mem.find(u8, body, history.removed_image_placeholder) != null);
+        if (proto == .gemini) try std.testing.expect(std.mem.find(u8, body, "[image result omitted]") == null);
 
         // Ratio 0 keeps 3 images (only IMG0 is dropped).
         const body_zero = try encodeWithLimits(a, t.selection(), t.request(&conv), .{ .max_images = 3, .headroom_ratio = 0.0 });
         try std.testing.expect(std.mem.find(u8, body_zero, "IMG0") == null);
         try std.testing.expect(std.mem.find(u8, body_zero, "IMG2") != null);
         try std.testing.expect(std.mem.find(u8, body_zero, "IMG3") != null);
-        if (proto != .gemini) try std.testing.expect(std.mem.find(u8, body_zero, "IMG1") != null);
+        if (proto == .gemini) {
+            try std.testing.expect(std.mem.find(u8, body_zero, "[image result omitted]") != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, body_zero, "IMG1") != null);
+        }
 
         // Non-vision models skip image-limit trimming and emit non-vision placeholders instead.
         t.model.vision = false;

@@ -103,7 +103,7 @@ pub fn limitImages(arena: Allocator, messages: []const Message, limits: ImageLim
                 }
             },
             .tool_result => |r| {
-                if (r.content != .array) continue;
+                if (r.tool_use_id.len == 0 or r.content != .array) continue;
                 for (r.content.array.items) |item| {
                     if (!types.isImage(item)) continue;
                     retained += 1;
@@ -131,7 +131,7 @@ pub fn limitImages(arena: Allocator, messages: []const Message, limits: ImageLim
         var changed = false;
         for (m.blocks) |b| switch (b) {
             .tool_result => |r| {
-                if (remaining > 0 and r.content == .array) {
+                if (remaining > 0 and r.tool_use_id.len > 0 and r.content == .array) {
                     const has_img = for (r.content.array.items) |item| {
                         if (types.isImage(item)) break true;
                     } else false;
@@ -725,4 +725,17 @@ test "wire history: limitImages placeholders, tool results, and cache-stable pre
         const s2 = try json.stringify(a, lim52[i].blocks[0].tool_result.content);
         try std.testing.expectEqualStrings(s1, s2);
     }
+
+    // 5. Empty-id tool_result blocks (which wire encoders skip) do not consume image budget.
+    var empty_id_arr = json.emptyArray(a);
+    try json.push(&empty_id_arr, try testToolImage(a, 99));
+    const empty_id_input = [_]Message{.{ .role = .user, .blocks = &.{
+        .{ .tool_result = .{ .tool_use_id = "", .content = empty_id_arr } },
+        try testUrlImage(a, 0),
+        try testUrlImage(a, 1),
+    } }};
+    const empty_id_got = try limitImages(a, &empty_id_input, .{ .max_images = 2, .headroom_ratio = 0.0 });
+    try std.testing.expectEqual(@as(usize, 3), empty_id_got[0].blocks.len);
+    try std.testing.expectEqualStrings("https://example.test/img-0.png", empty_id_got[0].blocks[1].image.url);
+    try std.testing.expectEqualStrings("https://example.test/img-1.png", empty_id_got[0].blocks[2].image.url);
 }

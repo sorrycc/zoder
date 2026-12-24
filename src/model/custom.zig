@@ -316,6 +316,7 @@ const MockServer = struct {
     replies: []const Reply,
     hits: std.atomic.Value(u32) = .init(0),
     group: Io.Group = .init,
+    mutex: Io.Mutex = .init,
     last_body: ?[]u8 = null,
     gpa: ?Allocator = null,
 
@@ -330,7 +331,16 @@ const MockServer = struct {
     fn stop(m: *MockServer) void {
         m.group.cancel(m.io);
         m.server.deinit(m.io);
+        m.mutex.lockUncancelable(m.io);
+        defer m.mutex.unlock(m.io);
         if (m.last_body) |b| if (m.gpa) |g| g.free(b);
+        m.last_body = null;
+    }
+
+    fn lastBody(m: *MockServer) ?[]const u8 {
+        m.mutex.lockUncancelable(m.io);
+        defer m.mutex.unlock(m.io);
+        return m.last_body;
     }
 
     fn serve(m: *MockServer) Io.Cancelable!void {
@@ -363,6 +373,8 @@ const MockServer = struct {
             const buf = try g.alloc(u8, length);
             errdefer g.free(buf);
             try reader.interface.readSliceAll(buf);
+            m.mutex.lockUncancelable(m.io);
+            defer m.mutex.unlock(m.io);
             if (m.last_body) |old| g.free(old);
             m.last_body = buf;
         } else {
@@ -712,7 +724,7 @@ test "provider: request image limits honor env variables without mutating reques
     h.t.rt.pumpUntil(&h.done);
     while (h.t.rt.inflight > 0) h.t.rt.pumpOnce();
     try std.testing.expect(h.events.items[h.events.items.len - 1] == .message_complete);
-    const body = h.mock.last_body.?;
+    const body = h.mock.lastBody().?;
     try std.testing.expect(std.mem.find(u8, body, "AAA0") == null);
     try std.testing.expect(std.mem.find(u8, body, "AAA1") == null);
     try std.testing.expect(std.mem.find(u8, body, "AAA2") != null);
