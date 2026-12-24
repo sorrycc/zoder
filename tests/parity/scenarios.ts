@@ -30,6 +30,10 @@ export interface Scenario {
   requests?: number;
   /** Paths of intended differences, each explained in ALLOWED_DIFFS.md. */
   differs?: string[];
+  /** Expected exit code of `qodercli-zig` when `'exit'` is in `differs`. */
+  zigExit?: number;
+  /** Extra assertions on the normalized `qodercli-zig` outcome when `differs` skips QC comparison. */
+  zigCheck?: (zig: { exit: number | null; stdout: any; stderr: string; requests: any[]; opening: string[] }) => string[];
   /** Starts of prompt lines that only this scenario leaves out. */
   omitted?: string[];
   /** Takes many seconds on both sides; started first. */
@@ -69,6 +73,7 @@ const helloClaude: Reply = { body: messages.start() + messages.text(0, 'hello') 
 const helloGoogle: Reply = { body: gemini.parts([{ text: 'hello' }], 'STOP') };
 const helloResponses: Reply = { body: responses.start() + responses.text(0, 'hello') + responses.end() };
 const png16 = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR42mP4z8CAFeEQ/s8wqmFUw/DVAACR6v8BNLV1nQAAAABJRU5ErkJggg==';
+const jpeg11 = '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAALAAsDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCPAEVpf//Z';
 const imageMaxRawBytes = (5 * 1024 * 1024 * 3) / 4; // 3,932,160 raw bytes -> 5 MiB base64
 const sizedPngBase64 = (size: number) => {
   const raw = Buffer.from(png16, 'base64');
@@ -84,6 +89,29 @@ const sizedPngBase64 = (size: number) => {
   return Buffer.concat([raw.subarray(0, raw.length - 12), chunk, raw.subarray(raw.length - 12)]).toString('base64');
 };
 const writePng = (name: string) => `python3 -c "import base64; open('${name}','wb').write(base64.b64decode('${png16}'))"`;
+const writeTruncPng = (name: string) => `python3 -c "import base64; open('${name}','wb').write(base64.b64decode('${png16}')[:-12])"`;
+const writeHalfJpeg = (name: string) => `python3 -c "import base64; b = base64.b64decode('${jpeg11}'); open('${name}','wb').write(b[:len(b)//2])"`;
+const writeTrailingImages =
+  `python3 -c "import base64; open('png_tail.png','wb').write(base64.b64decode('${png16}') + b'clipboard footer'); open('cam_tail.jpg','wb').write(base64.b64decode('${jpeg11}') + b'\\x00\\x00ftypmp42CAMERA')"`;
+const writeOldRefusedSession = (sid: string) =>
+  `python3 -c "import json, os, re, pathlib; cwd = os.getcwd(); enc = re.sub(r'[^A-Za-z0-9]', '-', cwd); rec = {'type':'user','message':{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/png','data':'iVBORw0KGgo='}},{'type':'text','text':'old photo'}]},'uuid':'11111111-1111-4111-8111-111111111111','parentUuid':None,'timestamp':'2026-01-02T03:04:05.000Z','isSidechain':False,'cwd':cwd,'sessionId':'${sid}','userType':'external','entrypoint':'cli','version':'1.5.0'}; ans = {'type':'assistant','message':{'id':'m0','type':'message','role':'assistant','model':'m1','content':[{'type':'text','text':'prior'}],'stop_reason':'end_turn','stop_sequence':None},'uuid':'22222222-2222-4222-8222-222222222222','parentUuid':'11111111-1111-4111-8111-111111111111','timestamp':'2026-01-02T03:04:06.000Z','isSidechain':False,'cwd':cwd,'sessionId':'${sid}','userType':'external','entrypoint':'cli','version':'1.5.0'}; [((p := pathlib.Path(os.environ['HOME']) / root / 'projects' / enc), p.mkdir(parents=True, exist_ok=True), (p / '${sid}.jsonl').write_text(json.dumps(rec) + '\\n' + json.dumps(ans) + '\\n')) for root in ('.qoder', '.qodercli-zig')]"`;
+const refusedImage400 = (msg = 'Could not process image') => httpError(400, { type: 'invalid_request_error', message: msg });
+const checkOmittedRecovery = (expectedRequests: number, opts: { warn?: boolean; systemFrame?: boolean; placeholderReqIndices?: number[]; noImageReqIndices?: number[] } = {}) =>
+  (zig: { stdout: any; stderr: string; requests: any[] }): string[] => {
+    const errs: string[] = [];
+    if (zig.requests.length !== expectedRequests) errs.push(`zig sent ${zig.requests.length} requests, expected ${expectedRequests}`);
+    if (opts.warn !== false && !zig.stderr.includes('omitted')) errs.push(`zig stderr missing omitted-image warning: ${JSON.stringify(zig.stderr)}`);
+    if (opts.systemFrame !== false && !zig.stdout.some((f: any) => f.type === 'system' && f.subtype === 'image_omitted')) errs.push('zig stdout missing system/image_omitted frame');
+    for (const idx of opts.placeholderReqIndices ?? []) {
+      const text = JSON.stringify(zig.requests[idx]?.body ?? {});
+      if (!text.includes('[Image omitted: the model provider rejected image content')) errs.push(`zig request[${idx}] missing omitted-image placeholder`);
+    }
+    for (const idx of opts.noImageReqIndices ?? []) {
+      const text = JSON.stringify(zig.requests[idx]?.body ?? {});
+      if (text.includes(png16) || text.includes('iVBORw0KGgo=')) errs.push(`zig request[${idx}] still contains refused image base64`);
+    }
+    return errs;
+  };
 const writeSizedPng = (name: string, size: number) =>
   `python3 -c "import base64, struct, zlib; raw = base64.b64decode('${png16}'); pad = ${size} - len(raw) - 14; data = b'k\\x00' + b'A' * pad; chunk = struct.pack('>I', len(data)) + b'tEXt' + data + struct.pack('>I', zlib.crc32(b'tEXt' + data) & 0xffffffff); out = raw[:-12] + chunk + raw[-12:]; assert len(out) == ${size}; open('${name}', 'wb').write(out)"`;
 const visionModel = { models: [{ model: 'm1', capabilities: { vision: true } }] };
@@ -945,6 +973,73 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     differs: [...counts(9), 'stdout[13].usage.input_tokens', 'stdout[13].usage.output_tokens'],
     then: [['-p', 'second', '--resume', sessionId], ['-p', '/compact', '--resume', sessionId], ['-p', 'third', '--resume', sessionId]],
     replies: [hello, say('two'), say('<summary>saw pic</summary>'), say('three')], exit: 0, requests: 4 },
+  // ---- corrupt & refused images (I1)
+  { name: 'read-image-corrupt', provider: visionModel, setup: `${writeTruncPng('trunc.png')} && ${writeHalfJpeg('half.jpg')}`, args: ['-p', 'hi'],
+    replies: [use(['Read', { file_path: '<ws>/trunc.png' }], ['Read', { file_path: '<ws>/half.jpg' }]), hello], exit: 0,
+    differs: ['stdout[3].message.content[0].content', 'stdout[3].tool_use_result', 'stdout[4].message.content[0].content', 'stdout[4].tool_use_result', 'request[1].body.messages[3].content', 'request[1].body.messages[4].content'] },
+  { name: 'at-image-corrupt', provider: visionModel, setup: `${writeTruncPng('trunc.png')} && ${writeHalfJpeg('half.jpg')}`, args: ['-p', 'check @trunc.png @half.jpg'],
+    replies: [hello], exit: 0, differs: ['request[0].body.messages[1].content[6].text'] },
+  { name: 'attachment-image-corrupt', provider: visionModel, setup: writeHalfJpeg('half.jpg'), args: ['-p', 'check', '--attachment', 'half.jpg'],
+    replies: [hello], exit: 0, differs: ['request[0].body.messages[1].content[5].text'] },
+  { name: 'stream-input-image-corrupt', provider: visionModel, args: streamIn,
+    stdin: user([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }, { type: 'text', text: 'hi' }]),
+    replies: [hello], exit: 1, requests: 0 },
+  { name: 'mcp-image-corrupt', provider: visionModel, args: ['-p', 'hi', '--yolo'],
+    settings: { ...eager, mcpServers: { t: fake('names=picture', 'corrupt-picture') } },
+    replies: [use(['mcp__t__picture', {}]), hello], exit: 0,
+    differs: ['stderr', 'stdout[2].message.content[0].content', 'stdout[2].tool_use_result[0].text', 'request[1].body.messages[3].content'] },
+  { name: 'image-trailing-data', provider: visionModel, setup: writeTrailingImages,
+    args: ['-p', 'describe', '--attachment', 'png_tail.png', '--attachment', 'cam_tail.jpg'], replies: [hello], exit: 0 },
+  { name: 'image-unrelated-400', provider: visionModel, setup: writePng('pic.png'),
+    args: ['-p', 'describe', '--attachment', 'pic.png'],
+    replies: [httpError(400, { message: 'Invalid parameter: temperature must be between 0 and 2' })], exit: 1, requests: 1 },
+  { name: 'image-refused-400-user', provider: visionModel, setup: writePng('pic.png'),
+    args: ['-p', 'first', '--attachment', 'pic.png'],
+    replies: [refusedImage400(), hello],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(2, { placeholderReqIndices: [1], noImageReqIndices: [1] }) },
+  { name: 'image-refused-400-user-resume', provider: visionModel, setup: writePng('pic.png'),
+    args: ['-p', 'first', '--attachment', 'pic.png', '--session-id', sessionId],
+    then: [['-p', 'second', '--continue']],
+    replies: [refusedImage400(), hello, say('two')],
+    exit: 0, zigExit: 0, differs: ['opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(3, { placeholderReqIndices: [1, 2], noImageReqIndices: [1, 2] }) },
+  { name: 'image-refused-400-tool', provider: visionModel, setup: writePng('pic.png'),
+    args: ['-p', 'hi'],
+    replies: [use(['Read', { file_path: '<ws>/pic.png' }]), refusedImage400(), hello],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(3, { placeholderReqIndices: [2], noImageReqIndices: [2] }) },
+  { name: 'image-refused-400-mcp', provider: visionModel, args: ['-p', 'hi', '--yolo'],
+    settings: { ...eager, mcpServers: { t: fake('names=picture') } },
+    replies: [use(['mcp__t__picture', {}]), refusedImage400(), hello],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(3, { placeholderReqIndices: [2], noImageReqIndices: [2] }) },
+  { name: 'image-refused-400-anthropic', provider: { ...claude, ...visionModel }, args: streamIn,
+    stdin: user([imgBlock, { type: 'text', text: 'what?' }]),
+    replies: [refusedImage400('Could not process image'), helloClaude],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(2, { placeholderReqIndices: [1], noImageReqIndices: [1] }) },
+  { name: 'image-refused-400-responses', provider: { ...gpt, ...visionModel }, args: streamIn,
+    stdin: user([imgBlock, { type: 'text', text: 'what?' }]),
+    replies: [refusedImage400("Invalid value for 'input_image'"), helloResponses],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(2, { placeholderReqIndices: [1], noImageReqIndices: [1] }) },
+  { name: 'image-refused-400-gemini', provider: { ...google, ...visionModel }, args: streamIn,
+    stdin: user([imgBlock, { type: 'text', text: 'what?' }]),
+    replies: [refusedImage400('Unable to process input image'), helloGoogle],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(2, { placeholderReqIndices: [1], noImageReqIndices: [1] }) },
+  { name: 'image-refused-413-chat', provider: visionModel, args: streamIn,
+    stdin: user([imgBlock, { type: 'text', text: 'what?' }]),
+    replies: [httpError(413, { message: 'Request Entity Too Large' }), hello],
+    exit: 1, zigExit: 0, differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(2, { placeholderReqIndices: [1], noImageReqIndices: [1] }) },
+  { name: 'image-refused-old-session', provider: visionModel, setup: writeOldRefusedSession(sessionId),
+    args: ['-p', 'follow up', '--resume', sessionId],
+    then: [['-p', 'third turn', '--resume', sessionId]],
+    replies: [refusedImage400(), hello, say('third')],
+    exit: 0, zigExit: 0, differs: ['opening', 'stdout', 'stderr', 'request'],
+    zigCheck: checkOmittedRecovery(3, { placeholderReqIndices: [1, 2], noImageReqIndices: [1, 2] }) },
   // ---- Task list tools (TaskCreate, TaskGet, TaskList, TaskUpdate)
   { name: 'task-list-basic', args: ['-p', 'create tasks'],
     replies: [

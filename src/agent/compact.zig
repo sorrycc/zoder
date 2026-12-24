@@ -11,6 +11,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const ids = @import("../base/ids.zig");
 const c = @import("../runtime/contracts.zig");
+const recovery = @import("../runtime/recovery.zig");
 const types = @import("../model/types.zig");
 const history = @import("../model/history.zig");
 const tokens = @import("../model/tokens.zig");
@@ -290,7 +291,7 @@ fn contextBlocks(a: Allocator, messages: []const Message) Allocator.Error![]cons
     while (i < blocks.len and blocks[i] == .text) : (i += 1) {
         const text = blocks[i].text.text;
         if (std.mem.startsWith(u8, text, attachments.tool_pair_prefix)) {
-            if (i + 1 < blocks.len and blocks[i + 1] == .image) {
+            if (i + 1 < blocks.len and (blocks[i + 1] == .image or (blocks[i + 1] == .text and std.mem.eql(u8, blocks[i + 1].text.text, recovery.omitted_image_placeholder)))) {
                 i += 1;
                 if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.image_source_prefix)) i += 1;
             } else if (i + 1 < blocks.len and blocks[i + 1] == .text and std.mem.startsWith(u8, blocks[i + 1].text.text, attachments.truncated_note_prefix)) {
@@ -316,53 +317,10 @@ pub fn mentions(messages: []const Message, text: []const u8) bool {
     return false;
 }
 
-fn hasImages(messages: []const Message) bool {
-    for (messages) |m| if (m.role == .user) for (m.blocks) |b| switch (b) {
-        .image => return true,
-        .tool_result => |r| if (r.content == .array) for (r.content.array.items) |x| if (types.isImage(x)) return true,
-        else => {},
-    };
-    return false;
-}
-
 /// Replaces inline images with `[image]` in the compaction summary request,
 /// matching QC `stripInlineDataForCompaction`.
 fn stripImages(a: Allocator, messages: []const Message) Allocator.Error![]const Message {
-    var out = try a.alloc(Message, messages.len);
-    for (messages, 0..) |m, mi| {
-        if (m.role != .user) {
-            out[mi] = m;
-            continue;
-        }
-        var blocks = try a.alloc(Block, m.blocks.len);
-        for (m.blocks, 0..) |b, bi| {
-            blocks[bi] = switch (b) {
-                .image => .{ .text = .{ .text = image_placeholder } },
-                .tool_result => |r| blk: {
-                    if (r.content != .array) break :blk b;
-                    var has = false;
-                    for (r.content.array.items) |x| if (types.isImage(x)) {
-                        has = true;
-                        break;
-                    };
-                    if (!has) break :blk b;
-                    var list = json.emptyArray(a);
-                    for (r.content.array.items) |x| try json.push(&list, if (types.isImage(x))
-                        try json.object(a, .{ .type = "text", .text = image_placeholder })
-                    else
-                        x);
-                    var copy = r;
-                    copy.content = list;
-                    break :blk .{ .tool_result = copy };
-                },
-                else => b,
-            };
-        }
-        var copy = m;
-        copy.blocks = blocks;
-        out[mi] = copy;
-    }
-    return out;
+    return history.stripImages(a, messages, image_placeholder);
 }
 
 fn textMessage(a: Allocator, text: []const u8) Allocator.Error!Message {
@@ -421,6 +379,8 @@ pub const Compactor = struct {
             req.messages = dropRounds(req.arena.?, req.messages, s.dropped_rounds) catch
                 return cont.func(cont.ctx, rt, .{ .fail = .{ .kind = .unknown, .message = "Out of memory." } });
         }
+        // Do not auto-compact or double-count turns while a recovery retry is in flight.
+        if (req.recovering) return cont.func(cont.ctx, rt, .proceed);
         const sel = req.selection orelse return cont.func(cont.ctx, rt, .proceed);
         const model = std.hash.Wyhash.hash(0, sel.model.key);
         if (s.fingerprint != model) {
@@ -465,7 +425,7 @@ pub const Compactor = struct {
     fn moreRounds(m: *Compactor, a: Allocator, scope: *const c.Scope, e: types.ModelError) Allocator.Error!usize {
         const dropped = scope.compaction.dropped_rounds;
         const provider = if (scope.selection) |s| s.provider.id else std.mem.sliceTo(scope.model_key, '/');
-        const all = try history.normalize(a, try m.log.vtable.messages(m.log.ptr, a, null), provider);
+        const all = try history.normalize(a, try m.log.messagesFor(a, null, scope.recovery), provider);
         const starts = try rounds(a, all);
         if (dropped >= starts.len) return 0;
         const rest = all[starts[dropped]..];
@@ -554,7 +514,7 @@ const Job = struct {
         const a = j.arena.allocator();
         j.extra = try a.dupe(u8, extra);
         const log = j.m.log;
-        j.all = try log.vtable.messages(log.ptr, a, null);
+        j.all = try log.messagesFor(a, null, j.scope.recovery);
         const nothing = lastAnswer(j.all) == null;
         j.announce(!nothing or j.trigger == .manual);
         if (nothing) return j.finish(.nothing);
@@ -691,7 +651,7 @@ const Job = struct {
         if (j.canceled()) return j.finish(.canceled);
         const a = j.arena.allocator();
         if (j.failure) |e| {
-            if (!j.strip_images and (e.kind == .prompt_too_long or e.kind == .invalid_request) and hasImages(j.request.messages)) {
+            if (!j.strip_images and (e.kind == .prompt_too_long or recovery.isImageRefusalError(e)) and history.hasImages(j.request.messages)) {
                 j.strip_images = true;
                 return j.ask();
             }

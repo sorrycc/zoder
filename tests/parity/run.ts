@@ -174,12 +174,14 @@ await Promise.all(
         if (binary !== '-') {
           const zig = await runSide(s, 'zig');
           if (dump) writeFileSync(join(dump, `${s.name}.zig.json`), JSON.stringify(zig, null, 1));
-          diff(qc.exit, zig.exit, 'exit', problems);
+          diff(qc.exit, zig.exit, 'exit', problems, s.differs);
+          if (s.zigExit !== undefined && zig.exit !== s.zigExit) problems.push(`zig exit ${zig.exit}, scenario expects ${s.zigExit}`);
           diff(qc.opening, zig.opening, 'opening', problems, s.differs);
           diff(qc.stdout, zig.stdout, 'stdout', problems, s.differs);
           diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
           const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);
           diff(bare(qc), bare(zig), 'request', problems, s.differs);
+          if (s.zigCheck) problems.push(...s.zigCheck(zig));
           // One line per conversation is enough.
           const known = new Set<string>();
           for (const [i, r] of qc.requests.entries()) {

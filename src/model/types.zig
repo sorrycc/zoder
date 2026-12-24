@@ -204,6 +204,9 @@ pub const Request = struct {
     selection: ?*const Selection = null,
     /// For what those hooks add; lives as long as the request.
     arena: ?Allocator = null,
+    /// True while retrying with an uncommitted recovery projection (I1/N3);
+    /// before_request compaction must not run on this retry.
+    recovering: bool = false,
 };
 
 pub const Delta = union(enum) {
@@ -264,6 +267,12 @@ pub const ModelError = struct {
     status: ?u16 = null,
     /// Copied to `result.error_message`.
     provider_message: ?[]const u8 = null,
+    /// Parsed provider error text (from JSON `error.message` or plain-text body),
+    /// kept separate from `provider_message` so recovery classifiers never scan
+    /// raw JSON debug payloads.
+    detail: ?[]const u8 = null,
+    /// Parsed `error.param` from provider JSON error envelopes, when present.
+    error_param: ?[]const u8 = null,
     /// Why a stream stopped, for the reminder sent with the next request.
     interruption: Interruption = .other,
     /// Set when output was already delivered.
@@ -277,6 +286,8 @@ pub const ModelError = struct {
             .code = if (e.code) |s| try a.dupe(u8, s) else null,
             .status = e.status,
             .provider_message = if (e.provider_message) |s| try a.dupe(u8, s) else null,
+            .detail = if (e.detail) |s| try a.dupe(u8, s) else null,
+            .error_param = if (e.error_param) |s| try a.dupe(u8, s) else null,
         };
     }
 };

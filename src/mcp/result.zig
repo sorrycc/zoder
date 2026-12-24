@@ -122,6 +122,7 @@ fn image(a: Allocator, o: Options, data: []const u8, mime: []const u8, label: []
         .ok => |v| v,
         .invalid_base64 => return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, if (known) "invalid base64 data" else "unsupported image type" })),
         .not_an_image => return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, if (known) "the data is not an image" else "unsupported image type" })),
+        .corrupt => |why| return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, if (known) why else "unsupported image type" })),
         .too_large => |size| return textBlock(a, try std.fmt.allocPrint(a, "[{s} from tool '{s}' (mime-type: {s}) could not be processed: {s}]", .{ label, o.tool, mime, try image_mod.tooLargeDetail(a, size) })),
     };
     return image_mod.toJsonBlock(a, img);
@@ -316,7 +317,7 @@ test "mcp result: blocks" {
     const audio = (try of(a, o, "{\"content\":[{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"aGVsbG8=\"}]}")).content.string;
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "[Audio from s] Binary content (audio/wav, 5 bytes) saved to {s}-0.wav", .{file}), audio);
     try testing.expectEqualStrings("hello", util.readFile(a, io, try std.fmt.allocPrint(a, "{s}-0.wav", .{file}), 100).?);
-    const mixed = try of(a, o, "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"},{\"type\":\"resource_link\",\"name\":\"n\",\"uri\":\"u\"},{\"type\":\"image\",\"mimeType\":\"image/tiff\",\"data\":\"\"},{\"type\":\"nope\"}]}");
+    const mixed = try of(a, o, "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ image_mod.test_png_b64 ++ "\"},{\"type\":\"resource_link\",\"name\":\"n\",\"uri\":\"u\"},{\"type\":\"image\",\"mimeType\":\"image/tiff\",\"data\":\"\"},{\"type\":\"nope\"}]}");
     try testing.expectEqual(2, mixed.content.array.items.len);
     try testing.expectEqual(3, mixed.structured.?.array.items.len);
     try testing.expectEqualStrings("[Resource link: n] u\n[image from tool 't' (mime-type: image/tiff) could not be processed: unsupported image type]", json.str(mixed.content.array.items[0], "text"));
@@ -328,13 +329,22 @@ test "mcp result: pictures that a model would refuse" {
     defer arena.deinit();
     const a = arena.allocator();
     const o: Options = .{ .server = "s", .tool = "t", .file = null };
+    const url_jpeg = try a.dupe(u8, image_mod.test_jpeg_b64);
+    for (url_jpeg) |*ch| switch (ch.*) {
+        '+' => ch.* = '-',
+        '/' => ch.* = '_',
+        else => {},
+    };
+    const split_png = try std.fmt.allocPrint(a, "{s}\\r\\n{s}", .{ image_mod.test_png_b64[0..12], std.mem.trimEnd(u8, image_mod.test_png_b64[12..], "=") });
     const Case = struct { []const u8, []const u8, []const u8 };
     for ([_]Case{
-        .{ "iVBORw0KGgo=", "image/png", "image/png iVBORw0KGgo=" },
+        .{ image_mod.test_png_b64, "image/png", "image/png " ++ image_mod.test_png_b64 },
         // Line breaks, no padding, the wrong type.
-        .{ "iVBORw\\r\\n0KGgo", "image/png", "image/png iVBORw0KGgo=" },
-        .{ "_9j_4A", "image/png", "image/jpeg /9j/4A==" },
-        .{ "_9j_4A", "image/jpg", "image/jpeg /9j/4A==" },
+        .{ split_png, "image/png", "image/png " ++ image_mod.test_png_b64 },
+        .{ std.mem.trimEnd(u8, url_jpeg, "="), "image/png", "image/jpeg " ++ image_mod.test_jpeg_b64 },
+        .{ std.mem.trimEnd(u8, url_jpeg, "="), "image/jpg", "image/jpeg " ++ image_mod.test_jpeg_b64 },
+        .{ "iVBORw0KGgo=", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: invalid PNG structure (missing initial IHDR chunk)]" },
+        .{ "_9j_4A", "image/jpeg", "[image from tool 't' (mime-type: image/jpeg) could not be processed: incomplete JPEG image (truncated segment length)]" },
         .{ "data:image/png;base64,iVBORw0KGgo=", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: invalid base64 data]" },
         .{ "aGVsbG8=", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: the data is not an image]" },
         .{ "", "image/png", "[image from tool 't' (mime-type: image/png) could not be processed: invalid base64 data]" },
@@ -355,13 +365,9 @@ test "mcp result: image size limit boundary for image and resource blocks" {
     const a = arena.allocator();
     const o: Options = .{ .server = "s", .tool = "shot", .file = null };
 
-    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
-    @memset(buf, 0);
-    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
-
-    const b64_below = try image_mod.encodeBase64(a, buf[0 .. image_mod.max_raw_bytes - 1]);
-    const b64_exact = try image_mod.encodeBase64(a, buf[0..image_mod.max_raw_bytes]);
-    const b64_over = try image_mod.encodeBase64(a, buf);
+    const b64_below = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1));
+    const b64_exact = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes));
+    const b64_over = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
 
     for ([_][]const u8{ b64_below, b64_exact }) |d| {
         const v = try json.object(a, .{ .content = .{.{ .type = "image", .data = d, .mimeType = "image/png" }} });

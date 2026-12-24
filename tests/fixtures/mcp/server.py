@@ -239,7 +239,8 @@ class Fake:
         if name == "structured":
             return {"content": [text("plain"), {"type": "image", "mimeType": "image/png", "data": PNG}], "structuredContent": {"b": 1, "a": [True, None]}}
         if name == "picture":
-            return {"content": [{"type": "image", "mimeType": "image/png", "data": PNG}]}
+            data = base64.b64encode(base64.b64decode(PNG)[:-12]).decode() if "corrupt-picture" in self.on else PNG
+            return {"content": [{"type": "image", "mimeType": "image/png", "data": data}]}
         if name == "mixed":
             blob = base64.b64encode(b"\x00\x01\x02 bytes").decode()
             return {"content": [

@@ -45,7 +45,8 @@ pub fn emit(e: *Emitter, scope: *const c.Scope, f: c.Frame) void {
         .init => e.announced = true,
         .user_replay => {},
         else => if (e.announced) if (e.before_messages) |x| {
-            const other = f == .system and !std.mem.eql(u8, json.str(f.system, "subtype"), "compact_boundary");
+            const sub = if (f == .system) json.str(f.system, "subtype") else "";
+            const other = f == .system and !std.mem.eql(u8, sub, "compact_boundary") and !std.mem.eql(u8, sub, "image_omitted");
             if (!other) {
                 e.before_messages = null;
                 x.func(x.ptr);

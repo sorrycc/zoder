@@ -22,6 +22,7 @@ pub const Cancel = @import("runtime/Cancel.zig");
 pub const Runtime = @import("runtime/Runtime.zig");
 pub const registry = @import("runtime/registry.zig");
 pub const contracts = @import("runtime/contracts.zig");
+pub const recovery = @import("runtime/recovery.zig");
 pub const Scope = @import("runtime/Scope.zig");
 pub const types = @import("model/types.zig");
 pub const select = @import("model/select.zig");

@@ -73,6 +73,7 @@ fn decodeImageBlock(arena: Allocator, data: []const u8) Allocator.Error!ParsedIm
         .ok => |img| .{ .ok = .{ .base64 = .{ .media_type = img.media_type, .data = img.base64 } } },
         .invalid_base64 => .{ .problem = "Unable to attach image: invalid base64 image data." },
         .not_an_image => .{ .problem = "Unable to attach image: unsupported or corrupt image (expected PNG, JPEG, GIF, or WebP)." },
+        .corrupt => |why| .{ .problem = try std.fmt.allocPrint(arena, "Unable to attach image because it could not be decoded completely or read from its source. Export the original image as a new JPEG or PNG file and try again. Image processing error: Unable to read image: {s}. Use a valid image file before retrying.", .{why}) },
         .too_large => |size| .{ .problem = try std.fmt.allocPrint(arena, "Unable to attach image: {s}", .{try image_mod.tooLargeDetail(arena, size)}) },
     };
 }
@@ -269,13 +270,14 @@ test "headless input: lines" {
     for ([_][]const u8{ "{", "x", "{}}", "\xff" }) |s| try std.testing.expect(try parseLine(a, s) == .malformed);
     const two = (try parseLine(a, " {\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"a\"},\"b\"]}} ")).user;
     try std.testing.expectEqualStrings("b", two[1].text.text);
-    const png_line = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"iVBORw0KGgo=\"}}]}}";
+    const png_line = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"" ++ image_mod.test_png_b64 ++ "\"}}]}}";
     const img_blocks = (try parseLine(a, png_line)).user;
     try std.testing.expectEqualStrings("image/png", img_blocks[0].image.base64.media_type);
-    try std.testing.expectEqualStrings("iVBORw0KGgo=", img_blocks[0].image.base64.data);
+    try std.testing.expectEqualStrings(image_mod.test_png_b64, img_blocks[0].image.base64.data);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\"}]}}")) == .image_error);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}]}}")) == .image_error);
-    const data_url_upper = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"DATA:image/png;BASE64,iVBORw0KGgo=\"}}]}}")).user;
+    try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}}")) == .image_error);
+    const data_url_upper = (try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"DATA:image/png;BASE64," ++ image_mod.test_png_b64 ++ "\"}}]}}")).user;
     try std.testing.expectEqualStrings("image/png", data_url_upper[0].image.base64.media_type);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"data:text/plain,foo;base64,iVBORw0KGgo=\"}}]}}")) == .image_error);
     try std.testing.expect((try parseLine(a, "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"file:///etc/passwd\"}}]}}")) == .image_error);
@@ -290,13 +292,9 @@ test "headless input: image size limit boundary for base64 and data URLs" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
-    @memset(buf, 0);
-    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
-
-    const b64_below = try image_mod.encodeBase64(a, buf[0 .. image_mod.max_raw_bytes - 1]);
-    const b64_exact = try image_mod.encodeBase64(a, buf[0..image_mod.max_raw_bytes]);
-    const b64_over = try image_mod.encodeBase64(a, buf);
+    const b64_below = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1));
+    const b64_exact = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes));
+    const b64_over = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
 
     // Base64 source: below and exact succeed; over fails with size, limit, and resize hint.
     for ([_][]const u8{ b64_below, b64_exact }) |d| {

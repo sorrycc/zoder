@@ -1236,6 +1236,7 @@ pub const Session = struct {
         s.finish(.{
             .outcome = .err,
             .not_started = true,
+            .refused = true,
             .terminal = "image_processing_failed",
             .err = .{ .kind = .invalid_request, .code = "IMAGE_PROCESSING_FAILED", .message = message },
         });

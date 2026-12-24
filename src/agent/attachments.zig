@@ -364,6 +364,14 @@ pub fn collect(a: Allocator, io: Io, opts: CollectOptions) Allocator.Error!Resul
                     )));
                     continue;
                 },
+                .corrupt => |why| {
+                    try blocks.append(a, textBlock(try std.fmt.allocPrint(
+                        a,
+                        invalid_image_prefix ++ "{s}` was not attached because its pixel data could not be decoded completely. Ask the user to export the original image as a new JPEG or PNG file before trying again. Image processing error: Unable to read image: {s}. Use a valid image file before retrying.\n",
+                        .{ m.path, why },
+                    )));
+                    continue;
+                },
                 .not_an_image => {
                     try blocks.append(a, textBlock(try std.fmt.allocPrint(
                         a,
@@ -807,7 +815,7 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
     try tmp.dir.createDirPath(io, "home");
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/secret.md", .data = "PINEAPPLE-77\nline2\nline3" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/docs/other.txt", .data = "visible" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/photo.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/photo.png", .data = (try image_mod.decodeBase64(a, image_mod.test_png_b64)).? });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/corrupt.png", .data = "not a png" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/spec.pdf", .data = "%PDF-1.4" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/big.pdf", .data = "%PDF-1.4" });
@@ -929,17 +937,14 @@ test "attachments: files, directories, limits, unsupported, and permissions" {
 
     // Image size boundary: max_raw_bytes - 1 and max_raw_bytes attach; max_raw_bytes + 1
     // produces a too-large note (not a decode failure) starting with invalid_image_prefix.
-    const img_buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
-    @memset(img_buf, 0);
-    @memcpy(img_buf[0..8], "\x89PNG\r\n\x1a\n");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/below.png", .data = img_buf[0 .. image_mod.max_raw_bytes - 1] });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/exact.png", .data = img_buf[0..image_mod.max_raw_bytes] });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ws/over.png", .data = img_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/below.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/exact.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/over.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1) });
     const sized_imgs = try runOne(a, io, engine, scope, home, "@below.png @exact.png @over.png");
-    try std.testing.expectEqual(5, sized_imgs.blocks.len);
+    try std.testing.expectEqual(7, sized_imgs.blocks.len);
     try std.testing.expectEqualStrings("image/png", sized_imgs.blocks[1].image.base64.media_type);
-    try std.testing.expectEqual(@as(usize, 5 << 20), sized_imgs.blocks[3].image.base64.data.len);
-    const over_note = sized_imgs.blocks[4].text.text;
+    try std.testing.expectEqual(@as(usize, 5 << 20), sized_imgs.blocks[4].image.base64.data.len);
+    const over_note = sized_imgs.blocks[6].text.text;
     try std.testing.expect(std.mem.startsWith(u8, over_note, invalid_image_prefix));
     try std.testing.expect(std.mem.find(u8, over_note, "pixel data could not be decoded") == null);
     try std.testing.expect(std.mem.find(u8, over_note, "3,932,161 bytes") != null);

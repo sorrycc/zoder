@@ -53,6 +53,9 @@ pub fn describe(arena: Allocator, failure: Failure, api_key: []const u8) Allocat
                 .kind = promptKind(kind, body.message orelse s.message),
                 .message = if (missing) try std.fmt.allocPrint(arena, "{s}: {s}", .{ s.message, body.message.? }) else s.message,
                 .code = code,
+                .status = s.status,
+                .detail = body.message orelse plainTextDetail(s.message),
+                .error_param = body.param,
             };
         },
         .malformed => |m| .{ .kind = .protocol, .message = m, .code = provider_code, .provider_message = m },
@@ -72,8 +75,18 @@ pub fn describe(arena: Allocator, failure: Failure, api_key: []const u8) Allocat
     if (e.kind == .rate_limited) e.interruption = .rate_limited;
     e.message = try redact(arena, e.message, api_key);
     if (e.provider_message) |m| e.provider_message = try redact(arena, m, api_key);
+    if (e.detail) |m| e.detail = try redact(arena, m, api_key);
+    if (e.error_param) |m| e.error_param = try redact(arena, m, api_key);
     if (e.code) |c| e.code = try redact(arena, c, api_key);
     return e;
+}
+
+fn plainTextDetail(raw: []const u8) ?[]const u8 {
+    const trimmed = util.trimSpace(raw);
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] == '{' or trimmed[0] == '[' or trimmed[0] == '<') return null;
+    if (std.mem.findAny(u8, trimmed, "\r\n{}") != null) return null;
+    return trimmed;
 }
 
 fn describeHttp(arena: Allocator, operation: []const u8, status: u16, raw: []const u8, api_key: []const u8) Allocator.Error!ModelError {
@@ -89,7 +102,14 @@ fn describeHttp(arena: Allocator, operation: []const u8, status: u16, raw: []con
     if (body.message) |m| if (m.len > 0 and std.mem.find(u8, message, m) == null) {
         message = try std.fmt.allocPrint(arena, "{s}: {s}", .{ message, m });
     };
-    var e: ModelError = .{ .kind = kind, .message = message, .code = body.code, .status = status };
+    var e: ModelError = .{
+        .kind = kind,
+        .message = message,
+        .code = body.code,
+        .status = status,
+        .detail = body.message orelse plainTextDetail(shown),
+        .error_param = body.param,
+    };
     if (body.code == null) switch (status) {
         400, 403, 404, 405, 502 => {
             e.code = provider_code;
@@ -120,16 +140,26 @@ pub fn cutChars(s: []const u8, max: usize) []const u8 {
     return s;
 }
 
-const Body = struct { code: ?[]const u8 = null, message: ?[]const u8 = null };
+const Body = struct { code: ?[]const u8 = null, message: ?[]const u8 = null, param: ?[]const u8 = null };
 
 fn parseBody(arena: Allocator, text: []const u8) Body {
     if (text.len == 0) return .{};
-    const root = json.parseOrNull(arena, text) orelse return .{};
-    if (root != .object) return .{};
+    const parsed = json.parseOrNull(arena, text) orelse return .{};
+    // Gemini `streamGenerateContent` HTTP errors arrive wrapped in a 1-element JSON array.
+    const root = switch (parsed) {
+        .object => parsed,
+        .array => |xs| if (xs.items.len > 0 and xs.items[0] == .object) xs.items[0] else return .{},
+        else => return .{},
+    };
     const inner = json.get(root, "error") orelse .null;
     const envelope = if (inner == .object) inner else root;
     const message = json.get(envelope, "message") orelse json.get(root, "message") orelse .null;
-    return .{ .code = codeText(arena, json.get(envelope, "code")), .message = json.asStr(message) };
+    const param = json.get(envelope, "param") orelse .null;
+    return .{
+        .code = codeText(arena, json.get(envelope, "code")),
+        .message = json.asStr(message),
+        .param = json.asStr(param),
+    };
 }
 
 pub fn codeText(arena: Allocator, v: ?json.Value) ?[]const u8 {

@@ -396,6 +396,7 @@ const App = struct {
         const loaded = choice.loaded orelse q.resume_session.Loaded{};
         if (loaded.bad_lines > 0) app.warn("Warning: {d} damaged lines of the session were skipped.", .{loaded.bad_lines});
         if (loaded.broken_chain) app.warn("Warning: the start of the session is missing.", .{});
+        if (loaded.recovery.strip_images_through != null) app.warn("{s}", .{q.recovery.resumedWarning()});
 
         const rt = try q.Runtime.init(app.gpa, app.io, .{ .env = app.env });
         defer if (!app.leave_now) rt.deinit();
@@ -638,7 +639,7 @@ const App = struct {
             .existing = choice.loaded != null and choice.source == null,
         });
         defer if (!app.leave_now) store.deinit();
-        try app.restore(&store, choice.source, loaded.entries);
+        try app.restore(&store, choice.source, loaded.entries, loaded.recovery, &scope.recovery);
         try q.resume_session.restoreFiles(&scope.read_state, loaded.entries);
 
         var sign_in: q.oauth_flow.SignIn = .{
@@ -1109,20 +1110,37 @@ const App = struct {
 
     /// Puts an earlier conversation into the log; one from another session
     /// gets new ids and is written.
-    fn restore(app: *App, store: *q.store.Store, source: ?[]const u8, entries: []const q.contracts.Entry) Error!void {
+    fn restore(
+        app: *App,
+        store: *q.store.Store,
+        source: ?[]const u8,
+        entries: []const q.contracts.Entry,
+        loaded_recovery: q.contracts.RequestRecovery,
+        scope_recovery: *q.contracts.RequestRecovery,
+    ) Error!void {
         if (source == null) {
             for (entries) |e| try store.restore(e);
+            scope_recovery.* = loaded_recovery;
             return;
         }
         store.copying_from = source;
         defer store.copying_from = null;
         var parent: ?q.contracts.Uuid = null;
+        var mapped_strip_images: ?q.contracts.Uuid = null;
         for (entries) |e| {
             var copy = e;
             copy.uuid = q.ids.newUuid(app.io);
             copy.parent = parent;
             parent = copy.uuid;
+            if (loaded_recovery.strip_images_through) |through| if (std.mem.eql(u8, &e.uuid, &through)) {
+                mapped_strip_images = copy.uuid;
+            };
             try store.copy(copy, e.uuid);
+        }
+        if (mapped_strip_images) |through| {
+            scope_recovery.strip_images_through = through;
+            const l = store.log();
+            if (l.vtable.record_recovery) |f| try f(l.ptr, "strip_images", through);
         }
     }
 

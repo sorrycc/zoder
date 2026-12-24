@@ -7,11 +7,13 @@ const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
 const nfc = @import("../base/unicode_nfc.zig");
 const types = @import("../model/types.zig");
+const recovery = @import("recovery.zig");
 const registry = @import("registry.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Runtime = @import("Runtime.zig");
 pub const Cancel = @import("Cancel.zig");
+pub const RequestRecovery = recovery.State;
 pub const Uuid = ids.Uuid;
 pub const Message = types.Message;
 pub const Block = types.Block;
@@ -97,6 +99,8 @@ pub const Scope = struct {
     /// What this agent has read; never shared with another scope.
     read_state: FileState,
     compaction: CompactionState = .{},
+    /// Persisted and in-memory request-level recovery watermarks (I1, N3).
+    recovery: RequestRecovery = .{},
     /// A Turn is running in this scope.
     busy: bool = false,
     /// What the user said when a refusal stopped this agent; in `arena`.
@@ -827,12 +831,22 @@ pub const SessionLog = struct {
         barrier: *const fn (*anyopaque, Runtime.Cont) void,
         /// The conversation that ends at `leaf`, or at the latest entry.
         messages: *const fn (*anyopaque, Allocator, leaf: ?Uuid) Error![]const Message,
+        /// Like `messages`, applying persisted/pending request-recovery
+        /// projections (such as omitting refused images up through a watermark).
+        messages_for: ?*const fn (*anyopaque, Allocator, leaf: ?Uuid, RequestRecovery) Error![]const Message = null,
         /// The latest entry; the parent of the next one.
         tip: *const fn (*anyopaque) ?Uuid,
         /// Makes the latest entry the end of the conversation for a later
         /// resume. `boundary` is set after compaction.
         mark: ?*const fn (*anyopaque, boundary: ?Uuid) Error!void = null,
+        /// Persists a request-recovery watermark (for example, `"strip_images"`).
+        record_recovery: ?*const fn (*anyopaque, kind: []const u8, through: Uuid) Error!void = null,
     };
+
+    pub fn messagesFor(l: SessionLog, a: Allocator, leaf: ?Uuid, r: RequestRecovery) Error![]const Message {
+        if (l.vtable.messages_for) |f| return f(l.ptr, a, leaf, r);
+        return l.vtable.messages(l.ptr, a, leaf);
+    }
 };
 
 pub const ContextProvider = struct {

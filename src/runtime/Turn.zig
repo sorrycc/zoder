@@ -13,6 +13,7 @@ const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
 const util = @import("../base/util.zig");
 const c = @import("contracts.zig");
+const recovery = @import("recovery.zig");
 const types = @import("../model/types.zig");
 const history = @import("../model/history.zig");
 const tokens = @import("../model/tokens.zig");
@@ -89,6 +90,14 @@ overlay: ?c.QueryOverlay = null,
 continuations: u32 = 0,
 /// The text of the latest answer, for hooks.
 last_answer: std.ArrayList(u8) = .empty,
+/// Entry tip captured when building the current request (watermark for recovery).
+request_tip: ?c.Uuid = null,
+/// Pending uncommitted request recovery action (committed only on success).
+pending_recovery: ?recovery.Action = null,
+/// Per-step retry guard for each recovery mechanism.
+recovery_attempted: recovery.Attempted = .{},
+/// User-facing warning note emitted to stderr at turn end (e.g. omitted images).
+note: ?[]const u8 = null,
 started_ms: i64,
 request_ms: i64 = 0,
 api_ms: u64 = 0,
@@ -258,17 +267,20 @@ fn selectFailed(t: *Turn, f: c.SelectFailure) error{OutOfMemory}!void {
 fn buildRequest(t: *Turn) error{OutOfMemory}!void {
     const a = t.step.allocator();
     const request_id = ids.newUuid(t.rt.io);
+    t.request_tip = t.log.vtable.tip(t.log.ptr);
+    const active_recovery = recovery.merge(t.scope.recovery, t.pending_recovery);
     t.request = .{
         .purpose = if (t.scope.agent_id == null) .main else .subagent,
         .session_id = t.scope.session_id,
         .request_id = try a.dupe(u8, &request_id),
         .system = t.opts.system,
-        .messages = try history.normalize(a, try t.log.vtable.messages(t.log.ptr, a, null), t.selection.provider.id),
+        .messages = try history.normalize(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id),
         .tools = try t.scope.tools.specs(t.svc.registry, a),
         .max_output_tokens = if (t.raised_output_limit) |x| (if (std.mem.eql(u8, x.model_key, t.selection.model.key)) x.limit else null) else null,
         .cancel = &t.scope.cancel,
         .selection = &t.selection,
         .arena = a,
+        .recovering = t.pending_recovery != null,
     };
     t.next_hook = 0;
     t.runHooks();
@@ -405,6 +417,8 @@ fn deliver(t: *Turn, r: *const types.Response, aborted: bool) error{OutOfMemory}
 fn answered(t: *Turn) error{OutOfMemory}!void {
     const r = &t.response;
     t.recoveries = 0;
+    try t.commitRecovery();
+    t.recovery_attempted = .{};
     try t.deliver(r, false);
     if (r.stop_reason == .refusal) {
         try t.emitSynthetic(refusal_text);
@@ -518,11 +532,16 @@ fn interrupted(t: *Turn) error{OutOfMemory}!void {
     const stopping = t.canceled();
     const partial = e.partial orelse {
         if (stopping) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
+        // Do not persist an unsuccessful recovery attempt.
+        t.pending_recovery = null;
+        if (try t.tryRecover(e)) return;
         if (e.kind == .prompt_too_long) if (t.opts.on_overflow) |o| {
             return o.func(o.ptr, t.scope, e, .{ .ctx = t, .func = onOverflow });
         };
         return t.fail(e);
     };
+    // The provider accepted the request and began streaming output.
+    try t.commitRecovery();
     // Tool calls of a cut response never run; `recover` accounts for them.
     var shown = partial;
     var blocks: std.ArrayList(Block) = .empty;
@@ -579,6 +598,47 @@ fn onOverflow(ctx: *anyopaque, _: *Runtime, o: c.BeforeRequestOutcome) void {
             t.goto(prepare);
         },
         .fail => |e| t.fail(e),
+    }
+}
+
+/// Attempts request-level recovery (e.g. omitting refused images on 400/413).
+/// Extensible for N3 (thinking signatures) via `recovery.match`.
+fn tryRecover(t: *Turn, e: types.ModelError) error{OutOfMemory}!bool {
+    const action = recovery.match(&t.recovery_attempted, t.selection, &t.request, t.request_tip, e) orelse return false;
+    t.pending_recovery = switch (action) {
+        .strip_images => |x| .{ .strip_images = .{
+            .through = x.through,
+            .reason = try t.arena.allocator().dupe(u8, x.reason),
+        } },
+    };
+    t.num_turns -= 1; // the refused request does not count against max_turns
+    t.goto(prepare);
+    return true;
+}
+
+/// Persists a recovery action once the retried request succeeds and tells the
+/// user that images were omitted.
+fn commitRecovery(t: *Turn) error{OutOfMemory}!void {
+    const pending = t.pending_recovery orelse return;
+    t.pending_recovery = null;
+    switch (pending) {
+        .strip_images => |x| {
+            t.scope.recovery.strip_images_through = x.through;
+            if (t.log.vtable.record_recovery) |f| try f(t.log.ptr, "strip_images", x.through);
+            const warning = try recovery.userWarning(t.arena.allocator(), x.reason);
+            t.note = if (t.note) |prev|
+                (if (std.mem.eql(u8, prev, warning)) prev else try std.fmt.allocPrint(t.arena.allocator(), "{s}\n{s}", .{ prev, warning }))
+            else
+                warning;
+            if (t.scope.agent_id == null) {
+                const frame = try json.object(t.step.allocator(), .{
+                    .type = "system",
+                    .subtype = "image_omitted",
+                    .message = warning,
+                });
+                t.emit(.{ .system = frame });
+            }
+        },
     }
 }
 
@@ -778,6 +838,9 @@ fn finish(t: *Turn, partial_result: c.TurnResult) void {
     r.last_request_id = t.last_request_id;
     r.context_usage_ratio = t.context_usage_ratio;
     r.denials = t.denials.items;
+    if (t.note) |n| {
+        r.note = if (r.note.len == 0) n else std.fmt.allocPrint(t.arena.allocator(), "{s}\n{s}", .{ n, r.note }) catch n;
+    }
     t.scope.busy = false;
     t.scope.selection = null;
     const done = t.opts.on_done;

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
+const recovery = @import("../runtime/recovery.zig");
 const ids = @import("../base/ids.zig");
 const Allocator = std.mem.Allocator;
 
@@ -19,7 +20,7 @@ pub const MemoryLog = struct {
     }
 
     pub fn log(m: *MemoryLog) c.SessionLog {
-        return .{ .ptr = m, .vtable = &.{ .append = append, .barrier = barrier, .messages = messages, .tip = tip } };
+        return .{ .ptr = m, .vtable = &.{ .append = append, .barrier = barrier, .messages = messages, .messages_for = messagesFor, .tip = tip } };
     }
 
     fn cast(ptr: *anyopaque) *MemoryLog {
@@ -45,9 +46,14 @@ pub const MemoryLog = struct {
     }
 
     fn messages(ptr: *anyopaque, a: Allocator, leaf: ?c.Uuid) c.SessionLog.Error![]const c.Message {
+        return messagesFor(ptr, a, leaf, .{});
+    }
+
+    fn messagesFor(ptr: *anyopaque, a: Allocator, leaf: ?c.Uuid, r: c.RequestRecovery) c.SessionLog.Error![]const c.Message {
         const m = cast(ptr);
         var out: std.ArrayList(c.Message) = .empty;
         var next = leaf orelse tip(ptr);
+        var strip_images = false;
         // Parents always come first, so one pass from the end is enough.
         var i = m.entries.items.len;
         while (i > 0) {
@@ -55,7 +61,12 @@ pub const MemoryLog = struct {
             const e = &m.entries.items[i];
             const want = next orelse break;
             if (!std.mem.eql(u8, &e.uuid, &want)) continue;
-            if (e.meta.kind != .compact_boundary) try out.append(a, e.message);
+            if (r.strip_images_through) |through| if (std.mem.eql(u8, &e.uuid, &through)) {
+                strip_images = true;
+            };
+            if (e.meta.kind != .compact_boundary) {
+                try out.append(a, try recovery.applyToMessage(a, e.message, strip_images));
+            }
             next = e.parent;
         }
         std.mem.reverse(c.Message, out.items);

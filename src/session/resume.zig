@@ -29,6 +29,8 @@ pub const Loaded = struct {
     bad_lines: usize = 0,
     /// The chain ended at a missing or repeated message.
     broken_chain: bool = false,
+    /// Persisted request-recovery watermarks active on the loaded chain.
+    recovery: c.RequestRecovery = .{},
 };
 
 pub const LoadError = error{ OutOfMemory, NotFound, TooLarge };
@@ -77,6 +79,14 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
             if (t.len > 0) out.custom_title = t;
             continue;
         }
+        if (std.mem.eql(u8, kind, "_qz_recovery")) {
+            const rec_kind = json.str(v, "kind");
+            const id = json.str(v, "throughUuid");
+            if (std.mem.eql(u8, rec_kind, "strip_images") and ids.isUuid(id)) {
+                out.recovery.strip_images_through = id[0..36].*;
+            }
+            continue;
+        }
         const r = try transcript.decode(a, v) orelse continue;
         const slot = try by_uuid.getOrPut(a, r.uuid);
         if (slot.found_existing) continue; // the first one counts
@@ -108,6 +118,12 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     std.mem.reverse(transcript.Record, chain.items);
     out.entries = try join(a, chain.items);
     if (out.broken_chain and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
+    if (out.recovery.strip_images_through) |through| {
+        const present = for (out.entries) |e| {
+            if (std.mem.eql(u8, &e.uuid, &through)) break true;
+        } else false;
+        if (!present) out.recovery.strip_images_through = null;
+    }
     return out;
 }
 

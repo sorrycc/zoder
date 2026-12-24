@@ -425,6 +425,7 @@ pub const Earlier = struct {
     name: []const u8,
     /// Its conversation, in `arena`, which `launch` takes over.
     entries: []const c.Entry,
+    recovery: c.RequestRecovery = .{},
     arena: std.heap.ArenaAllocator,
 };
 
@@ -575,6 +576,7 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
     x.run = x.task.run;
     if (o.earlier) |e| {
         x.entries = e.entries;
+        x.recovery = e.recovery;
         x.history = e.arena;
     }
     x.slot = o.slot;
@@ -622,6 +624,7 @@ const Child = struct {
     /// It ran before; `entries` are its conversation, in `history`.
     resumed: bool,
     entries: []const c.Entry = &.{},
+    recovery: c.RequestRecovery = .{},
     history: ?std.heap.ArenaAllocator = null,
     /// Else `news` can repeat what is in the conversation already.
     caught_up: bool,
@@ -1114,6 +1117,7 @@ const Child = struct {
         const task: Block = .{ .text = .{ .text = x.prompt } };
         if (x.resumed) {
             try x.side.?.restore(x.entries);
+            scope.recovery = x.recovery;
             try resume_session.restoreFiles(&scope.read_state, x.entries);
             // It knows the rest.
             var again: std.ArrayList(Block) = .empty;
@@ -1303,6 +1307,7 @@ const Child = struct {
         const x = cast(ctx);
         const s = x.s;
         const a = x.arena.allocator();
+        if (r.note.len > 0) s.warn.func(s.warn.ptr, r.note);
         // As in QC, no result counts what agents in the background and skills
         // of their own use.
         if (s.used) |u| if (x.fork == null and !inBackground(x.scope.?)) u.func(u.ptr, &r.usage);
@@ -1371,13 +1376,13 @@ const Child = struct {
         const side = x.side orelse return x.moveOut();
         x.side = null;
         const log = side.log();
-        if (s.data == null and s.ended != null) x.kept = keepHistory(x.arena.allocator(), log) catch &.{};
+        if (s.data == null and s.ended != null) x.kept = keepHistory(x.arena.allocator(), log, x.scope.?.recovery) catch &.{};
         log.vtable.mark.?(log.ptr, null) catch {}; // without it the latest message counts
         side.close(.{ .ctx = x, .func = closed });
     }
 
-    fn keepHistory(a: Allocator, log: c.SessionLog) Allocator.Error![]const c.Message {
-        const latest = try task_record.keepLatest(a, try log.vtable.messages(log.ptr, a, null));
+    fn keepHistory(a: Allocator, log: c.SessionLog, rec: c.RequestRecovery) Allocator.Error![]const c.Message {
+        const latest = try task_record.keepLatest(a, try log.messagesFor(a, null, rec));
         const out = try a.alloc(c.Message, latest.len);
         for (out, latest) |*to, *m| to.* = try m.clone(a);
         return out;

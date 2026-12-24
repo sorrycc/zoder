@@ -163,6 +163,71 @@ fn textBlock(s: []const u8) Block {
     return .{ .text = .{ .text = s } };
 }
 
+/// Whether `messages` contains any inline image block (user image or tool
+/// result image).
+pub fn hasImages(messages: []const Message) bool {
+    for (messages) |m| if (m.role == .user) for (m.blocks) |b| switch (b) {
+        .image => return true,
+        .tool_result => |r| if (r.content == .array) for (r.content.array.items) |x| if (types.isImage(x)) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Replaces inline images in a single message with text blocks carrying
+/// `placeholder`. Returns `m` unchanged when it contains no images.
+pub fn stripMessageImages(a: Allocator, m: Message, placeholder: []const u8) Allocator.Error!Message {
+    if (m.role != .user) return m;
+    var has_any = false;
+    for (m.blocks) |b| switch (b) {
+        .image => {
+            has_any = true;
+            break;
+        },
+        .tool_result => |r| if (r.content == .array) for (r.content.array.items) |x| if (types.isImage(x)) {
+            has_any = true;
+            break;
+        },
+        else => {},
+    };
+    if (!has_any) return m;
+    var blocks = try a.alloc(Block, m.blocks.len);
+    for (m.blocks, 0..) |b, bi| {
+        blocks[bi] = switch (b) {
+            .image => .{ .text = .{ .text = placeholder } },
+            .tool_result => |r| blk: {
+                if (r.content != .array) break :blk b;
+                var has = false;
+                for (r.content.array.items) |x| if (types.isImage(x)) {
+                    has = true;
+                    break;
+                };
+                if (!has) break :blk b;
+                var list = json.emptyArray(a);
+                for (r.content.array.items) |x| try json.push(&list, if (types.isImage(x))
+                    try json.object(a, .{ .type = "text", .text = placeholder })
+                else
+                    x);
+                var copy = r;
+                copy.content = list;
+                break :blk .{ .tool_result = copy };
+            },
+            else => b,
+        };
+    }
+    var copy = m;
+    copy.blocks = blocks;
+    return copy;
+}
+
+/// Replaces all inline images in `messages` with text blocks carrying
+/// `placeholder`.
+pub fn stripImages(a: Allocator, messages: []const Message, placeholder: []const u8) Allocator.Error![]const Message {
+    var out = try a.alloc(Message, messages.len);
+    for (messages, 0..) |m, mi| out[mi] = try stripMessageImages(a, m, placeholder);
+    return out;
+}
+
 test "wire history: merging" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

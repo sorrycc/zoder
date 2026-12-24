@@ -34,6 +34,8 @@ pub const Validated = union(enum) {
     ok: Image,
     invalid_base64,
     not_an_image,
+    /// Recognized image signature whose container is incomplete or corrupt.
+    corrupt: []const u8,
     /// Raw image byte size that exceeded `max_raw_bytes`.
     too_large: u64,
 };
@@ -46,6 +48,8 @@ pub const ReadResult = union(enum) {
     access_denied,
     not_directory,
     not_an_image,
+    /// Recognized image signature whose container is incomplete or corrupt.
+    corrupt: []const u8,
     /// Raw file size in bytes that exceeded `max_raw_bytes`, or null if the
     /// file grew past the limit while reading and its size could not be read.
     too_large: ?u64,
@@ -211,16 +215,365 @@ pub fn encodeBase64(a: Allocator, bytes: []const u8) Allocator.Error![]const u8 
     return encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
 }
 
-/// Validates raw image bytes and encodes them as canonical base64.
+/// Validates raw image bytes structurally (container integrity, dimensions,
+/// and terminators) and encodes them as canonical base64.
 pub fn fromBytes(a: Allocator, bytes: []const u8) Allocator.Error!Validated {
     const kind = detect(bytes) orelse return .not_an_image;
+    // For PNG, validate and trim trailing bytes after IEND before the byte
+    // cap, matching QC `validatePngContainer` (e.g. clipboard footers).
+    if (std.mem.eql(u8, kind, "image/png")) {
+        const res = try validatePng(a, bytes);
+        const ok = switch (res) {
+            .ok => |v| v,
+            .corrupt => |why| return .{ .corrupt = why },
+        };
+        if (ok.bytes.len > max_raw_bytes) return .{ .too_large = ok.bytes.len };
+        return .{ .ok = .{
+            .media_type = kind,
+            .base64 = try encodeBase64(a, ok.bytes),
+            .bytes = ok.bytes.len,
+            .dimensions = ok.dims,
+        } };
+    }
     if (bytes.len > max_raw_bytes) return .{ .too_large = bytes.len };
+    const res = if (std.mem.eql(u8, kind, "image/jpeg"))
+        validateJpeg(bytes)
+    else if (std.mem.eql(u8, kind, "image/gif"))
+        validateGif(bytes)
+    else if (std.mem.eql(u8, kind, "image/webp"))
+        validateWebp(bytes)
+    else
+        return .not_an_image;
+    const ok = switch (res) {
+        .ok => |v| v,
+        .corrupt => |why| return .{ .corrupt = why },
+    };
     return .{ .ok = .{
         .media_type = kind,
-        .base64 = try encodeBase64(a, bytes),
-        .bytes = bytes.len,
-        .dimensions = probeDimensions(bytes, kind),
+        .base64 = try encodeBase64(a, ok.bytes),
+        .bytes = ok.bytes.len,
+        .dimensions = ok.dims,
     } };
+}
+
+const ContainerResult = union(enum) {
+    ok: struct { bytes: []const u8, dims: Dimensions },
+    corrupt: []const u8,
+};
+
+fn validPngIhdr(meta: *const [5]u8) bool {
+    const bit_depth = meta[0];
+    const color_type = meta[1];
+    const compression = meta[2];
+    const filter = meta[3];
+    const interlace = meta[4];
+    if (compression != 0 or filter != 0 or interlace > 1) return false;
+    return switch (color_type) {
+        0 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8 or bit_depth == 16,
+        2, 4, 6 => bit_depth == 8 or bit_depth == 16,
+        3 => bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8,
+        else => false,
+    };
+}
+
+/// Validates PNG chunks, CRC-32, IHDR, IDAT, and IEND like QC
+/// `pngValidation.ts`, trimming any trailing bytes after IEND.
+fn validatePng(a: Allocator, bytes: []const u8) Allocator.Error!ContainerResult {
+    var offset: usize = 8;
+    var has_ihdr = false;
+    var has_idat = false;
+    var idat_bytes: u64 = 0;
+    var dims: Dimensions = .{ .width = 0, .height = 0 };
+    while (offset + 12 <= bytes.len) {
+        const len: u64 = std.mem.readInt(u32, bytes[offset..][0..4], .big);
+        const chunk_type = bytes[offset + 4 .. offset + 8];
+        for (chunk_type) |ch| if (!std.ascii.isAlphabetic(ch)) {
+            return .{ .corrupt = "invalid PNG structure (invalid chunk type)" };
+        };
+        const end_u64 = @as(u64, offset) + len + 12;
+        if (len > 0x7fff_ffff or end_u64 > bytes.len) {
+            return .{ .corrupt = try std.fmt.allocPrint(a, "invalid PNG structure (incomplete {s} chunk)", .{chunk_type}) };
+        }
+        const end: usize = @intCast(end_u64);
+        if (!has_ihdr and !std.mem.eql(u8, chunk_type, "IHDR")) {
+            return .{ .corrupt = "invalid PNG structure (missing initial IHDR chunk)" };
+        }
+        if (std.mem.eql(u8, chunk_type, "IHDR")) {
+            if (has_ihdr or len != 13) return .{ .corrupt = "invalid PNG structure (invalid IHDR chunk)" };
+            const ihdr = bytes[offset + 8 .. offset + 21];
+            const w = std.mem.readInt(u32, ihdr[0..4], .big);
+            const h = std.mem.readInt(u32, ihdr[4..8], .big);
+            if (w == 0 or h == 0 or w > 0x7fff_ffff or h > 0x7fff_ffff or !validPngIhdr(ihdr[8..13])) {
+                return .{ .corrupt = "invalid PNG structure (invalid IHDR chunk)" };
+            }
+            dims = .{ .width = w, .height = h };
+            has_ihdr = true;
+        }
+        const expected_crc = std.mem.readInt(u32, bytes[end - 4 ..][0..4], .big);
+        const actual_crc = std.hash.Crc32.hash(bytes[offset + 4 .. end - 4]);
+        if (actual_crc != expected_crc) {
+            return .{ .corrupt = try std.fmt.allocPrint(a, "invalid PNG structure (CRC mismatch in {s} chunk)", .{chunk_type}) };
+        }
+        if (std.mem.eql(u8, chunk_type, "IDAT")) {
+            has_idat = true;
+            idat_bytes += len;
+        }
+        if (std.mem.eql(u8, chunk_type, "IEND")) {
+            if (len != 0) return .{ .corrupt = "invalid PNG structure (invalid IEND chunk)" };
+            if (!has_idat or idat_bytes == 0) return .{ .corrupt = "invalid PNG structure (missing IDAT chunk)" };
+            return .{ .ok = .{ .bytes = bytes[0..end], .dims = dims } };
+        }
+        offset = end;
+    }
+    return .{ .corrupt = if (has_ihdr) "invalid PNG structure (missing IEND chunk)" else "invalid PNG structure (missing initial IHDR chunk)" };
+}
+
+/// Validates JPEG marker segments, SOF dimensions, SOS scan(s) with byte
+/// stuffing, and EOI terminator. Allows valid trailing data after EOI (such as
+/// phone Motion Photo / MPF metadata or zero padding).
+fn validateJpeg(bytes: []const u8) ContainerResult {
+    var i: usize = 2;
+    var dims: ?Dimensions = null;
+    var has_sos = false;
+    while (i < bytes.len) {
+        if (bytes[i] != 0xff) return .{ .corrupt = "invalid JPEG structure (expected marker)" };
+        while (i < bytes.len and bytes[i] == 0xff) i += 1;
+        if (i >= bytes.len) return .{ .corrupt = "incomplete JPEG image (truncated marker)" };
+        var marker = bytes[i];
+        i += 1;
+        while (true) {
+            if (marker == 0x00 or marker == 0xd8) {
+                return .{ .corrupt = "invalid JPEG structure (unexpected marker)" };
+            }
+            if (marker == 0xd9) {
+                const d = dims orelse return .{ .corrupt = "invalid JPEG structure (missing SOF header)" };
+                if (!has_sos) return .{ .corrupt = "invalid JPEG structure (missing SOS scan data)" };
+                return .{ .ok = .{ .bytes = bytes, .dims = d } };
+            }
+            if (marker == 0x01 or (marker >= 0xd0 and marker <= 0xd7)) break;
+            if (i + 2 > bytes.len) return .{ .corrupt = "incomplete JPEG image (truncated segment length)" };
+            const seg_len = std.mem.readInt(u16, bytes[i..][0..2], .big);
+            if (seg_len < 2 or @as(u64, i) + seg_len > bytes.len) {
+                return .{ .corrupt = "incomplete JPEG image (truncated segment)" };
+            }
+            const is_sof = (marker >= 0xc0 and marker <= 0xc3) or
+                (marker >= 0xc5 and marker <= 0xc7) or
+                (marker >= 0xc9 and marker <= 0xcb) or
+                (marker >= 0xcd and marker <= 0xcf);
+            if (is_sof) {
+                if (seg_len < 8) return .{ .corrupt = "invalid JPEG structure (invalid SOF segment)" };
+                const precision = bytes[i + 2];
+                const h = std.mem.readInt(u16, bytes[i + 3 ..][0..2], .big);
+                const w = std.mem.readInt(u16, bytes[i + 5 ..][0..2], .big);
+                const components = bytes[i + 7];
+                if (w == 0 or h == 0 or precision == 0 or components == 0 or seg_len < 8 + @as(u16, components) * 3) {
+                    return .{ .corrupt = "invalid JPEG structure (invalid SOF dimensions)" };
+                }
+                if (dims == null) dims = .{ .width = w, .height = h };
+            } else if (marker == 0xda) {
+                if (seg_len < 6) return .{ .corrupt = "invalid JPEG structure (invalid SOS segment)" };
+                const ns = bytes[i + 2];
+                if (ns == 0 or seg_len != 6 + @as(u16, ns) * 2) {
+                    return .{ .corrupt = "invalid JPEG structure (invalid SOS segment)" };
+                }
+                has_sos = true;
+                i += seg_len;
+                const scan_start = i;
+                var next_marker: ?u8 = null;
+                while (i < bytes.len) {
+                    const ff = std.mem.findScalarPos(u8, bytes, i, 0xff) orelse break;
+                    i = ff;
+                    while (i < bytes.len and bytes[i] == 0xff) i += 1;
+                    if (i >= bytes.len) break;
+                    const b = bytes[i];
+                    i += 1;
+                    if (b == 0x00 or (b >= 0xd0 and b <= 0xd7)) continue;
+                    if (ff == scan_start) return .{ .corrupt = "invalid JPEG structure (empty SOS scan data)" };
+                    next_marker = b;
+                    break;
+                }
+                marker = next_marker orelse return .{ .corrupt = "incomplete JPEG image (missing EOI marker)" };
+                continue;
+            }
+            i += seg_len;
+            break;
+        }
+    }
+    return .{ .corrupt = "incomplete JPEG image (missing EOI marker)" };
+}
+
+fn skipGifSubBlocks(bytes: []const u8, i: *usize) bool {
+    while (true) {
+        if (i.* >= bytes.len) return false;
+        const size = bytes[i.*];
+        i.* += 1;
+        if (size == 0) return true;
+        if (i.* + size > bytes.len) return false;
+        i.* += size;
+    }
+}
+
+/// Validates GIF87a/GIF89a header, Logical Screen Descriptor, color tables,
+/// image/extension blocks, and trailer (0x3B). Allows trailing bytes after 0x3B.
+fn validateGif(bytes: []const u8) ContainerResult {
+    if (bytes.len < 13) return .{ .corrupt = "incomplete GIF image (truncated header)" };
+    const w = std.mem.readInt(u16, bytes[6..8], .little);
+    const h = std.mem.readInt(u16, bytes[8..10], .little);
+    if (w == 0 or h == 0) return .{ .corrupt = "invalid GIF structure (zero dimensions)" };
+    const packed_lsd = bytes[10];
+    var i: usize = 13;
+    if ((packed_lsd & 0x80) != 0) {
+        const gct_bytes: usize = @as(usize, 3) * (@as(usize, 1) << @as(u4, @intCast((packed_lsd & 0x07) + 1)));
+        if (i + gct_bytes > bytes.len) return .{ .corrupt = "incomplete GIF image (truncated global color table)" };
+        i += gct_bytes;
+    }
+    var has_image = false;
+    while (i < bytes.len) {
+        const intro = bytes[i];
+        i += 1;
+        switch (intro) {
+            0x3b => {
+                if (!has_image) return .{ .corrupt = "invalid GIF structure (missing image block)" };
+                return .{ .ok = .{ .bytes = bytes, .dims = .{ .width = w, .height = h } } };
+            },
+            0x2c => {
+                if (i + 9 > bytes.len) return .{ .corrupt = "incomplete GIF image (truncated image descriptor)" };
+                const img_w = std.mem.readInt(u16, bytes[i + 4 ..][0..2], .little);
+                const img_h = std.mem.readInt(u16, bytes[i + 6 ..][0..2], .little);
+                const packed_img = bytes[i + 8];
+                if (img_w == 0 or img_h == 0) return .{ .corrupt = "invalid GIF structure (zero frame dimensions)" };
+                i += 9;
+                if ((packed_img & 0x80) != 0) {
+                    const lct_bytes: usize = @as(usize, 3) * (@as(usize, 1) << @as(u4, @intCast((packed_img & 0x07) + 1)));
+                    if (i + lct_bytes > bytes.len) return .{ .corrupt = "incomplete GIF image (truncated local color table)" };
+                    i += lct_bytes;
+                }
+                if (i >= bytes.len) return .{ .corrupt = "incomplete GIF image (missing LZW data)" };
+                const min_code = bytes[i];
+                if (min_code < 2 or min_code > 12) return .{ .corrupt = "invalid GIF structure (invalid LZW code size)" };
+                i += 1;
+                if (!skipGifSubBlocks(bytes, &i)) return .{ .corrupt = "incomplete GIF image (truncated image data)" };
+                has_image = true;
+            },
+            0x21 => {
+                if (i >= bytes.len) return .{ .corrupt = "incomplete GIF image (truncated extension)" };
+                i += 1;
+                if (!skipGifSubBlocks(bytes, &i)) return .{ .corrupt = "incomplete GIF image (truncated extension data)" };
+            },
+            else => return .{ .corrupt = "invalid GIF structure (unexpected block)" },
+        }
+    }
+    return .{ .corrupt = "incomplete GIF image (missing trailer)" };
+}
+
+fn validateVp8Payload(data: []const u8) ?Dimensions {
+    if (data.len < 10 or (data[0] & 1) != 0 or data[3] != 0x9d or data[4] != 0x01 or data[5] != 0x2a) return null;
+    const part0: u32 = (@as(u32, data[0]) >> 5) | (@as(u32, data[1]) << 3) | (@as(u32, data[2]) << 11);
+    if (@as(u64, 10) + part0 > data.len) return null;
+    const w = std.mem.readInt(u16, data[6..8], .little) & 0x3fff;
+    const h = std.mem.readInt(u16, data[8..10], .little) & 0x3fff;
+    return if (w > 0 and h > 0) .{ .width = w, .height = h } else null;
+}
+
+fn validateVp8lPayload(data: []const u8) ?Dimensions {
+    if (data.len < 5 or data[0] != 0x2f) return null;
+    const bits = std.mem.readInt(u32, data[1..5], .little);
+    const w = 1 + (bits & 0x3fff);
+    const h = 1 + ((bits >> 14) & 0x3fff);
+    return if (w > 0 and h > 0) .{ .width = w, .height = h } else null;
+}
+
+fn validateAnmfPayload(data: []const u8) bool {
+    // ANMF has a 16-byte frame header followed by sub-chunks (ALPH/VP8 /VP8L).
+    if (data.len < 16 + 8) return false;
+    var off: usize = 16;
+    var has_frame = false;
+    while (off < data.len) {
+        if (off + 8 > data.len) return false;
+        const fourcc = data[off .. off + 4];
+        const sz: u64 = std.mem.readInt(u32, data[off + 4 ..][0..4], .little);
+        const end_u64 = @as(u64, off + 8) + sz;
+        if (end_u64 > data.len) return false;
+        const end: usize = @intCast(end_u64);
+        const sub = data[off + 8 .. end];
+        if (std.mem.eql(u8, fourcc, "VP8 ")) {
+            if (validateVp8Payload(sub) == null) return false;
+            has_frame = true;
+        } else if (std.mem.eql(u8, fourcc, "VP8L")) {
+            if (validateVp8lPayload(sub) == null) return false;
+            has_frame = true;
+        }
+        off = @min(data.len, end + @as(usize, @intCast(sz & 1)));
+    }
+    return has_frame;
+}
+
+/// Validates RIFF/WebP container length, chunk framing, VP8/VP8L/VP8X headers,
+/// and non-zero dimensions. Allows trailing bytes after the RIFF payload.
+fn validateWebp(bytes: []const u8) ContainerResult {
+    if (bytes.len < 20) return .{ .corrupt = "incomplete WebP image (truncated header)" };
+    const riff_size: u64 = std.mem.readInt(u32, bytes[4..8], .little);
+    if (riff_size < 12) return .{ .corrupt = "invalid WebP structure (invalid RIFF size)" };
+    const container_end_u64 = riff_size + 8;
+    if (container_end_u64 > bytes.len) return .{ .corrupt = "incomplete WebP image (truncated RIFF container)" };
+    const container_end: usize = @intCast(container_end_u64);
+
+    var offset: usize = 12;
+    var first = true;
+    var need_bitstream = false;
+    var has_bitstream = false;
+    var dims: Dimensions = .{ .width = 0, .height = 0 };
+
+    while (offset < container_end) {
+        if (offset + 8 > container_end) return .{ .corrupt = "incomplete WebP image (truncated chunk header)" };
+        const fourcc = bytes[offset .. offset + 4];
+        const chunk_size: u64 = std.mem.readInt(u32, bytes[offset + 4 ..][0..4], .little);
+        const data_start = offset + 8;
+        const data_end_u64 = @as(u64, data_start) + chunk_size;
+        if (data_end_u64 > container_end) return .{ .corrupt = "incomplete WebP image (truncated chunk payload)" };
+        const data_end: usize = @intCast(data_end_u64);
+        const data = bytes[data_start..data_end];
+
+        if (first) {
+            first = false;
+            if (std.mem.eql(u8, fourcc, "VP8 ")) {
+                dims = validateVp8Payload(data) orelse return .{ .corrupt = "invalid WebP structure (invalid VP8 frame header)" };
+                has_bitstream = true;
+            } else if (std.mem.eql(u8, fourcc, "VP8L")) {
+                dims = validateVp8lPayload(data) orelse return .{ .corrupt = "invalid WebP structure (invalid VP8L header)" };
+                has_bitstream = true;
+            } else if (std.mem.eql(u8, fourcc, "VP8X")) {
+                if (data.len != 10) return .{ .corrupt = "invalid WebP structure (invalid VP8X chunk)" };
+                dims = .{
+                    .width = 1 + (@as(u32, data[4]) | (@as(u32, data[5]) << 8) | (@as(u32, data[6]) << 16)),
+                    .height = 1 + (@as(u32, data[7]) | (@as(u32, data[8]) << 8) | (@as(u32, data[9]) << 16)),
+                };
+                need_bitstream = true;
+            } else {
+                return .{ .corrupt = "invalid WebP structure (unexpected first chunk)" };
+            }
+            if (dims.width == 0 or dims.height == 0) {
+                return .{ .corrupt = "invalid WebP structure (zero dimensions)" };
+            }
+        } else if (std.mem.eql(u8, fourcc, "VP8 ")) {
+            if (validateVp8Payload(data) == null) return .{ .corrupt = "invalid WebP structure (invalid VP8 frame header)" };
+            has_bitstream = true;
+        } else if (std.mem.eql(u8, fourcc, "VP8L")) {
+            if (validateVp8lPayload(data) == null) return .{ .corrupt = "invalid WebP structure (invalid VP8L header)" };
+            has_bitstream = true;
+        } else if (std.mem.eql(u8, fourcc, "ANMF")) {
+            if (!validateAnmfPayload(data)) return .{ .corrupt = "invalid WebP structure (invalid ANMF frame)" };
+            has_bitstream = true;
+        }
+
+        const pad: usize = @intCast(chunk_size & 1);
+        offset = @min(container_end, data_end + pad);
+    }
+
+    if (first or (need_bitstream and !has_bitstream)) {
+        return .{ .corrupt = "invalid WebP structure (missing image bitstream)" };
+    }
+    return .{ .ok = .{ .bytes = bytes, .dims = dims } };
 }
 
 /// Inspects `data` in O(1) memory to validate base64 syntax and reject
@@ -337,6 +690,7 @@ pub fn readFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!ReadResu
     var img = switch (try fromBytes(a, raw)) {
         .ok => |v| v,
         .too_large => |n| return .{ .too_large = n },
+        .corrupt => |why| return .{ .corrupt = why },
         .not_an_image, .invalid_base64 => return .not_an_image,
     };
     img.mtime_ms = st.mtime.toMilliseconds();
@@ -370,9 +724,38 @@ pub fn dimensionsJson(a: Allocator, d: Dimensions) Allocator.Error!json.Value {
     });
 }
 
+/// Test helper: builds a valid CRC-checked 16x16 PNG padded to exact `size`
+/// bytes via a `tEXt` chunk (minimum size: 101 bytes).
+pub fn makeSizedTestPng(a: Allocator, size: usize) Allocator.Error![]u8 {
+    const base_b64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR42mP4z8CAFeEQ/s8wqmFUw/DVAACR6v8BNLV1nQAAAABJRU5ErkJggg==";
+    const base = (try decodeBase64(a, base_b64)).?;
+    if (size <= base.len) return a.dupe(u8, base);
+    std.debug.assert(size >= base.len + 14);
+    const pad = size - base.len - 14;
+    const body = try a.alloc(u8, 6 + pad);
+    @memcpy(body[0..4], "tEXt");
+    body[4] = 'k';
+    body[5] = 0;
+    @memset(body[6..], 'A');
+    const out = try a.alloc(u8, size);
+    const pre = base.len - 12;
+    @memcpy(out[0..pre], base[0..pre]);
+    std.mem.writeInt(u32, out[pre..][0..4], @intCast(body.len - 4), .big);
+    @memcpy(out[pre + 4 ..][0..body.len], body);
+    std.mem.writeInt(u32, out[pre + 4 + body.len ..][0..4], std.hash.Crc32.hash(body), .big);
+    @memcpy(out[pre + 8 + body.len ..][0..12], base[pre..]);
+    return out;
+}
+
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+
+/// Valid 11x11 test fixtures matching QC's `imageReader.noSharpBuild.test.ts`.
+pub const test_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAsAAAALCAYAAACprHcmAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAFklEQVR4nGO4oyHyn1jMMKpYY2iHBgB1vfzgoM5voQAAAABJRU5ErkJggg==";
+pub const test_jpeg_b64 = "/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAALAAsDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCPAEVpf//Z";
+pub const test_gif_b64 = "R0lGODlhCwALAIAAAExpcdwoFCH5BAUAAAAALAAAAAALAAsAAAIKjI+py+0Po5yhAAA7";
+pub const test_webp_b64 = "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoLAAsAAUAmJaACdLoB+AADsAD+7/3D/zBK/INzr/+/aXvtL32l/qEAAAA=";
 
 test "image: detect magic bytes and probe dimensions" {
     const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x08\x08\x02\x00\x00\x00";
@@ -410,47 +793,150 @@ test "image: detect magic bytes and probe dimensions" {
     try testing.expect(isExtension(".PNG") and isExtension(".jpeg") and isExtension(".webp") and !isExtension(".svg") and !isExtension(".pdf"));
 }
 
+test "image: container validation for PNG, JPEG, GIF, WebP and trailing data" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const png_bytes = (try decodeBase64(a, test_png_b64)).?;
+    const jpeg_bytes = (try decodeBase64(a, test_jpeg_b64)).?;
+    const gif_bytes = (try decodeBase64(a, test_gif_b64)).?;
+    const webp_bytes = (try decodeBase64(a, test_webp_b64)).?;
+
+    // Valid images of all four formats pass with verified dimensions.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ png_bytes, "image/png" },
+        .{ jpeg_bytes, "image/jpeg" },
+        .{ gif_bytes, "image/gif" },
+        .{ webp_bytes, "image/webp" },
+    }) |case| {
+        const ok = (try fromBytes(a, case[0])).ok;
+        try testing.expectEqualStrings(case[1], ok.media_type);
+        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.width);
+        try testing.expectEqual(@as(u32, 11), ok.dimensions.?.height);
+    }
+
+    // Valid trailing data is accepted for all four formats; PNG trims trailing bytes like QC.
+    const png_trailing = try std.mem.concat(a, u8, &.{ png_bytes, "clipboard footer" });
+    const png_trimmed = (try fromBytes(a, png_trailing)).ok;
+    try testing.expectEqual(png_bytes.len, png_trimmed.bytes);
+    try testing.expectEqualStrings(test_png_b64, png_trimmed.base64);
+
+    // Oversized footer on a valid PNG in memory trims down and passes, matching QC.
+    const big_footer = try a.alloc(u8, max_raw_bytes + 1);
+    @memset(big_footer, 0);
+    const png_big_footer = try std.mem.concat(a, u8, &.{ png_bytes, big_footer });
+    try testing.expectEqual(png_bytes.len, (try fromBytes(a, png_big_footer)).ok.bytes);
+
+    // Camera/phone trailing bytes after JPEG EOI, GIF trailer, and WebP RIFF container pass.
+    const jpeg_trailing = try std.mem.concat(a, u8, &.{ jpeg_bytes, "\x00\x00ftypmp42CAMERA_TRAILER" });
+    try testing.expectEqualStrings("image/jpeg", (try fromBytes(a, jpeg_trailing)).ok.media_type);
+    const gif_trailing = try std.mem.concat(a, u8, &.{ gif_bytes, "trailing" });
+    try testing.expectEqualStrings("image/gif", (try fromBytes(a, gif_trailing)).ok.media_type);
+    const webp_trailing = try std.mem.concat(a, u8, &.{ webp_bytes, "trailing" });
+    try testing.expectEqualStrings("image/webp", (try fromBytes(a, webp_trailing)).ok.media_type);
+
+    // Valid VP8L and VP8X+VP8L WebP pass; VP8X without any bitstream chunk fails.
+    const vp8l = "RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x03\x80\x00\x00";
+    try testing.expectEqual(@as(u32, 4), (try fromBytes(a, vp8l)).ok.dimensions.?.width);
+    const vp8x_only = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00";
+    try testing.expect((try fromBytes(a, vp8x_only)) == .corrupt);
+    const vp8x_with_vp8l = "RIFF\x24\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00VP8L\x05\x00\x00\x00\x2f\x03\x80\x00\x00\x00";
+    try testing.expectEqual(@as(u32, 10), (try fromBytes(a, vp8x_with_vp8l)).ok.dimensions.?.width);
+
+    // JPEG with embedded EXIF thumbnail (APP1 containing FF D8 ... FF D9) before main SOF/SOS/EOI passes.
+    const app1_thumb = "\xff\xe1\x00\x0aEXIF\xff\xd8\xff\xd9";
+    const jpeg_with_app1 = try std.mem.concat(a, u8, &.{ jpeg_bytes[0..2], app1_thumb, jpeg_bytes[2..] });
+    try testing.expectEqual(@as(u32, 11), (try fromBytes(a, jpeg_with_app1)).ok.dimensions.?.width);
+
+    // Broken / incomplete files are rejected for every format.
+    const bad_crc_png = try a.dupe(u8, png_bytes);
+    bad_crc_png[29] ^= 1;
+    const bad_cases = [_]struct { []const u8, []const u8 }{
+        // PNG: bare header, missing IEND, truncated mid-chunk, CRC mismatch.
+        .{ "\x89PNG\r\n\x1a\n", "missing initial IHDR chunk" },
+        .{ png_bytes[0 .. png_bytes.len - 12], "missing IEND chunk" },
+        .{ png_bytes[0 .. png_bytes.len - 20], "incomplete" },
+        .{ bad_crc_png, "CRC mismatch in IHDR chunk" },
+        // JPEG: bare header, truncated mid-scan (half-downloaded), SOF+EOI without SOS, empty SOS scan.
+        .{ "\xff\xd8\xff\xe0", "truncated" },
+        .{ jpeg_bytes[0 .. jpeg_bytes.len - 2], "missing EOI marker" },
+        .{ jpeg_bytes[0 .. jpeg_bytes.len / 2], "truncated" },
+        .{ "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x06\x00\x0c\x01\x01\x11\x00\xff\xd9", "missing SOS scan data" },
+        .{ "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x06\x00\x0c\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\xd9", "empty SOS scan data" },
+        // GIF: bare header, missing trailer, truncated sub-block.
+        .{ "GIF89a\x04\x00\x03\x00", "truncated header" },
+        .{ gif_bytes[0 .. gif_bytes.len - 1], "missing trailer" },
+        .{ gif_bytes[0 .. gif_bytes.len - 8], "truncated" },
+        // WebP: bare RIFF header, truncated RIFF payload, VP8X with empty VP8/ANMF chunk.
+        .{ "RIFF\x10\x00\x00\x00WEBP", "truncated header" },
+        .{ webp_bytes[0 .. webp_bytes.len - 4], "truncated RIFF container" },
+        .{ "RIFF\x1e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00VP8 \x00\x00\x00\x00", "invalid VP8 frame header" },
+        .{ "RIFF\x1e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x04\x00\x00ANMF\x00\x00\x00\x00", "invalid ANMF frame" },
+    };
+    for (bad_cases) |case| {
+        const res = try fromBytes(a, case[0]);
+        try testing.expect(res == .corrupt);
+        try testing.expect(std.mem.find(u8, res.corrupt, case[1]) != null);
+    }
+}
+
 test "image: base64 validation and size limit" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const img = (try fromBase64(a, "iVBORw\r\n0KGgo")).ok;
+    // Whitespace, missing padding, and URL-safe base64 work on valid images.
+    const split_png = try std.fmt.allocPrint(a, "{s}\r\n{s}", .{ test_png_b64[0..12], std.mem.trimEnd(u8, test_png_b64[12..], "=") });
+    const img = (try fromBase64(a, split_png)).ok;
     try testing.expectEqualStrings("image/png", img.media_type);
-    try testing.expectEqualStrings("iVBORw0KGgo=", img.base64);
+    try testing.expectEqualStrings(test_png_b64, img.base64);
 
-    const jpeg = (try fromBase64(a, "_9j_4A")).ok;
+    const url_safe_jpeg = try a.dupe(u8, test_jpeg_b64);
+    for (url_safe_jpeg) |*ch| switch (ch.*) {
+        '+' => ch.* = '-',
+        '/' => ch.* = '_',
+        else => {},
+    };
+    const jpeg = (try fromBase64(a, std.mem.trimEnd(u8, url_safe_jpeg, "="))).ok;
     try testing.expectEqualStrings("image/jpeg", jpeg.media_type);
-    try testing.expectEqualStrings("/9j/4A==", jpeg.base64);
+    try testing.expectEqualStrings(test_jpeg_b64, jpeg.base64);
+
+    // Bare magic-byte headers are rejected as corrupt, not accepted.
+    try testing.expect((try fromBase64(a, "iVBORw\r\n0KGgo")) == .corrupt);
+    try testing.expect((try fromBase64(a, "_9j_4A")) == .corrupt);
+    // Non-canonical trailing padding bits are rejected.
+    try testing.expect((try fromBase64(a, "AB==")) == .invalid_base64);
 
     try testing.expect((try fromBase64(a, "")) == .invalid_base64);
     try testing.expect((try fromBase64(a, "data:image/png;base64,iVBORw0KGgo=")) == .invalid_base64);
     try testing.expect((try fromBase64(a, "aGVsbG8=")) == .not_an_image);
 
     // Exact boundary: max_raw_bytes - 1, max_raw_bytes, and max_raw_bytes + 1.
-    const buf = try a.alloc(u8, max_raw_bytes + 1);
-    @memset(buf, 0);
-    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
+    const below_png = try makeSizedTestPng(a, max_raw_bytes - 1);
+    const exact_png = try makeSizedTestPng(a, max_raw_bytes);
+    const over_png = try makeSizedTestPng(a, max_raw_bytes + 1);
 
-    const below = (try fromBytes(a, buf[0 .. max_raw_bytes - 1])).ok;
+    const below = (try fromBytes(a, below_png)).ok;
     try testing.expectEqual(max_raw_bytes - 1, below.bytes);
     try testing.expectEqual(@as(usize, 5 << 20), below.base64.len);
     try testing.expectEqual(max_raw_bytes - 1, (try fromBase64(a, below.base64)).ok.bytes);
 
-    const exact = (try fromBytes(a, buf[0..max_raw_bytes])).ok;
+    const exact = (try fromBytes(a, exact_png)).ok;
     try testing.expectEqual(max_raw_bytes, exact.bytes);
     try testing.expectEqual(@as(usize, 5 << 20), exact.base64.len);
     try testing.expectEqual(max_raw_bytes, (try fromBase64(a, exact.base64)).ok.bytes);
 
-    const over = try fromBytes(a, buf);
+    const over = try fromBytes(a, over_png);
     try testing.expectEqual(@as(u64, max_raw_bytes + 1), over.too_large);
-    const over_b64 = try encodeBase64(a, buf);
+    const over_b64 = try encodeBase64(a, over_png);
     try testing.expect(over_b64.len > (5 << 20));
     try testing.expectEqual(@as(u64, max_raw_bytes + 1), (try fromBase64(a, over_b64)).too_large);
 
     // Oversized base64 fast path still distinguishes non-images and invalid base64.
-    @memset(buf[0..8], 'x');
-    const over_non_img = try encodeBase64(a, buf);
+    const non_img_buf = try a.alloc(u8, max_raw_bytes + 1);
+    @memset(non_img_buf, 'x');
+    const over_non_img = try encodeBase64(a, non_img_buf);
     try testing.expect((try fromBase64(a, over_non_img)) == .not_an_image);
     const bad_over = try std.fmt.allocPrint(a, "{s}!", .{over_b64});
     try testing.expect((try fromBase64(a, bad_over)) == .invalid_base64);
@@ -463,7 +949,7 @@ test "image: base64 validation and size limit" {
     try testing.expect(std.mem.find(u8, detail, "ImageMagick") != null);
 }
 
-test "image: readFile checks magic bytes, type and size" {
+test "image: readFile checks magic bytes, structure, type and size" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -472,12 +958,16 @@ test "image: readFile checks magic bytes, type and size" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
 
-    // JPEG bytes inside a .png file report image/jpeg.
-    const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00\xff\xd9";
+    // Valid JPEG bytes inside a .png file report image/jpeg.
+    const jpeg = (try decodeBase64(a, test_jpeg_b64)).?;
     try tmp.dir.writeFile(io, .{ .sub_path = "spoof.png", .data = jpeg });
     const spoof = (try readFile(a, io, try std.fs.path.join(a, &.{ root, "spoof.png" }))).ok;
     try testing.expectEqualStrings("image/jpeg", spoof.media_type);
-    try testing.expectEqual(@as(u32, 3), spoof.dimensions.?.width);
+    try testing.expectEqual(@as(u32, 11), spoof.dimensions.?.width);
+
+    // Truncated JPEG is rejected as corrupt.
+    try tmp.dir.writeFile(io, .{ .sub_path = "half.jpg", .data = jpeg[0 .. jpeg.len / 2] });
+    try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "half.jpg" }))) == .corrupt);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "fake.png", .data = "hello" });
     try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "fake.png" }))) == .not_an_image);
@@ -485,17 +975,15 @@ test "image: readFile checks magic bytes, type and size" {
     try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "missing.png" }))) == .not_found);
 
     // Boundary sizes on disk: max_raw_bytes - 1, max_raw_bytes, max_raw_bytes + 1, and oversized non-image.
-    const buf = try a.alloc(u8, max_raw_bytes + 1);
-    @memset(buf, 0);
-    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
-    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = buf[0 .. max_raw_bytes - 1] });
-    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = buf[0..max_raw_bytes] });
-    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = try makeSizedTestPng(a, max_raw_bytes - 1) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = try makeSizedTestPng(a, max_raw_bytes) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = try makeSizedTestPng(a, max_raw_bytes + 1) });
     try testing.expectEqual(max_raw_bytes - 1, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "below.png" }))).ok.bytes);
     try testing.expectEqual(max_raw_bytes, (try readFile(a, io, try std.fs.path.join(a, &.{ root, "exact.png" }))).ok.bytes);
     try testing.expectEqual(@as(?u64, max_raw_bytes + 1), (try readFile(a, io, try std.fs.path.join(a, &.{ root, "over.png" }))).too_large);
 
-    @memset(buf[0..8], 'x');
-    try tmp.dir.writeFile(io, .{ .sub_path = "big_fake.png", .data = buf });
+    const big_fake = try a.alloc(u8, max_raw_bytes + 1);
+    @memset(big_fake, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big_fake.png", .data = big_fake });
     try testing.expect((try readFile(a, io, try std.fs.path.join(a, &.{ root, "big_fake.png" }))) == .not_an_image);
 }

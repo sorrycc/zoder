@@ -285,6 +285,7 @@ const Start = struct {
     /// Only the worker uses it while it reads.
     history: ?std.heap.ArenaAllocator,
     entries: []const c.Entry = &.{},
+    recovery: c.RequestRecovery = .{},
     /// Its worktree, until the agent has it.
     home: ?*Home = null,
 
@@ -358,7 +359,10 @@ fn entriesOf(a: Allocator, io: std.Io, messages: []const c.Message) Allocator.Er
 fn load(_: Allocator, x: *Start) Runtime.Result {
     const s = x.b.agents;
     const got = Sidechain.load(x.history.?.allocator(), s.rt.io, s.data.?, x.b.main.session_id, x.target.agent_id) catch |e| return .{ .ok = false, .text = @errorName(e) };
-    if (got) |l| x.entries = l.entries;
+    if (got) |l| {
+        x.entries = l.entries;
+        x.recovery = l.recovery;
+    }
     if (x.target.cwd) |dir| {
         // One without a worktree of its own can have worked in that of the agent
         // that started it, which is removed when nothing changed there.
@@ -427,6 +431,7 @@ fn go(b: *Background, x: *Start) Allocator.Error!?[]const u8 {
         .task_id = if (x.why == .commands) t.task_id[0..17].* else null,
         .name = t.name,
         .entries = x.entries,
+        .recovery = x.recovery,
         .arena = x.history.?,
     };
     var texts: std.ArrayList([]const u8) = .empty;

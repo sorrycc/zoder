@@ -155,6 +155,7 @@ fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolRes
         .access_denied => return try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
         .not_regular => return try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
         .too_large => |size| return try Host.failed(a, false, "Image file '{s}' is too large: {s}", .{ s.path, try image_mod.tooLargeDetail(a, size) }),
+        .corrupt => |why| return try Host.failed(a, false, "Unable to read image: {s}. Use a valid image file before retrying.", .{why}),
         .not_an_image => return try Host.failed(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
         .failed => return try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
     };
@@ -426,9 +427,10 @@ test "read: images with and without vision" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00";
+    const png = (try image_mod.decodeBase64(a, image_mod.test_png_b64)).?;
     try tmp.dir.writeFile(io, .{ .sub_path = "a.png", .data = png });
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.png", .data = "not a png" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunc.png", .data = png[0 .. png.len - 12] });
     var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
     var scope: c.Scope = undefined;
     scope.cwd = root;
@@ -460,13 +462,18 @@ test "read: images with and without vision" {
     try std.testing.expectEqualStrings("image", json.str(blk, "type"));
     try std.testing.expectEqualStrings("image/png", json.str(json.get(blk, "source").?, "media_type"));
     try std.testing.expectEqualStrings("image", json.str(vis.structured.?, "type"));
-    try std.testing.expectEqual(@as(i64, 2), json.int(json.get(json.get(vis.structured.?, "file").?, "dimensions").?, "originalWidth"));
+    try std.testing.expectEqual(@as(i64, 11), json.int(json.get(json.get(vis.structured.?, "file").?, "dimensions").?, "originalWidth"));
 
-    // Corrupt bytes are refused even with a .png name.
+    // Corrupt and truncated bytes are refused even with a .png name.
     s.path = try std.fs.path.join(a, &.{ root, "bad.png" });
     const bad = (try work(&s, a)).?;
     try std.testing.expect(bad.is_error);
     try std.testing.expect(std.mem.find(u8, bad.content.string, "not a valid PNG") != null);
+
+    s.path = try std.fs.path.join(a, &.{ root, "trunc.png" });
+    const trunc = (try work(&s, a)).?;
+    try std.testing.expect(trunc.is_error and !trunc.hard_failure);
+    try std.testing.expect(std.mem.find(u8, trunc.content.string, "missing IEND chunk") != null);
 }
 
 test "read: pdf validation, pages, structured metadata, and missing tools" {
@@ -639,12 +646,9 @@ test "read: image size limit boundary (below, exact, above)" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
 
-    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
-    @memset(buf, 0);
-    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
-    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = buf[0 .. image_mod.max_raw_bytes - 1] });
-    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = buf[0..image_mod.max_raw_bytes] });
-    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "below.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.png", .data = try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1) });
 
     var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
     var scope: c.Scope = undefined;

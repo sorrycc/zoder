@@ -354,7 +354,7 @@ pub fn renderContent(a: Allocator, cells: []const Cell, offset_or_limit: bool) A
                         has_current = true;
                         continue;
                     },
-                    .invalid_base64, .not_an_image => continue,
+                    .invalid_base64, .not_an_image, .corrupt => continue,
                 };
                 if (has_current) {
                     try text_parts.append(a, try current.toOwnedSlice(a));
@@ -596,10 +596,10 @@ test "notebook: image outputs validate through base/image.zig" {
     try testing.expectEqualStrings(png16, json.str(src, "data"));
 
     // Boundary sizes in renderContent: max_raw_bytes - 1 and max_raw_bytes pass; max_raw_bytes + 1 becomes a note.
-    const buf = try a.alloc(u8, image_mod.max_raw_bytes + 1);
-    @memset(buf, 0);
-    @memcpy(buf[0..8], "\x89PNG\r\n\x1a\n");
-    for ([_][]const u8{ buf[0 .. image_mod.max_raw_bytes - 1], buf[0..image_mod.max_raw_bytes] }) |slice| {
+    for ([_][]const u8{
+        try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes - 1),
+        try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes),
+    }) |slice| {
         const b64 = try image_mod.encodeBase64(a, slice);
         const out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = b64, .media_type = "image/png" } }};
         const cs = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &out }};
@@ -607,7 +607,7 @@ test "notebook: image outputs validate through base/image.zig" {
         try testing.expect(rendered == .array);
         try testing.expectEqual(@as(usize, 5 << 20), json.str(json.get(rendered.array.items[1], "source").?, "data").len);
     }
-    const over_b64 = try image_mod.encodeBase64(a, buf);
+    const over_b64 = try image_mod.encodeBase64(a, try image_mod.makeSizedTestPng(a, image_mod.max_raw_bytes + 1));
     const over_out = [_]CellOutput{.{ .output_type = "display_data", .image = .{ .image_data = over_b64, .media_type = "image/png" } }};
     const over_cells = [_]Cell{.{ .cell_type = "code", .source = "plot()", .cell_id = "c0", .language = "python", .outputs = &over_out }};
     const over_rendered = try renderContent(a, &over_cells, false);

@@ -4,7 +4,11 @@
 const std = @import("std");
 const json = @import("base/json.zig");
 const c = @import("runtime/contracts.zig");
+const recovery = @import("runtime/recovery.zig");
 const types = @import("model/types.zig");
+const errors = @import("model/errors.zig");
+const history = @import("model/history.zig");
+const wire = @import("model/wire.zig");
 const providers = @import("config/providers.zig");
 const Turn = @import("runtime/Turn.zig");
 const Scope = @import("runtime/Scope.zig");
@@ -43,6 +47,8 @@ const Script = struct {
     gate: ?*bool = null,
     /// Used after the first request.
     second_model: ?*const providers.ModelInfo = null,
+    /// When set, used instead of the default non-vision `model`.
+    first_model: ?*const providers.ModelInfo = null,
     params: providers.GenParams = .{},
     /// The latest selection asked for this, while the scope had that one.
     asked: ?c.SelectContext = null,
@@ -53,6 +59,7 @@ const Script = struct {
 
 const config: providers.ProviderConfig = .{ .id = "p", .base_url = "", .api_key = "", .protocol = .chat, .auth = .bearer, .default_model = "m", .models = &.{} };
 const model: providers.ModelInfo = .{ .id = "m", .key = "p/m", .display_name = "m" };
+const vision_model: providers.ModelInfo = .{ .id = "m", .key = "p/m", .display_name = "m", .vision = true };
 
 const World = struct {
     t: Runtime.Testing,
@@ -64,6 +71,8 @@ const World = struct {
     view: *c.ToolView = undefined,
     svc: c.Services = undefined,
     out: std.ArrayList(u8) = .empty,
+    /// Subtypes of emitted system frames.
+    systems: std.ArrayList([]const u8) = .empty,
     /// Of the assistant frames.
     uuids: std.ArrayList(c.Uuid) = .empty,
 
@@ -102,7 +111,8 @@ const World = struct {
                 _ = rt.after(2, .{ .ctx = p, .func = poll }) catch unreachable;
                 return;
             };
-            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = if (p.s.sent.items.len > 0) p.s.second_model orelse &model else &model, .params = p.s.params } });
+            const base_model = p.s.first_model orelse &model;
+            p.cont.func(p.cont.ctx, rt, if (p.s.select_error) |f| .{ .fail = f } else .{ .ok = .{ .provider = &config, .model = if (p.s.sent.items.len > 0) p.s.second_model orelse base_model else base_model, .params = p.s.params } });
         }
     };
 
@@ -184,8 +194,9 @@ const World = struct {
                 w.out.print(a, "A{s}{s}:{s} ", .{ if (x.final) "!" else "", if (x.aborted) "x" else "", if (b == .text) b.text.text else @tagName(b) }) catch {};
             },
             .synthetic => |s| w.out.print(a, "S:{s} ", .{s[0..@min(s.len, 40)]}) catch {},
-            .user => |u| w.out.print(a, "U{s}:{s} ", .{ if (u.synthetic) "s" else "", if (u.block == .tool_result) u.block.tool_result.content.string else "prompt" }) catch {},
+            .user => |u| w.out.print(a, "U{s}:{s} ", .{ if (u.synthetic) "s" else "", if (u.block == .tool_result) (if (u.block.tool_result.content == .string) u.block.tool_result.content.string else "blocks") else "prompt" }) catch {},
             .api_retry => |r| w.out.print(a, "retry{d} ", .{r.attempt}) catch {},
+            .system => |v| w.systems.append(a, a.dupe(u8, json.str(v, "subtype")) catch "") catch {},
             else => {},
         }
     }
@@ -226,11 +237,13 @@ const Talk = struct {
         const a = k.w.arena.allocator();
         k.result = r.*;
         k.result.text = a.dupe(u8, r.text) catch "";
+        k.result.note = a.dupe(u8, r.note) catch "";
         if (r.err) |e| k.message = a.dupe(u8, e.message) catch "";
         k.done = true;
     }
 
     fn start(k: *Talk) !void {
+        k.done = false;
         try Turn.start(k.w.t.rt, &k.w.svc, k.scope, k.log.log(), k.options);
     }
 
@@ -1078,4 +1091,282 @@ test "turn: unsupported Stop agent hook fails the turn once without looping" {
     try std.testing.expectEqual(1, h.fired);
     try std.testing.expectEqual(1, k.script.sent.items.len);
     try std.testing.expect(std.mem.find(u8, r.err.?.message, "Stop agent hook") != null);
+}
+
+const sample_img_block: Block = .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgoAAAANSUhEUgAAAAsAAAALCAYAAACprHcmAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAFklEQVR4nGO4oyHyn1jMMKpYY2iHBgB1vfzgoM5voQAAAABJRU5ErkJggg==" } } };
+const img_user_input = [_]c.PendingInput{.{ .message = .{ .role = .user, .blocks = &.{ sample_img_block, text("describe") } } }};
+
+test "turn: refused user image 400 retries once with placeholder, notifies user, and persists" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const img_400 = try errors.describe(a, .{ .http = .{
+        .operation = "op",
+        .status = 400,
+        .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Could not process image\"}}",
+    } }, "");
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .fail = img_400 },
+        .{ .say = .{ .blocks = &.{text("omitted ok")} } },
+        .{ .say = .{ .blocks = &.{text("turn 2 ok")} } },
+        .{ .say = .{ .blocks = &.{text("turn 3 ok")} } },
+    }, 0);
+    defer k.deinit();
+    k.script.first_model = &vision_model;
+    k.options.user = &img_user_input;
+
+    // Turn 1: initial request has image -> 400 -> retried once with placeholder -> succeeds.
+    const r1 = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r1.outcome);
+    try std.testing.expectEqualStrings("omitted ok", r1.text);
+    try std.testing.expectEqual(@as(u32, 1), r1.num_turns);
+    try std.testing.expectEqual(@as(usize, 2), k.script.sent.items.len);
+    try std.testing.expect(history.hasImages(k.script.sent.items[0].messages));
+    try std.testing.expect(!history.hasImages(k.script.sent.items[1].messages));
+    try std.testing.expectEqualStrings(recovery.omitted_image_placeholder, k.script.sent.items[1].messages[0].blocks[0].text.text);
+    try std.testing.expect(k.scope.recovery.strip_images_through != null);
+    try std.testing.expect(std.mem.find(u8, r1.note, "Warning: the model provider rejected image content") != null);
+    try std.testing.expect(std.mem.find(u8, r1.note, "Could not process image") != null);
+    try std.testing.expect(w.systems.items.len == 1 and std.mem.eql(u8, w.systems.items[0], "image_omitted"));
+
+    // Turn 2 (text follow-up): refused image from Turn 1 stays omitted on first attempt.
+    k.options.user = &hi_input;
+    const r2 = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r2.outcome);
+    try std.testing.expectEqualStrings("turn 2 ok", r2.text);
+    try std.testing.expectEqual(@as(usize, 3), k.script.sent.items.len);
+    try std.testing.expect(!history.hasImages(k.script.sent.items[2].messages));
+    try std.testing.expectEqualStrings(recovery.omitted_image_placeholder, k.script.sent.items[2].messages[0].blocks[0].text.text);
+
+    // Turn 3 (new valid image): Turn 1 image stays omitted, Turn 3 new image is sent.
+    k.options.user = &img_user_input;
+    const r3 = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r3.outcome);
+    try std.testing.expectEqualStrings("turn 3 ok", r3.text);
+    try std.testing.expectEqual(@as(usize, 4), k.script.sent.items.len);
+    const msgs3 = k.script.sent.items[3].messages;
+    try std.testing.expect(msgs3[0].blocks[0] == .text);
+    try std.testing.expect(msgs3[msgs3.len - 1].blocks[0] == .image);
+}
+
+test "turn: refused tool-result and MCP-style image recovers and persists" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const img_400 = try errors.describe(a, .{ .http = .{
+        .operation = "op",
+        .status = 400,
+        .body = "{\"error\":{\"message\":\"Invalid image data\"}}",
+    } }, "");
+    // Register a fake tool that returns [text, image] like MCP / Read.
+    const ImgTool = struct {
+        fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
+            return .{ .read_only = true, .concurrency_safe = true };
+        }
+        fn validate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
+            return null;
+        }
+        fn target(_: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
+            return .{ .tool = "Img", .kind = .none, .default = .allow };
+        }
+        fn run(_: *anyopaque, call_arg: *c.ToolCall, cont: c.ToolCont) void {
+            var arr = json.emptyArray(call_arg.arena);
+            json.push(&arr, json.object(call_arg.arena, .{ .type = "text", .text = "mcp caption" }) catch unreachable) catch unreachable;
+            json.push(&arr, json.object(call_arg.arena, .{
+                .type = "image",
+                .source = .{ .type = "base64", .media_type = "image/png", .data = sample_img_block.image.base64.data },
+            }) catch unreachable) catch unreachable;
+            const res: c.ToolResult = .{ .content = arr };
+            cont.func(cont.ctx, call_arg.scope.rt, &res);
+        }
+        const vt: c.Tool.VTable = .{ .traits = traits, .validate = validate, .permission_target = target, .run = run };
+    };
+    try w.registry.setOwned(.builtin, &.{.{
+        .ptr = @ptrCast(@constCast(&ImgTool.vt)),
+        .spec = .{ .name = "Img", .description = "returns image", .input_schema = json.emptyObject() },
+        .vtable = &ImgTool.vt,
+    }});
+    w.view = try .mainView(a, &w.registry, .{});
+
+    const tool_call: Block = .{ .tool_use = .{ .id = "t1", .name = "Img", .input = json.emptyObject() } };
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{tool_call}, .stop = .tool_use } },
+        .{ .fail = img_400 },
+        .{ .say = .{ .blocks = &.{text("recovered after tool image")} } },
+    }, 0);
+    defer k.deinit();
+    k.script.first_model = &vision_model;
+
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqualStrings("recovered after tool image", r.text);
+    try std.testing.expectEqual(@as(usize, 3), k.script.sent.items.len);
+    try std.testing.expect(history.hasImages(k.script.sent.items[1].messages));
+    try std.testing.expect(!history.hasImages(k.script.sent.items[2].messages));
+    const tool_res = k.script.sent.items[2].messages[2].blocks[0].tool_result.content.array.items;
+    try std.testing.expectEqualStrings("mcp caption", json.str(tool_res[0], "text"));
+    try std.testing.expectEqualStrings(recovery.omitted_image_placeholder, json.str(tool_res[1], "text"));
+    try std.testing.expect(k.scope.recovery.strip_images_through != null);
+}
+
+test "turn: HTTP 413 with image strips once and falls through to on_overflow if still 413" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const e413 = try errors.describe(a, .{ .http = .{
+        .operation = "op",
+        .status = 413,
+        .body = "{\"error\":{\"message\":\"Request Entity Too Large\"}}",
+    } }, "");
+
+    // Case 1: 413 recovered by stripping image.
+    var k1: Talk = undefined;
+    try k1.init(&w, "s1", &.{ .{ .fail = e413 }, .{ .say = .{ .blocks = &.{text("413 ok")} } } }, 0);
+    defer k1.deinit();
+    k1.script.first_model = &vision_model;
+    k1.options.user = &img_user_input;
+    const r1 = try k1.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r1.outcome);
+    try std.testing.expectEqualStrings("413 ok", r1.text);
+    try std.testing.expect(k1.scope.recovery.strip_images_through != null);
+
+    // Case 2: stripped retry still gets 413 -> does not commit, falls through to on_overflow.
+    const OverflowSpy = struct {
+        rt: *Runtime,
+        called: usize = 0,
+        fn hook(s: *@This()) c.OnOverflow {
+            return .{ .ptr = s, .func = on };
+        }
+        fn on(ptr: *anyopaque, _: *c.Scope, e: types.ModelError, cont: c.BeforeRequestCont) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            s.called += 1;
+            cont.func(cont.ctx, s.rt, .{ .fail = e });
+        }
+    };
+    var spy: OverflowSpy = .{ .rt = w.t.rt };
+    var k2: Talk = undefined;
+    try k2.init(&w, "s2", &.{ .{ .fail = e413 }, .{ .fail = e413 } }, 0);
+    defer k2.deinit();
+    k2.script.first_model = &vision_model;
+    k2.options.user = &img_user_input;
+    k2.options.on_overflow = spy.hook();
+    const r2 = try k2.run();
+    try std.testing.expectEqual(c.Outcome.err, r2.outcome);
+    try std.testing.expectEqual(@as(usize, 2), k2.script.sent.items.len);
+    try std.testing.expectEqual(@as(usize, 1), spy.called);
+    try std.testing.expect(k2.scope.recovery.strip_images_through == null);
+}
+
+test "turn: unrelated 400 with image fails immediately with original message" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const unrelated = try errors.describe(a, .{ .http = .{
+        .operation = "op",
+        .status = 400,
+        .body = "{\"error\":{\"message\":\"Invalid parameter: temperature must be between 0 and 2\"}}",
+    } }, "");
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{.{ .fail = unrelated }}, 0);
+    defer k.deinit();
+    k.script.first_model = &vision_model;
+    k.options.user = &img_user_input;
+
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.err, r.outcome);
+    try std.testing.expectEqual(@as(usize, 1), k.script.sent.items.len);
+    try std.testing.expect(std.mem.find(u8, r.err.?.message, "temperature must be between 0 and 2") != null);
+    try std.testing.expect(k.scope.recovery.strip_images_through == null);
+    try std.testing.expectEqualStrings("", r.note);
+}
+
+test "turn: stripped image placeholders encode cleanly on all four wire protocols" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tool_content = json.emptyArray(a);
+    try json.push(&tool_content, try json.object(a, .{ .type = "text", .text = "caption" }));
+    try json.push(&tool_content, try json.object(a, .{
+        .type = "image",
+        .source = .{ .type = "base64", .media_type = "image/png", .data = sample_img_block.image.base64.data },
+    }));
+    const raw_msgs = [_]types.Message{
+        .{ .role = .user, .blocks = &.{ sample_img_block, text("hi") } },
+        .{ .role = .assistant, .blocks = &.{.{ .tool_use = .{ .id = "c1", .name = "Img", .input = json.emptyObject() } }} },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "c1", .content = tool_content } }} },
+    };
+    const stripped = try history.stripImages(a, &raw_msgs, recovery.omitted_image_placeholder);
+    const cancel: c.Cancel = .{};
+    for ([_]providers.Protocol{ .chat, .responses, .messages, .gemini }) |proto| {
+        const p: providers.ProviderConfig = .{
+            .id = "p",
+            .base_url = "http://localhost",
+            .api_key = "k",
+            .protocol = proto,
+            .auth = .bearer,
+            .default_model = "m",
+            .models = &.{},
+        };
+        const req: types.Request = .{
+            .session_id = "s",
+            .request_id = "r",
+            .system = &.{},
+            .messages = stripped,
+            .tools = &.{},
+            .cancel = &cancel,
+        };
+        const body = try wire.encode(a, .{ .provider = &p, .model = &vision_model, .params = .{} }, req);
+        try std.testing.expect(std.mem.find(u8, body, sample_img_block.image.base64.data) == null);
+        try std.testing.expect(std.mem.find(u8, body, "\"image_url\"") == null);
+        try std.testing.expect(std.mem.find(u8, body, "\"input_image\"") == null);
+        try std.testing.expect(std.mem.find(u8, body, "\"inlineData\"") == null);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, body, recovery.omitted_image_placeholder));
+    }
+}
+
+test "turn: recovery retry skips auto-compaction so pending watermark stays valid" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const img_400 = try errors.describe(a, .{ .http = .{
+        .operation = "op",
+        .status = 400,
+        .body = "{\"error\":{\"message\":\"Could not process image\"}}",
+    } }, "");
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{text("prior")} } },
+        .{ .fail = img_400 },
+        .{ .say = .{ .blocks = &.{text("recovered without compact")} } },
+    }, 0);
+    defer k.deinit();
+    k.script.first_model = &vision_model;
+    // Small window so auto-compaction would fire if `Compactor.check` did not skip `req.recovering`.
+    k.script.params.context_window = 10_000;
+    k.script.params.max_output_tokens = 2_000;
+    var compactor: Compactor = .{ .rt = w.t.rt, .svc = &w.svc, .log = k.log.log(), .system = &.{} };
+    const hooks = [_]c.BeforeRequest{compactor.beforeRequest()};
+    k.options.before_request = &hooks;
+    k.options.on_overflow = compactor.onOverflow();
+
+    // Turn 1 seeds an assistant answer; then mark `fresh = true` and `last_tokens` above threshold.
+    _ = try k.run();
+    k.scope.compaction.fresh = true;
+    k.scope.compaction.last_tokens = 9_500;
+    k.options.user = &img_user_input;
+
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    try std.testing.expectEqualStrings("recovered without compact", r.text);
+    // Only 3 model requests total (Turn 1, Turn 2 failed 400, Turn 2 stripped retry) — no compaction summary request.
+    try std.testing.expectEqual(@as(usize, 3), k.script.sent.items.len);
+    try std.testing.expect(!history.hasImages(k.script.sent.items[2].messages));
+    try std.testing.expect(k.scope.recovery.strip_images_through != null);
 }

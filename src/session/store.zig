@@ -207,7 +207,15 @@ pub const Store = struct {
     }
 
     pub fn log(s: *Store) c.SessionLog {
-        return .{ .ptr = s, .vtable = &.{ .append = append, .barrier = barrier, .messages = messages, .tip = tip, .mark = mark } };
+        return .{ .ptr = s, .vtable = &.{
+            .append = append,
+            .barrier = barrier,
+            .messages = messages,
+            .messages_for = messagesFor,
+            .tip = tip,
+            .mark = mark,
+            .record_recovery = recordRecovery,
+        } };
     }
 
     fn cast(ptr: *anyopaque) *Store {
@@ -257,9 +265,24 @@ pub const Store = struct {
     }
 
     fn messages(ptr: *anyopaque, a: Allocator, leaf: ?c.Uuid) c.SessionLog.Error![]const c.Message {
+        return messagesFor(ptr, a, leaf, .{});
+    }
+
+    fn messagesFor(ptr: *anyopaque, a: Allocator, leaf: ?c.Uuid, r: c.RequestRecovery) c.SessionLog.Error![]const c.Message {
         const m = &cast(ptr).memory;
         // Calls that a crash interrupted have no result.
-        return repairPairs(a, try m.log().vtable.messages(m, a, leaf));
+        return repairPairs(a, try m.log().messagesFor(a, leaf, r));
+    }
+
+    fn recordRecovery(ptr: *anyopaque, kind: []const u8, through: c.Uuid) c.SessionLog.Error!void {
+        const s = cast(ptr);
+        try s.note(.{
+            .type = "_qz_recovery",
+            .kind = kind,
+            .throughUuid = @as([]const u8, &through),
+            .sessionId = s.header.session_id,
+            .timestamp = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
+        });
     }
 
     fn tip(ptr: *anyopaque) ?c.Uuid {
@@ -352,6 +375,8 @@ pub const Sidechain = struct {
         entries: []const c.Entry,
         /// The parent of what comes next.
         leaf: c.Uuid,
+        /// Restored request-recovery watermarks.
+        recovery: c.RequestRecovery = .{},
     };
 
     /// Reads an earlier run, whatever state a crash left it in. Blocking. null
@@ -363,7 +388,7 @@ pub const Sidechain = struct {
             error.OutOfMemory, error.TooLarge => |x| return x,
         };
         if (got.entries.len == 0) return null;
-        return .{ .entries = got.entries, .leaf = got.entries[got.entries.len - 1].uuid };
+        return .{ .entries = got.entries, .leaf = got.entries[got.entries.len - 1].uuid, .recovery = got.recovery };
     }
 
     /// Before the first new message: what is on disk already.
@@ -617,4 +642,52 @@ test "transcript sidechain: in memory, and when the disk refuses" {
     }
     try std.testing.expect(!trouble.denied); // it is no directory at all
     try std.testing.expect(isDenied("AccessDenied") and isDenied("ReadOnlyFileSystem") and !isDenied("NoSpaceLeft"));
+}
+
+test "transcript store: _qz_recovery persists strip_images watermark across resume" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "s.jsonl" });
+    const header: transcript.Header = .{ .session_id = "s", .cwd = "/w", .version = "0" };
+
+    const img_block: c.Block = .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgo=" } } };
+    var id1: c.Uuid = undefined;
+    {
+        var s: Store = undefined;
+        s.init(t.rt, .{ .header = header, .path = path });
+        defer s.deinit();
+        const l = s.log();
+        id1 = ids.newUuid(io);
+        try l.vtable.append(l.ptr, .{ .uuid = id1, .parent = null, .timestamp_ms = 1, .message = .{ .role = .user, .blocks = &.{ img_block, .{ .text = .{ .text = "old" } } } } });
+        try l.vtable.record_recovery.?(l.ptr, "strip_images", id1);
+        const id2 = ids.newUuid(io);
+        try l.vtable.append(l.ptr, .{ .uuid = id2, .parent = id1, .timestamp_ms = 2, .message = .{ .role = .assistant, .blocks = &.{.{ .text = .{ .text = "ok" } }} } });
+        const id3 = ids.newUuid(io);
+        try l.vtable.append(l.ptr, .{ .uuid = id3, .parent = id2, .timestamp_ms = 3, .message = .{ .role = .user, .blocks = &.{ img_block, .{ .text = .{ .text = "new" } } } } });
+        var f: Flag = .{};
+        l.vtable.barrier(l.ptr, f.cont());
+        t.rt.pumpUntil(&f.done);
+        try std.testing.expect(f.ok);
+    }
+
+    const loaded = try resume_session.load(a, io, path);
+    try std.testing.expectEqualStrings(&id1, &loaded.recovery.strip_images_through.?);
+
+    var s2: Store = undefined;
+    s2.init(t.rt, .{ .header = header, .path = path, .existing = true });
+    defer s2.deinit();
+    for (loaded.entries) |e| try s2.restore(e);
+    const msgs = try s2.log().messagesFor(a, null, loaded.recovery);
+    try std.testing.expectEqual(@as(usize, 3), msgs.len);
+    // Old image up through u1 is omitted; newer image after u1 stays intact.
+    try std.testing.expect(msgs[0].blocks[0] == .text);
+    try std.testing.expect(std.mem.startsWith(u8, msgs[0].blocks[0].text.text, "[Image omitted:"));
+    try std.testing.expect(msgs[2].blocks[0] == .image);
 }
