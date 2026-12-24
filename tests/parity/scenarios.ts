@@ -1964,4 +1964,227 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'malformed-tool-stop-failure-hook', unordered: true, args: hooked, env: { QODER_DISABLE_MALFORMED_TOOL_USE_RETRY: '1' },
     settings: hooks({ StopFailure: [sh('python3 -c \'import json,sys; d=json.load(sys.stdin); print(json.dumps({k:d.get(k) for k in ("hook_event_name","error","error_details","last_assistant_message")},sort_keys=True))\'')], Stop: [sh('echo STOP_FIRED')] }),
     replies: [{ body: chat.text('let me look') + chat.end('tool_calls') }], exit: 1, requests: 1 },
+  // ---- N3 thinking signature recovery
+  ...(() => {
+    const sayClaude = (text: string): Reply => ({ body: messages.start() + messages.text(0, text) + messages.end() });
+    const thinkClaude = (thought: string, sig: string, text: string): Reply => ({
+      body: messages.start() + messages.thinking(0, thought, sig) + messages.text(1, text) + messages.end(),
+    });
+    const invalidSig400 = (msg = 'Invalid `signature` in `thinking` block', headers?: Record<string, string>): Reply =>
+      httpError(400, { type: 'invalid_request_error', message: msg }, headers);
+    return [
+      {
+        name: 'thinking-recovery-400',
+        provider: thinkingClaude,
+        args: streamIn,
+        stdin: user('first') + user('second') + user('third'),
+        replies: [
+          thinkClaude('t1', 'sig1', 'a1'),
+          invalidSig400(),
+          thinkClaude('t2', 'sig2', 'a2'),
+          sayClaude('a3'),
+        ],
+        exit: 0,
+        requests: 4,
+      },
+      {
+        name: 'thinking-recovery-redacted-tool',
+        provider: thinkingClaude,
+        args: ['-p', 'hi'],
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 't1', 'sig1') +
+              messages.redactedThinking(1, 'enc1') +
+              messages.text(2, 'let me') +
+              messages.tool(3, 'toolu_1', 'Nope', '{}') +
+              messages.end('tool_use'),
+          },
+          { body: messages.error('invalid_request_error', 'Invalid data in redacted_thinking block') },
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 't2', 'sig2') +
+              messages.tool(1, 'toolu_2', 'Nope', '{}') +
+              messages.end('tool_use'),
+          },
+          sayClaude('done'),
+        ],
+        exit: 0,
+        requests: 4,
+      },
+      {
+        name: 'thinking-recovery-header',
+        provider: thinkingClaude,
+        args: streamIn,
+        stdin: user('first') + user('second') + user('third') + user('fourth'),
+        replies: [
+          thinkClaude('t1', 'sigA', 'a1'),
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 't2', 'sigB') +
+              messages.redactedThinking(1, 'encB') +
+              messages.text(2, 'a2') +
+              messages.end(),
+          },
+          invalidSig400(
+            'messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.',
+            { 'anthropic-thinking-prefix-mismatch': 'kind=prefix; block=messages.3.content.0' },
+          ),
+          thinkClaude('t3', 'sigC', 'a3'),
+          sayClaude('a4'),
+        ],
+        exit: 0,
+        requests: 5,
+      },
+      {
+        name: 'thinking-recovery-cannot-modify',
+        provider: thinkingClaude,
+        args: ['-p', 'hi'],
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 't1', 'sig1') +
+              messages.tool(1, 'toolu_1', 'Nope', '{}') +
+              messages.end('tool_use'),
+          },
+          invalidSig400('`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified.'),
+          sayClaude('ok'),
+        ],
+        exit: 0,
+        requests: 3,
+      },
+      {
+        name: 'thinking-recovery-subagent',
+        provider: thinkingClaude,
+        args: ['-p', 'hi'],
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.tool(0, 'toolu_agent', 'Agent', JSON.stringify({ description: 'inspect', prompt: 'inspect', run_in_background: false })) +
+              messages.end('tool_use'),
+          },
+          helloClaude,
+        ],
+        agents: {
+          inspect: [
+            {
+              body:
+                messages.start() +
+                messages.thinking(0, 'sub1', 'subsig') +
+                messages.tool(1, 'toolu_s1', 'Nope', '{}') +
+                messages.end('tool_use'),
+            },
+            invalidSig400('The thinking block was not created in this conversation.'),
+            sayClaude('sub done'),
+          ],
+        },
+        exit: 0,
+        requests: 5,
+      },
+      {
+        name: 'thinking-recovery-compact',
+        provider: { ...thinkingClaude, anthropic: { cache: { mode: 'off' } } },
+        differs: [...counts(8), 'stdout[11].usage.input_tokens', 'stdout[11].usage.output_tokens'],
+        args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId],
+        then: [['-p', '/compact', '--resume', sessionId], ['-p', 'second', '--resume', sessionId]],
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 't1', 'sig1') +
+              messages.redactedThinking(1, 'enc1') +
+              messages.text(2, 'one') +
+              messages.end(),
+          },
+          invalidSig400(),
+          sayClaude('<summary>S</summary>'),
+          sayClaude('two'),
+        ],
+        exit: 0,
+        requests: 4,
+      },
+      {
+        name: 'thinking-recovery-resume-stuck',
+        provider: thinkingClaude,
+        args: ['-p', 'first', '--session-id', sessionId],
+        then: [['-p', 'follow up', '--resume', sessionId]],
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 'old thought', 'stale-sig') +
+              messages.redactedThinking(1, 'stale-enc') +
+              messages.text(2, 'prior') +
+              messages.end(),
+          },
+          invalidSig400(),
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 'fresh', 'sigNew') +
+              messages.tool(1, 'toolu_1', 'Nope', '{}') +
+              messages.end('tool_use'),
+          },
+          sayClaude('recovered'),
+        ],
+        exit: 0,
+        requests: 4,
+      },
+      {
+        name: 'thinking-recovery-other-400',
+        provider: thinkingClaude,
+        args: ['-p', 'hi'],
+        replies: [
+          {
+            body:
+              messages.start() +
+              messages.thinking(0, 't1', 'sig1') +
+              messages.tool(1, 'toolu_1', 'Nope', '{}') +
+              messages.end('tool_use'),
+          },
+          httpError(400, { type: 'invalid_request_error', message: 'Thinking configuration cannot be modified' }),
+        ],
+        exit: 1,
+        requests: 2,
+      },
+      {
+        name: 'thinking-recovery-non-anthropic-gemini',
+        provider: google,
+        differs: ['stdout[2].message.content[0].id', 'stdout[3].message.content[0].tool_use_id'],
+        args: ['-p', 'hi'],
+        replies: [
+          {
+            body:
+              gemini.parts([{ text: 'hmm', thought: true, thoughtSignature: 'sig1' }]) +
+              gemini.parts([{ functionCall: { name: 'Nope', args: {} }, thoughtSignature: 'sig2' }], 'STOP'),
+          },
+          httpError(400, { message: 'Invalid signature in thinking block' }),
+        ],
+        exit: 1,
+        requests: 2,
+      },
+      {
+        name: 'thinking-recovery-non-anthropic-responses',
+        provider: gpt,
+        args: ['-p', 'hi'],
+        replies: [
+          {
+            body:
+              responses.start() +
+              responses.reasoning(0, 'hmm', 'enc1') +
+              responses.tool(1, 'call_1', 'Nope', '{}') +
+              responses.end(),
+          },
+          httpError(400, { message: 'Invalid signature in thinking block' }),
+        ],
+        exit: 1,
+        requests: 2,
+      },
+    ] satisfies Scenario[];
+  })(),
 ];

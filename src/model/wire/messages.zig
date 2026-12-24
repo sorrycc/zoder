@@ -24,15 +24,36 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
     try o.put("model", sel.model.id);
     try o.put("max_tokens", common.maxTokens(sel, req));
 
-    const last_user = if (cache != null) common.lastUserMessage(req.messages) else null;
+    const Projected = struct { role: types.Role, content: std.ArrayList(Value) };
+    var projected: std.ArrayList(Projected) = .empty;
+    for (req.messages) |m| {
+        var blocks: std.ArrayList(Value) = .empty;
+        for (m.blocks) |b| if (try encodeBlock(arena, sel, b, p.preserve != false)) |v| try blocks.append(arena, v);
+        if (blocks.items.len == 0) continue;
+        if (projected.items.len > 0 and projected.items[projected.items.len - 1].role == m.role) {
+            try projected.items[projected.items.len - 1].content.appendSlice(arena, blocks.items);
+        } else {
+            try projected.append(arena, .{ .role = m.role, .content = blocks });
+        }
+    }
+    var last_user: ?usize = null;
+    if (cache != null) {
+        var i = projected.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (projected.items[i].role == .user) {
+                last_user = i;
+                break;
+            }
+        }
+    }
     var messages = json.emptyArray(arena);
-    for (req.messages, 0..) |m, mi| {
-        var blocks = json.emptyArray(arena);
-        for (m.blocks) |b| if (try encodeBlock(arena, sel, b, p.preserve != false)) |v| try json.push(&blocks, v);
-        const list = blocks.array.items;
-        if (list.len == 0) continue;
+    for (projected.items, 0..) |*pm, mi| {
+        const list = pm.content.items;
         if (last_user == mi) try json.put(arena, &list[list.len - 1], "cache_control", cache.?);
-        try json.push(&messages, try json.object(arena, .{ .role = @as([]const u8, @tagName(m.role)), .content = blocks }));
+        var content = json.emptyArray(arena);
+        try content.array.appendSlice(list);
+        try json.push(&messages, try json.object(arena, .{ .role = @as([]const u8, @tagName(pm.role)), .content = content }));
     }
     try o.put("messages", messages);
     try o.put("stream", true);
@@ -84,6 +105,162 @@ pub fn encode(arena: Allocator, sel: types.Selection, req: types.Request) common
     return o.text();
 }
 
+/// Whether a thinking block actually emits a wire block in Anthropic Messages.
+/// Mirrors QC `hasThinkingPayload` so recovery does not retry after removing only empty blocks.
+pub fn hasThinkingPayload(b: types.Block) bool {
+    return switch (b) {
+        .thinking => |t| t.text.len > 0 or (if (t.signature) |s| s.len > 0 else false),
+        .redacted_thinking => |t| t.data.len > 0,
+        else => false,
+    };
+}
+
+/// Validates a `block=messages.<m>.content.<b>` wire coordinate against the
+/// projected Messages request and returns the 0-based emitted thinking block
+/// index where removal should start, or null when the target is missing,
+/// invalid, unsigned, or ambiguous. Mirrors QC `findRejectedThinkingIndex`.
+pub fn findRejectedThinkingIndex(
+    arena: Allocator,
+    sel: types.Selection,
+    req: types.Request,
+    location: []const u8,
+) Allocator.Error!?usize {
+    const coord = parseBlockLocation(location) orelse return null;
+    const preserve = sel.params.preserve != false;
+
+    const WireBlock = struct {
+        kind: enum { thinking, redacted_thinking, tool_result, other },
+        identity: []const u8 = "",
+    };
+    const WireMsg = struct {
+        role: types.Role,
+        blocks: std.ArrayList(WireBlock) = .empty,
+    };
+
+    var wire_msgs: std.ArrayList(WireMsg) = .empty;
+    for (req.messages) |m| {
+        var blocks: std.ArrayList(WireBlock) = .empty;
+        for (m.blocks) |b| {
+            const wb: ?WireBlock = switch (b) {
+                .text => |t| if (t.text.len == 0) null else .{ .kind = .other },
+                .image => .{ .kind = .other },
+                .thinking => |t| if (!preserve or !hasThinkingPayload(b)) null else .{
+                    .kind = .thinking,
+                    .identity = t.signature orelse "",
+                },
+                .redacted_thinking => |t| if (!preserve or !hasThinkingPayload(b)) null else .{
+                    .kind = .redacted_thinking,
+                    .identity = t.data,
+                },
+                .tool_use => .{ .kind = .other },
+                .tool_result => |r| if (r.tool_use_id.len == 0) null else .{ .kind = .tool_result },
+            };
+            if (wb) |x| try blocks.append(arena, x);
+        }
+        if (blocks.items.len == 0) continue;
+        if (wire_msgs.items.len > 0 and wire_msgs.items[wire_msgs.items.len - 1].role == m.role) {
+            try wire_msgs.items[wire_msgs.items.len - 1].blocks.appendSlice(arena, blocks.items);
+        } else {
+            try wire_msgs.append(arena, .{ .role = m.role, .blocks = blocks });
+        }
+    }
+
+    if (coord.msg >= wire_msgs.items.len) return null;
+    const msg = &wire_msgs.items[coord.msg];
+    if (msg.role != .assistant or coord.block >= msg.blocks.items.len) return null;
+    const target = msg.blocks.items[coord.block];
+    if (target.kind != .thinking and target.kind != .redacted_thinking) return null;
+    if (target.identity.len == 0) return null;
+
+    // Active tool turn: a contiguous run of thinking/redacted_thinking blocks
+    // must be kept or removed as a unit.
+    var start = coord.block;
+    if (wire_msgs.items.len >= 2 and coord.msg == wire_msgs.items.len - 2) {
+        const last = &wire_msgs.items[wire_msgs.items.len - 1];
+        if (last.role == .user) {
+            var has_tool_result = false;
+            for (last.blocks.items) |b| if (b.kind == .tool_result) {
+                has_tool_result = true;
+                break;
+            };
+            if (has_tool_result) {
+                while (start > 0) {
+                    const prev = msg.blocks.items[start - 1];
+                    if (prev.kind != .thinking and prev.kind != .redacted_thinking) break;
+                    start -= 1;
+                }
+            }
+        }
+    }
+
+    // Duplicate signatures/data cannot be uniquely targeted.
+    var emitted: usize = 0;
+    var found: ?usize = null;
+    for (wire_msgs.items, 0..) |wm, wi| {
+        if (wm.role != .assistant) continue;
+        for (wm.blocks.items, 0..) |cand, bi| {
+            if (cand.kind != .thinking and cand.kind != .redacted_thinking) continue;
+            if (!(wi == coord.msg and bi == coord.block) and
+                cand.kind == target.kind and
+                eql(u8, cand.identity, target.identity))
+            {
+                return null;
+            }
+            if (wi == coord.msg and bi == start) found = emitted;
+            emitted += 1;
+        }
+    }
+    return found;
+}
+
+const BlockCoord = struct { msg: usize, block: usize };
+
+/// Parses `location` (e.g. `kind=prefix; block=messages.1.content.1`) matching
+/// QC's `^\s*block\s*=\s*messages\.(\d{1,6})\.content\.(\d{1,6})\s*$` with
+/// exactly one `block=` field.
+fn parseBlockLocation(location: []const u8) ?BlockCoord {
+    var found_field: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, location, ';');
+    while (it.next()) |raw| {
+        const trimmed = trimAsciiWs(raw);
+        if (!std.mem.startsWith(u8, trimmed, "block")) continue;
+        const after_key = trimAsciiWs(trimmed["block".len..]);
+        if (after_key.len == 0 or after_key[0] != '=') continue;
+        if (found_field != null) return null;
+        found_field = trimAsciiWs(after_key[1..]);
+    }
+    const val = found_field orelse return null;
+    return parseMessagesContentCoord(val);
+}
+
+/// Parses exact `messages.<1..6 digits>.content.<1..6 digits>`.
+pub fn parseMessagesContentCoord(s: []const u8) ?BlockCoord {
+    if (!std.mem.startsWith(u8, s, "messages.")) return null;
+    const after_msgs = s["messages.".len..];
+    const dot = std.mem.findScalar(u8, after_msgs, '.') orelse return null;
+    const msg_digits = after_msgs[0..dot];
+    const msg = parseShortUint(msg_digits) orelse return null;
+    const rest = after_msgs[dot + 1 ..];
+    if (!std.mem.startsWith(u8, rest, "content.")) return null;
+    const block_digits = rest["content.".len..];
+    const block = parseShortUint(block_digits) orelse return null;
+    return .{ .msg = msg, .block = block };
+}
+
+fn parseShortUint(s: []const u8) ?usize {
+    if (s.len == 0 or s.len > 6) return null;
+    var acc: usize = 0;
+    for (s) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+        acc = acc * 10 + (ch - '0');
+    }
+    return acc;
+}
+
+fn trimAsciiWs(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, " \t\r\n");
+}
+
 /// null for blocks the API would reject.
 fn encodeBlock(arena: Allocator, sel: types.Selection, b: types.Block, preserve: bool) Allocator.Error!?Value {
     switch (b) {
@@ -94,11 +271,11 @@ fn encodeBlock(arena: Allocator, sel: types.Selection, b: types.Block, preserve:
             try json.object(arena, .{ .type = "text", .text = common.no_vision_text }),
         .thinking => |t| {
             const signature = t.signature orelse "";
-            if (!preserve or (t.text.len == 0 and signature.len == 0)) return null;
+            if (!preserve or !hasThinkingPayload(b)) return null;
             return try json.object(arena, .{ .type = "thinking", .thinking = t.text, .signature = signature });
         },
         .redacted_thinking => |t| {
-            if (!preserve or t.data.len == 0) return null;
+            if (!preserve or !hasThinkingPayload(b)) return null;
             return try json.object(arena, .{ .type = "redacted_thinking", .data = t.data });
         },
         .tool_use => |t| return try json.object(arena, .{ .type = "tool_use", .id = t.id, .name = t.name, .input = t.input }),

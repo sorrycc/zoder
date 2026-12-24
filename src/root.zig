@@ -29,6 +29,7 @@ pub const select = @import("model/select.zig");
 pub const sse = @import("model/sse.zig");
 pub const errors = @import("model/errors.zig");
 pub const retry = @import("model/retry.zig");
+pub const thinking_recovery = @import("model/thinking_recovery.zig");
 pub const Aggregator = @import("model/Aggregator.zig");
 pub const history = @import("model/history.zig");
 pub const wire_chat = @import("model/wire/chat.zig");

@@ -61,6 +61,10 @@ export const messages = {
       { type: 'thinking_delta', thinking },
       { type: 'signature_delta', signature },
     ]),
+  redactedThinking: (index: number, data: string) =>
+    messages.block(index, { type: 'redacted_thinking', data }, []),
+  error: (type: string, message: string) =>
+    data({ type: 'error', error: { type, message } }, 'error'),
   tool: (index: number, id: string, name: string, partial_json: string) =>
     messages.block(index, { type: 'tool_use', id, name, input: {} }, [{ type: 'input_json_delta', partial_json }]),
   end: (stop_reason = 'end_turn') =>

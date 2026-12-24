@@ -17,6 +17,7 @@ pub const Header = http.Header;
 
 pub const user_agent = "qodercli-zig/" ++ version;
 const max_error_body = 1 << 20;
+const max_thinking_mismatch_header = 2048;
 
 /// The shared client. Thread-safe for one request per thread.
 pub const HttpClient = struct {
@@ -506,8 +507,9 @@ pub const NetFailure = enum {
 pub const Outcome = union(enum) {
     /// The stream ended or the handler stopped it.
     done,
-    /// A status other than 2xx, with the start of its body.
-    status: struct { code: u16, body: []const u8 },
+    /// A status other than 2xx, with the start of its body and any 400
+    /// `anthropic-thinking-prefix-mismatch` header (up to 2048 bytes).
+    status: struct { code: u16, body: []const u8, thinking_prefix_mismatch: ?[]const u8 = null },
     failed: struct { kind: NetFailure, detail: []const u8 },
     canceled,
 };
@@ -648,6 +650,7 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
     act.last_ms.store(util.monoMs(hc.io), .release);
     const status: u16 = @backingInt(response.head.status);
     const success = status >= 200 and status < 300;
+    const thinking_mismatch = try thinkingMismatchHeader(arena, &response.head, status);
 
     const decompress_buf: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
@@ -671,7 +674,7 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
                     if (cancel.requested()) return error.Canceled;
                     if (success) return response.bodyErr() orelse error.ReadFailed;
                     // The status says enough without the text that was cut off.
-                    return .{ .status = .{ .code = status, .body = "" } };
+                    return .{ .status = .{ .code = status, .body = "", .thinking_prefix_mismatch = thinking_mismatch } };
                 },
             };
             act.last_ms.store(util.monoMs(hc.io), .release);
@@ -696,7 +699,7 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
     }
     if (!success) {
         reusable = raw.items.len < max_error_body;
-        return .{ .status = .{ .code = status, .body = raw.items } };
+        return .{ .status = .{ .code = status, .body = raw.items, .thinking_prefix_mismatch = thinking_mismatch } };
     }
     parser.finish() catch |e| switch (e) {
         error.HandlerStopped => {},
@@ -704,6 +707,26 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
     };
     reusable = true;
     return .done;
+}
+
+/// Captures `anthropic-thinking-prefix-mismatch` on HTTP 400 responses,
+/// matching QC `inferenceSse.ts` (Fetch `Headers.get` semantics, max 2048 bytes).
+fn thinkingMismatchHeader(arena: Allocator, head: *const http.Client.Response.Head, status: u16) Allocator.Error!?[]const u8 {
+    if (status != 400) return null;
+    var out: std.ArrayList(u8) = .empty;
+    var it = head.iterateHeaders();
+    while (it.next()) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "anthropic-thinking-prefix-mismatch")) continue;
+        const val = util.trimSpace(h.value);
+        if (out.items.len > 0) {
+            if (out.items.len + 2 + val.len > max_thinking_mismatch_header) return null;
+            try out.appendSlice(arena, ", ");
+        } else if (val.len > max_thinking_mismatch_header) {
+            return null;
+        }
+        try out.appendSlice(arena, val);
+    }
+    return if (out.items.len > 0) out.items else null;
 }
 
 // ---- tests -------------------------------------------------------------------

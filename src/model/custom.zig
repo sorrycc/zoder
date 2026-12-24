@@ -5,7 +5,9 @@ const std = @import("std");
 const c = @import("../runtime/contracts.zig");
 const types = @import("types.zig");
 const errors = @import("errors.zig");
+const history = @import("history.zig");
 const retry = @import("retry.zig");
+const thinking_recovery = @import("thinking_recovery.zig");
 const wire = @import("wire.zig");
 const transport = @import("transport.zig");
 const Aggregator = @import("Aggregator.zig");
@@ -23,14 +25,17 @@ pub const CustomProvider = struct {
     backoff_divisor: u32 = 1,
     /// Total attempts allowed per request, including the first (1 = no retries).
     max_attempts: u64 = retry.default_max_attempts,
+    /// Remembers committed Anthropic thinking-signature removals in memory.
+    thinking_cache: thinking_recovery.Cache = undefined,
 
     /// `env` must outlive the provider.
     pub fn init(p: *CustomProvider, rt: *c.Runtime, env: *const std.process.Environ.Map, selector: Selector) void {
-        p.* = .{ .http = undefined, .selector = selector };
+        p.* = .{ .http = undefined, .selector = selector, .thinking_cache = .init(rt.gpa) };
         p.http.init(rt.gpa, rt.io, env);
     }
 
     pub fn deinit(p: *CustomProvider) void {
+        p.thinking_cache.deinit();
         p.http.deinit();
     }
 
@@ -57,7 +62,7 @@ pub const CustomProvider = struct {
         const p: *CustomProvider = @ptrCast(@alignCast(ptr));
         const run = try rt.gpa.create(Run);
         errdefer rt.gpa.destroy(run);
-        run.* = .{ .http = &p.http, .backoff_divisor = p.backoff_divisor, .max_attempts = p.max_attempts, .arena = arena, .sel = sel, .req = req, .stream = .init(rt, sink, req.cancel) };
+        run.* = .{ .http = &p.http, .thinking_cache = &p.thinking_cache, .backoff_divisor = p.backoff_divisor, .max_attempts = p.max_attempts, .arena = arena, .sel = sel, .req = req, .stream = .init(rt, sink, req.cancel) };
         try rt.spawn(.{ .ctx = run, .func = Run.destroy }, Run.main, run);
     }
 };
@@ -83,6 +88,7 @@ pub fn completeSelect(rt: *c.Runtime, arena: Allocator, cancel: *const c.Cancel,
 /// One logical request with all its attempts. Lives on a worker.
 const Run = struct {
     http: *transport.HttpClient,
+    thinking_cache: *thinking_recovery.Cache,
     backoff_divisor: u32,
     max_attempts: u64,
     arena: Allocator,
@@ -109,7 +115,16 @@ const Run = struct {
         const provider = r.sel.provider;
         const url = try wire.url(a, r.sel);
         const headers = try wire.headers(a, r.sel, r.req.session_id);
-        const body = wire.encodeWithLimits(a, r.sel, r.req.*, .fromEnv(r.http.env)) catch |e| switch (e) {
+        const image_limits: wire.ImageLimits = .fromEnv(r.http.env);
+        var base_req = r.req.*;
+        if (r.sel.model.vision) base_req.messages = try history.limitImages(a, base_req.messages, image_limits);
+        var thinking: ?thinking_recovery.Session = if (provider.protocol == .messages and r.sel.params.preserve != false)
+            try thinking_recovery.Session.begin(r.thinking_cache, r.http.io, a, r.sel, base_req)
+        else
+            null;
+        var active_req = base_req;
+        if (thinking) |*tr| active_req.messages = tr.initial_messages;
+        var body = wire.encodeWithLimits(a, r.sel, active_req, image_limits) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unsupported => return r.stream.push(.{ .failed = .{
                 .kind = .invalid_request,
@@ -120,7 +135,13 @@ const Run = struct {
         var state: retry.AttemptState = .{ .max_attempts = r.max_attempts };
         while (true) : (state.attempt += 1) {
             var act: transport.Activity = .init(r.http.io);
-            var attempt: Attempt = .{ .run = r, .act = &act, .g = .init(a, r.req.request_id), .decoder = undefined };
+            var attempt: Attempt = .{
+                .run = r,
+                .act = &act,
+                .g = .init(a, r.req.request_id),
+                .decoder = undefined,
+                .thinking = if (thinking) |*tr| tr else null,
+            };
             attempt.decoder = .init(provider.protocol, &attempt.g, r.sel.model.id);
             const outcome = transport.post(r.http, a, .{
                 .url = url,
@@ -136,6 +157,31 @@ const Run = struct {
             state.unsafe_payload = attempt.unsafe_payload;
             state.delivered_tool = attempt.delivered_tool;
             state.stop_reason = attempt.g.stop_reason;
+            const stop_blocks = if (state.stop_reason) |sr| (sr == .refusal or sr == .max_tokens) else false;
+            if (!failure.canceled and
+                !attempt.had_payload and
+                !attempt.delivered_tool and
+                !stop_blocks and
+                state.attempt < state.max_attempts)
+            {
+                if (thinking) |*tr| {
+                    if (try tr.recover(a, r.sel, active_req, .{
+                        .kind = e.kind,
+                        .status = e.status,
+                        .code = e.code,
+                        .body = failure.raw_body,
+                        .message = e.message,
+                        .thinking_prefix_mismatch = failure.thinking_prefix_mismatch,
+                    })) |step| {
+                        active_req.messages = step.messages;
+                        body = wire.encodeWithLimits(a, r.sel, active_req, image_limits) catch |enc_err| switch (enc_err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.Unsupported => unreachable,
+                        };
+                        continue;
+                    }
+                }
+            }
             const decision: retry.Decision = if (failure.canceled) .give_up else retry.decide(state, e.kind, failure.permanent, rng.interface().float(f64));
             const wait = switch (decision) {
                 .give_up => {
@@ -157,6 +203,7 @@ const Attempt = struct {
     act: *transport.Activity,
     g: Aggregator,
     decoder: wire.Decoder,
+    thinking: ?*thinking_recovery.Session = null,
     /// Held back until the first payload, so that a replay stays invisible.
     pending: std.ArrayList(Event) = .empty,
     /// Held back until the response is known to be usable.
@@ -219,7 +266,13 @@ const Attempt = struct {
         s.pending.clearRetainingCapacity();
     }
 
-    const Failed = struct { describe: types.ModelError, permanent: bool = false, canceled: bool = false };
+    const Failed = struct {
+        describe: types.ModelError,
+        permanent: bool = false,
+        canceled: bool = false,
+        raw_body: ?[]const u8 = null,
+        thinking_prefix_mismatch: ?[]const u8 = null,
+    };
 
     /// Delivers a usable response, or returns why there is none.
     fn settle(s: *Attempt, outcome: transport.Outcome) error{OutOfMemory}!?Failed {
@@ -227,9 +280,15 @@ const Attempt = struct {
         const sel = s.run.sel;
         const op = wire.operation(sel.provider.protocol);
         var permanent = false;
+        var raw_body: ?[]const u8 = null;
+        var thinking_mismatch: ?[]const u8 = null;
         const failure: errors.Failure = switch (outcome) {
             .canceled => return .{ .describe = canceled_error, .canceled = true },
-            .status => |x| .{ .http = .{ .operation = op, .status = x.code, .body = x.body } },
+            .status => |x| blk: {
+                raw_body = x.body;
+                thinking_mismatch = x.thinking_prefix_mismatch;
+                break :blk .{ .http = .{ .operation = op, .status = x.code, .body = x.body } };
+            },
             .failed => |f| blk: {
                 permanent = f.kind == .tls or f.kind == .proxy_config;
                 break :blk switch (f.kind) {
@@ -249,6 +308,7 @@ const Attempt = struct {
                 }
                 if (s.decode_error) |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
+                    if (s.g.failure == .stream) raw_body = s.g.failure.stream.body;
                     break :blk s.g.failure;
                 }
                 var response = s.complete orelse break :blk .incomplete;
@@ -256,11 +316,21 @@ const Attempt = struct {
                 const window: f64 = @floatFromInt(@max(sel.params.context_window, 1));
                 response.context_usage_ratio = @min(1, @as(f64, @floatFromInt(response.usage.input)) / window);
                 try s.flush();
+                // Commit before publishing `message_complete` so the next turn
+                // always observes the recovered strip.
+                if (!s.run.req.cancel.requested()) {
+                    if (s.thinking) |tr| try tr.commit();
+                }
                 try s.run.stream.push(.{ .message_complete = response });
                 return null;
             },
         };
-        return .{ .describe = try errors.describe(a, failure, sel.provider.api_key), .permanent = permanent };
+        return .{
+            .describe = try errors.describe(a, failure, sel.provider.api_key),
+            .permanent = permanent,
+            .raw_body = raw_body,
+            .thinking_prefix_mismatch = thinking_mismatch,
+        };
     }
 };
 
@@ -317,7 +387,7 @@ const MockServer = struct {
     hits: std.atomic.Value(u32) = .init(0),
     group: Io.Group = .init,
     mutex: Io.Mutex = .init,
-    last_body: ?[]u8 = null,
+    bodies: std.ArrayList([]u8) = .empty,
     gpa: ?Allocator = null,
 
     const Reply = struct { status: []const u8 = "200 OK", headers: []const u8 = "", body: []const u8 = "", hang: bool = false };
@@ -328,19 +398,25 @@ const MockServer = struct {
         try m.group.concurrent(io, serve, .{m});
     }
 
+    fn recordBodies(m: *MockServer, gpa: Allocator) void {
+        m.gpa = gpa;
+    }
+
     fn stop(m: *MockServer) void {
         m.group.cancel(m.io);
         m.server.deinit(m.io);
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);
-        if (m.last_body) |b| if (m.gpa) |g| g.free(b);
-        m.last_body = null;
+        if (m.gpa) |g| {
+            for (m.bodies.items) |b| g.free(b);
+            m.bodies.deinit(g);
+        }
     }
 
     fn lastBody(m: *MockServer) ?[]const u8 {
         m.mutex.lockUncancelable(m.io);
         defer m.mutex.unlock(m.io);
-        return m.last_body;
+        return if (m.bodies.items.len > 0) m.bodies.items[m.bodies.items.len - 1] else null;
     }
 
     fn serve(m: *MockServer) Io.Cancelable!void {
@@ -375,8 +451,7 @@ const MockServer = struct {
             try reader.interface.readSliceAll(buf);
             m.mutex.lockUncancelable(m.io);
             defer m.mutex.unlock(m.io);
-            if (m.last_body) |old| g.free(old);
-            m.last_body = buf;
+            try m.bodies.append(g, buf);
         } else {
             try reader.interface.discardAll(length);
         }
@@ -650,6 +725,284 @@ test "provider: unusable proxy fails immediately without retrying or direct conn
     h.done = false;
     try std.testing.expect((try h.run(0, 0)) == .message_complete);
     try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+}
+
+const messages_ok =
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" ++
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" ++
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+fn runCustomMessages(
+    h: *Harness,
+    protocol: providers.Protocol,
+    session_id: []const u8,
+    model_key: []const u8,
+    preserve: ?bool,
+    msgs: []const types.Message,
+) !Event {
+    h.events.clearRetainingCapacity();
+    h.done = false;
+    const a = h.arena.allocator();
+    const p: providers.ProviderConfig = .{
+        .id = "p",
+        .base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{h.mock.server.socket.address.getPort()}),
+        .api_key = "KEY",
+        .protocol = protocol,
+        .auth = .@"api-key",
+        .default_model = "m",
+        .models = &.{},
+        .first_payload_timeout_ms = 0,
+        .stream_idle_timeout_ms = 0,
+    };
+    const model: providers.ModelInfo = .{ .id = "m", .key = model_key, .display_name = "m" };
+    const req: types.Request = .{
+        .session_id = session_id,
+        .request_id = "r",
+        .system = &.{},
+        .messages = msgs,
+        .tools = &.{},
+        .cancel = &h.cancel,
+    };
+    const provider = h.custom.provider();
+    try provider.vtable.inference(provider.ptr, h.t.rt, a, .{
+        .provider = &p,
+        .model = &model,
+        .params = .{ .preserve = preserve },
+    }, &req, .{ .ctx = h, .func = Harness.on });
+    h.t.rt.pumpUntil(&h.done);
+    while (h.t.rt.inflight > 0) h.t.rt.pumpOnce();
+    return h.events.items[h.events.items.len - 1];
+}
+
+test "provider: anthropic thinking recovery strips rejected blocks immediately and remembers per session" {
+    const sig = struct {
+        fn mk(s: []const u8) types.Block {
+            return .{ .thinking = .{ .text = "hmm", .signature = s } };
+        }
+    }.mk;
+    const history_msgs = [_]types.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "hi" } }} },
+        .{ .role = .assistant, .blocks = &.{
+            sig("sigA"),
+            sig("sigB"),
+            .{ .redacted_thinking = .{ .data = "encC" } },
+            .{ .text = .{ .text = "let me check" } },
+            .{ .tool_use = .{ .id = "toolu_1", .name = "Read", .input = @import("../base/json.zig").emptyObject() } },
+        } },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "toolu_1", .content = .{ .string = "data" } } }} },
+        .{ .role = .assistant, .blocks = &.{ sig("sigD"), .{ .text = .{ .text = "done" } } } },
+        .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "follow up" } }} },
+    };
+
+    // 1. Targeted recovery via anthropic-thinking-prefix-mismatch header on a completed tool turn:
+    // immediate retry (no backoff), retains sigA and tool_use, strips sigB/encC/sigD,
+    // remembers for same (session, model), isolated from other session/model.
+    {
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{
+                .status = "400 Bad Request",
+                .headers = "anthropic-thinking-prefix-mismatch: kind=prefix; block=messages.1.content.1\r\n",
+                .body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid `signature` in `thinking` block\"}}",
+            },
+            .{ .body = messages_ok },
+            .{ .body = messages_ok },
+            .{ .body = messages_ok },
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        h.custom.backoff_divisor = 1; // would sleep >= 500ms if backoff ran
+        h.mock.recordBodies(std.testing.allocator);
+
+        const start = util.monoMs(h.t.rt.io);
+        try std.testing.expect((try runCustomMessages(&h, .messages, "sess-1", "p/m", null, &history_msgs)) == .message_complete);
+        try std.testing.expect(util.monoMs(h.t.rt.io) - start < 400);
+        try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
+        // Attempt 1 sent all thinking blocks; attempt 2 kept sigA and toolu_1, stripped sigB, encC, sigD.
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[0], "sigB") != null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "sigA") != null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "sigB") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "encC") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "sigD") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "toolu_1") != null);
+
+        // Next turn in same session appends new thinking 'sigN': sends sigA + sigN on first try!
+        const next_msgs = history_msgs ++ [_]types.Message{
+            .{ .role = .assistant, .blocks = &.{ sig("sigN"), .{ .text = .{ .text = "mid" } } } },
+            .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "more" } }} },
+        };
+        try std.testing.expect((try runCustomMessages(&h, .messages, "sess-1", "p/m", null, &next_msgs)) == .message_complete);
+        try std.testing.expectEqual(@as(u32, 3), h.mock.hits.load(.monotonic));
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[2], "sigA") != null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[2], "sigB") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[2], "sigN") != null);
+
+        // Different session and different model key are unaffected by sess-1's cache.
+        try std.testing.expect((try runCustomMessages(&h, .messages, "sess-2", "p/m", null, &history_msgs)) == .message_complete);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[3], "sigB") != null);
+        try std.testing.expect((try runCustomMessages(&h, .messages, "sess-1", "p/other", null, &history_msgs)) == .message_complete);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[4], "sigB") != null);
+    }
+
+    // 1b. Active tool turn removes the contiguous thinking/redacted_thinking group as a unit
+    // while preserving thinking in earlier turns.
+    {
+        const active_msgs = [_]types.Message{
+            .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "hi" } }} },
+            .{ .role = .assistant, .blocks = &.{ sig("sigA"), .{ .text = .{ .text = "ok" } } } },
+            .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "run" } }} },
+            .{ .role = .assistant, .blocks = &.{
+                sig("sigB"),
+                .{ .redacted_thinking = .{ .data = "encC" } },
+                .{ .tool_use = .{ .id = "toolu_1", .name = "Read", .input = @import("../base/json.zig").emptyObject() } },
+            } },
+            .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "toolu_1", .content = .{ .string = "data" } } }} },
+        };
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{
+                .status = "400 Bad Request",
+                .headers = "anthropic-thinking-prefix-mismatch: block=messages.3.content.1\r\n",
+                .body = "{\"error\":{\"message\":\"Invalid data in redacted_thinking block.\"}}",
+            },
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        h.mock.recordBodies(std.testing.allocator);
+        try std.testing.expect((try runCustomMessages(&h, .messages, "sess-active", "p/m", null, &active_msgs)) == .message_complete);
+        try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "sigA") != null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "sigB") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "encC") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "toolu_1") != null);
+    }
+
+    // 2. SSE invalid_request_error with redacted_thinking recovers cleanly.
+    {
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{ .body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid data in redacted_thinking block\"}}\n\n" },
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        h.mock.recordBodies(std.testing.allocator);
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .message_complete);
+        try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "sigA") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "encC") == null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[1], "toolu_1") != null);
+    }
+
+    // 3. Caps targeted partial retries at 2 before clearing remaining blocks (4 total requests).
+    {
+        const four_msgs = [_]types.Message{
+            .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "hi" } }} },
+            .{ .role = .assistant, .blocks = &.{ sig("A"), sig("B"), .{ .redacted_thinking = .{ .data = "C" } }, .{ .text = .{ .text = "t" } } } },
+            .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "next" } }} },
+            .{ .role = .assistant, .blocks = &.{ sig("D"), .{ .text = .{ .text = "t2" } } } },
+            .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "go" } }} },
+        };
+        const rej_body = "{\"error\":{\"message\":\"Invalid signature in thinking block\"}}";
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{ .status = "400 Bad Request", .headers = "anthropic-thinking-prefix-mismatch: block=messages.3.content.0\r\n", .body = rej_body },
+            .{ .status = "400 Bad Request", .headers = "anthropic-thinking-prefix-mismatch: block=messages.1.content.2\r\n", .body = rej_body },
+            .{ .status = "400 Bad Request", .headers = "anthropic-thinking-prefix-mismatch: block=messages.1.content.1\r\n", .body = rej_body },
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        h.mock.recordBodies(std.testing.allocator);
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &four_msgs)) == .message_complete);
+        try std.testing.expectEqual(@as(u32, 4), h.mock.hits.load(.monotonic));
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[2], "\"signature\":\"A\"") != null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[2], "\"signature\":\"B\"") != null);
+        try std.testing.expect(std.mem.find(u8, h.mock.bodies.items[3], "thinking") == null);
+    }
+
+    // 4. Guards: preserve=false, after-output, non-Anthropic protocols, unrelated 400, max_attempts=1,
+    // repeated rejection does not commit cache, >2048-byte header ignored.
+    const rej_400: MockServer.Reply = .{
+        .status = "400 Bad Request",
+        .body = "{\"error\":{\"message\":\"Invalid signature in thinking block\"}}",
+    };
+
+    // preserve=false
+    {
+        var h: Harness = undefined;
+        try h.init(&.{ rej_400, .{ .body = messages_ok } });
+        defer h.deinit();
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", false, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
+    // non-Anthropic protocols never use Messages thinking recovery
+    for ([_]providers.Protocol{ .chat, .responses, .gemini }) |proto| {
+        var h: Harness = undefined;
+        try h.init(&.{ rej_400, .{ .body = ok_body } });
+        defer h.deinit();
+        try std.testing.expect((try runCustomMessages(&h, proto, "s", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
+    // unrelated 400 and after-output SSE error do not retry
+    {
+        var h: Harness = undefined;
+        try h.init(&.{.{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"Invalid tool schema\"}}" }});
+        defer h.deinit();
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
+    {
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{ .body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"c\"}}\n\n" ++
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"visible\"}}\n\n" ++
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid signature in thinking block\"}}\n\n" },
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
+    // max_attempts=1 caps recovery retries
+    {
+        var h: Harness = undefined;
+        try h.init(&.{ rej_400, .{ .body = messages_ok } });
+        defer h.deinit();
+        h.custom.max_attempts = 1;
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
+    // unsuccessful recovery does not commit to cache
+    {
+        var h: Harness = undefined;
+        try h.init(&.{ rej_400, rej_400, .{ .body = messages_ok } });
+        defer h.deinit();
+        h.mock.recordBodies(std.testing.allocator);
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 2), h.mock.hits.load(.monotonic));
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .message_complete);
+        try std.testing.expectEqualStrings(h.mock.bodies.items[0], h.mock.bodies.items[2]);
+    }
+    // oversized (>2048-byte) mismatch header is ignored, so short binding does not recover
+    {
+        var big_hdr: [2049]u8 = @splat('x');
+        var hdr_line: [2100]u8 = undefined;
+        const hdr = try std.fmt.bufPrint(&hdr_line, "anthropic-thinking-prefix-mismatch: {s}\r\n", .{&big_hdr});
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{
+                .status = "400 Bad Request",
+                .headers = hdr,
+                .body = "{\"message\":\"The block is bound to a different conversation.\"}",
+            },
+            .{ .body = messages_ok },
+        });
+        defer h.deinit();
+        try std.testing.expect((try runCustomMessages(&h, .messages, "s", "p/m", null, &history_msgs)) == .failed);
+        try std.testing.expectEqual(@as(u32, 1), h.mock.hits.load(.monotonic));
+    }
 }
 
 test "provider: tool_calls stop without content bypasses empty-completion retries" {
