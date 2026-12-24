@@ -122,6 +122,213 @@ fn sql(text: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Fallback for commands `parse.zig` could not finish. Scans raw clauses for the
+/// same destructive command shapes as `check` so unparsed syntax cannot bypass
+/// dangerous-command confirmation under a broad Bash allow rule.
+pub fn checkUnparsed(command: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    var has_sql_host = false;
+    while (i < command.len) {
+        const clause_start = i;
+        var in_single = false;
+        var in_double = false;
+        while (i < command.len) : (i += 1) {
+            const ch = command[i];
+            if (ch == '\\' and !in_single and i + 1 < command.len) {
+                i += 1;
+                continue;
+            }
+            if (ch == '\'' and !in_double) {
+                in_single = !in_single;
+                continue;
+            }
+            if (ch == '"' and !in_single) {
+                in_double = !in_double;
+                continue;
+            }
+            if (!in_single and !in_double and (ch == ';' or ch == '\n' or ch == '|' or ch == '&')) break;
+        }
+        const clause = command[clause_start..i];
+        if (scanClause(clause, &has_sql_host)) |warning| return warning;
+        if (i < command.len) i += 1;
+    }
+    if (has_sql_host) if (sql(command)) |warning| return warning;
+    return null;
+}
+
+const sql_hosts = [_][]const u8{ "mysql", "mariadb", "psql", "sqlite3", "sqlcmd", "python", "python3", "node", "ruby", "perl", "php" };
+
+const script_runners = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "watch", "parallel", "trap", "xargs" };
+
+fn clauseHasScriptRunner(tokens: []const []const u8) bool {
+    for (tokens) |raw| if (analyze.oneOf(&script_runners, analyze.baseName(raw))) return true;
+    return false;
+}
+
+fn scanClause(clause: []const u8, has_sql_host: *bool) ?[]const u8 {
+    var tokens: [64][]const u8 = undefined;
+    var count: usize = 0;
+    var quoted_payloads: [16][]const u8 = undefined;
+    var quoted_count: usize = 0;
+    var i: usize = 0;
+    while (i < clause.len) {
+        while (i < clause.len and std.mem.findScalar(u8, " \t\r()", clause[i]) != null) i += 1;
+        if (i >= clause.len) break;
+        const ch = clause[i];
+        if (ch == '\'' or ch == '"') {
+            const q = ch;
+            const start = i + 1;
+            i += 1;
+            while (i < clause.len) : (i += 1) {
+                if (q == '"' and clause[i] == '\\' and i + 1 < clause.len) {
+                    i += 1;
+                    continue;
+                }
+                if (clause[i] == q) break;
+            }
+            const inner = clause[start..i];
+            if (i < clause.len) i += 1;
+            if ((count == 0 or !isGitMessageFlag(tokens[count - 1])) and quoted_count < quoted_payloads.len) {
+                quoted_payloads[quoted_count] = inner;
+                quoted_count += 1;
+            }
+            if (count < tokens.len) {
+                tokens[count] = inner;
+                count += 1;
+            }
+            continue;
+        }
+        const start = i;
+        while (i < clause.len and std.mem.findScalar(u8, " \t\r()'\"", clause[i]) == null) : (i += 1) {
+            if (clause[i] == '\\' and i + 1 < clause.len) i += 1;
+        }
+        const tok = clause[start..i];
+        if (count < tokens.len) {
+            tokens[count] = tok;
+            count += 1;
+        }
+    }
+    if (evalClauseTokens(tokens[0..count], has_sql_host)) |w| return w;
+    if (quoted_count > 0 and clauseHasScriptRunner(tokens[0..count])) {
+        for (quoted_payloads[0..quoted_count]) |inner| {
+            if (scanQuotedSubcommand(inner, has_sql_host)) |w| return w;
+        }
+    }
+    return null;
+}
+
+fn scanQuotedSubcommand(text: []const u8, has_sql_host: *bool) ?[]const u8 {
+    var it = std.mem.tokenizeAny(u8, text, ";\n|&");
+    while (it.next()) |part| {
+        var tokens: [32][]const u8 = undefined;
+        var count: usize = 0;
+        var wt = std.mem.tokenizeAny(u8, part, " \t\r()'\"");
+        while (wt.next()) |w| {
+            if (count < tokens.len) {
+                tokens[count] = w;
+                count += 1;
+            }
+        }
+        if (evalClauseTokens(tokens[0..count], has_sql_host)) |w| return w;
+    }
+    return null;
+}
+
+fn isGitMessageFlag(tok: []const u8) bool {
+    return analyze.oneOf(&.{ "-m", "--message", "-F", "--file", "--author", "--date" }, tok);
+}
+
+fn evalClauseTokens(tokens: []const []const u8, has_sql_host: *bool) ?[]const u8 {
+    for (tokens, 0..) |raw, idx| {
+        const base = analyze.baseName(raw);
+        if (analyze.oneOf(&sql_hosts, base)) has_sql_host.* = true;
+        const rest = tokens[idx + 1 ..];
+        if (std.mem.eql(u8, base, "rm")) {
+            var recursive = false;
+            var force = false;
+            for (rest) |arg| {
+                if (std.mem.eql(u8, arg, "--")) break;
+                if (std.mem.eql(u8, arg, "--recursive")) recursive = true;
+                if (std.mem.eql(u8, arg, "--force")) force = true;
+                if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') {
+                    if (std.mem.findAny(u8, arg[1..], "rR") != null) recursive = true;
+                    if (std.mem.findScalar(u8, arg[1..], 'f') != null) force = true;
+                }
+            }
+            if (recursive and force) return "may recursively force-remove files";
+            if (recursive) return "may recursively remove files";
+            if (force) return "may force-remove files";
+        } else if (std.mem.eql(u8, base, "kubectl")) {
+            for (rest) |arg| if (std.mem.eql(u8, arg, "delete")) return "may delete Kubernetes resources";
+        } else if (std.mem.eql(u8, base, "terraform")) {
+            for (rest) |arg| if (std.mem.eql(u8, arg, "destroy") or std.mem.eql(u8, arg, "-destroy")) return "may destroy Terraform infrastructure";
+        } else if (std.mem.eql(u8, base, "git")) {
+            if (evalGitTokens(rest)) |warning| return warning;
+        }
+    }
+    return null;
+}
+
+fn evalGitTokens(args: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < args.len and args[i].len > 0 and args[i][0] == '-') : (i += 1) {
+        if (analyze.oneOf(&git_value_options, args[i])) i += 1;
+    }
+    if (i >= args.len) return null;
+    const sub = args[i];
+    const rest = args[i + 1 ..];
+    const Sub = enum { reset, push, clean, checkout, restore, stash, branch, commit, merge };
+    switch (std.meta.stringToEnum(Sub, sub) orelse return null) {
+        .reset => for (rest) |w| if (std.mem.eql(u8, w, "--hard")) return "may discard uncommitted changes",
+        .push => {
+            for (rest) |w| {
+                if (std.mem.startsWith(u8, w, "--force") or hasShortFlag(w, "f")) return "may overwrite remote history";
+                if (std.mem.eql(u8, w, "--no-verify")) return "may skip safety hooks";
+            }
+        },
+        .clean => {
+            var force = false;
+            var dry = false;
+            for (rest) |w| {
+                if (std.mem.eql(u8, w, "--")) break;
+                if (std.mem.eql(u8, w, "--force") or hasShortFlag(w, "f")) force = true;
+                if (std.mem.eql(u8, w, "--dry-run") or hasShortFlag(w, "n")) dry = true;
+            }
+            if (force and !dry) return "may permanently delete untracked files";
+        },
+        .checkout, .restore => if (rest.len > 0) {
+            const last = rest[rest.len - 1];
+            if (std.mem.eql(u8, last, ".") or std.mem.eql(u8, last, ":/")) return "may discard all working tree changes";
+        },
+        .stash => if (rest.len > 0 and (std.mem.eql(u8, rest[0], "drop") or std.mem.eql(u8, rest[0], "clear"))) return "may permanently remove stashed changes",
+        .branch => {
+            var del = false;
+            var force = false;
+            for (rest) |w| {
+                if (std.mem.eql(u8, w, "--")) break;
+                if (hasShortFlag(w, "D")) return "may force-delete a branch";
+                if (std.mem.eql(u8, w, "--delete") or hasShortFlag(w, "d")) del = true;
+                if (std.mem.eql(u8, w, "--force") or hasShortFlag(w, "f")) force = true;
+            }
+            if (del and force) return "may force-delete a branch";
+        },
+        .commit => {
+            var k: usize = 0;
+            while (k < rest.len) : (k += 1) {
+                if (std.mem.eql(u8, rest[k], "--no-verify")) return "may skip safety hooks";
+                if (std.mem.eql(u8, rest[k], "--amend")) return "may rewrite the last commit";
+                if (isGitMessageFlag(rest[k])) k += 1;
+            }
+        },
+        .merge => for (rest) |w| if (std.mem.eql(u8, w, "--no-verify")) return "may skip safety hooks",
+    }
+    return null;
+}
+
+fn hasShortFlag(w: []const u8, letters: []const u8) bool {
+    return w.len > 1 and w[0] == '-' and w[1] != '-' and std.mem.findAny(u8, w[1..], letters) != null;
+}
+
 test "shell_permission danger" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -140,6 +347,38 @@ test "shell_permission danger" {
         "echo \"git reset --hard\"", "git commit -m '--amend'", "rm a",                            "git clean -nfd",  "git push",
         "git checkout main",         "grep 'DROP TABLE' f",     "psql -c 'DELETE FROM t WHERE x'", "git branch -d x",
     }) |s| std.testing.expect(check(try analyze.analyze(a, s)) == null) catch |e| {
+        std.debug.print("command: {s}\n", .{s});
+        return e;
+    };
+}
+
+test "shell_permission danger unparsed fallback" {
+    for ([_][]const u8{
+        "if [[ -f a ]]; then git reset --hard; fi",
+        "if [[ -f a ]]; then git -C repo push --force-with-lease; fi",
+        "case x in x) git clean -fd;; esac",
+        "echo $((1+2)); git checkout -- .",
+        "f() { git stash drop; }; f",
+        "a=(1 2); git branch -D old",
+        "if [[ -f a ]]; then git commit --amend -m x; fi",
+        "if [[ -f a ]]; then git merge --no-verify main; fi",
+        "if [[ -f a ]]; then kubectl delete pod x; fi",
+        "if [[ -f a ]]; then terraform destroy; fi",
+        "if [[ -f a ]]; then psql -c 'DROP TABLE x'; fi",
+        "if [[ -f a ]]; then bash -c 'git reset --hard'; fi",
+    }) |s| std.testing.expect(checkUnparsed(s) != null) catch |e| {
+        std.debug.print("command: {s}\n", .{s});
+        return e;
+    };
+    for ([_][]const u8{
+        "if [[ -f a ]]; then echo yes; fi",
+        "if [[ -f a ]]; then echo \"git reset --hard\"; fi",
+        "if [[ -f a ]]; then git commit -m '--amend'; fi",
+        "if [[ -f a ]]; then git clean -nfd; fi",
+        "if [[ -f a ]]; then git status; fi",
+        "if [[ -f a ]]; then echo 'DROP TABLE x'; fi",
+        "echo $((1+2))",
+    }) |s| std.testing.expect(checkUnparsed(s) == null) catch |e| {
         std.debug.print("command: {s}\n", .{s});
         return e;
     };

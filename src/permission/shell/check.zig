@@ -146,6 +146,12 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
 
     if (try removal.check(a, x, .{ .io = in.io, .cwd = in.cwd, .home = in.s.home, .workspace = try std.mem.concat(a, []const u8, &.{ &.{in.w.root}, in.w.read_roots, in.w.write_roots, in.w.sealed }) })) |why|
         return .{ .ask = .{ .reason = .{ .kind = .safety_check, .message = why, .decision_point = "shell.dangerous_removal.ask" }, .bypass_immune = true } };
+    if (x.incomplete) |why| if (removal.maybeUnparsedRemoval(in.command))
+        return .{ .ask = .{ .reason = .{
+            .kind = .safety_check,
+            .message = try std.fmt.allocPrint(a, "This command mentions rm or rmdir and cannot be analyzed for dangerous removals, because {s}. This requires explicit approval and cannot be auto-allowed by permission rules.", .{why}),
+            .decision_point = "shell.dangerous_removal.ask",
+        }, .bypass_immune = true } };
     if (x.incomplete) |why| if (in.s.hasContentRule(.deny, "Bash") or in.s.hasContentRule(.ask, "Bash"))
         return .{ .ask = .{ .reason = .{
             .kind = .safety_check,
@@ -154,7 +160,7 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     if (try matching(a, in, x, .ask)) |r|
         return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
 
-    const dangerous: ?c.Decision = if (danger.check(x)) |warning| .{ .ask = .{ .reason = .{
+    const dangerous: ?c.Decision = if (danger.check(x) orelse if (x.incomplete != null) danger.checkUnparsed(in.command) else null) |warning| .{ .ask = .{ .reason = .{
         .kind = .safety_check,
         .message = try std.fmt.allocPrint(a, "This command {s}.", .{warning}),
     } } } else null;
@@ -172,6 +178,13 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     if (try readonly.check(a, x)) |v| return readOnly(a, in, v);
     if (dangerous) |d| return d;
     if (try redirections(a, in, x)) |d| if (d != .allow) return bashAsk(a, in, x, d);
+    if (x.incomplete != null and hasUnparsedWriteRedirect(in.command))
+        return .{ .ask = .{
+            .reason = .{
+                .kind = .safety_check,
+                .message = try std.fmt.allocPrint(a, "The file this command writes to cannot be determined: {s}", .{in.command}),
+            },
+        } };
     return bashAsk(a, in, x, null);
 }
 
@@ -181,11 +194,214 @@ fn bashAsk(a: Allocator, in: Input, x: analyze.Analysis, file: ?c.Decision) Allo
     return .{
         .ask = .{
             .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow Bash to run: {s}?", .{in.command}) },
-            // Without a full analysis a rule for all of Bash is not enough.
-            .fillable = x.incomplete == null,
+            // A tool-level Bash allow covers unparsed syntax only when no
+            // content rule or worktree seal could be bypassed.
+            .fillable = x.incomplete == null or canFillIncomplete(in),
             .suggestions = try suggestions(a, in.command, x),
         },
     };
+}
+
+fn canFillIncomplete(in: Input) bool {
+    if (in.w.sealed.len > 0) return false;
+    if (hasRestrictedContentRule(in.s)) return false;
+    return true;
+}
+
+/// Content rules that an unparsed command could bypass if a tool-level Bash
+/// allow filled the ask without full AST analysis.
+fn hasRestrictedContentRule(s: *const Snapshot) bool {
+    for (s.deny) |r| {
+        if (r.content == null) continue;
+        if (analyze.oneOf(&.{ "Bash", "*", "Read", "Edit", "Write" }, r.tool)) return true;
+    }
+    for (s.ask) |r| {
+        if (r.content == null) continue;
+        if (analyze.oneOf(&.{ "Bash", "*", "Edit", "Write" }, r.tool)) return true;
+    }
+    return false;
+}
+
+/// Conservative scan for unquoted output redirections (`>`, `>>`, `>|`, `&>`,
+/// `&>>`, `<>`, `>& file`, `>(...)`) in a command `parse.zig` could not finish.
+/// Also checks command substitutions inside double quotes (`"$(...)"`, `` "`...`" ``).
+/// Ignores fd duplications (`2>&1`, `>&-`), `/dev/null`, and plain arithmetic
+/// (`$((a >> 1))`, `((a > b))`).
+fn hasUnparsedWriteRedirect(cmd: []const u8) bool {
+    return hasUnparsedWriteRedirectDepth(cmd, 0);
+}
+
+fn hasUnparsedWriteRedirectDepth(cmd: []const u8, depth: u8) bool {
+    if (depth > 8) return true;
+    var i: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    while (i < cmd.len) {
+        const ch = cmd[i];
+        if (in_single) {
+            if (ch == '\'') in_single = false;
+            i += 1;
+            continue;
+        }
+        if (ch == '\\') {
+            i += @min(2, cmd.len - i);
+            continue;
+        }
+        if (ch == '"') {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if (in_double) {
+            if (ch == '$' and i + 1 < cmd.len and cmd[i + 1] == '(') {
+                if (i + 2 < cmd.len and cmd[i + 2] == '(') {
+                    if (skipPlainArithmetic(cmd, i + 3)) |after| {
+                        i = after;
+                        continue;
+                    }
+                }
+                const end = matchingParen(cmd, i + 2) orelse return true;
+                if (hasUnparsedWriteRedirectDepth(cmd[i + 2 .. end], depth + 1)) return true;
+                i = end + 1;
+                continue;
+            }
+            if (ch == '`') {
+                const end = matchingBacktick(cmd, i + 1) orelse return true;
+                if (hasUnparsedWriteRedirectDepth(cmd[i + 1 .. end], depth + 1)) return true;
+                i = end + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch == '\'') {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if (ch == '#' and (i == 0 or std.mem.findScalar(u8, " \t\n;&|()", cmd[i - 1]) != null)) {
+            while (i < cmd.len and cmd[i] != '\n') i += 1;
+            continue;
+        }
+        // Skip plain arithmetic `$(( ... ))` and `(( ... ))` when they contain no
+        // nested command substitution (`$(` or backtick), so `>` / `>>` arithmetic ops pass.
+        if (ch == '$' and i + 2 < cmd.len and cmd[i + 1] == '(' and cmd[i + 2] == '(') {
+            if (skipPlainArithmetic(cmd, i + 3)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        if (ch == '(' and i + 1 < cmd.len and cmd[i + 1] == '(' and (i == 0 or std.mem.findScalar(u8, " \t\n;&|()", cmd[i - 1]) != null)) {
+            if (skipPlainArithmetic(cmd, i + 2)) |after| {
+                i = after;
+                continue;
+            }
+        }
+        if (ch == '>') {
+            if (i + 1 < cmd.len and cmd[i + 1] == '(') return true; // process substitution
+            if (i + 1 < cmd.len and cmd[i + 1] == '&') {
+                var k = i + 2;
+                while (k < cmd.len and (cmd[k] == ' ' or cmd[k] == '\t')) k += 1;
+                const fd_start = k;
+                while (k < cmd.len and std.ascii.isDigit(cmd[k])) k += 1;
+                if (k < cmd.len and cmd[k] == '-') k += 1;
+                if (k > fd_start and (k == cmd.len or isRedirectDelim(cmd[k]))) {
+                    i = k;
+                    continue;
+                }
+                return true;
+            }
+            var k = i + 1;
+            if (k < cmd.len and (cmd[k] == '>' or cmd[k] == '|')) k += 1;
+            while (k < cmd.len and (cmd[k] == ' ' or cmd[k] == '\t')) k += 1;
+            if (skipDevNull(cmd, k)) |after| {
+                i = after;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn matchingParen(cmd: []const u8, start: usize) ?usize {
+    var i = start;
+    var depth: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    while (i < cmd.len) : (i += 1) {
+        const ch = cmd[i];
+        if (in_single) {
+            if (ch == '\'') in_single = false;
+            continue;
+        }
+        if (ch == '\\' and i + 1 < cmd.len) {
+            i += 1;
+            continue;
+        }
+        if (ch == '"') {
+            in_double = !in_double;
+            continue;
+        }
+        if (in_double) continue;
+        if (ch == '\'') {
+            in_single = true;
+            continue;
+        }
+        if (ch == '(') {
+            depth += 1;
+        } else if (ch == ')') {
+            if (depth == 0) return i;
+            depth -= 1;
+        }
+    }
+    return null;
+}
+
+fn matchingBacktick(cmd: []const u8, start: usize) ?usize {
+    var i = start;
+    while (i < cmd.len) : (i += 1) {
+        if (cmd[i] == '\\' and i + 1 < cmd.len) {
+            i += 1;
+            continue;
+        }
+        if (cmd[i] == '`') return i;
+    }
+    return null;
+}
+
+fn isRedirectDelim(ch: u8) bool {
+    return std.mem.findScalar(u8, " \t\r\n;&|()<>", ch) != null;
+}
+
+fn skipDevNull(cmd: []const u8, at: usize) ?usize {
+    for ([_][]const u8{ "/dev/null", "'/dev/null'", "\"/dev/null\"" }) |lit| {
+        if (std.mem.startsWith(u8, cmd[at..], lit)) {
+            const end = at + lit.len;
+            if (end == cmd.len or isRedirectDelim(cmd[end])) return end;
+        }
+    }
+    return null;
+}
+
+fn skipPlainArithmetic(cmd: []const u8, body_start: usize) ?usize {
+    var i = body_start;
+    var depth: usize = 0;
+    while (i < cmd.len) : (i += 1) {
+        const ch = cmd[i];
+        if (ch == '`' or (ch == '$' and i + 1 < cmd.len and cmd[i + 1] == '(')) return null;
+        if (ch == '(') {
+            depth += 1;
+        } else if (ch == ')') {
+            if (depth == 0) {
+                if (i + 1 < cmd.len and cmd[i + 1] == ')') return i + 2;
+                return null;
+            }
+            depth -= 1;
+        }
+    }
+    return null;
 }
 
 fn resolve(a: Allocator, in: Input, path: []const u8) Allocator.Error!paths.Facts {
@@ -478,4 +694,31 @@ fn subcommand(s: []const u8) bool {
     if (s.len == 0 or !std.ascii.isLower(s[0])) return false;
     for (s) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '-') return false;
     return true;
+}
+
+test "shell_permission unparsed write redirect scan" {
+    for ([_][]const u8{
+        "if [[ -f a ]]; then echo hi > .git/hooks/pre-commit; fi",
+        "if [[ -f a ]]; then echo hi >> out.txt; fi",
+        "if [[ -f a ]]; then echo hi >| out.txt; fi",
+        "if [[ -f a ]]; then echo hi &> out.txt; fi",
+        "if [[ -f a ]]; then echo hi >& out.txt; fi",
+        "if [[ -f a ]]; then echo hi > $OUT; fi",
+        "if [[ -f a ]]; then echo hi | tee >(cat > out.txt); fi",
+        "if [[ -f a ]]; then echo \"$(echo hi > out.txt)\"; fi",
+        "if [[ -f a ]]; then echo \"`echo hi > out.txt`\"; fi",
+    }) |s| try std.testing.expect(hasUnparsedWriteRedirect(s));
+
+    for ([_][]const u8{
+        "if [[ -f a ]]; then echo yes; fi",
+        "if [[ -f a ]]; then echo hi > /dev/null; fi",
+        "if [[ -f a ]]; then echo hi >> '/dev/null' 2>&1; fi",
+        "if [[ -f a ]]; then echo hi 2>&-; fi",
+        "if [[ -f a ]]; then echo \"a > b\"; fi",
+        "if [[ -f a ]]; then echo 'a > b'; fi",
+        "echo $((8 >> 1))",
+        "echo \"$((2 > 1))\"",
+        "if (( 2 > 1 )); then echo ok; fi",
+        "if [[ -f a ]]; then echo ok # a > b\nfi",
+    }) |s| try std.testing.expect(!hasUnparsedWriteRedirect(s));
 }

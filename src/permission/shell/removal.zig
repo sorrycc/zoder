@@ -150,6 +150,84 @@ fn critical(p: []const u8, home: []const u8) bool {
     return std.mem.startsWith(u8, p, "/private/") and std.mem.count(u8, p, "/") == 2;
 }
 
+/// Fallback for commands `parse.zig` could not finish: returns true when `rm`
+/// or `rmdir` appears as a word (including inside quoted nested scripts or with
+/// backslash/quote obfuscation like `r\m` or `'r'm`).
+pub fn maybeUnparsedRemoval(command: []const u8) bool {
+    // 1. Word-bounded ASCII case-insensitive `rm` / `rmdir` anywhere, so nested
+    // scripts like `bash -c 'rm -rf /'` are also caught.
+    var i: usize = 0;
+    while (i < command.len) : (i += 1) {
+        if (isWordChar(command[i])) continue;
+        if (matchesRemovalWord(command, i + 1)) return true;
+    }
+    if (matchesRemovalWord(command, 0)) return true;
+
+    // 2. Quote- or backslash-split tokens outside single quotes (e.g., `r\m`,
+    // `'r'm`, `"r"m`, `/bin/r\m`).
+    var start: usize = 0;
+    while (start < command.len) {
+        while (start < command.len and isTokenDelim(command[start])) start += 1;
+        var end = start;
+        while (end < command.len and !isTokenDelim(command[end])) end += 1;
+        if (end > start and obfuscatedRemovalToken(command[start..end])) return true;
+        start = end;
+    }
+    return false;
+}
+
+fn isWordChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+fn isTokenDelim(ch: u8) bool {
+    return std.mem.findScalar(u8, " \t\r\n;&|()<>", ch) != null;
+}
+
+fn matchesRemovalWord(s: []const u8, at: usize) bool {
+    if (at >= s.len) return false;
+    if (at > 0 and isWordChar(s[at - 1])) return false;
+    for ([_][]const u8{ "rmdir", "rm" }) |word| {
+        if (at + word.len <= s.len and std.ascii.eqlIgnoreCase(s[at .. at + word.len], word)) {
+            if (at + word.len == s.len or !isWordChar(s[at + word.len])) return true;
+        }
+    }
+    return false;
+}
+
+fn obfuscatedRemovalToken(tok: []const u8) bool {
+    // Strip quotes and backslashes, then compare the basename after `/`.
+    var buf: [16]u8 = undefined;
+    var n: usize = 0;
+    var k: usize = 0;
+    while (k < tok.len) : (k += 1) {
+        const ch = tok[k];
+        if (ch == '\'' or ch == '"') continue;
+        if (ch == '\\') {
+            if (k + 1 < tok.len) {
+                k += 1;
+                if (tok[k] == '/') {
+                    n = 0;
+                } else if (n < buf.len) {
+                    buf[n] = tok[k];
+                    n += 1;
+                } else return false;
+            }
+            continue;
+        }
+        if (ch == '/') {
+            n = 0;
+            continue;
+        }
+        if (n < buf.len) {
+            buf[n] = ch;
+            n += 1;
+        } else return false;
+    }
+    const base = buf[0..n];
+    return std.ascii.eqlIgnoreCase(base, "rm") or std.ascii.eqlIgnoreCase(base, "rmdir");
+}
+
 test "shell_permission removal" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -171,4 +249,24 @@ test "shell_permission removal" {
         std.debug.print("command: {s}\n", .{s});
         return e;
     };
+}
+
+test "shell_permission unparsed removal fallback" {
+    for ([_][]const u8{
+        "if [[ -f a ]]; then rm -rf /; fi",
+        "if [[ -f a ]]; then /bin/rm -rf /; fi",
+        "case x in x) rmdir /ws;; esac",
+        "f() { bash -c 'rm -rf /'; }; f",
+        "echo $((1+2)); r\\m -rf /",
+        "a=(1 2); 'r'm -rf /",
+        "if [[ -f a ]]; then RM -rf /; fi",
+    }) |s| try std.testing.expect(maybeUnparsedRemoval(s));
+
+    for ([_][]const u8{
+        "if [[ -f a ]]; then echo yes; fi",
+        "echo $((1+2))",
+        "a=(one two); echo ${a[0]}",
+        "case x in x) echo farm terraform confirm rm_tmp;; esac",
+        "f() { echo norm_ok; }; f",
+    }) |s| try std.testing.expect(!maybeUnparsedRemoval(s));
 }

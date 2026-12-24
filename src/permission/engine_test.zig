@@ -900,3 +900,251 @@ test "permission engine: unicode NFC/NFD across Read, Edit, and Bash on macOS" {
         try std.testing.expectEqual(0, w.engine.directories.len);
     }
 }
+
+test "shell_permission tool-level Bash allow covers unparsed syntax while keeping restrictions (B1)" {
+    const long_echo = "echo " ++ @import("../test_util.zig").repeat("x", 10_050);
+    const long_rm = long_echo ++ "; rm -rf /";
+    const benign_unparsed = [_][]const u8{
+        "if [[ -f a ]]; then echo yes; fi",
+        "echo $((1+2))",
+        "echo $((8 >> 1))",
+        "if (( 2 > 1 )); then echo ok; fi",
+        "a=(one two); echo ${a[0]}",
+        "case x in x) echo matched;; esac",
+        "f() { echo fn_ok; }; f",
+        long_echo,
+        "if [[ -f a ]]; then echo yes > /dev/null 2>&1; fi",
+        "if [[ -f a ]]; then echo \"a > b\"; fi",
+    };
+
+    // 1. Every tool-level allow form (`Bash`, `Bash(*)`, `Bash()`, `*`) allows
+    //    unparsed syntax across default, accept_edits, dont_ask, and bypass_permissions,
+    //    while plan mode still denies and unrelated content deny rules do not block.
+    for ([_][]const u8{ "Bash", "Bash(*)", "Bash()", "*" }) |allow_rule| {
+        var w: World = undefined;
+        try w.init(.{
+            .allow = &.{allow_rule},
+            .deny = &.{ "WebFetch(example.com)", "Agent(Explore)" },
+        });
+        defer w.deinit();
+        for (benign_unparsed) |cmd| {
+            try w.expectBash(always, cmd);
+            try std.testing.expectEqualStrings("deny", try w.bash(.plan, cmd));
+        }
+
+        // PreToolUse ask hook still requires confirmation (bypass_immune).
+        const target: c.PermissionTarget = .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = w.ws } } };
+        try std.testing.expectEqualStrings("immune", try w.decide(.default, target, .ask, false));
+        try std.testing.expectEqualStrings("immune", try w.decide(.bypass_permissions, target, .ask, false));
+        try std.testing.expectEqualStrings("deny", try w.decide(.dont_ask, target, .ask, false));
+
+        // Dangerous removals inside unparsed syntax stay bypass_immune in every mode.
+        for ([_][]const u8{
+            "if [[ -f a ]]; then rm -rf /; fi",
+            "case x in x) rm -rf ~;; esac",
+            "echo $((1+2)); rmdir /",
+            long_rm,
+        }) |cmd| try w.expectBash(never, cmd);
+
+        // Dangerous commands and unparsed write redirections stay non-fillable
+        // under tool-level Bash allow (ask in default/accept_edits, deny in dont_ask,
+        // allowed in bypass_permissions, matching QC).
+        for ([_][]const u8{
+            "if [[ -f a ]]; then git reset --hard; fi",
+            "if [[ -f a ]]; then kubectl delete pod x; fi",
+            "if [[ -f a ]]; then terraform destroy; fi",
+            "if [[ -f a ]]; then psql -c 'DROP TABLE x'; fi",
+            "if [[ -f a ]]; then echo hi > .git/hooks/pre-commit; fi",
+            "if [[ -f a ]]; then echo hi > ../outside.txt; fi",
+            "if [[ -f a ]]; then echo hi > ok.txt; fi",
+            "if [[ -f a ]]; then echo \"$(echo hi > ok.txt)\"; fi",
+        }) |cmd| try w.expectBash(ask_first, cmd);
+    }
+
+    // 2. Content-only Bash allow rules never allow unparsed syntax.
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash(echo *)"} });
+        defer w.deinit();
+        for (benign_unparsed[0..6]) |cmd| try w.expectBash(ask_first, cmd);
+    }
+
+    // 3. Content restrictions keep refusing unparsed syntax under tool-level Bash allow:
+    //    Bash(...) deny/ask (bypass_immune), *(...) deny/ask, Read(...) deny (B3),
+    //    Edit(...) deny/ask, Write(...) deny/ask, and whole-tool Bash ask/deny.
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"}, .deny = &.{"Bash(rm:*)"} });
+        defer w.deinit();
+        try w.expectBash(never, "if [[ -f a ]]; then echo yes; fi");
+    }
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"} });
+        defer w.deinit();
+        try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Bash(npm publish)"}, .behavior = .ask, .destination = .session } }});
+        try w.expectBash(never, "if [[ -f a ]]; then echo yes; fi");
+    }
+    for ([_][]const u8{ "Read(.env)", "Edit(/secret.txt)", "Write(/secret.txt)", "*(rm:*)" }) |deny_rule| {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"}, .deny = &.{deny_rule} });
+        defer w.deinit();
+        try w.expectBash(ask_first, "if [[ -f a ]]; then echo yes; fi");
+        try w.expectBash(ask_first, "if [[ -f .env ]]; then cat .env; fi");
+    }
+    for ([_][]const u8{ "Edit(/ask.txt)", "Write(/ask.txt)", "*(npm publish)" }) |ask_rule| {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"} });
+        defer w.deinit();
+        try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{ask_rule}, .behavior = .ask, .destination = .session } }});
+        try w.expectBash(ask_first, "if [[ -f a ]]; then echo yes; fi");
+    }
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"} });
+        defer w.deinit();
+        try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Bash"}, .behavior = .ask, .destination = .session } }});
+        try w.expectBash(ask_first, "if [[ -f a ]]; then echo yes; fi");
+        try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Bash"}, .behavior = .deny, .destination = .session } }});
+        try w.expectBash(refused, "if [[ -f a ]]; then echo yes; fi");
+    }
+
+    // 4. permissions.allow in every settings layer (user, project, local, flag),
+    //    and tools.exclude still denying Bash.
+    for ([_]settings_mod.Layer{ .user, .project, .local, .flag }) |layer| {
+        var t: c.Runtime.Testing = try .init();
+        defer t.deinit();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tmp: SystemTmp = try .init();
+        defer tmp.deinit();
+        const root = try a.dupe(u8, tmp.path());
+        const ws = try std.fs.path.join(a, &.{ root, "P" });
+        try tmp.dir.createDirPath(std.testing.io, "P");
+        var layers: std.EnumArray(settings_mod.Layer, json.Value) = .initFill(json.emptyObject());
+        layers.set(layer, try json.parse(a, "{\"permissions\":{\"allow\":[\"Bash(*)\"]}}"));
+        const engine = try Engine.init(t.rt, .{
+            .settings = .{ .merged = layers.get(layer), .layers = layers, .warnings = &.{} },
+            .home = try std.fs.path.join(a, &.{ root, "home" }),
+            .data = .{ .root = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig" }), .project = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig/projects/p" }) },
+            .config_dir_name = ".qoder",
+        });
+        defer engine.deinit();
+        var view: c.ToolView = .{};
+        const scope = try Scope.create(t.rt, .{ .session_id = "s", .cwd = ws, .tools = &view });
+        defer scope.release();
+        for (all_modes) |mode| {
+            engine.mode = mode;
+            var call: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+            var seen: World.Seen = .{ .a = a };
+            engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = ws } } }, .none, null, .{ .ctx = &seen, .func = World.Seen.on });
+            t.rt.pumpUntil(&seen.done);
+            try std.testing.expectEqualStrings("allow", seen.got);
+        }
+    }
+    {
+        var t: c.Runtime.Testing = try .init();
+        defer t.deinit();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tmp: SystemTmp = try .init();
+        defer tmp.deinit();
+        const root = try a.dupe(u8, tmp.path());
+        const ws = try std.fs.path.join(a, &.{ root, "P" });
+        try tmp.dir.createDirPath(std.testing.io, "P");
+        const merged = try json.parse(a, "{\"tools\":{\"exclude\":[\"Bash\"]},\"permissions\":{\"allow\":[\"Bash\"]}}");
+        var layers: std.EnumArray(settings_mod.Layer, json.Value) = .initFill(json.emptyObject());
+        layers.set(.project, merged);
+        const engine = try Engine.init(t.rt, .{
+            .settings = .{ .merged = merged, .layers = layers, .expanded = layers, .warnings = &.{} },
+            .home = try std.fs.path.join(a, &.{ root, "home" }),
+            .data = .{ .root = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig" }), .project = try std.fs.path.join(a, &.{ root, "home/.qodercli-zig/projects/p" }) },
+            .config_dir_name = ".qoder",
+            .allowed = &.{"Bash"},
+        });
+        defer engine.deinit();
+        var view: c.ToolView = .{};
+        const scope = try Scope.create(t.rt, .{ .session_id = "s", .cwd = ws, .tools = &view });
+        defer scope.release();
+        var call: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen: World.Seen = .{ .a = a };
+        engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = ws } } }, .none, null, .{ .ctx = &seen, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen.done);
+        try std.testing.expectEqualStrings("deny", seen.got);
+    }
+
+    // 5. Skill QueryOverlay (`allowed-tools: Bash` / `Bash(*)`) allows unparsed
+    //    syntax, while keeping Read(...) deny and dangerous removals blocked.
+    {
+        var w: World = undefined;
+        try w.init(.{});
+        defer w.deinit();
+        for ([_][]const u8{ "Bash", "Bash(*)" }) |skill_rule| {
+            const overlay: c.QueryOverlay = .{ .allowed_tools = &.{skill_rule} };
+            for (all_modes) |mode| {
+                w.engine.mode = mode;
+                var call: c.ToolCall = .{ .scope = w.scope, .id = "1", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &w.scope.cancel };
+                var seen: World.Seen = .{ .a = w.arena.allocator() };
+                w.engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = w.ws } } }, .none, &overlay, .{ .ctx = &seen, .func = World.Seen.on });
+                w.t.rt.pumpUntil(&seen.done);
+                try std.testing.expectEqualStrings("allow", seen.got);
+            }
+        }
+        // Adding Read(.env) deny stops skill overlay from bypassing it.
+        try w.engine.applyUpdates(&.{.{ .add_rules = .{ .rules = &.{"Read(.env)"}, .behavior = .deny, .destination = .session } }});
+        const overlay: c.QueryOverlay = .{ .allowed_tools = &.{"Bash"} };
+        w.engine.mode = .dont_ask;
+        var call: c.ToolCall = .{ .scope = w.scope, .id = "2", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &w.scope.cancel };
+        var seen: World.Seen = .{ .a = w.arena.allocator() };
+        w.engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f .env ]]; then cat .env; fi", .cwd = w.ws } } }, .none, &overlay, .{ .ctx = &seen, .func = World.Seen.on });
+        w.t.rt.pumpUntil(&seen.done);
+        try std.testing.expectEqualStrings("deny", seen.got);
+    }
+
+    // 6. Subagent inherits session Bash allow; worktree subagent (sealed checkout)
+    //    keeps unparsed syntax non-fillable so sealedTarget cannot be bypassed.
+    {
+        var w: World = undefined;
+        try w.init(.{ .allow = &.{"Bash"} });
+        defer w.deinit();
+        const sub = try Scope.create(w.t.rt, .{ .session_id = "s", .cwd = w.ws, .tools = &w.view, .parent = w.scope, .agent_id = "sub1" });
+        defer sub.release();
+        var call: c.ToolCall = .{ .scope = sub, .id = "1", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &sub.cancel };
+        var seen: World.Seen = .{ .a = w.arena.allocator() };
+        w.engine.check(&call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = w.ws } } }, .none, null, .{ .ctx = &seen, .func = World.Seen.on });
+        w.t.rt.pumpUntil(&seen.done);
+        try std.testing.expectEqualStrings("allow", seen.got);
+
+        const wt_root = try w.at("P/.qoder/worktrees/a");
+        const wt_sub = try Scope.create(w.t.rt, .{
+            .session_id = "s",
+            .cwd = wt_root,
+            .tools = &w.view,
+            .parent = w.scope,
+            .agent_id = "wt1",
+            .workspace = .{
+                .root = wt_root,
+                .project_root = w.ws,
+                .write_roots = try w.arena.allocator().dupe([]const u8, &.{wt_root}),
+                .read_roots = try w.arena.allocator().dupe([]const u8, &.{ wt_root, w.ws }),
+                .sealed = try w.arena.allocator().dupe([]const u8, &.{w.ws}),
+                .clean_git_env = true,
+            },
+        });
+        defer wt_sub.release();
+        for ([3]struct { c.PermissionMode, []const u8 }{
+            .{ .default, "ask" },
+            .{ .accept_edits, "ask" },
+            .{ .dont_ask, "deny" },
+        }) |row| {
+            w.engine.mode = row[0];
+            var wt_call: c.ToolCall = .{ .scope = wt_sub, .id = "2", .name = "Bash", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &wt_sub.cancel };
+            var wt_seen: World.Seen = .{ .a = w.arena.allocator() };
+            w.engine.check(&wt_call, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "if [[ -f a ]]; then echo yes; fi", .cwd = wt_root } } }, .none, null, .{ .ctx = &wt_seen, .func = World.Seen.on });
+            w.t.rt.pumpUntil(&wt_seen.done);
+            try std.testing.expectEqualStrings(row[1], wt_seen.got);
+        }
+    }
+}
