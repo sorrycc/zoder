@@ -213,7 +213,7 @@ const App = struct {
             return .default;
         };
         if (mode == .auto) {
-            app.warn("Permission mode \"{s}\" is not supported by headless qodercli. Falling back to \"default\".", .{raw});
+            app.warn("Permission mode \"{s}\" is not supported by zoder. Falling back to \"default\".", .{raw});
             return .default;
         }
         if (mode == .plan and plan_disabled) {
@@ -1241,7 +1241,7 @@ const App = struct {
             if (runnable > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ runnable, if (runnable == 1) "" else "s", layer });
         }
         try hooks.add(loaded.hooks.items);
-        if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] headless qodercli never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
+        if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] zoder never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});
         for (loaded.diagnostics.items) |d| app.warnHookDiagnostic(d);
         for (loaded.late.items) |d| app.warnHookDiagnostic(d);
         for (loaded.hooks.items) |h| {

@@ -264,12 +264,29 @@ test "child: the whole group ends" {
     const a = arena.allocator();
     const io = std.testing.io;
     var env: Environ.Map = .init(a);
-    var ch = try start(a, .{ .argv = &.{ "/bin/sh", "-c", "trap '' TERM; echo ready; sleep 60 & wait" }, .env = &env, .cwd = "/" });
+    try env.put("PATH", "/usr/bin:/bin");
+    // Keep the shell from exiting normally if SIGKILL kills `sleep` first and wakes `wait`.
+    var ch = try start(a, .{ .argv = &.{ "/bin/sh", "-c", "trap '' TERM; sleep 60 </dev/null >/dev/null 2>&1 & child=$!; echo \"$child\"; while :; do wait \"$child\" 2>/dev/null; done" }, .env = &env, .cwd = "/" });
     defer ch.closeAll();
-    var buf: [16]u8 = undefined;
-    while (read(ch.stdout, &buf) == .again) _ = wait(&ch, false, 100);
+    var buf: [32]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len and std.mem.findScalar(u8, buf[0..n], '\n') == null) {
+        switch (read(ch.stdout, buf[n..])) {
+            .bytes => |k| n += k,
+            .again => _ = wait(&ch, false, 100),
+            .closed => break,
+        }
+    }
+    const line = std.mem.sliceTo(buf[0..n], '\n');
+    const child_pid = try std.fmt.parseInt(Pid, std.mem.trim(u8, line, " \r\t"), 10);
+    try std.testing.expect(child_pid > 1);
     const before = util.monoMs(io);
     killGroup(io, ch.pid, 50);
     try std.testing.expect(util.monoMs(io) - before < 4000);
     try std.testing.expectEqual(9, reap(ch.pid).signal.?);
+    const wait_reap = util.monoMs(io) + 1000;
+    while (std.c.kill(child_pid, @fromBackingInt(@intCast(0))) == 0 and util.monoMs(io) < wait_reap) {
+        Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(std.c.kill(child_pid, @fromBackingInt(@intCast(0))) != 0);
 }

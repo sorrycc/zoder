@@ -840,13 +840,16 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   // ---- hooks
   { name: 'hooks_command-inputs', unordered: true, args: hooked, settings: hooks(Object.fromEntries(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'Stop', 'SessionEnd'].map((e) => [e, [sh('cat')]]))), replies: [
     use(['Bash', { command: 'echo a' }]), use(['Read', { file_path: '<ws>/none' }]), use(['Bash', { command: 'npm publish' }]), say('done')], exit: 0, requests: 4 },
-  { name: 'hooks_command-outputs', unordered: true, args: hooked, settings: hooks({
-    SessionStart: [sh('echo start text'), out('SessionStart', { additionalContext: 'start ctx' })],
-    UserPromptSubmit: [sh('echo prompt text'), out('UserPromptSubmit', { additionalContext: 'prompt ctx' })],
-    PreToolUse: [out('PreToolUse', { additionalContext: 'pre ctx' }), { ...sh('echo no way >&2; exit 2'), if: 'Bash(echo two*)' }],
-    PostToolUse: [sh('echo post text'), out('PostToolUse', { additionalContext: 'post ctx' }, { decision: 'block', reason: 'post why' }), sh('echo oops >&2; exit 3')],
-    Stop: [sh(`grep -q '"stop_hook_active":true' && exit 0; echo go on >&2; exit 2`)],
-  }), replies: [use(['Bash', { command: 'echo one' }]), use(['Bash', { command: 'echo two' }]), say('one'), say('two')], exit: 0, requests: 4 },
+  { name: 'hooks_command-outputs', unordered: true, args: hooked, settings: { hooks: {
+    ...hooks({
+      SessionStart: [sh('echo start text'), out('SessionStart', { additionalContext: 'start ctx' })],
+      PreToolUse: [out('PreToolUse', { additionalContext: 'pre ctx' }), { ...sh('echo no way >&2; exit 2'), if: 'Bash(echo two*)' }],
+      PostToolUse: [sh('echo post text'), out('PostToolUse', { additionalContext: 'post ctx' }, { decision: 'block', reason: 'post why' }), sh('echo oops >&2; exit 3')],
+      Stop: [sh(`grep -q '"stop_hook_active":true' && exit 0; echo go on >&2; exit 2`)],
+    }).hooks,
+    // Both QC and zoder deliver parallel UserPromptSubmit reminders in completion order.
+    UserPromptSubmit: [{ sequential: true, hooks: [sh('echo prompt text'), out('UserPromptSubmit', { additionalContext: 'prompt ctx' })] }],
+  } }, replies: [use(['Bash', { command: 'echo one' }]), use(['Bash', { command: 'echo two' }]), say('one'), say('two')], exit: 0, requests: 4 },
   { name: 'hooks_command-prompt-blocked', args: ['-p', 'hi'], settings: hooks({ UserPromptSubmit: [sh('echo denied >&2; exit 2')] }), differs: ['stderr'], replies: [hello], exit: 1, requests: 0 },
   { name: 'hooks_command-prompt-stopped', args: ['-p', 'hi'], settings: hooks({ UserPromptSubmit: [json({ continue: false, stopReason: 'enough' })] }), replies: [hello], exit: 1, requests: 0 },
   { name: 'hooks_command-stop', args: ['-p', 'hi'], settings: hooks({ Stop: [json({ continue: false, stopReason: 'enough', decision: 'block', reason: 'r' })] }), replies: [hello], exit: 0, requests: 1 },

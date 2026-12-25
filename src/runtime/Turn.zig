@@ -519,7 +519,7 @@ fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
     const is_main = t.scope.agent_id == null;
     const emit_hook_meta = is_main and t.opts.include_hook_events;
     if (o.unsupported_agent and !t.canceled()) {
-        const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by headless qodercli yet.");
+        const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by zoder yet.");
         return t.fail(.{ .kind = .unknown, .message = msg });
     }
     if (o.stop) {

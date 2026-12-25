@@ -475,12 +475,12 @@ const Parser = struct {
             return p.fail("Cannot use both a positional prompt and the --prompt flag together", .{});
         o.prompt = flag orelse positional;
 
-        if (p.unsupported) |name| return p.fail("Error: {s} is not supported by headless qodercli.", .{name});
-        if (p.later) |name| return p.fail("Error: {s} is not supported yet by headless qodercli.", .{name});
+        if (p.unsupported) |name| return p.fail("Error: {s} is not supported by zoder.", .{name});
+        if (p.later) |name| return p.fail("Error: {s} is not supported yet by zoder.", .{name});
         if (o.permission_mode) |m| if (eql(u8, m, "auto"))
-            return p.fail("Permission mode \"{s}\" is not supported by headless qodercli", .{m});
+            return p.fail("Permission mode \"{s}\" is not supported by zoder", .{m});
         if (!o.print and p.prompt_flag == null and o.input_format != .@"stream-json" and !o.list_sessions and !o.list_models and o.delete_session == null)
-            return p.fail("Headless qodercli only supports non-interactive mode. Use -p/--print.", .{});
+            return p.fail("zoder only supports non-interactive mode. Use -p/--print.", .{});
 
         try p.modelOverrides();
         if (o.proxy) |raw| {
@@ -762,14 +762,14 @@ test "args: messages" {
     try t.fails(&.{"--delete-session"}, "error: option '--delete-session' argument missing");
     try t.fails(&.{ "-p", "-n" }, "error: option '--name' argument missing");
     try t.fails(&.{ "-p", "-c", "-r" }, "Cannot combine --continue, --resume, --remote, and --remote-session.");
-    try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported by headless qodercli.");
-    try t.fails(&.{ "-p", "--permission-mode", "auto" }, "Permission mode \"auto\" is not supported by headless qodercli");
+    try t.fails(&.{ "-p", "--session-mirror" }, "Error: --session-mirror is not supported by zoder.");
+    try t.fails(&.{ "-p", "--permission-mode", "auto" }, "Permission mode \"auto\" is not supported by zoder");
     try std.testing.expectEqualStrings("plan", (try t.ok(&.{ "-p", "--permission-mode", "plan" })).permission_mode.?);
     try std.testing.expectEqualStrings("bypass_permissions", (try t.ok(&.{ "-p", "--permission-mode", "plan", "--yolo" })).permission_mode.?);
     try std.testing.expectEqualStrings("bypass_permissions", (try t.ok(&.{ "-p", "--yolo", "--permission-mode", "plan" })).permission_mode.?);
     try t.fails(&.{ "-p", "hi", "--prompt", "yo" }, "Cannot use both a positional prompt and the --prompt flag together");
-    try t.fails(&.{ "-p", "--acp" }, "Error: --acp is not supported by headless qodercli.");
-    try t.fails(&.{"hi"}, "Headless qodercli only supports non-interactive mode. Use -p/--print.");
+    try t.fails(&.{ "-p", "--acp" }, "Error: --acp is not supported by zoder.");
+    try t.fails(&.{"hi"}, "zoder only supports non-interactive mode. Use -p/--print.");
     try t.fails(&.{ "-p", "--thinking", "enabled" }, "Error: --thinking enabled requires --thinking-budget <tokens>.");
     try t.fails(&.{ "-p", "--thinking", "adaptive", "--thinking-budget", "5" }, "Error: --thinking-budget cannot be used with --thinking adaptive.");
     try t.fails(&.{ "-p", "-m" }, "error: option '--model' argument missing");

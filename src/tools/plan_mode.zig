@@ -293,7 +293,7 @@ fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
         } else if (parseRequestedMode(raw_mode)) |requested_mode| {
             t.engine.exitPlanMode(requested_mode) catch |err| {
                 mode_error = switch (err) {
-                    error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by headless qodercli", .{raw_mode}),
+                    error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by zoder", .{raw_mode}),
                     error.Disabled => Engine.disabled_text,
                 };
                 t.engine.exitPlanMode(safeFallbackMode(pre_mode, requested_mode)) catch unreachable;

@@ -80,7 +80,7 @@ def test_initialize_refuses_skills(model):
 
 
 def test_initialize_refuses_checkpoints(model):
-    refused(model, "File checkpointing is not supported by headless qodercli", enableFileCheckpointing=True)
+    refused(model, "File checkpointing is not supported by zoder", enableFileCheckpointing=True)
 
 
 def test_initialize_refuses_memory(model):
@@ -98,7 +98,7 @@ def test_initialize_plan_mode(model):
 
 
 def test_initialize_refuses_auto_mode(model):
-    refused(model, 'Permission mode "auto" is not supported by headless qodercli', permissionMode="auto")
+    refused(model, 'Permission mode "auto" is not supported by zoder', permissionMode="auto")
 
 
 def test_message_before_initialize(model):
@@ -153,7 +153,7 @@ def test_settings_requests(model):
         equal([m["isDefault"] for m in s.ok("get_models")["models"]], [False, True])
         equal(s.error("set_permission_mode"), "missing mode")
         equal(s.error("set_permission_mode", mode="zzz"), "unknown permission_mode: zzz")
-        equal(s.error("set_permission_mode", mode="auto"), 'Permission mode "auto" is not supported by headless qodercli')
+        equal(s.error("set_permission_mode", mode="auto"), 'Permission mode "auto" is not supported by zoder')
         for mode in ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"):
             equal(s.ok("set_permission_mode", mode=mode), None)
         check("Don't ask" in s.error("set_permission_mode", mode="plan"), "dontAsk blocks plan")
@@ -196,7 +196,7 @@ def test_unsupported_flags(model):
     for flags in (["--plugin-dir", "x"], ["--session-mirror"]):
         with Session(model, args=flags) as s:
             s.exit(1)
-            equal(s.stderr(), "Error: %s is not supported by headless qodercli.\n" % flags[0])
+            equal(s.stderr(), "Error: %s is not supported by zoder.\n" % flags[0])
 
 
 def test_empty_input(model):

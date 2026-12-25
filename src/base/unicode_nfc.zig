@@ -250,8 +250,12 @@ fn decompose(cp: u21, out: *[4]u21) []const u21 {
                 return out[0..len];
             }
         }
-        out[0] = cp;
-        return out[0..1];
+        // Some BMP compatibility ideographs (e.g. U+FA6C -> U+242EE) decompose
+        // to supplementary code points stored in `ext_decomp`.
+        if (data.ext_decomp.len == 0 or cp < data.ext_decomp[0].cp) {
+            out[0] = cp;
+            return out[0..1];
+        }
     }
     {
         var lo: usize = 0;
@@ -434,6 +438,14 @@ test "unicode_nfc: Latin, Korean, Vietnamese, singletons, ordering, and invalid 
         .{ "\u{2126}.txt", "\u{03a9}.txt" }, // Ohm sign -> Greek Omega
         // Non-BMP canonical decomposition (CJK compatibility ideograph)
         .{ "\u{2f800}.txt", "\u{4e3d}.txt" },
+        // BMP -> non-BMP canonical decompositions (CJK compatibility ideographs)
+        .{ "\u{fa6c}.txt", "\u{242ee}.txt" },
+        .{ "\u{facf}.txt", "\u{2284a}.txt" },
+        .{ "\u{fad0}.txt", "\u{22844}.txt" },
+        .{ "\u{fad1}.txt", "\u{233d5}.txt" },
+        .{ "\u{fad5}.txt", "\u{25249}.txt" },
+        .{ "\u{fad6}.txt", "\u{25cd0}.txt" },
+        .{ "\u{fad7}.txt", "\u{27ed3}.txt" },
         // Invalid UTF-8 bytes pass through verbatim while surrounding UTF-8 still normalizes.
         .{ "e\u{0301}\xff\xfea\u{0300}", "\u{00e9}\xff\xfe\u{00e0}" },
     };

@@ -128,7 +128,7 @@ const BatchRun = struct {
         var total: usize = 0;
         for (run.batch.results) |r| total += resultChars(r);
         if (total > max_batch_chars) if (run.rt.spawn(.{ .ctx = run, .func = totalLimited }, limitJob, run)) |_| return else |_| {};
-        run.done.func(run.done.ctx, run.rt, run.batch);
+        run.finishBatch();
     }
 
     fn resultChars(r: ?c.ToolResult) usize {
@@ -167,6 +167,17 @@ const BatchRun = struct {
 
     fn totalLimited(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
         const run: *BatchRun = @ptrCast(@alignCast(ctx.?));
+        run.finishBatch();
+    }
+
+    /// Emits `permission_denied` frames in call order after the batch settles,
+    /// matching QC `event-bus/conversation/tools-settled.ts`.
+    fn finishBatch(run: *BatchRun) void {
+        if (run.e.output) |out| {
+            for (run.calls) |*x| {
+                if (x.denial_frame) |frame| out.emit(out.ptr, x.call.scope, .{ .system = frame });
+            }
+        }
         run.done.func(run.done.ctx, run.rt, run.batch);
     }
 
@@ -226,6 +237,8 @@ const CallRun = struct {
     approval_source: enum { none, hook, host } = .none,
     /// Optional `approval` metadata to emit on the tool_result `user` frame.
     approval: ?json.Value = null,
+    /// Deferred `system/permission_denied` frame emitted in call order when the batch settles.
+    denial_frame: ?json.Value = null,
     /// The question is open; an answer after that is ignored.
     asked: bool = false,
     next_asking: ?*CallRun = null,
@@ -653,8 +666,8 @@ const CallRun = struct {
             .decision_reason = reason,
             .tool_denial_kind = kind,
         }) catch return x.fail(message);
-        // As in QC, only the agent itself hears about its calls.
-        if (x.call.scope.agent_id == null) if (e.output) |out| if (json.object(a, .{
+        // As in QC, only the agent itself hears about its calls; emit in call order when the batch settles.
+        if (x.call.scope.agent_id == null and e.output != null) if (json.object(a, .{
             .type = "system",
             .subtype = "permission_denied",
             .tool_name = x.call.name,
@@ -665,7 +678,9 @@ const CallRun = struct {
             .tool_denial_kind = kind,
             .hook_event = hook_event,
             .display_reason = display_reason,
-        })) |frame| out.emit(out.ptr, x.call.scope, .{ .system = frame }) else |_| {};
+        })) |frame| {
+            x.denial_frame = frame;
+        } else |_| {};
         x.finish(.{
             .content = .{ .string = std.fmt.allocPrint(a, "Error: {s}", .{message}) catch message },
             .is_error = true,

@@ -159,11 +159,35 @@ def test_context_for_the_model(model):
 
 def test_events_that_never_happen(model):
     with Session(model, [text("done")]) as s:
-        s.init(hooks={**on("FileChanged", "h"), **on("PreToolUse", "p")})
+        s.init(hooks={**on("CwdChanged", "h"), **on("PreToolUse", "p")})
         s.user("go")
         s.result()
-        check("FileChanged hooks are not supported yet" in s.stderr(), "no warning")
+        check("CwdChanged hooks are not supported yet by zoder" in s.stderr(), "no warning")
         check("PreToolUse" not in s.stderr(), "a warning too many")
+
+
+def test_file_changed_after_write(model):
+    with Session(model, args=["--yolo"]) as s:
+        other = s.path("other.txt")
+        note = s.path("note.txt")
+        model.scripts[s.key] = [
+            tools(("Write", {"file_path": other, "content": "skip\n"})),
+            tools(("Write", {"file_path": note, "content": "v1\n"})),
+            tools(("Write", {"file_path": note, "content": "v2\n"})),
+            text("done"),
+        ]
+        s.init(hooks={"FileChanged": [{"matcher": r"note\.txt", "hookCallbackIds": ["fc"]}]})
+        s.user("go")
+        q1 = s.incoming_request("hook_callback")
+        v1 = q1["request"]["input"]
+        equal((q1["request"]["callback_id"], v1["hook_event_name"], v1["file_path"], v1["event"]), ("fc", "FileChanged", note, "add"))
+        s.reply(q1)
+        q2 = s.incoming_request("hook_callback")
+        v2 = q2["request"]["input"]
+        equal((q2["request"]["callback_id"], v2["hook_event_name"], v2["file_path"], v2["event"]), ("fc", "FileChanged", note, "change"))
+        s.reply(q2)
+        equal(s.result()["result"], "done")
+        check("FileChanged" not in s.stderr(), s.stderr())
 
 
 def test_prompt_and_stop(model):

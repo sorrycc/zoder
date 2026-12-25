@@ -786,7 +786,6 @@ function unicodeNfc() {
       bmpPool.push(...pts);
       bmpDecompIdx.push([cp, (off << 2) | (pts.length - 1)]);
     } else {
-      if (cp <= 0xffff) throw new Error(`unexpected BMP->non-BMP decomposition for U+${cp.toString(16)}`);
       const off = extPool.length;
       extPool.push(...pts);
       extDecompIdx.push([cp, (off << 2) | (pts.length - 1)]);

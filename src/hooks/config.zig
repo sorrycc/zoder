@@ -12,7 +12,7 @@ const Hook = types.Hook;
 const Diagnostic = types.Diagnostic;
 
 const max_hooks = 1000;
-pub const unsupported_agent_reason = "Agent hooks are not supported by headless qodercli yet.";
+pub const unsupported_agent_reason = "Agent hooks are not supported by zoder yet.";
 /// Keys beside the events that say something else.
 const other_keys = [_][]const u8{ "enabled", "disabled", "notifications" };
 

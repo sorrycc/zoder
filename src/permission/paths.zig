@@ -627,6 +627,7 @@ test "permission paths: unicode NFC/NFD rules and paths (macOS vs Linux)" {
         .{ .nfc = "\u{00c9}.txt", .nfd = "E\u{0301}.txt" },
         .{ .nfc = "\u{d55c}\u{ae00}.txt", .nfd = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt" },
         .{ .nfc = "ti\u{1ebf}ng_vi\u{1ec7}t.txt", .nfd = "tie\u{0302}\u{0301}ng_vie\u{0323}\u{0302}t.txt" },
+        .{ .nfc = "\u{242ee}.txt", .nfd = "\u{fa6c}.txt" },
     };
 
     // same and below across NFC/NFD directory segments: match on macOS, distinct on Linux.

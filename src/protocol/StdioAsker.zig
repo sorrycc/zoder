@@ -111,7 +111,7 @@ fn onReply(ctx: *anyopaque, rt: *c.Runtime, o: Pending.Outcome) void {
             const answer = wire.decode(q.call.arena, v, q.call.id) catch break :blk .{ .deny = .{ .message = "Out of memory" } };
             if (answer.bad_updates) s.warn.func(s.warn.ptr, "Warning: updatedPermissions of a permission response is not valid and was ignored.");
             if (answer.outcome == .allow) for (answer.outcome.allow.updates) |u| if (u == .set_mode and u.set_mode.mode == .auto)
-                s.warn.func(s.warn.ptr, "Warning: the SDK host asked for a permission mode that is not supported by headless qodercli; the mode stays as it is.");
+                s.warn.func(s.warn.ptr, "Warning: the SDK host asked for a permission mode that is not supported by zoder; the mode stays as it is.");
             break :blk answer.outcome;
         },
     };

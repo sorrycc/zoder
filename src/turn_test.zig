@@ -1070,7 +1070,7 @@ test "turn: unsupported Stop agent hook fails the turn once without looping" {
                     .decision = .deny,
                     .stop = true,
                     .unsupported_agent = true,
-                    .reason = "Stop agent hook (matcher \"*\") refused: Agent hooks are not supported by headless qodercli yet.",
+                    .reason = "Stop agent hook (matcher \"*\") refused: Agent hooks are not supported by zoder yet.",
                 };
                 return cont.func(cont.ctx, undefined, &o);
             }
@@ -1556,4 +1556,83 @@ test "turn: real tool call with non-tool_use stop_reason still executes" {
     try std.testing.expectEqual(@as(u32, 2), r.num_turns);
     try std.testing.expectEqual(@as(u32, 1), k.scope.tool_uses);
     try std.testing.expectEqualStrings("done", r.text);
+}
+
+test "turn: concurrent permission_denied frames keep call order" {
+    const OutOfOrderHooks = struct {
+        held_ctx: ?*anyopaque = null,
+        held_fn: ?*const fn (?*anyopaque, *Runtime, *const c.HookOutcome) void = null,
+
+        fn hooks(s: *@This()) c.Hooks {
+            return .{ .ptr = s, .fire = fire };
+        }
+
+        fn fire(ptr: *anyopaque, scope: *c.Scope, event: c.HookEvent, input: json.Value, cont: c.HookCont) void {
+            const s: *@This() = @ptrCast(@alignCast(ptr));
+            if (event != .PreToolUse) {
+                const empty: c.HookOutcome = .{};
+                return cont.func(cont.ctx, scope.rt, &empty);
+            }
+            const id = json.str(input, "tool_use_id");
+            if (std.mem.eql(u8, id, "c0")) {
+                s.held_ctx = cont.ctx;
+                s.held_fn = cont.func;
+                return;
+            }
+            if (std.mem.eql(u8, id, "c1")) {
+                const deny1: c.HookOutcome = .{ .ran = true, .decision = .deny, .reason = "deny c1" };
+                cont.func(cont.ctx, scope.rt, &deny1);
+                const deny0: c.HookOutcome = .{ .ran = true, .decision = .deny, .reason = "deny c0" };
+                s.held_fn.?(s.held_ctx, scope.rt, &deny0);
+                return;
+            }
+            const allow: c.HookOutcome = .{ .ran = true, .decision = .allow };
+            cont.func(cont.ctx, scope.rt, &allow);
+        }
+    };
+    const Recorder = struct {
+        a: Allocator,
+        events: std.ArrayList([]const u8) = .empty,
+
+        fn emit(ptr: *anyopaque, _: *const c.Scope, f: c.Frame) void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            switch (f) {
+                .system => |v| if (std.mem.eql(u8, json.str(v, "subtype"), "permission_denied")) {
+                    const tag = std.fmt.allocPrint(r.a, "deny:{s}", .{json.str(v, "tool_use_id")}) catch return;
+                    r.events.append(r.a, tag) catch {};
+                },
+                .user => |u| if (u.block == .tool_result) {
+                    const tag = std.fmt.allocPrint(r.a, "res:{s}", .{u.block.tool_result.tool_use_id}) catch return;
+                    r.events.append(r.a, tag) catch {};
+                },
+                else => {},
+            }
+        }
+    };
+
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    var h: OutOfOrderHooks = .{};
+    var rec: Recorder = .{ .a = a };
+    w.executor.hooks = h.hooks();
+    w.executor.output = .{ .ptr = &rec, .emit = Recorder.emit };
+    w.svc.hooks = h.hooks();
+    w.svc.output = .{ .ptr = &rec, .emit = Recorder.emit };
+
+    var k: Talk = undefined;
+    try k.init(&w, "s", &.{
+        .{ .say = .{ .blocks = &.{
+            try call(a, "c0", "{\"text\":\"zero\"}"),
+            try call(a, "c1", "{\"text\":\"one\"}"),
+            try call(a, "c2", "{\"text\":\"two\"}"),
+        }, .stop = .tool_use } },
+        .{ .say = .{ .blocks = &.{text("done")}, .stop = .end_turn } },
+    }, 0);
+    defer k.deinit();
+    const r = try k.run();
+    try std.testing.expectEqual(c.Outcome.end_turn, r.outcome);
+    const joined = try std.mem.join(a, ",", rec.events.items);
+    try std.testing.expectEqualStrings("deny:c0,deny:c1,res:c0,res:c1,res:c2", joined);
 }

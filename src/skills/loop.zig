@@ -17,7 +17,7 @@ pub const plain_print_refusal =
     "/loop requires a long-lived session (--input-format stream-json or an Agent SDK): plain -p mode exits as soon as the turn finishes, so scheduled timers cannot fire.";
 
 pub const durable_refusal =
-    "/loop does not support --durable, --permanent, or -p in headless qodercli because durable tasks across restarts are out of scope. Omit the flag for a session-only loop.";
+    "/loop does not support --durable, --permanent, or -p in zoder because durable tasks across restarts are out of scope. Omit the flag for a session-only loop.";
 
 pub const max_credits_refusal =
     "/loop does not support --max-credits because custom providers do not meter credits. Use --max-turns to cap the number of fires, or omit --max-credits.";
