@@ -85,6 +85,7 @@ different directory layout (`packages/harness/cli` rather than `packages/cli`).
 | `src/hooks` | Commands, HTTP requests, prompts and callbacks that run at certain events |
 | `src/mcp` | The client for MCP servers, their tools; `oauth/` signs in |
 | `src/skills` | Reads, lists and runs skills |
+| `src/goal` | The session's goal: its state, storage, continuation prompts and check-ins |
 | `src/agent` | System prompt, AGENTS.md, git context, compaction; subagents, their definitions, background tasks, worktrees, and skills that run in one |
 | `src/protocol` | Output frames and the control protocol |
 | `src/cli` | Arguments, the headless session and the one behind an SDK |
