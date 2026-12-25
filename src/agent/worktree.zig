@@ -43,6 +43,11 @@ const forget_ms = 30 * day_ms;
 const marker_name = "qoder-worktree.json";
 const base_name = "QODER_BASE";
 const branch_file_name = "QODER_BRANCH";
+const included_file_name = "QODER_INCLUDED";
+const writes_file_name = "QODER_WRITES";
+const max_nested_scan_depth = 64;
+const max_nested_scan_dirs = 100_000;
+const max_metadata_bytes = 8 << 20;
 
 /// Cleaning up goes on after the agent was canceled.
 const never: Cancel = .{};
@@ -591,7 +596,7 @@ fn createAs(a: Allocator, h: Host, o: CreateOptions, repo: Repo, slug: []const u
     }
     w.root = try realPath(a, io, rec.path) orelse rec.path;
 
-    try include(a, h, &rec, w.root, cancel, &warnings);
+    try include(a, h, &rec, w.root, cancel, &warnings, null);
     try link(a, h, &rec, w.root, file, o.settings.symlink_directories, &warnings);
     if (cancel.requested()) return error.Canceled;
     if (rec.subdir.len > 0) {
@@ -770,8 +775,49 @@ fn dropBranch(g: Git, rec: *const Record) Allocator.Error!bool {
 
 // ---- files that git does not bring along ------------------------------------
 
+const IncludedFile = struct {
+    path: []const u8,
+    size: u64,
+    sha256: [64]u8,
+};
+
+const FileHash = struct {
+    size: u64,
+    sha256: [64]u8,
+};
+
+fn hashRegularFile(io: Io, path: []const u8) !?FileHash {
+    const st = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |e| return if (e == error.FileNotFound or e == error.NotDir) null else e;
+    if (st.kind != .file) return null;
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16384]u8 = undefined;
+    var total: u64 = 0;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buf}) catch |e| switch (e) {
+            error.EndOfStream => break,
+            else => return e,
+        };
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+        total += n;
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return .{ .size = total, .sha256 = std.fmt.bytesToHex(digest, .lower) };
+}
+
 /// Copies ignored files that `.worktreeinclude` lists. Failures are only told.
-fn include(a: Allocator, h: Host, rec: *const Record, root: []const u8, cancel: *const Cancel, warnings: *std.ArrayList([]const u8)) CreateError!void {
+fn include(
+    a: Allocator,
+    h: Host,
+    rec: *const Record,
+    root: []const u8,
+    cancel: *const Cancel,
+    warnings: *std.ArrayList([]const u8),
+    copied_out: ?*std.ArrayList(IncludedFile),
+) CreateError!void {
     const io = h.io;
     if (!util.exists(io, try join(a, rec.main_root, ".worktreeinclude"))) return;
     const g: Git = .{ .a = a, .h = h, .dir = rec.main_root, .cancel = cancel };
@@ -815,7 +861,13 @@ fn include(a: Allocator, h: Host, rec: *const Record, root: []const u8, cancel: 
         if (!try mayCreate(a, io, root, to)) continue;
         Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), to, io, .{ .make_path = true, .replace = false }) catch |e| {
             try warnings.append(a, try std.fmt.allocPrint(a, "{s} was not copied to the worktree: {t}", .{ p, e }));
+            continue;
         };
+        if (copied_out) |out| {
+            if (hashRegularFile(io, to) catch null) |fh| {
+                try out.append(a, .{ .path = p, .size = fh.size, .sha256 = fh.sha256 });
+            }
+        }
     }
 }
 
@@ -974,6 +1026,19 @@ fn look(a: Allocator, h: Host, w: *const Worktree, why: *[]const u8) (git.Error 
             1 => {}, // then `git status` would have shown it
             else => return unknown(why, "git check-ignore failed."),
         }
+    }
+
+    // Protect nested git repositories with commits or uncommitted work below ignored directories.
+    const ign = try g.run(&.{ "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z" }, command_ms);
+    if (ign.code != 0) return unknown(why, "git ls-files --ignored failed.");
+    var iit = std.mem.tokenizeScalar(u8, ign.stdout, 0);
+    while (iit.next()) |entry| {
+        if (!std.mem.endsWith(u8, entry, "/")) continue;
+        var nested: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var found_self = false;
+        const ok = try scanNestedRepos(a, h, c.root, entry[0 .. entry.len - 1], &nested, null, &found_self);
+        if (!ok) return unknown(why, "Could not inspect ignored directory for nested repositories.");
+        if (nested.count() > 0) return .ignored_files;
     }
     return null;
 }
@@ -1397,6 +1462,267 @@ pub fn readWorktreeBase(a: Allocator, h: Host, worktree_path: []const u8) Alloca
     return readMainBase(a, h.io, ck.private);
 }
 
+/// Reads the private git metadata directory (`.git/worktrees/<id>`) for `worktree_path`.
+pub fn readWorktreePrivateDir(a: Allocator, h: Host, worktree_path: []const u8) Allocator.Error!?[]const u8 {
+    const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    return ck.private;
+}
+
+/// Appends one JSON-encoded written path to `<private_dir>/QODER_WRITES` so
+/// ignored files written by Write/Edit/NotebookEdit stay protected across resume.
+pub fn recordMainWrite(a: Allocator, h: Host, private_dir: []const u8, path: []const u8) bool {
+    const file_path = join(a, private_dir, writes_file_name) catch return false;
+    const line = std.fmt.allocPrint(a, "{f}\n", .{json.fmtString(path)}) catch return false;
+    return appendPrivateLine(h.io, file_path, line);
+}
+
+/// Records that write tracking overflowed or failed, causing inspection to fail closed.
+pub fn recordMainWritesLost(a: Allocator, h: Host, private_dir: []const u8) void {
+    const file_path = join(a, private_dir, writes_file_name) catch return;
+    _ = appendPrivateLine(h.io, file_path, "{\"lost\":true}\n");
+}
+
+fn appendPrivateLine(io: Io, path: []const u8, line: []const u8) bool {
+    const file = Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return false;
+    defer file.close(io);
+    const flags = std.c.fcntl(file.handle, std.c.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return false;
+    const O_APPEND: c_int = @bitCast(@as(std.posix.O, .{ .APPEND = true }));
+    if (std.c.fcntl(file.handle, std.c.F.SETFL, flags | O_APPEND) < 0) return false;
+    file.writeStreamingAll(io, line) catch return false;
+    return true;
+}
+
+fn saveIncludedBaseline(a: Allocator, io: Io, private_dir: []const u8, files: []const IncludedFile) !void {
+    var arr = json.emptyArray(a);
+    for (files) |*f| {
+        try json.push(&arr, try json.object(a, .{
+            .path = f.path,
+            .size = @as(i64, @intCast(f.size)),
+            .sha256 = @as([]const u8, &f.sha256),
+        }));
+    }
+    const obj = try json.object(a, .{
+        .version = 1,
+        .files = arr,
+    });
+    const text = try json.stringifyOpts(a, obj, .{ .sort_keys = false });
+    try replace(a, io, try join(a, private_dir, included_file_name), text);
+}
+
+const IncludedBaseline = union(enum) {
+    ok: std.StringHashMapUnmanaged(FileHash),
+    missing,
+    invalid,
+};
+
+fn loadIncludedBaseline(a: Allocator, io: Io, private_dir: []const u8) Allocator.Error!IncludedBaseline {
+    const path = try join(a, private_dir, included_file_name);
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_metadata_bytes)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .missing,
+        else => return .invalid,
+    };
+    const v = json.parseOrNull(a, text) orelse return .invalid;
+    if (json.int(v, "version") != 1) return .invalid;
+    const arr_v = json.get(v, "files") orelse return .invalid;
+    if (arr_v != .array) return .invalid;
+    var map: std.StringHashMapUnmanaged(FileHash) = .empty;
+    for (arr_v.array.items) |item| {
+        if (item != .object) return .invalid;
+        const p = json.str(item, "path");
+        const sz_v = json.get(item, "size") orelse return .invalid;
+        const sha = json.str(item, "sha256");
+        if (p.len == 0 or sz_v != .integer or sz_v.integer < 0 or sha.len != 64) return .invalid;
+        var hash_buf: [64]u8 = undefined;
+        @memcpy(&hash_buf, sha);
+        try map.put(a, p, .{ .size = @intCast(sz_v.integer), .sha256 = hash_buf });
+    }
+    return .{ .ok = map };
+}
+
+const BaselineMatch = enum { unchanged, changed, unreadable };
+
+fn fileMatchesBaseline(io: Io, full_path: []const u8, expected: FileHash) BaselineMatch {
+    const fh = (hashRegularFile(io, full_path) catch return .unreadable) orelse return .changed;
+    if (fh.size != expected.size) return .changed;
+    if (!std.mem.eql(u8, &fh.sha256, &expected.sha256)) return .changed;
+    return .unchanged;
+}
+
+const LoadedWrites = union(enum) {
+    ok: []const []const u8,
+    lost,
+    invalid,
+};
+
+fn loadMainWrites(a: Allocator, io: Io, private_dir: []const u8) Allocator.Error!LoadedWrites {
+    const path = try join(a, private_dir, writes_file_name);
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_metadata_bytes)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .{ .ok = &.{} },
+        else => return .invalid,
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = util.trimSpace(raw);
+        if (line.len == 0) continue;
+        const v = json.parseOrNull(a, line) orelse return .invalid;
+        switch (v) {
+            .string => |s| if (s.len > 0) try out.append(a, s),
+            .object => {
+                if (json.boolean(v, "lost")) return .lost;
+                return .invalid;
+            },
+            else => return .invalid,
+        }
+    }
+    return .{ .ok = out.items };
+}
+
+/// True for a standard machine-generated build, dependency, or tool-cache directory name.
+/// Applied only to directories that git itself collapsed as ignored.
+fn isDisposableBuildDirName(dir_rel: []const u8) bool {
+    const name = std.fs.path.basename(dir_rel);
+    const exact = [_][]const u8{
+        "node_modules",    ".npm",             ".pnpm-store",     ".yarn",
+        ".pnp",            "dist",             "build",           ".next",
+        ".nuxt",           ".svelte-kit",      ".astro",          ".output",
+        ".turbo",          ".vite",            ".parcel-cache",   ".webpack",
+        ".angular",        ".expo",            ".docusaurus",     ".rollup.cache",
+        ".esbuild",        ".swc",             "storybook-static", "coverage",
+        ".nyc_output",     ".zig-cache",       "zig-out",         "target",
+        "CMakeFiles",      ".cmake",           ".build",          "DerivedData",
+        "Pods",            ".swiftpm",         "__pycache__",     ".pytest_cache",
+        ".mypy_cache",     ".ruff_cache",      ".hypothesis",     ".tox",
+        ".nox",            ".venv",            "venv",            "htmlcov",
+        ".eggs",           ".gradle",          ".dart_tool",      "_build",
+        ".elixir_ls",      ".stack-work",      "dist-newstyle",   "elm-stuff",
+        "obj",             ".sass-cache",      ".cache",          ".eslintcache",
+        ".stylelintcache",
+    };
+    for (exact) |e| if (std.mem.eql(u8, name, e)) return true;
+    return std.mem.endsWith(u8, name, ".egg-info") or std.mem.endsWith(u8, name, ".dSYM");
+}
+
+/// True for machine-generated compiled objects or tool cache files (never `.env`, logs,
+/// keys, databases, or source/data files). Overridden when written by Write/Edit/NotebookEdit.
+fn isDisposableIgnoredFile(rel_path: []const u8) bool {
+    const name = std.fs.path.basename(rel_path);
+    const exact = [_][]const u8{
+        ".DS_Store",       "Thumbs.db",       ".eslintcache",    ".stylelintcache",
+        ".pnp.cjs",        ".pnp.loader.mjs", ".coverage",
+    };
+    for (exact) |e| if (std.mem.eql(u8, name, e)) return true;
+    const suffixes = [_][]const u8{
+        ".tsbuildinfo", ".pyc",   ".pyo",    ".pyd",
+        ".o",           ".obj",   ".a",      ".lo",
+        ".la",          ".so",    ".dylib",  ".dll",
+        ".pdb",         ".class", ".beam",   ".hi",
+        ".dyn_hi",      ".dyn_o", ".d",      ".gcno",
+        ".gcda",        ".profraw", ".profdata",
+    };
+    for (suffixes) |s| if (std.mem.endsWith(u8, name, s)) return true;
+    return false;
+}
+
+const NestedRepoState = enum { empty, has_work, unknown };
+
+fn nestedRepoHasWork(a: Allocator, h: Host, repo_dir: []const u8) Allocator.Error!NestedRepoState {
+    const g: Git = .{ .a = a, .h = h, .dir = repo_dir };
+    // Verify `repo_dir` itself is the repository root so a stray empty `.git`
+    // directory (e.g. a test fixture) cannot walk up to the enclosing worktree.
+    const top_out = g.run(&.{ "rev-parse", "--show-toplevel" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unknown;
+    if (top_out.code != 0) return .unknown;
+    const top_raw = util.trimSpace(top_out.stdout);
+    const top_real = (try realPath(a, h.io, top_raw)) orelse return .unknown;
+    const dir_real = (try realPath(a, h.io, repo_dir)) orelse return .unknown;
+    if (!paths.same(top_real, dir_real)) return .empty;
+
+    // Any commit on HEAD means the nested repository has committed history that would be lost.
+    const head_out = g.run(&.{ "rev-parse", "--verify", "--quiet", "HEAD^{commit}" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unknown;
+    if (head_out.code == 0 and isCommit(util.trimSpace(head_out.stdout))) return .has_work;
+    // Also check any local branch/tag ref in case HEAD is unborn or detached.
+    const refs_out = g.run(&.{ "for-each-ref", "--count=1", "--format=%(objectname)" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unknown;
+    if (refs_out.code != 0) return .unknown;
+    if (util.trimSpace(refs_out.stdout).len > 0) return .has_work;
+    // Also check uncommitted or untracked files inside the nested repo.
+    const status = g.run(&.{ "status", "--porcelain=v1", "-z", "--untracked-files=all" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unknown;
+    if (status.code != 0) return .unknown;
+    if (status.stdout.len > 0) return .has_work;
+    return .empty;
+}
+
+/// Walks real subdirectories below `<root>/<dir_rel>` (never following symlinks)
+/// to find nested Git repositories with commits or uncommitted work.
+/// Returns false when traversal fails or exceeds safety bounds (fail-closed).
+fn scanNestedRepos(
+    a: Allocator,
+    h: Host,
+    root: []const u8,
+    dir_rel: []const u8,
+    protected: *std.StringArrayHashMapUnmanaged(void),
+    nested_prefixes: ?*std.ArrayList([]const u8),
+    found_self: *bool,
+) Allocator.Error!bool {
+    const io = h.io;
+    const Item = struct { rel: []const u8, depth: usize };
+    var stack: std.ArrayList(Item) = .empty;
+    try stack.append(a, .{ .rel = dir_rel, .depth = 0 });
+    var visited: usize = 0;
+
+    while (stack.pop()) |cur| {
+        if (cur.depth > max_nested_scan_depth or visited >= max_nested_scan_dirs) return false;
+        visited += 1;
+        const full = try join(a, root, cur.rel);
+        const st = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch |e| switch (e) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return false,
+        };
+        if (st.kind != .directory) continue;
+        var dir = Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch return false;
+        defer dir.close(io);
+        var has_dot_git = false;
+        var subdirs: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (true) {
+            const ent = (it.next(io) catch return false) orelse break;
+            if (std.mem.eql(u8, ent.name, ".git")) {
+                has_dot_git = true;
+                continue;
+            }
+            const is_dir = switch (ent.kind) {
+                .directory => true,
+                .sym_link => false,
+                .unknown => kindOf(io, try join(a, full, ent.name)) == .directory,
+                else => false,
+            };
+            if (is_dir) {
+                try subdirs.append(a, try join(a, cur.rel, ent.name));
+            }
+        }
+        if (has_dot_git) {
+            switch (try nestedRepoHasWork(a, h, full)) {
+                .has_work => {
+                    if (std.mem.eql(u8, cur.rel, dir_rel)) found_self.* = true;
+                    const label = try std.fmt.allocPrint(a, "{s} (nested git repository)", .{cur.rel});
+                    try protected.put(a, label, {});
+                    if (nested_prefixes) |np| try np.append(a, try std.mem.concat(a, u8, &.{ cur.rel, "/" }));
+                    // Already protecting this entire nested repository; no need to descend into it.
+                    continue;
+                },
+                .unknown => return false,
+                .empty => {},
+            }
+        }
+        for (subdirs.items) |sub| {
+            try stack.append(a, .{ .rel = sub, .depth = cur.depth + 1 });
+        }
+    }
+    return true;
+}
+
 /// Resolves the managed branch created for `worktree_path`, never returning an arbitrary switched-to HEAD branch.
 pub fn readWorktreeManagedBranch(a: Allocator, h: Host, worktree_path: []const u8, worktree_name: []const u8) Allocator.Error!?[]const u8 {
     const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
@@ -1567,6 +1893,8 @@ pub const MainWorktreeInfo = struct {
     reclaimed_owner: bool = false,
     original_branch: ?[]const u8 = null,
     original_head_commit: ?[]const u8 = null,
+    /// Private git metadata directory (`.git/worktrees/<id>`) for persisting session write logs.
+    private_dir: ?[]const u8 = null,
     lifecycle: Lifecycle = .owner,
     created: bool = false,
     entered_existing: bool = false,
@@ -1712,6 +2040,7 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
             .reclaimed_owner = reclaimed,
             .original_branch = orig_branch,
             .original_head_commit = base_sha,
+            .private_dir = ck.private,
             .lifecycle = lifecycle,
             .created = false,
             .entered_existing = false,
@@ -1746,6 +2075,7 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
     const wanted = try sparsePaths(a, o.settings.sparse_paths, diag);
     var touched = false;
     var branch_existed = false;
+    var wt_private: []const u8 = "";
     errdefer if (touched) {
         _ = discardMain(a, h, &rec, branch_existed) catch {};
     };
@@ -1779,8 +2109,12 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
             diag.* = "Failed to create worktree: git does not recognize it.";
             return error.GitFailed;
         };
+        wt_private = ck.private;
         const base_line = try std.mem.concat(a, u8, &.{ rec.base, "\n" });
-        const branch_line = try std.mem.concat(a, u8, &.{ branch, "\n" });
+        // Only record a managed branch when this session created it. Writing an
+        // empty QODER_BRANCH for a reused pre-existing branch marks "none" so
+        // readManagedBranch does not fall back to `worktree-<flat>` on resume.
+        const branch_line: []const u8 = if (branch_existed) "" else try std.mem.concat(a, u8, &.{ branch, "\n" });
         const owner_json = try formatOwnerState(a, .{ .owner_session_id = o.session_id, .owner_pid = platform.pid(), .original_cwd = o.original_cwd });
         for ([_][2][]const u8{ .{ base_name, base_line }, .{ branch_file_name, branch_line }, .{ marker_name, owner_json } }) |x| {
             const p = try join(a, ck.private, x[0]);
@@ -1788,7 +2122,9 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
         }
     }
     const wt_root = try realPath(a, io, rec.path) orelse rec.path;
-    try include(a, h, &rec, wt_root, cancel, &warnings);
+    var included_files: std.ArrayList(IncludedFile) = .empty;
+    try include(a, h, &rec, wt_root, cancel, &warnings, &included_files);
+    saveIncludedBaseline(a, io, wt_private, included_files.items) catch |e| return cannotWrite(a, try join(a, wt_private, included_file_name), e, diag);
     try linkMainDirs(a, h, &rec, wt_root, o.settings.symlink_directories, &warnings);
     if (cancel.requested()) return error.Canceled;
     const wt_cwd = try resolveWorktreeSubdir(a, io, wt_root, repo.subdir, diag);
@@ -1798,10 +2134,11 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
         .worktree_cwd = wt_cwd,
         .original_cwd = o.original_cwd,
         .worktree_branch = branch,
-        .created_branch = branch,
+        .created_branch = if (branch_existed) null else branch,
         .branch_existed = branch_existed,
         .original_branch = orig_branch,
         .original_head_commit = rec.base,
+        .private_dir = wt_private,
         .lifecycle = .owner,
         .created = true,
         .entered_existing = false,
@@ -1953,7 +2290,7 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         };
     }
     const wt_root, const common_dir, const private_dir = real_parts;
-    if (paths.same(common_dir, private_dir)) {
+    if (paths.same(common_dir, private_dir) and paths.same(target_real, wt_root)) {
         diag.* = try std.fmt.allocPrint(a, "Cannot enter the main checkout as a worktree: {s}. Use ExitWorktree to return to the main checkout.", .{wt_root});
         return error.GitFailed;
     }
@@ -1968,7 +2305,7 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
     const orig_real = try realPath(a, io, o.original_cwd) orelse o.original_cwd;
     var same_as_orig = false;
     if (o.active_worktree_path) |active| {
-        if (paths.same(active, wt_root)) {
+        if (paths.same(active, target_real)) {
             diag.* = try std.fmt.allocPrint(a, "Already in worktree at {s}.", .{wt_root});
             return error.AlreadyExists;
         }
@@ -1995,10 +2332,14 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         }
     }
 
-    // Verify it is registered in `git worktree list`, not prunable, and not locked.
+    // Verify the exact path (root, not a subdirectory or main checkout) is registered in `git worktree list`, not prunable, and not locked.
     const repo_home = if (util.exists(io, try join(a, target_repo.main_root, ".git"))) target_repo.main_root else common_dir;
-    const reg = try findRegisteredEntry(a, h, repo_home, wt_root, cancel) orelse {
-        diag.* = try std.fmt.allocPrint(a, "Path \"{s}\" is not a registered Git worktree.", .{o.target_path});
+    if (paths.same(common_dir, private_dir) or !paths.same(target_real, wt_root)) {
+        diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} is not registered by git. Run \"git -C {s} worktree list\" to inspect registered worktrees.", .{ o.target_path, target_repo.main_root });
+        return error.GitFailed;
+    }
+    const reg = try findRegisteredEntry(a, h, repo_home, target_real, cancel) orelse {
+        diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} is not registered by git. Run \"git -C {s} worktree list\" to inspect registered worktrees.", .{ o.target_path, target_repo.main_root });
         return error.GitFailed;
     };
     if (reg.prunable) {
@@ -2025,9 +2366,7 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         .missing => {},
     }
 
-    const wt_cwd = if (!paths.same(target_real, wt_root) and paths.below(wt_root, target_real) != null)
-        target_real
-    else if (same_as_orig and orig_repo != null)
+    const wt_cwd = if (same_as_orig and orig_repo != null)
         try resolveWorktreeSubdir(a, io, wt_root, orig_repo.?.subdir, diag)
     else
         wt_root;
@@ -2047,6 +2386,7 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         .created_branch = null,
         .original_branch = orig_branch,
         .original_head_commit = head_commit,
+        .private_dir = private_dir,
         .lifecycle = .attached,
         .created = false,
         .entered_existing = true,
@@ -2078,9 +2418,17 @@ pub fn repoSubdir(a: Allocator, h: Host, dir: []const u8) Allocator.Error!?[]con
     return repo.subdir;
 }
 
+pub const MainWrites = struct {
+    paths: []const []const u8 = &.{},
+    lost: bool = false,
+};
+
 pub const MainInspection = struct {
     changed_files: ?usize = null,
     commits: ?usize = null,
+    /// Protected ignored files/directories (and nested git repos) created or changed
+    /// during the session. Null when verification failed (fail-closed).
+    ignored_files: ?[]const []const u8 = null,
 };
 
 fn isOwnMainSymlink(a: Allocator, io: Io, wt_root: []const u8, main_root: []const u8, symlink_dirs: []const []const u8, rel_path: []const u8) Allocator.Error!bool {
@@ -2094,10 +2442,192 @@ fn isOwnMainSymlink(a: Allocator, io: Io, wt_root: []const u8, main_root: []cons
     return false;
 }
 
-/// Inspects a main-session git worktree for uncommitted files and commits that
-/// would be lost on removal. Fail-closed: returns null counts when verification fails
-/// or when no recorded base commit is known.
-pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_opt: ?[]const u8, created_branch: ?[]const u8, symlink_dirs: []const []const u8) Allocator.Error!MainInspection {
+fn dirHasPrefixMember(dir_prefix: []const u8, included: *const std.StringHashMapUnmanaged(FileHash), symlink_dirs: []const []const u8) bool {
+    var it = included.keyIterator();
+    while (it.next()) |k| {
+        if (std.mem.startsWith(u8, k.*, dir_prefix)) return true;
+    }
+    for (symlink_dirs) |raw| {
+        const d = relativePath(raw) orelse continue;
+        if (std.mem.startsWith(u8, d, dir_prefix)) return true;
+    }
+    return false;
+}
+
+fn hasDisposableDirSegment(sub_path: []const u8) bool {
+    var segs = std.mem.splitScalar(u8, sub_path, '/');
+    // Check directory segments only (exclude the final filename).
+    var prev: ?[]const u8 = null;
+    while (segs.next()) |seg| {
+        if (prev) |dir_seg| {
+            if (isDisposableBuildDirName(dir_seg)) return true;
+        }
+        prev = seg;
+    }
+    return false;
+}
+
+fn hasAnyPrefix(path: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |p| if (std.mem.startsWith(u8, path, p)) return true;
+    return false;
+}
+
+/// Formats up to 20 ignored file paths for refusal/error messages.
+pub fn formatIgnoredSummary(a: Allocator, list: []const []const u8) Allocator.Error![]const u8 {
+    const max_listed = 20;
+    var out: std.ArrayList(u8) = .empty;
+    const shown = @min(list.len, max_listed);
+    for (list[0..shown], 0..) |item, idx| {
+        if (idx > 0) try out.appendSlice(a, ", ");
+        try out.appendSlice(a, item);
+    }
+    if (list.len > shown) {
+        try out.print(a, ", and {d} more", .{list.len - shown});
+    }
+    return out.items;
+}
+
+/// Inspects ignored files in a main-session worktree.
+/// Returns sorted list of protected ignored paths/items, or null on any verification
+/// error (fail-closed).
+fn inspectIgnoredMain(
+    a: Allocator,
+    h: Host,
+    ck: Checkout,
+    main_root_opt: ?[]const u8,
+    symlink_dirs: []const []const u8,
+    writes: MainWrites,
+) Allocator.Error!?[]const []const u8 {
+    if (writes.lost) return null;
+    const io = h.io;
+    const g: Git = .{ .a = a, .h = h, .dir = ck.root };
+
+    const persisted_writes = switch (try loadMainWrites(a, io, ck.private)) {
+        .ok => |list| list,
+        .lost, .invalid => return null,
+    };
+
+    var included: std.StringHashMapUnmanaged(FileHash) = switch (try loadIncludedBaseline(a, io, ck.private)) {
+        .ok => |m| m,
+        .missing => .empty,
+        .invalid => return null,
+    };
+
+    var protected: std.StringArrayHashMapUnmanaged(void) = .empty;
+
+    // A. Explicit session writes (Write, Edit, NotebookEdit), including inside build dirs.
+    for ([_][]const []const u8{ persisted_writes, writes.paths }) |list| {
+        for (list) |raw_path| {
+            if (!occupied(io, raw_path)) continue;
+            const resolved = (try realPath(a, io, raw_path)) orelse blk: {
+                const p_real = (try realPath(a, io, util.dirname(raw_path))) orelse break :blk raw_path;
+                break :blk try join(a, p_real, std.fs.path.basename(raw_path));
+            };
+            const rel = paths.below(ck.root, resolved) orelse continue;
+            if (rel.len == 0) continue;
+            const r = g.run(&.{ "check-ignore", "-q", "--", rel }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+            switch (r.code) {
+                0 => {
+                    if (included.get(rel)) |expected| {
+                        switch (fileMatchesBaseline(io, try join(a, ck.root, rel), expected)) {
+                            .unchanged => continue,
+                            .changed => try protected.put(a, rel, {}),
+                            .unreadable => return null,
+                        }
+                    } else {
+                        try protected.put(a, rel, {});
+                    }
+                },
+                1 => {}, // not ignored; git status covers it
+                else => return null,
+            }
+        }
+    }
+
+    // B. Modified .worktreeinclude copies (including edits made via Bash).
+    var inc_it = included.iterator();
+    while (inc_it.next()) |ent| {
+        const rel = ent.key_ptr.*;
+        const full = try join(a, ck.root, rel);
+        if (!occupied(io, full)) continue;
+        switch (fileMatchesBaseline(io, full, ent.value_ptr.*)) {
+            .unchanged => {},
+            .changed => try protected.put(a, rel, {}),
+            .unreadable => return null,
+        }
+    }
+
+    // C. Ignored entries on disk (e.g. Bash outputs, nested repos, new ignored dirs/files).
+    const ls = g.run(&.{ "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+    if (ls.code != 0) return null;
+    var it = std.mem.tokenizeScalar(u8, ls.stdout, 0);
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+        if (std.mem.endsWith(u8, entry, "/")) {
+            const dir_rel = entry[0 .. entry.len - 1];
+            // Always scan ignored directories (including build/dependency dirs) for nested git repos.
+            var found_self = false;
+            var nested_prefixes: std.ArrayList([]const u8) = .empty;
+            if (!try scanNestedRepos(a, h, ck.root, dir_rel, &protected, &nested_prefixes, &found_self)) return null;
+
+            if (isDisposableBuildDirName(dir_rel)) {
+                // Disposable build/dependency dir (e.g. node_modules/, build/, target/):
+                // Write/Edit/NotebookEdit writes (A), modified .worktreeinclude copies (B),
+                // and nested git repos (above) are already protected.
+                continue;
+            }
+            if (found_self) continue;
+
+            if (dirHasPrefixMember(entry, &included, symlink_dirs)) {
+                const literal_spec = try std.mem.concat(a, u8, &.{ ":(literal)", entry });
+                const exp = g.run(&.{ "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", literal_spec }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+                if (exp.code != 0) return null;
+                var eit = std.mem.tokenizeScalar(u8, exp.stdout, 0);
+                while (eit.next()) |f| {
+                    if (f.len == 0) continue;
+                    if (main_root_opt) |mr| {
+                        if (try isOwnMainSymlink(a, io, ck.root, mr, symlink_dirs, f)) continue;
+                    }
+                    if (included.contains(f)) continue; // checked in step B
+                    if (hasAnyPrefix(f, nested_prefixes.items)) continue; // already reported as nested git repo
+                    if (std.mem.startsWith(u8, f, entry) and hasDisposableDirSegment(f[entry.len..])) continue;
+                    if (isDisposableIgnoredFile(f)) continue;
+                    try protected.put(a, f, {});
+                }
+            } else {
+                try protected.put(a, entry, {});
+            }
+        } else {
+            if (main_root_opt) |mr| {
+                if (try isOwnMainSymlink(a, io, ck.root, mr, symlink_dirs, entry)) continue;
+            }
+            if (included.contains(entry)) continue; // checked in step B
+            if (isDisposableIgnoredFile(entry)) continue;
+            try protected.put(a, entry, {});
+        }
+    }
+
+    const keys = try a.dupe([]const u8, protected.keys());
+    std.mem.sort([]const u8, keys, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.lessThan);
+    return keys;
+}
+
+/// Inspects a main-session git worktree for uncommitted files, commits, and
+/// session-created/modified ignored files that would be lost on removal.
+/// Fail-closed: returns null fields when verification fails or no base commit is known.
+pub fn inspectMain(
+    a: Allocator,
+    h: Host,
+    worktree_path: []const u8,
+    base_sha_opt: ?[]const u8,
+    created_branch: ?[]const u8,
+    symlink_dirs: []const []const u8,
+    writes: MainWrites,
+) Allocator.Error!MainInspection {
     const io = h.io;
     const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{}) orelse return .{};
     const g: Git = .{ .a = a, .h = h, .dir = ck.root };
@@ -2193,7 +2723,8 @@ pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_op
         }
     }
 
-    return .{ .changed_files = changed_files, .commits = commits };
+    const ignored_files = try inspectIgnoredMain(a, h, ck, main_root_opt, symlink_dirs, writes);
+    return .{ .changed_files = changed_files, .commits = commits, .ignored_files = ignored_files };
 }
 
 pub const MainRemoveResult = union(enum) {
@@ -2242,6 +2773,7 @@ pub fn removeMain(
     session_id: []const u8,
     force: bool,
     symlink_dirs: []const []const u8,
+    writes: MainWrites,
 ) Allocator.Error!MainRemoveResult {
     const io = h.io;
     const wt_lock = mainLockFile(a, h, worktree_path, &never) catch |e| return switch (e) {
@@ -2287,6 +2819,19 @@ pub fn removeMain(
         else => return .{ .failed = "Could not acquire repository lock." },
     };
     defer rlock.close(io);
+
+    // Re-check protected ignored files under locks before `git worktree remove` when not forced,
+    // because `git worktree remove` deletes gitignored files without prompting.
+    if (!force) {
+        const ign = try inspectIgnoredMain(a, h, ck, repo.main_root, symlink_dirs, writes);
+        if (ign == null) {
+            return .{ .failed = "Could not verify ignored files in worktree before removal." };
+        }
+        if (ign.?.len > 0) {
+            const listed = try formatIgnoredSummary(a, ign.?);
+            return .{ .failed = try std.fmt.allocPrint(a, "Worktree has {d} ignored file(s) created or modified during the session: {s}.", .{ ign.?.len, listed }) };
+        }
+    }
 
     // Unlink configured symlinkDirectories before `git worktree remove` (without --force
     // git refuses untracked symlinks); restore them if removal fails.
@@ -2540,26 +3085,27 @@ test "worktree: main-session slug, create, attach, inspect, ownership, remove" {
     try testing.expectEqualStrings("worktree-team+feat-1", created.worktree_branch.?);
     try testing.expect(std.mem.endsWith(u8, created.worktree_cwd, "/team+feat-1/sub"));
 
-    // Clean inspection reports 0 files, 0 commits.
-    const clean = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{});
+    // Clean inspection reports 0 files, 0 commits, 0 ignored files.
+    const clean = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{}, .{});
     try testing.expectEqual(@as(?usize, 0), clean.changed_files);
     try testing.expectEqual(@as(?usize, 0), clean.commits);
+    try testing.expectEqual(@as(usize, 0), clean.ignored_files.?.len);
 
     // Uncommitted file + unpushed commit detected.
     try util.writeFile(io, try join(a, created.path, "dirty.txt"), "hi");
-    const dirty = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{});
+    const dirty = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{}, .{});
     try testing.expectEqual(@as(?usize, 1), dirty.changed_files);
     const g_wt: Git = .{ .a = a, .h = h, .dir = created.path };
     for ([_][]const []const u8{ &.{ "add", "dirty.txt" }, &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "wt-commit" } }) |args| {
         try testing.expectEqual(0, (try g_wt.run(args, command_ms)).code);
     }
-    const committed = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{});
+    const committed = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{}, .{});
     try testing.expectEqual(@as(?usize, 0), committed.changed_files);
     try testing.expectEqual(@as(?usize, 1), committed.commits);
 
     // Ownership: another session cannot claim or remove it.
     try testing.expectEqual(ClaimResult.owned_by_another, try verifyMainOwner(a, h, created.path, "sess-b", false));
-    try testing.expectEqual(MainRemoveResult.not_owner, try removeMain(a, h, created.path, created.created_branch, created.original_head_commit, repo_sub, "sess-b", true, &.{}));
+    try testing.expectEqual(MainRemoveResult.not_owner, try removeMain(a, h, created.path, created.created_branch, created.original_head_commit, repo_sub, "sess-b", true, &.{}, .{}));
     try testing.expect(util.exists(io, created.path));
 
     // Deactivate PID (shutdown) -> still owned by sess-a; path attach by sess-b is refused (matching QC).
@@ -2597,7 +3143,7 @@ test "worktree: main-session slug, create, attach, inspect, ownership, remove" {
     rollbackMainOwner(a, h, created.path, "sess-a", null);
     try testing.expectEqual(ClaimResult.unavailable, try verifyMainOwner(a, h, created.path, "sess-a", false));
     try testing.expectEqual(ClaimResult.owned, try claimMainOwner(a, h, created.path, "sess-a", false, repo_sub));
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, created.path, created.created_branch, created.original_head_commit, repo_sub, "sess-a", true, &.{}));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, created.path, created.created_branch, created.original_head_commit, repo_sub, "sess-a", true, &.{}, .{}));
     try testing.expect(!util.exists(io, created.path));
 }
 
@@ -2643,7 +3189,7 @@ test "worktree: main-session behind origin, failed remove, takeover, path rules,
 
     // 1. Clean remove when local main is behind origin/main deletes branch and allows reuse.
     const behind = try createMain(a, h, .{ .slug = "behind", .session_id = "s1", .original_cwd = repo }, &never, &diag);
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, behind.path, behind.created_branch, behind.original_head_commit, repo, "s1", false, &.{}));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, behind.path, behind.created_branch, behind.original_head_commit, repo, "s1", false, &.{}, .{}));
     try testing.expect(!util.exists(io, behind.path));
     try testing.expect(!(try g.hasRef("refs/heads/worktree-behind")));
     // Name can be reused immediately.
@@ -2657,30 +3203,32 @@ test "worktree: main-session behind origin, failed remove, takeover, path rules,
     }) |args| try testing.expectEqual(0, (try g_b2.run(args, command_ms)).code);
     // Call removeMain with force=false directly (simulating a commit racing past inspect):
     // worktree is clean (no uncommitted files) so `git worktree remove` succeeds, then branch re-check refuses -D!
-    const kept_br = try removeMain(a, h, behind2.path, behind2.created_branch, behind2.original_head_commit, repo, "s1", false, &.{});
+    const kept_br = try removeMain(a, h, behind2.path, behind2.created_branch, behind2.original_head_commit, repo, "s1", false, &.{}, .{});
     try testing.expect(kept_br == .partial);
     try testing.expect(kept_br.partial.checkout_removed);
     try testing.expectEqualStrings("worktree-behind", kept_br.partial.kept_branch.?);
     try testing.expect(try g.hasRef("refs/heads/worktree-behind"));
 
-    // 6. Leftover branch pointing elsewhere is refused; pointing at exact base is reused.
+    // 6. Leftover branch pointing elsewhere is refused; pointing at exact base is reused and NEVER deleted on removal.
     try testing.expectError(error.AlreadyExists, createMain(a, h, .{ .slug = "behind", .session_id = "s1", .original_cwd = repo }, &never, &diag));
     try testing.expect(std.mem.find(u8, diag, "Refusing to reset existing worktree branch") != null);
     try testing.expectEqual(0, (try g.run(&.{ "branch", "-D", "worktree-behind" }, command_ms)).code);
     try testing.expectEqual(0, (try g.run(&.{ "branch", "worktree-reuse", "origin/main" }, command_ms)).code);
     const reused = try createMain(a, h, .{ .slug = "reuse", .session_id = "s1", .original_cwd = repo }, &never, &diag);
-    try testing.expect(reused.created and reused.branch_existed);
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, reused.path, reused.created_branch, reused.original_head_commit, repo, "s1", false, &.{}));
-    try testing.expect(!(try g.hasRef("refs/heads/worktree-reuse")));
+    try testing.expect(reused.created and reused.branch_existed and reused.created_branch == null);
+    try testing.expect((try readWorktreeManagedBranch(a, h, reused.path, "reuse")) == null);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, reused.path, reused.created_branch, reused.original_head_commit, repo, "s1", false, &.{}, .{}));
+    try testing.expect(try g.hasRef("refs/heads/worktree-reuse"));
+    try testing.expectEqual(0, (try g.run(&.{ "branch", "-D", "worktree-reuse" }, command_ms)).code);
 
     // 2. Failed git worktree remove while worktree is still valid returns .failed and preserves ownership for retry.
     const lockable = try createMain(a, h, .{ .slug = "lockable", .session_id = "s1", .original_cwd = repo }, &never, &diag);
     try testing.expectEqual(0, (try g.run(&.{ "worktree", "lock", lockable.path }, command_ms)).code);
-    const fail_rm = try removeMain(a, h, lockable.path, lockable.created_branch, lockable.original_head_commit, repo, "s1", false, &.{});
+    const fail_rm = try removeMain(a, h, lockable.path, lockable.created_branch, lockable.original_head_commit, repo, "s1", false, &.{}, .{});
     try testing.expect(fail_rm == .failed);
     try testing.expectEqual(ClaimResult.owned, try verifyMainOwner(a, h, lockable.path, "s1", false));
     try testing.expectEqual(0, (try g.run(&.{ "worktree", "unlock", lockable.path }, command_ms)).code);
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, lockable.path, lockable.created_branch, lockable.original_head_commit, repo, "s1", false, &.{}));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, lockable.path, lockable.created_branch, lockable.original_head_commit, repo, "s1", false, &.{}, .{}));
 
     // 4. Takeover by name: ended owner (ownerPid=0 or dead PID) -> owner; live owner or legacy (no PID) -> attached; corrupt -> error.
     const take = try createMain(a, h, .{ .slug = "takeover", .session_id = "s1", .original_cwd = repo }, &never, &diag);
@@ -2702,7 +3250,7 @@ test "worktree: main-session behind origin, failed remove, takeover, path rules,
     const taken_over = try createMain(a, h, .{ .slug = "takeover", .session_id = "s2", .original_cwd = repo }, &never, &diag);
     try testing.expect(taken_over.lifecycle == .owner);
     try testing.expectEqualStrings("worktree-takeover", taken_over.created_branch.?);
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, taken_over.path, taken_over.created_branch, taken_over.original_head_commit, repo, "s2", false, &.{}));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, taken_over.path, taken_over.created_branch, taken_over.original_head_commit, repo, "s2", false, &.{}, .{}));
 
     // 7. Switched branch inside worktree: never delete a branch the session did not create.
     try testing.expectEqual(0, (try g.run(&.{ "branch", "user-keep", "origin/main" }, command_ms)).code);
@@ -2715,10 +3263,10 @@ test "worktree: main-session behind origin, failed remove, takeover, path rules,
         &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "on-wt-branch" },
         &.{ "checkout", "-q", "user-keep" },
     }) |args| try testing.expectEqual(0, (try g_sw.run(args, command_ms)).code);
-    const sw_insp = try inspectMain(a, h, sw.path, sw.original_head_commit, sw.created_branch, &.{});
+    const sw_insp = try inspectMain(a, h, sw.path, sw.original_head_commit, sw.created_branch, &.{}, .{});
     try testing.expectEqual(@as(?usize, 1), sw_insp.commits);
     // Even with force=true, only worktree-switched is deleted; user-keep MUST survive!
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, sw.path, sw.created_branch, sw.original_head_commit, repo, "s1", true, &.{}));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, sw.path, sw.created_branch, sw.original_head_commit, repo, "s1", true, &.{}, .{}));
     try testing.expect(!(try g.hasRef("refs/heads/worktree-switched")));
     try testing.expect(try g.hasRef("refs/heads/user-keep"));
 
@@ -2764,5 +3312,145 @@ test "worktree: main-session behind origin, failed remove, takeover, path rules,
         .active_worktree_path = active1.path,
     }, &never, &diag);
     try testing.expect(sw_mgd.entered_existing and paths.same(sw_mgd.path, mgd_wt));
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, active1.path, active1.created_branch, active1.original_head_commit, repo, "s1", true, &.{}));
+
+    // Subdirectory of a registered worktree must be refused (QC requires the registered worktree root).
+    const mgd_sub = try join(a, mgd_wt, "subdir");
+    try Io.Dir.cwd().createDirPath(io, mgd_sub);
+    try testing.expectError(error.GitFailed, attachMain(a, h, .{
+        .target_path = mgd_sub,
+        .current_cwd = repo,
+        .original_cwd = repo,
+        .session_id = "s1",
+    }, &never, &diag));
+    try testing.expect(std.mem.find(u8, diag, "not registered by git") != null);
+
+    // Subdirectory of an out-of-workspace repository's main checkout must get the out-of-workspace error (matching QC).
+    const peer_sub = try join(a, peer, "sub");
+    try Io.Dir.cwd().createDirPath(io, peer_sub);
+    try testing.expectError(error.GitFailed, attachMain(a, h, .{
+        .target_path = peer_sub,
+        .current_cwd = repo,
+        .original_cwd = repo,
+        .session_id = "s1",
+    }, &never, &diag));
+    try testing.expect(std.mem.find(u8, diag, "belongs to a repository outside") != null);
+
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, active1.path, active1.created_branch, active1.original_head_commit, repo, "s1", true, &.{}, .{}));
+}
+
+test "worktree: main-session protects ignored files, modified .worktreeinclude, nested repos, allows build products" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp: @import("../test_util.zig").SystemTmp = try .init();
+    defer tmp.deinit();
+    var env = try testing.environ.createMap(a);
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+
+    const h: Host = .{ .io = io, .env = &env, .data_root = try join(a, tmp.path(), "data"), .config_dir_name = ".qoder" };
+    const repo = try join(a, tmp.path(), "repo");
+    try tmp.dir.createDirPath(io, "repo/conf");
+    try tmp.dir.createDirPath(io, "repo/conf[1]");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/f", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.gitignore", .data = ".qoder/\n*.env\nbuild/\nnode_modules/\nsecrets/\nconf/\nconf\\[1\\]/\n*.pyc\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.worktreeinclude", .data = "seed.env\nconf/two.env\nconf[1]/seed.env\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/seed.env", .data = "SEED=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/conf/two.env", .data = "TWO=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/conf[1]/seed.env", .data = "G=1\n" });
+    const g: Git = .{ .a = a, .h = h, .dir = repo };
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "f", ".gitignore", ".worktreeinclude" },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "init" },
+    }) |args| try testing.expectEqual(0, (try g.run(args, command_ms)).code);
+
+    var diag: []const u8 = "";
+
+    // 1. Untouched .worktreeinclude copies (including inside a wholly ignored dir `conf/` or glob-named `conf[1]/`)
+    //    + disposable build products (`node_modules/`, `build/`, `*.pyc`) + stray empty `.git` fixture dir do NOT block clean removal.
+    const wt_clean = try createMain(a, h, .{ .slug = "ign-clean", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    try testing.expect(util.exists(io, try join(a, wt_clean.path, "seed.env")));
+    try testing.expect(util.exists(io, try join(a, wt_clean.path, "conf/two.env")));
+    try testing.expect(util.exists(io, try join(a, wt_clean.path, "conf[1]/seed.env")));
+    try util.writeFile(io, try join(a, wt_clean.path, "node_modules/pkg/index.js"), "module.exports={}\n");
+    try util.writeFile(io, try join(a, wt_clean.path, "build/app.o"), "obj\n");
+    try Io.Dir.cwd().createDirPath(io, try join(a, wt_clean.path, "build/fixture/.git"));
+    try util.writeFile(io, try join(a, wt_clean.path, "conf/build/temp.o"), "obj\n");
+    try util.writeFile(io, try join(a, wt_clean.path, "f.pyc"), "pyc\n");
+    const insp_clean = try inspectMain(a, h, wt_clean.path, wt_clean.original_head_commit, wt_clean.created_branch, &.{}, .{});
+    try testing.expectEqual(@as(?usize, 0), insp_clean.changed_files);
+    try testing.expectEqual(@as(?usize, 0), insp_clean.commits);
+    try testing.expectEqual(@as(usize, 0), insp_clean.ignored_files.?.len);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, wt_clean.path, wt_clean.created_branch, wt_clean.original_head_commit, repo, "s1", false, &.{}, .{}));
+
+    // 2. Newly created ignored file (.env), modified .worktreeinclude copy, and siblings inside ignored `conf/` and `conf[1]/`.
+    const wt1 = try createMain(a, h, .{ .slug = "ign-env", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    try util.writeFile(io, try join(a, wt1.path, "new.env"), "SECRET=1\n");
+    try util.writeFile(io, try join(a, wt1.path, "seed.env"), "SEED=modified\n");
+    try util.writeFile(io, try join(a, wt1.path, "conf/extra.env"), "EXTRA=1\n");
+    try util.writeFile(io, try join(a, wt1.path, "conf[1]/extra.env"), "EXTRA2=1\n");
+    const insp1 = try inspectMain(a, h, wt1.path, wt1.original_head_commit, wt1.created_branch, &.{}, .{});
+    try testing.expectEqual(@as(usize, 4), insp1.ignored_files.?.len);
+    try testing.expectEqualStrings("conf/extra.env", insp1.ignored_files.?[0]);
+    try testing.expectEqualStrings("conf[1]/extra.env", insp1.ignored_files.?[1]);
+    try testing.expectEqualStrings("new.env", insp1.ignored_files.?[2]);
+    try testing.expectEqualStrings("seed.env", insp1.ignored_files.?[3]);
+    const rm1 = try removeMain(a, h, wt1.path, wt1.created_branch, wt1.original_head_commit, repo, "s1", false, &.{}, .{});
+    try testing.expect(rm1 == .failed);
+    try testing.expect(std.mem.find(u8, rm1.failed, "new.env") != null);
+    try testing.expect(util.exists(io, try join(a, wt1.path, "new.env")));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, wt1.path, wt1.created_branch, wt1.original_head_commit, repo, "s1", true, &.{}, .{}));
+
+    // 3. Explicit Write/Edit/NotebookEdit into a disposable dir (`build/o`) is protected (and survives via QODER_WRITES).
+    const wt2 = try createMain(a, h, .{ .slug = "ign-write", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    const written_build = try join(a, wt2.path, "build/o");
+    try util.writeFile(io, written_build, "intentional\n");
+    try testing.expect(recordMainWrite(a, h, wt2.private_dir.?, written_build));
+    const insp2 = try inspectMain(a, h, wt2.path, wt2.original_head_commit, wt2.created_branch, &.{}, .{});
+    try testing.expectEqual(@as(usize, 1), insp2.ignored_files.?.len);
+    try testing.expectEqualStrings("build/o", insp2.ignored_files.?[0]);
+    // Deleting the written file makes it clean again.
+    try Io.Dir.cwd().deleteFile(io, written_build);
+    const insp2_del = try inspectMain(a, h, wt2.path, wt2.original_head_commit, wt2.created_branch, &.{}, .{});
+    try testing.expectEqual(@as(usize, 0), insp2_del.ignored_files.?.len);
+    // Recording writes_lost fails closed.
+    recordMainWritesLost(a, h, wt2.private_dir.?);
+    const insp2_lost = try inspectMain(a, h, wt2.path, wt2.original_head_commit, wt2.created_branch, &.{}, .{});
+    try testing.expect(insp2_lost.ignored_files == null);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, wt2.path, wt2.created_branch, wt2.original_head_commit, repo, "s1", true, &.{}, .{}));
+
+    // 4. Nested git repository with commits below an ignored directory (even `build/` or `node_modules/`) is protected.
+    const wt3 = try createMain(a, h, .{ .slug = "ign-nested", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    const subrepo = try join(a, wt3.path, "build/subrepo");
+    try Io.Dir.cwd().createDirPath(io, subrepo);
+    try util.writeFile(io, try join(a, subrepo, "x"), "1\n");
+    const g_sub: Git = .{ .a = a, .h = h, .dir = subrepo };
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "x" },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "sub" },
+    }) |args| try testing.expectEqual(0, (try g_sub.run(args, command_ms)).code);
+    const insp3 = try inspectMain(a, h, wt3.path, wt3.original_head_commit, wt3.created_branch, &.{}, .{});
+    try testing.expectEqual(@as(usize, 1), insp3.ignored_files.?.len);
+    try testing.expectEqualStrings("build/subrepo (nested git repository)", insp3.ignored_files.?[0]);
+    try testing.expect((try removeMain(a, h, wt3.path, wt3.created_branch, wt3.original_head_commit, repo, "s1", false, &.{}, .{})) == .failed);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, wt3.path, wt3.created_branch, wt3.original_head_commit, repo, "s1", true, &.{}, .{}));
+
+    // 5. Subagent worktree inspect also protects a nested git repo with commits below an ignored directory.
+    var sub_wt = try create(a, h, .{ .agent_id = "a9999999999999999", .agent_type = "t", .session_id = "s1", .cwd = repo, .project_root = repo }, &never, &diag);
+    defer close(a, h, &sub_wt);
+    const sub_nested = try join(a, sub_wt.root, "build/subrepo");
+    try Io.Dir.cwd().createDirPath(io, sub_nested);
+    try util.writeFile(io, try join(a, sub_nested, "x"), "1\n");
+    const g_sub2: Git = .{ .a = a, .h = h, .dir = sub_nested };
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "x" },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "sub" },
+    }) |args| try testing.expectEqual(0, (try g_sub2.run(args, command_ms)).code);
+    try testing.expect(inspect(a, h, &sub_wt).changed == .ignored_files);
+    try testing.expect(!removeIfUnchanged(a, h, &sub_wt));
+    try testing.expect(util.exists(io, try join(a, sub_nested, "x")));
 }

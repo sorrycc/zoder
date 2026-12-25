@@ -112,6 +112,8 @@ pub const Scope = struct {
     writes_lost: bool = false,
     /// Runs before a file is written that is new in `written`.
     on_write: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque) void } = null,
+    /// Runs before a file is written with the target path (used by main-session worktrees).
+    on_write_path: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void } = null,
     /// Definitions of agents whose own MCP servers this one can use, from the
     /// outermost on; known to `agent/subagent.zig`. In `arena`.
     lineage: []const *const anyopaque = &.{},
@@ -124,6 +126,11 @@ pub const Scope = struct {
 
     pub fn retain(s: *Scope) void {
         s.refs += 1;
+    }
+
+    pub fn resetWrites(s: *Scope) void {
+        s.written.clearRetainingCapacity();
+        s.writes_lost = false;
     }
 
     /// Before the file is written, because that can fail halfway.
@@ -141,6 +148,7 @@ pub const Scope = struct {
     fn addWrite(s: *Scope, path: []const u8) void {
         if (s.written.contains(path)) return;
         if (s.on_write) |f| f.func(f.ptr);
+        if (s.on_write_path) |f| f.func(f.ptr, path);
         const a = s.arena.allocator();
         const own = a.dupe(u8, path) catch {
             s.writes_lost = true;

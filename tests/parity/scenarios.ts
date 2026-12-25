@@ -4312,6 +4312,7 @@ PY`;
   },
   {
     name: 'enter-worktree-leftover-branch',
+    differs: ['stdout', 'request'],
     args: ['-p', 'hi', '--yolo'],
     setup:
       'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
@@ -4322,6 +4323,7 @@ PY`;
       use(['EnterWorktree', { name: 'diverged' }]),
       use(['EnterWorktree', { name: 'at-base' }]),
       use(['ExitWorktree', { action: 'remove' }]),
+      use(['Bash', { command: 'git branch --list worktree-at-base' }]),
       hello,
     ],
     zigCheck: (zig) => {
@@ -4330,10 +4332,11 @@ PY`;
       if (!msgs.includes('Refusing to reset existing worktree branch')) errs.push('diverged leftover branch was not refused');
       if (!msgs.includes('Created worktree at')) errs.push('leftover branch at base was not reused');
       if (!msgs.includes('Exited and removed worktree at')) errs.push('reused worktree remove failed');
+      if (!msgs.includes('worktree-at-base')) errs.push('pre-existing reused branch worktree-at-base was deleted');
       return errs;
     },
     exit: 0,
-    requests: 4,
+    requests: 5,
   },
   {
     name: 'enter-worktree-takeover-by-name',
@@ -4413,6 +4416,57 @@ PY`;
     },
     exit: 0,
     requests: 5,
+  },
+  {
+    name: 'enter-worktree-subdir-refused',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init && ' +
+      'git worktree add -q -b wt-sub .qoder/worktrees/root-wt && mkdir -p .qoder/worktrees/root-wt/sub',
+    replies: [
+      use(['EnterWorktree', { path: '.qoder/worktrees/root-wt/sub' }]),
+      use(['EnterWorktree', { path: '.qoder/worktrees/root-wt' }]),
+      use(['ExitWorktree', { action: 'keep' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('not registered by git')) errs.push('subdirectory of registered worktree was not refused');
+      if (!msgs.includes('Entered worktree at')) errs.push('registered worktree root attach failed');
+      if (!msgs.includes('Exited worktree. Your work is preserved')) errs.push('exit keep failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'enter-exit-worktree-ignored-files',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n*.env\\nnode_modules/\\nbuild/\\n" > .gitignore && ' +
+      'git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'ign-wt' }]),
+      use(['Write', { file_path: 'written.env', content: 'W=1\n' }]),
+      use(['Bash', { command: 'echo B=1 > bash.env && mkdir -p node_modules/pkg build && echo m > node_modules/pkg/index.js && echo o > build/app.o' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['ExitWorktree', { action: 'remove', discard_changes: true }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('written.env') || !msgs.includes('bash.env')) errs.push('refusal did not list created ignored files');
+      if (!msgs.includes('ignored file(s)')) errs.push('refusal did not report ignored files');
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('discard_changes remove failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 6,
   },
   // ---- goal tools -----------------------------------------------------------
   {

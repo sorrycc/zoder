@@ -38,7 +38,7 @@ class Repo:
         self.data = os.path.join(self.base, "data")
         os.makedirs(os.path.join(self.path, "packages/core"))
         os.mkdir(self.data)
-        git(self.path, "init", "-q", ".")
+        git(self.path, "init", "-q", "-b", "main", ".")
         self.write("a", "one\n")
         self.write("packages/core/c", "c\n")
         if ignore:
@@ -232,7 +232,7 @@ def test_05_without_a_repository_nothing_runs(model):
 # ---- 6, 7, 8: where the agent may write -------------------------------------
 
 
-def attempts(model, r, paths, args, **more):
+def attempts(model, r, paths, args, content="new\n", **more):
     """What happens to a Write for each path; `{wt}` is the worktree."""
     seen = {}
 
@@ -245,7 +245,7 @@ def attempts(model, r, paths, args, **more):
         n = seen["try"] = seen.get("try", 0) + 1
         where = next(t.split("isolated git worktree at: ")[1].split("\n")[0] for t in texts if "<worktree_context>" in t)
         seen["context"] = next(t for t in texts if "<worktree_context>" in t)
-        return tools(write(paths[n - 1].replace("{wt}", where))) if n <= len(paths) else text("over")
+        return tools(write(paths[n - 1].replace("{wt}", where), content)) if n <= len(paths) else text("over")
 
     with r.session(model, script, args=args, **more) as s:
         go(s).result()
@@ -280,7 +280,8 @@ def test_06_what_the_worktree_starts_from(model):
             with r.session(model, routes([tools(agent("look")), text("done")], **look), settings=settings) as s:
                 go(s).result()
                 equal("two" in results(s, True)[0].split("\n"), there)
-                equal("(origin/main)" in results(s, False)[0], not there)
+                outer = results(s, False)[0]
+                equal("Note: the worktree starts from " in outer and "(origin/main)" in outer, not there)
 
 
 def test_07_a_subdirectory_with_blanks(model):
@@ -306,11 +307,14 @@ def protected(model, args, expected):
         guarded = ["{wt}/.qoder/settings.json", "{wt}/.husky/pre-commit", "{wt}/.QODER/settings.json", "{wt}/src/../.vscode/tasks.json", "{wt}/.git"]
         closed = [r.path + "/src/a.ts", r.path + "/a", other + "/a", "{wt}/../agent-other/a", "{wt}/../../../a", "{wt}/packages/up/a", r.path + "/.qoder/settings.json"]
         before = r.facts()
-        got, _, _ = attempts(model, r, fine + guarded + closed, args, settings={"worktree": {"baseRef": "head"}})
+        got, _, _ = attempts(model, r, fine + guarded + closed, args, content="{}\n", settings={"worktree": {"baseRef": "head"}})
         what = [x[0] for x in got]
         equal(what[:3], ["written"] * 3, args)
         # With --yolo they need no approval, as anywhere else.
         equal(what[3:8], [expected or "written"] * 5, args)
+        if expected == "refused":
+            for _, why in got[3:8]:
+                check("Invalid JSON" not in why, why)
         equal(what[8:], ["refused"] * 7, args)
         for _, why in got[8:]:
             check("is in the main working tree" in why, why)
@@ -725,6 +729,94 @@ def test_main_worktree_takeover_and_switched_branch(model):
         equal(r.trees(), [])
         equal(git(r.path, "branch", "--list", "worktree-take-sw").strip(), "")
         equal(git(r.path, "branch", "--list", "user-keep").strip(), "user-keep")
+
+
+def test_main_worktree_protects_ignored_files(model):
+    with Repo(ignore=".qoder/\n*.env\nbuild/\nnode_modules/\n*.ipynb\n") as r:
+        r.write(".worktreeinclude", "seed.env\n")
+        r.write("seed.env", "SEED=1\n")
+        git(r.path, "add", ".worktreeinclude")
+        git(r.path, "commit", "-qm", "include")
+
+        # 1. Untouched .worktreeinclude copy + disposable build products allow clean remove.
+        script_clean = [
+            tools(enter_wt(name="ign-clean")),
+            tools(bash("mkdir -p node_modules/pkg build && echo m > node_modules/pkg/index.js && echo o > build/app.o")),
+            tools(exit_wt(action="remove")),
+            text("clean-done"),
+        ]
+        with r.session(model, routes(script_clean)) as s:
+            go(s).result(30)
+            res = results(s, False)
+            check("Exited and removed worktree at" in res[2], res[2])
+        equal(r.trees(), [])
+
+        # 2. Write, Edit, NotebookEdit, Bash .env, and nested git repo under build/ are protected,
+        #    and Write tracking persists across --resume.
+        nb_body = '{"cells":[{"cell_type":"code","metadata":{},"outputs":[],"source":["x = 1"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}\n'
+        script_dirty = [
+            tools(enter_wt(name="ign-dirty")),
+            tools(write("written.env", "W=1\n")),
+            tools(write("build/intentional.txt", "keep\n")),
+            tools(("Read", {"file_path": "seed.env"})),
+            tools(("Edit", {"file_path": "seed.env", "old_string": "SEED=1", "new_string": "SEED=2"})),
+            tools(write("notes.ipynb", nb_body)),
+            tools(("NotebookEdit", {"notebook_path": "notes.ipynb", "cell_number": 0, "new_source": "x = 2", "edit_mode": "replace"})),
+            tools(bash("echo B=1 > bash.env && mkdir -p build/subrepo && git -C build/subrepo init -q -b main && echo s > build/subrepo/s && git -C build/subrepo add s && git -C build/subrepo -c user.name=t -c user.email=t@e commit -qm sub")),
+            tools(exit_wt(action="remove")),
+            text("still-in-wt"),
+        ]
+        with r.session(model, routes(script_dirty)) as s:
+            go(s).result(30)
+            sid = next(f for f in s.frames if f.get("subtype") == "init")["session_id"]
+            res = results(s, False)
+            refusal = res[8]
+            for want in ("bash.env", "build/intentional.txt", "build/subrepo (nested git repository)", "notes.ipynb", "seed.env", "written.env", "discard_changes: true"):
+                check(want in refusal, (want, refusal))
+        wt = r.tree()
+        check(os.path.exists(wt + "/written.env") and os.path.exists(wt + "/build/intentional.txt"), "files preserved")
+
+        # Resume in a new process: QODER_WRITES still protects build/intentional.txt even after deleting other files!
+        for name in ("written.env", "bash.env", "notes.ipynb"):
+            os.remove(wt + "/" + name)
+        with open(wt + "/seed.env", "w") as f:
+            f.write("SEED=1\n")
+        shutil.rmtree(wt + "/build/subrepo")
+        script_resume = [
+            tools(exit_wt(action="remove")),
+            tools(exit_wt(action="remove", discard_changes=True)),
+            text("removed-after-resume"),
+        ]
+        with r.session(model, routes(script_resume), args=["--yolo", "--resume", sid]) as s:
+            go(s, "resume").result(30)
+            res = results(s, False)
+            check("build/intentional.txt" in res[0] and "discard_changes: true" in res[0], res[0])
+            check("Exited and removed worktree at" in res[1], res[1])
+        equal(r.trees(), [])
+
+
+def test_main_worktree_reused_branch_and_subdir_attach(model):
+    with Repo() as r:
+        git(r.path, "branch", "worktree-pre")
+        git(r.path, "worktree", "add", "-q", "-b", "ext-wt-br", ".qoder/worktrees/root-wt")
+        os.makedirs(os.path.join(r.path, ".qoder/worktrees/root-wt/sub"), exist_ok=True)
+        script = [
+            tools(enter_wt(name="pre")),
+            tools(exit_wt(action="remove")),
+            tools(enter_wt(path=".qoder/worktrees/root-wt/sub")),
+            tools(enter_wt(path=".qoder/worktrees/root-wt")),
+            tools(exit_wt(action="keep")),
+            text("done"),
+        ]
+        with r.session(model, routes(script)) as s:
+            go(s).result(30)
+            res = results(s, False)
+            check("Created worktree at" in res[0], res[0])
+            check("Exited and removed worktree at" in res[1], res[1])
+            check("not registered by git" in res[2], res[2])
+            check("Entered worktree at" in res[3], res[3])
+            check("Exited worktree. Your work is preserved" in res[4], res[4])
+        equal(git(r.path, "branch", "--list", "worktree-pre").strip(), "worktree-pre")
 
 
 def main():

@@ -633,7 +633,7 @@ is "checkout removed" "$(get checkout_removed)" true
 is "kept branch named" "$(get kept_branch)" worktree-behind
 ok "branch still exists" git show-ref --verify --quiet refs/heads/worktree-behind
 
-# 6. Leftover branch pointing elsewhere refused; pointing at exact base reused.
+# 6. Leftover branch pointing elsewhere refused; pointing at exact base reused and preserved on removal.
 out=$("$PROBE" main-create "$W" behind s1)
 is "diverged leftover refused" "$(get error)" AlreadyExists
 ok "diverged message" grep -q "Refusing to reset existing worktree branch" <<<"$(get diag)"
@@ -641,11 +641,13 @@ git branch -D worktree-behind >/dev/null 2>&1
 git branch -q --no-track worktree-reuse origin/main
 out=$("$PROBE" main-create "$W" reuse s1)
 is "reused branch at base" "$(get branch_existed)" true
+is "reused branch not owned as created" "$(get created_branch)" ""
 tree=$(get root)
 base=$(get base)
-out=$("$PROBE" main-remove "$tree" worktree-reuse "$base" "$W" s1 0)
-is "reused branch removed when clean" "$(get status)" removed
-no "reused branch gone" git show-ref --verify --quiet refs/heads/worktree-reuse
+out=$("$PROBE" main-remove "$tree" "" "$base" "$W" s1 0)
+is "reused worktree removed when clean" "$(get status)" removed
+ok "reused branch preserved" git show-ref --verify --quiet refs/heads/worktree-reuse
+git branch -D worktree-reuse >/dev/null 2>&1
 
 # 2. Failed git worktree remove while still valid returns failed; retry after unlock succeeds.
 out=$("$PROBE" main-create "$W" locked-wt s1)
@@ -714,8 +716,34 @@ out=$("$PROBE" main-attach "$D/ext-wt" "$active" "$W" s1 "$active")
 is "mid-worktree switch to non-managed refused" "$(get error)" GitFailed
 out=$("$PROBE" main-attach "$W/.qoder/worktrees/mgd-wt" "$active" "$W" s1 "$active")
 is "mid-worktree switch to managed allowed" "$(get root)" "$W/.qoder/worktrees/mgd-wt"
+mkdir -p "$W/.qoder/worktrees/mgd-wt/sub"
+out=$("$PROBE" main-attach "$W/.qoder/worktrees/mgd-wt/sub" "$W" "$W" s1)
+is "subdirectory of registered worktree refused" "$(get error)" GitFailed
+ok "subdirectory error mentions registration" grep -q "not registered by git" <<<"$(get diag)"
 out=$("$PROBE" main-remove "$active" worktree-active-wt "$base" "$W" s1 0)
 is "active-wt removed" "$(get status)" removed
+
+# 8. Ignored files, build products, and nested git repositories below ignored dirs.
+out=$("$PROBE" main-create "$W" ign-wt s1)
+tree=$(get root)
+base=$(get base)
+mkdir -p "$tree/node_modules/pkg" "$tree/build"
+echo m >"$tree/node_modules/pkg/index.js"
+echo o >"$tree/build/app.o"
+out=$("$PROBE" main-inspect "$tree" "$base" worktree-ign-wt)
+is "disposable build products do not block" "$(get ignored_count)" 0
+out=$("$PROBE" main-inspect "$tree" "$base" worktree-ign-wt "$tree/build/app.o")
+is "explicit Write into build/ is protected" "$(get ignored)" build/app.o
+echo S=1 >"$tree/secret.env"
+mkdir -p "$tree/build/subrepo"
+(cd "$tree/build/subrepo" && git init -q -b main . && echo x >x && git add x && git commit -qm sub) >/dev/null 2>&1
+out=$("$PROBE" main-inspect "$tree" "$base" worktree-ign-wt)
+is "env and nested repo both listed" "$(get ignored)" "build/subrepo (nested git repository),secret.env"
+out=$("$PROBE" main-remove "$tree" worktree-ign-wt "$base" "$W" s1 0)
+is "remove without force refuses ignored work" "$(get status)" failed
+ok "secret.env preserved" test -f "$tree/secret.env"
+out=$("$PROBE" main-remove "$tree" worktree-ign-wt "$base" "$W" s1 1)
+is "remove with force removes ignored work" "$(get status)" removed
 
 # 7. Switched branch inside worktree: never delete a branch the session did not create.
 git branch -q --no-track user-keep origin/main

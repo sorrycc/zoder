@@ -134,16 +134,24 @@ const Probe = struct {
         if (is(command, "main-inspect")) {
             const base_opt: ?[]const u8 = if (args.len > 1 and args[1].len > 0) args[1] else null;
             const created_br: ?[]const u8 = if (args.len > 2 and args[2].len > 0) args[2] else null;
-            const insp = try worktree.inspectMain(p.a, p.h, args[0], base_opt, created_br, &.{});
+            const writes: worktree.MainWrites = if (args.len > 3) .{ .paths = args[3..] } else .{};
+            const insp = try worktree.inspectMain(p.a, p.h, args[0], base_opt, created_br, &.{}, writes);
             if (insp.changed_files) |cf| try p.out.print("files={d}\n", .{cf}) else try p.out.writeAll("files=null\n");
             if (insp.commits) |cm| try p.out.print("commits={d}\n", .{cm}) else try p.out.writeAll("commits=null\n");
+            if (insp.ignored_files) |ig| {
+                try p.out.print("ignored_count={d}\n", .{ig.len});
+                try p.out.print("ignored={s}\n", .{try std.mem.join(p.a, ",", ig)});
+            } else {
+                try p.out.writeAll("ignored_count=null\n");
+            }
             return 0;
         }
         if (is(command, "main-remove")) {
             const created_br: ?[]const u8 = if (args[1].len > 0) args[1] else null;
             const base_opt: ?[]const u8 = if (args[2].len > 0) args[2] else null;
             const force = std.mem.eql(u8, args[5], "1");
-            const rm = try worktree.removeMain(p.a, p.h, args[0], created_br, base_opt, args[3], args[4], force, &.{});
+            const writes: worktree.MainWrites = if (args.len > 6) .{ .paths = args[6..] } else .{};
+            const rm = try worktree.removeMain(p.a, p.h, args[0], created_br, base_opt, args[3], args[4], force, &.{}, writes);
             switch (rm) {
                 .removed => try p.out.writeAll("status=removed\n"),
                 .not_owner => try p.out.writeAll("status=not_owner\n"),

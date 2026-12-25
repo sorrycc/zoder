@@ -28,6 +28,8 @@ pub const Active = struct {
     created_branch: ?[]const u8 = null,
     original_branch: ?[]const u8 = null,
     original_head_commit: ?[]const u8 = null,
+    /// Private git metadata directory (`.git/worktrees/<id>`) for persisting session write logs.
+    private_dir: ?[]const u8 = null,
     session_id: []const u8,
     lifecycle: worktree.Lifecycle = .owner,
     hook_based: bool = false,
@@ -64,6 +66,7 @@ pub const WorktreeSession = struct {
     base_add_dirs: []const []const u8,
     persist_enabled: bool,
     warn: ?Warn,
+    writes_lost: bool = false,
     active: ?Active = null,
 
     pub fn init(gpa: Allocator, o: Options) Allocator.Error!WorktreeSession {
@@ -98,7 +101,20 @@ pub const WorktreeSession = struct {
     }
 
     pub fn deinit(ws: *WorktreeSession) void {
+        // `ws.scope` is owned by the caller and may already be released via LIFO defer.
         ws.arena.deinit();
+    }
+
+    fn onScopeWrite(ptr: *anyopaque, path: []const u8) void {
+        const ws: *WorktreeSession = @ptrCast(@alignCast(ptr));
+        const act = ws.active orelse return;
+        const priv = act.private_dir orelse return;
+        var scratch: std.heap.ArenaAllocator = .init(ws.gpa);
+        defer scratch.deinit();
+        if (!worktree.recordMainWrite(scratch.allocator(), ws.host, priv, path)) {
+            ws.writes_lost = true;
+            worktree.recordMainWritesLost(scratch.allocator(), ws.host, priv);
+        }
     }
 
     pub fn activeState(ws: *const WorktreeSession) ?Active {
@@ -145,6 +161,7 @@ pub const WorktreeSession = struct {
             .sealed = &.{},
             .clean_git_env = in_worktree,
         };
+        ws.scope.on_write_path = if (in_worktree) .{ .ptr = ws, .func = WorktreeSession.onScopeWrite } else null;
         ws.store.setLocation(cwd, branch);
         if (ws.mcp) |m| m.setRoots(slice, cwd);
     }
@@ -160,6 +177,7 @@ pub const WorktreeSession = struct {
             .created_branch = if (info.created_branch) |b| try a.dupe(u8, b) else null,
             .original_branch = if (info.original_branch) |b| try a.dupe(u8, b) else null,
             .original_head_commit = if (info.original_head_commit) |h| try a.dupe(u8, h) else null,
+            .private_dir = if (info.private_dir) |p| try a.dupe(u8, p) else null,
             .session_id = try a.dupe(u8, ws.scope.session_id),
             .lifecycle = info.lifecycle,
             .hook_based = info.hook_based,
@@ -268,6 +286,7 @@ pub const WorktreeSession = struct {
             try worktree.readWorktreeManagedBranch(a, ws.host, state.worktree_path, state.worktree_name)
         else
             null;
+        const private_dir = try worktree.readWorktreePrivateDir(a, ws.host, state.worktree_path);
         const info: worktree.MainWorktreeInfo = .{
             .name = state.worktree_name,
             .path = state.worktree_path,
@@ -277,12 +296,15 @@ pub const WorktreeSession = struct {
             .created_branch = created_branch,
             .original_branch = state.original_branch,
             .original_head_commit = recorded_base,
+            .private_dir = private_dir,
             .lifecycle = lifecycle,
             .created = false,
             .entered_existing = state.entered_existing,
             .hook_based = state.hook_based,
         };
         ws.active = try ws.dupeActive(info);
+        ws.scope.resetWrites();
+        ws.writes_lost = false;
         try ws.applyRuntimeSwitch(ws.active.?.worktree_cwd, ws.active.?.worktree_branch, true);
     }
 
@@ -474,6 +496,7 @@ pub const WorktreeSession = struct {
                 // Roll back runtime state and compensate newly created worktree or reclaimed ownership.
                 ws.scope.cwd = prev_cwd;
                 ws.scope.workspace = prev_ws;
+                ws.scope.on_write_path = if (prev_act != null) .{ .ptr = ws, .func = WorktreeSession.onScopeWrite } else null;
                 ws.store.header = prev_hdr;
                 ws.active = prev_act;
                 if (ws.mcp) |m| m.setRoots(prev_ws.write_roots, prev_cwd);
@@ -491,6 +514,8 @@ pub const WorktreeSession = struct {
                 worktree.releaseMainOwner(j.arena.allocator(), ws.host, prev.path, prev.session_id, prev.hook_based);
             };
             ws.active = act;
+            ws.scope.resetWrites();
+            ws.writes_lost = false;
             const warning = if (info.warnings.len > 0) std.mem.join(j.arena.allocator(), " ", info.warnings) catch null else null;
             cont.func(cont.ctx, rt, .{ .ok = .{
                 .active = act,
@@ -553,6 +578,7 @@ pub const WorktreeSession = struct {
             const raw_branch = if (has_git) (instructions.gitBranch(a, ws.rt.io, real) catch null) else null;
             const branch = if (raw_branch) |b| (if (b.len > 0 and !std.mem.eql(u8, b, "HEAD")) b else null) else null;
             const orig_branch = instructions.gitBranch(a, ws.rt.io, ws.original_cwd) catch null;
+            const private_dir = if (has_git) (worktree.readWorktreePrivateDir(a, ws.host, real) catch null) else null;
             const info: worktree.MainWorktreeInfo = .{
                 .name = h.slug,
                 .path = real,
@@ -560,6 +586,7 @@ pub const WorktreeSession = struct {
                 .original_cwd = ws.original_cwd,
                 .worktree_branch = branch,
                 .original_branch = orig_branch,
+                .private_dir = private_dir,
                 .lifecycle = lc,
                 .created = true,
                 .entered_existing = false,
@@ -578,6 +605,7 @@ pub const WorktreeSession = struct {
                 // Roll back runtime state so the session is never stranded in the hook worktree.
                 ws.scope.cwd = prev_cwd;
                 ws.scope.workspace = prev_ws;
+                ws.scope.on_write_path = if (prev_act != null) .{ .ptr = ws, .func = WorktreeSession.onScopeWrite } else null;
                 ws.store.header = prev_hdr;
                 ws.active = prev_act;
                 if (ws.mcp) |m| m.setRoots(prev_ws.write_roots, prev_cwd);
@@ -591,6 +619,8 @@ pub const WorktreeSession = struct {
                 return h.cont.func(h.cont.ctx, rt, .{ .err = "Worktree state requires an active transcript writer and session persistence." });
             };
             ws.active = act;
+            ws.scope.resetWrites();
+            ws.writes_lost = false;
             h.cont.func(h.cont.ctx, rt, .{ .ok = .{
                 .active = act,
                 .created = true,
@@ -690,8 +720,37 @@ pub const WorktreeSession = struct {
             .action = action,
             .discard_changes = discard_changes,
             .cont = cont,
+            .writes_lost = ws.writes_lost or ws.scope.writes_lost,
         };
+        errdefer job.arena.deinit();
+        const ja = job.arena.allocator();
+        const keys = ws.scope.written.keys();
+        const copied = try ja.alloc([]const u8, keys.len);
+        for (copied, keys) |*dst, k| dst.* = try ja.dupe(u8, k);
+        job.session_writes = copied;
         try ws.rt.spawn(.{ .ctx = job, .func = ExitJob.done }, ExitJob.work, job);
+    }
+
+    fn formatRefusedChanges(a: Allocator, wt_path: []const u8, cf: usize, cm: usize, ig: []const []const u8) Allocator.Error![]const u8 {
+        if (ig.len == 0) {
+            const summary = if (cf > 0 and cm > 0)
+                try std.fmt.allocPrint(a, "{d} uncommitted file(s) and {d} unpushed commit(s)", .{ cf, cm })
+            else if (cf > 0)
+                try std.fmt.allocPrint(a, "{d} uncommitted file(s)", .{cf})
+            else
+                try std.fmt.allocPrint(a, "{d} unpushed commit(s)", .{cm});
+            return std.fmt.allocPrint(a, "Worktree at {s} has {s}. Removing will discard this work permanently. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{ wt_path, summary });
+        }
+        const listed = try worktree.formatIgnoredSummary(a, ig);
+        if (cf == 0 and cm == 0) {
+            return std.fmt.allocPrint(a, "Worktree at {s} has {d} ignored file(s) created or modified during the session: {s}. Removing will discard this work permanently. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{ wt_path, ig.len, listed });
+        }
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (cf > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} uncommitted file(s)", .{cf}));
+        if (cm > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d} unpushed commit(s)", .{cm}));
+        try parts.append(a, try std.fmt.allocPrint(a, "{d} ignored file(s) ({s})", .{ ig.len, listed }));
+        const joined = try std.mem.join(a, " and ", parts.items);
+        return std.fmt.allocPrint(a, "Worktree at {s} has {s}. Removing will discard this work permanently. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{ wt_path, joined });
     }
 
     const ExitJob = struct {
@@ -701,6 +760,8 @@ pub const WorktreeSession = struct {
         action: ExitAction,
         discard_changes: bool,
         cont: ExitCont,
+        session_writes: []const []const u8 = &.{},
+        writes_lost: bool = false,
         refused: ?[]const u8 = null,
         failed_msg: ?[]const u8 = null,
         partial_msg: ?[]const u8 = null,
@@ -727,23 +788,20 @@ pub const WorktreeSession = struct {
                 return .{};
             }
 
+            const writes: worktree.MainWrites = .{ .paths = j.session_writes, .lost = j.writes_lost };
+
             // action == .remove (inspect first unless discard_changes is true)
             if (!j.discard_changes) {
-                const insp: worktree.MainInspection = worktree.inspectMain(a, ws.host, act.path, act.original_head_commit, act.created_branch, ws.settings.symlink_directories) catch .{};
-                if (insp.changed_files == null or insp.commits == null) {
+                const insp: worktree.MainInspection = worktree.inspectMain(a, ws.host, act.path, act.original_head_commit, act.created_branch, ws.settings.symlink_directories, writes) catch .{};
+                if (insp.changed_files == null or insp.commits == null or insp.ignored_files == null) {
                     j.refused = std.fmt.allocPrint(a, "Could not verify worktree state at {s}. Refusing to remove without explicit confirmation. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{act.path}) catch "Could not verify worktree state.";
                     return .{};
                 }
                 const cf = insp.changed_files.?;
                 const cm = insp.commits.?;
-                if (cf > 0 or cm > 0) {
-                    const summary = if (cf > 0 and cm > 0)
-                        std.fmt.allocPrint(a, "{d} uncommitted file(s) and {d} unpushed commit(s)", .{ cf, cm }) catch "changes"
-                    else if (cf > 0)
-                        std.fmt.allocPrint(a, "{d} uncommitted file(s)", .{cf}) catch "uncommitted files"
-                    else
-                        std.fmt.allocPrint(a, "{d} unpushed commit(s)", .{cm}) catch "unpushed commits";
-                    j.refused = std.fmt.allocPrint(a, "Worktree at {s} has {s}. Removing will discard this work permanently. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{ act.path, summary }) catch "Worktree has changes.";
+                const ig = insp.ignored_files.?;
+                if (cf > 0 or cm > 0 or ig.len > 0) {
+                    j.refused = formatRefusedChanges(a, act.path, cf, cm, ig) catch "Worktree has changes.";
                     return .{};
                 }
             }
@@ -763,6 +821,7 @@ pub const WorktreeSession = struct {
                 act.session_id,
                 j.discard_changes,
                 ws.settings.symlink_directories,
+                writes,
             ) catch .{ .failed = "Out of memory" };
             switch (rm) {
                 .removed => {},
@@ -817,6 +876,8 @@ pub const WorktreeSession = struct {
             };
             ws.recordState(null, false) catch {};
             ws.active = null;
+            ws.scope.resetWrites();
+            ws.writes_lost = false;
 
             if (j.partial_msg) |msg| {
                 return j.cont.func(j.cont.ctx, rt, .{ .partial = .{
@@ -880,6 +941,8 @@ pub const WorktreeSession = struct {
                 };
                 ws.recordState(null, false) catch {};
                 ws.active = null;
+                ws.scope.resetWrites();
+                ws.writes_lost = false;
                 return h.cont.func(h.cont.ctx, rt, .{ .removed = .{
                     .worktree_path = act.path,
                     .original_cwd = act.original_cwd,
@@ -907,6 +970,8 @@ pub const WorktreeSession = struct {
             };
             ws.recordState(null, false) catch {};
             ws.active = null;
+            ws.scope.resetWrites();
+            ws.writes_lost = false;
             return h.cont.func(h.cont.ctx, rt, .{ .partial = .{
                 .action = .remove,
                 .worktree_path = act.path,
@@ -943,6 +1008,8 @@ pub const WorktreeSession = struct {
             try ws.applyRuntimeSwitch(act.original_cwd, orig_branch, false);
             ws.recordState(null, false) catch {};
             ws.active = null;
+            ws.scope.resetWrites();
+            ws.writes_lost = false;
             return ws.finishExitSoon(cont, .{ .partial = .{
                 .action = .remove,
                 .worktree_path = act.path,
