@@ -309,3 +309,11 @@ the reference here. The cases are in `tests/sdk`.
 | `can_use_tool` has no `details` | The contract of QC forbids them, and they are large |
 | `set_model` refuses a model that is not configured | It would fail later, with the next message |
 | `resolve_model` with a `custom_model` needs `url` | There is no platform that knows the address |
+
+## Workflow scripts
+
+| Difference | Reason |
+|---|---|
+| Synchronous JavaScript execution slices time out after 2,000 ms instead of QC's 30,000 ms | Workflow scripts run on zoder's single main thread alongside timers, control requests, and background tasks; a 2 s cap stops runaway synchronous loops before they noticeably stall the session while leaving ample time for data transforms between `await` points |
+| `Date.now()`, `Date()`, argless `new Date()`, `Math.random()`, and `import(...)` throw when executed rather than being rejected statically at parse time (dead branches such as `if (false) Date.now()` parse without error; `with` statements are still refused at parse time in strict mode) | No external JS AST parser (acorn) is bundled; runtime enforcement guarantees no script can obtain a timestamp, random number, or dynamic module, and scripts fail with the same error messages as soon as the construct runs |
+| Syntax error wording in workflow script bodies comes from quickjs-ng instead of acorn (still reported with line, column, 80-column excerpt, caret, and the plain-JavaScript hint) | Embedded quickjs-ng reports compile errors directly without bundling acorn |

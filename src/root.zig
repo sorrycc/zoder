@@ -209,6 +209,10 @@ pub const named_asker = @import("cli/named_asker.zig");
 pub const exit_code = @import("cli/exit_code.zig");
 pub const signals = @import("cli/signals.zig");
 pub const mcp_command = @import("cli/mcp_command.zig");
+pub const workflow_engine = @import("workflow/engine.zig");
+pub const workflow_types = @import("workflow/types.zig");
+pub const workflow_parser = @import("workflow/parser.zig");
+pub const workflow_runtime = @import("workflow/runtime.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
@@ -217,4 +221,6 @@ test {
     _ = @import("agent/subagent_test.zig");
     _ = @import("mcp/manager_test.zig");
     _ = @import("permission/engine_test.zig");
+    _ = @import("workflow/parser_test.zig");
+    _ = @import("workflow/runtime_test.zig");
 }

@@ -84,7 +84,7 @@ Measured from a `zig build -Doptimize=small` release build on an Apple silicon M
 
 | | zoder | qodercli 1.2.2 |
 |---|---|---|
-| Binary | 3.0 MB | 185 MB |
+| Binary | 3.3 MB | 185 MB |
 | `--version` | 3.4 ms | 110 ms |
 | Peak memory, `--version` | 2.1 MB | about 150 MB |
 

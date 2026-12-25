@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     lib.addOptions("build_options", options);
+    attachQuickJs(b, lib);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -87,6 +88,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     fast_lib.addOptions("build_options", options);
+    attachQuickJs(b, fast_lib);
     probe_mod.addImport("qodercli", fast_lib);
     const probe = b.addExecutable(.{ .name = "diff-probe", .root_module = probe_mod });
     for ([_][2][]const u8{
@@ -142,6 +144,45 @@ pub fn build(b: *std.Build) void {
     worktree_mod.addImport("qodercli", lib);
     const worktree_probe = b.addExecutable(.{ .name = "worktree-probe", .root_module = worktree_mod });
     b.step("worktree-probe", "Build what tests/worktree/run.sh calls").dependOn(&b.addInstallArtifact(worktree_probe, .{}).step);
+}
+
+fn attachQuickJs(b: *std.Build, mod: *std.Build.Module) void {
+    const qjs_c = b.addTranslateC(.{
+        .root_source_file = b.path("vendor/quickjs-ng/quickjs.h"),
+        .target = mod.resolved_target.?,
+        .optimize = mod.optimize.?,
+    });
+    qjs_c.addIncludePath(b.path("vendor/quickjs-ng"));
+    mod.addImport("quickjs_c", qjs_c.createModule());
+    mod.addIncludePath(b.path("vendor/quickjs-ng"));
+    mod.addCSourceFiles(.{
+        .root = b.path("vendor/quickjs-ng"),
+        .files = &.{
+            "quickjs.c",
+            "libregexp.c",
+            "libunicode.c",
+            "dtoa.c",
+        },
+        .flags = &.{
+            "-std=gnu11",
+            "-D_GNU_SOURCE",
+            "-DQUICKJS_NG_BUILD",
+            "-funsigned-char",
+            "-fno-sanitize=undefined",
+            "-Wno-implicit-fallthrough",
+            "-Wno-sign-compare",
+            "-Wno-missing-field-initializers",
+            "-Wno-unused-parameter",
+            "-Wno-unused-but-set-variable",
+            "-Wno-unused-result",
+            "-Wno-array-bounds",
+        },
+    });
+    if (mod.resolved_target) |rt| {
+        if (rt.result.os.tag == .linux) {
+            mod.linkSystemLibrary("m", .{});
+        }
+    }
 }
 
 fn checkVersion(version: []const u8) void {
