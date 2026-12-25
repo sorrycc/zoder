@@ -307,7 +307,7 @@ fn composePair(first: u21, second: u21) ?u21 {
                 return e.c;
             }
         }
-        return null;
+        if (data.ext_comp.len == 0 or first < data.ext_comp[0].a) return null;
     }
     var lo: usize = 0;
     var hi: usize = data.ext_comp.len;

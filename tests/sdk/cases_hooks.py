@@ -187,6 +187,8 @@ def test_file_changed_after_write(model):
         equal((q2["request"]["callback_id"], v2["hook_event_name"], v2["file_path"], v2["event"]), ("fc", "FileChanged", note, "change"))
         s.reply(q2)
         equal(s.result()["result"], "done")
+        callbacks = [f for f in s.frames if f.get("type") == "control_request" and f["request"].get("subtype") == "hook_callback"]
+        equal(len(callbacks), 2)
         check("FileChanged" not in s.stderr(), s.stderr())
 
 

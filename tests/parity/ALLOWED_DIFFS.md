@@ -29,6 +29,7 @@ request; anything not listed here is a failure.
 |---|---|---|
 | `gemini-tool`, `gemini-tool-null-args`, `thinking-recovery-non-anthropic-gemini`, `tool-name-gemini` | Tool ids end in part of the request id | QC reuses `gemini-tool-<block>` in every turn, so results of different turns share an id |
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
+| `resume-unknown`, `session-name-resume` | `stderr` | Unknown-session error wording lists searched project and related worktree directories |
 | `subagent-mcp` | The main conversation does not get the tool, and stderr names a missing server | See "Agents" |
 | `agents-flag-bad` | Wording on stderr | Different JSON parser |
 | `hooks_*`, `goal-stop-hook-blocks`, `goal-stop-hook-stops`, `task-list-hooks`, `webfetch-hooks`, `monitor-hooks`, `mcp_*`, `skills*`, `shell-prefix-hooks-missing`, `shell-prefix-mcp-missing`, `subagent-foreground-refused`, `subagent-foreground-failed`, `subagent-resume-message` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |

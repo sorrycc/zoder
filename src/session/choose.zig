@@ -77,7 +77,7 @@ pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options
     const id = chosen.id;
     // A copy only reads, so another process may go on with the original.
     const lock = if (o.fork or !o.persist) null else store.takeLock(io, try target_data.lock(a, id)) catch |e| switch (e) {
-        error.Busy => return .{ .fail = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{id}) },
+        error.Busy => return .{ .fail = try std.fmt.allocPrint(a, "Session {s} is in use by another zoder process.", .{id}) },
         error.Failed => null,
     };
     const loaded = resume_mod.load(a, io, try target_data.transcript(a, id)) catch |e| {
@@ -197,7 +197,7 @@ pub fn deleteSessionWithEnv(a: Allocator, io: Io, env: ?*const Environ.Map, data
         .{ chosen.id, settled_ms / 60_000 },
     ) };
     const lock_file = store.takeLock(io, lock_path) catch |e| switch (e) {
-        error.Busy => return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{chosen.id}) },
+        error.Busy => return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another zoder process.", .{chosen.id}) },
         error.Failed => return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: could not lock session {s}", .{chosen.id}) },
     };
     defer lock_file.close(io);
@@ -424,7 +424,7 @@ test "delete-session: removes only the target session and refuses open sessions"
         const held = try store.takeLock(io, try data.lock(a, three));
         defer held.close(io);
         const busy = try deleteSession(a, io, data, "/w", "1");
-        try std.testing.expectEqualStrings("Session " ++ three ++ " is in use by another qodercli process.", busy.busy);
+        try std.testing.expectEqualStrings("Session " ++ three ++ " is in use by another zoder process.", busy.busy);
         try std.testing.expect(util.exists(io, try data.transcript(a, three)));
         try std.testing.expect(util.exists(io, try data.toolResults(a, three)));
     }
