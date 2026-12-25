@@ -284,13 +284,25 @@ test "tools: every definition is complete" {
         "TaskStop",      "TaskUpdate",     "UpdateGoal",                  "WebFetch",
         "WebFetch lean", "Write",          "Write lean",
     }) |name| {
-        const s = try spec(a, name);
+        const e = try entryByName(a, name);
+        const s = e.spec;
         try std.testing.expect(s.description.len > 50 and json.get(s.input_schema, "properties") != null);
         // These features do not exist here.
         for ([_][]const u8{ "agent-team", "**ws source**", "AskUserQuestion" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
         if (std.mem.eql(u8, name, "TaskStop")) {
             const task_id_desc = json.str(json.get(json.get(s.input_schema, "properties").?, "task_id").?, "description");
             try std.testing.expect(std.ascii.findIgnoreCase(task_id_desc, "teammate") == null);
+        }
+        // Verify dynamic metadata invariants so renderDynamic cannot go out of bounds.
+        if (e.dynamic.yolo_strip) |line| {
+            try std.testing.expect(std.mem.startsWith(u8, line, "- ") and std.mem.endsWith(u8, line, "\n"));
+            try std.testing.expect(std.mem.find(u8, s.description, line) != null);
+        }
+        for (e.dynamic.slots) |slot| {
+            try std.testing.expect(slot.tools.len > 0 and slot.tools.len <= 8);
+            try std.testing.expectEqual(@as(usize, 1) << @intCast(slot.tools.len), slot.variants.len);
+            try std.testing.expect(std.mem.find(u8, s.description, slot.anchor) != null);
+            for (slot.variants) |idx| try std.testing.expect(idx < slot.phrases.len);
         }
     }
     const cron_props = json.get((try spec(a, "CronCreate")).input_schema, "properties").?;

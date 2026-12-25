@@ -565,7 +565,7 @@ const App = struct {
         } else null;
         const prompt_tool = if (stdio_prompts) null else args.deferred.permission_prompt_tool;
         const has_plan_surface = controlled or prompt_tool != null;
-        var plan_tools: q.plan_mode_tool.PlanTools = undefined;
+        var plan_tools: q.plan_mode_tool.PlanTools = .{ .rt = rt, .engine = undefined, .plan = &plan_state, .goal = goal_mgr, .warn = .{ .ptr = app, .func = warnText } };
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
         const wt_settings: q.worktree.Settings = try .from(a, plan.settings.get(&.{"worktree"}) orelse .null);
         const session_original_cwd: []const u8 = if (choice.source == null and loaded.worktree_session != null)
@@ -648,7 +648,7 @@ const App = struct {
             .local = try app.alwaysAllowed(servers),
         });
         defer if (!app.leave_now) engine.deinit();
-        plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state, .goal = goal_mgr, .warn = .{ .ptr = app, .func = warnText } };
+        plan_tools.engine = engine;
         host.engine = engine;
         engine.shell_profile = bash.shellProfileProvider();
         skill_body.engine = engine;
@@ -837,6 +837,8 @@ const App = struct {
             .sessions = agents.sessions,
             .messages = agents.messages,
             .lean = agents.lean,
+            .spec_base = agents.spec_base,
+            .spec_dynamic = agents.spec_dynamic,
             .instruction_files = .{
                 .user_root = plan.paths.user_root,
                 .cwd = session_original_cwd,

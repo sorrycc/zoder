@@ -98,6 +98,9 @@ pub const Agents = struct {
     messages: bool = false,
     /// True with `QODER_SIMPLE_SYSTEM_PROMPT=1`/`true`.
     lean: bool = false,
+    /// Cached base description and dynamic metadata from `tool()`.
+    spec_base: []const u8 = "",
+    spec_dynamic: ToolHost.DynamicDesc = .{},
     include_partial: bool = false,
     /// `--forward-subagent-text`
     forward_text: bool = false,
@@ -135,8 +138,11 @@ pub const Agents = struct {
     }
 
     pub fn tool(s: *Agents, arena: Allocator) Allocator.Error!c.Tool {
-        var spec = (try ToolHost.entryByName(arena, s.specEntryName())).spec;
+        const entry = try ToolHost.entryByName(arena, s.specEntryName());
+        var spec = entry.spec;
         spec.name = "Agent";
+        s.spec_base = spec.description;
+        s.spec_dynamic = entry.dynamic;
         return .{ .ptr = s, .spec = spec, .vtable = &vtable };
     }
 
@@ -195,15 +201,14 @@ const vtable: c.Tool.VTable = .{
 
 fn describe(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
     const s = of(ptr);
-    const e = try ToolHost.entryByName(a, s.specEntryName());
-    if (e.dynamic.empty) |empty| {
+    if (s.spec_dynamic.empty) |empty| {
         const denied = try s.engine.deniedAgents(a);
         const has_fresh = for (s.registry.active.values()) |d| {
             if (try Registry.refusal(a, d, view, denied) == null) break true;
         } else false;
         if (!has_fresh) return empty;
     }
-    return ToolHost.renderDynamic(a, e.spec.description, e.dynamic, view, false);
+    return ToolHost.renderDynamic(a, s.spec_base, s.spec_dynamic, view, false);
 }
 
 fn of(ptr: *anyopaque) *Agents {

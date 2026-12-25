@@ -41,6 +41,9 @@ resolver: net_guard.Resolver = .{},
 fetch_timeout_ms: i64 = default_fetch_timeout_ms,
 total_timeout_ms: i64 = default_total_timeout_ms,
 max_content_bytes: usize = max_content_length,
+/// Base description and dynamic metadata snapshotted by `tool()`.
+base_description: []const u8 = "",
+dynamic: Host.DynamicDesc = .{},
 
 const vtable: c.Tool.VTable = .{
     .traits = traits,
@@ -52,9 +55,14 @@ const vtable: c.Tool.VTable = .{
 };
 
 pub fn tool(wf: *WebFetch, arena: Allocator) Allocator.Error!c.Tool {
+    const entry = try Host.entryByName(arena, if (Host.isLeanPrompt(wf.host.rt.env)) "WebFetch lean" else "WebFetch");
+    var s = entry.spec;
+    s.name = "WebFetch";
+    wf.base_description = s.description;
+    wf.dynamic = entry.dynamic;
     return .{
         .ptr = wf,
-        .spec = try Host.specForBundle(arena, "WebFetch", "WebFetch lean", Host.isLeanPrompt(wf.host.rt.env)),
+        .spec = s,
         .vtable = &vtable,
         .max_result_chars = std.math.maxInt(u32),
     };
@@ -62,8 +70,7 @@ pub fn tool(wf: *WebFetch, arena: Allocator) Allocator.Error!c.Tool {
 
 fn describe(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
     const wf = from(ptr);
-    const entry_name: []const u8 = if (Host.isLeanPrompt(wf.host.rt.env)) "WebFetch lean" else "WebFetch";
-    return Host.renderNamed(a, entry_name, view, false);
+    return Host.renderDynamic(a, wf.base_description, wf.dynamic, view, false);
 }
 
 pub fn deinit(wf: *WebFetch, gpa: Allocator) void {

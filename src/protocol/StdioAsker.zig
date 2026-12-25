@@ -91,7 +91,9 @@ fn description(s: *StdioAsker, call: *c.ToolCall) error{OutOfMemory}![]const u8 
         const rest = path[s.home.len..];
         return if (rest.len == 0 or rest[0] == '/') std.fmt.allocPrint(call.arena, "~{s}", .{rest}) else path;
     }
-    return if (s.registry.find(call.name)) |t| t.spec.description else "";
+    const t = s.registry.find(call.name) orelse return "";
+    if (t.vtable.describe) |desc| return desc(t.ptr, call.arena, call.scope.tools);
+    return t.spec.description;
 }
 
 fn onReply(ctx: *anyopaque, rt: *c.Runtime, o: Pending.Outcome) void {

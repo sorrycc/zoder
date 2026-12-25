@@ -32,11 +32,17 @@ pub const PlanTools = struct {
     plan: *plan_mod.PlanState,
     goal: ?*GoalManager = null,
     warn: ?Warn = null,
+    /// Base description and dynamic metadata cached by `enterTool()`.
+    enter_base: []const u8 = "",
+    enter_dynamic: Host.DynamicDesc = .{},
 
     pub fn enterTool(t: *PlanTools, arena: Allocator) Allocator.Error!c.Tool {
+        const entry = try Host.entryByName(arena, "EnterPlanMode");
+        t.enter_base = entry.spec.description;
+        t.enter_dynamic = entry.dynamic;
         return .{
             .ptr = t,
-            .spec = try Host.spec(arena, "EnterPlanMode"),
+            .spec = entry.spec,
             .vtable = &enter_vtable,
             .title = "Enter Plan Mode",
         };
@@ -76,8 +82,9 @@ const enter_vtable: c.Tool.VTable = .{
     .describe = enterDescribe,
 };
 
-fn enterDescribe(_: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
-    return Host.renderNamed(a, "EnterPlanMode", view, false);
+fn enterDescribe(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
+    const t = of(ptr);
+    return Host.renderDynamic(a, t.enter_base, t.enter_dynamic, view, false);
 }
 
 fn formatEnterValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {

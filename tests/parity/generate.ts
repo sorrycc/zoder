@@ -144,17 +144,17 @@ async function sentTools(env: Record<string, string> = {}, extraArgs: string[] =
     stdout: 'ignore',
     stderr: 'inherit',
   });
-  await child.exited;
+  const exitCode = await child.exited;
   const reqs = mock.requests('gen');
-  if (reqs.length === 0) {
-    mock.stop();
-    rmSync(root, { recursive: true, force: true });
-    throw new Error(`QC sent no model request for args=${JSON.stringify(extraArgs)} env=${JSON.stringify(env)}`);
-  }
-  const sent = reqs[0].body.tools.map((t: any) => t.function);
   mock.stop();
   rmSync(root, { recursive: true, force: true });
-  return sent;
+  if (exitCode !== 0) {
+    throw new Error(`QC exited with ${exitCode} for args=${JSON.stringify(extraArgs)} env=${JSON.stringify(env)}`);
+  }
+  if (reqs.length === 0) {
+    throw new Error(`QC sent no model request for args=${JSON.stringify(extraArgs)} env=${JSON.stringify(env)}`);
+  }
+  return reqs[0].body.tools.map((t: any) => t.function);
 }
 
 function replaceExact(text: string, from: string, to: string, label: string): string {
@@ -438,12 +438,20 @@ async function tools() {
   const leanYoloNoneDesc = findTool(leanYoloNone, 'Bash', 'leanYoloNone').description;
   const leanYoloDefaultDesc = findTool(leanYoloDefault, 'Bash', 'leanYoloDefault').description;
   assertEqual(leanYoloNoneDesc, leanYoloDefaultDesc, 'Bash lean YOLO[0] == YOLO[all]');
-  const leanYoloSlot = diffSpan(['Yolo'], [leanBashReal[3], leanYoloDefaultDesc], 0, 'Bash lean YOLO');
-  if (leanYoloSlot.phrases[leanYoloSlot.variants[1]] !== '') {
-    throw new Error('Bash lean YOLO: expected pure deletion of guidance line');
+  const leanFullLines = leanBashReal[3].split('\n');
+  const leanYoloLines = leanYoloDefaultDesc.split('\n');
+  const removedIdx = leanFullLines.findIndex((l, i) => leanYoloLines[i] !== l);
+  if (removedIdx < 0 || leanFullLines.length !== leanYoloLines.length + 1) {
+    throw new Error('Bash lean YOLO: expected exactly one removed guidance line');
   }
+  const leanYoloStrip = `${leanFullLines[removedIdx]}\n`;
+  assertEqual(
+    requireReplaceOnce(leanBashReal[3], leanYoloStrip, '', 'Bash lean YOLO line'),
+    leanYoloDefaultDesc,
+    'Bash lean YOLO line removal',
+  );
   const leanBashDynamic: DynamicDesc = {
-    yolo_strip: leanYoloSlot.anchor,
+    yolo_strip: leanYoloStrip,
     slots: [bashCmdSlot],
   };
   for (let mask = 0; mask < 4; mask++) {
@@ -1017,6 +1025,9 @@ async function builtinAgents() {
       if (!prompts.includes(text)) prompts.push(text);
       return prompts.indexOf(text);
     });
+    if (d.name === 'Explore' && !d.descriptionLean) {
+      throw new Error('builtinAgents: expected Explore agent to define descriptionLean');
+    }
     return {
       name: d.name,
       description: d.description,
