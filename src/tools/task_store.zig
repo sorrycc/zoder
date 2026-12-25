@@ -765,6 +765,22 @@ test "task store: dependencies, deletion cleanup, metadata, and internal flag" {
     _ = try store.updateTask(a, t2.id, .{ .owner = .{ .set = "bob" } }, null);
     const cleared = (try store.updateTask(a, t2.id, .{ .owner = .clear }, null)).?;
     try testing.expect(cleared.owner == null);
+
+    // Self-dependency preserves other edits in the same updateTask call on disk.
+    const self_upd = (try store.updateTask(a, t2.id, .{
+        .subject = "Renamed self-dep",
+        .status = .in_progress,
+        .add_blocks = &.{t2.id},
+    }, null)).?;
+    try testing.expectEqualStrings("Renamed self-dep", self_upd.subject);
+    try testing.expectEqual(.in_progress, self_upd.status);
+    try testing.expectEqual(1, self_upd.blocks.len);
+    try testing.expectEqualStrings(t2.id, self_upd.blocks[0]);
+    const self_disk = (try store.getTask(a, t2.id)).?;
+    try testing.expectEqualStrings("Renamed self-dep", self_disk.subject);
+    try testing.expectEqual(.in_progress, self_disk.status);
+    try testing.expectEqual(1, self_disk.blocks.len);
+    try testing.expectEqualStrings(t2.id, self_disk.blocks[0]);
 }
 
 test "task store: per-task lease serializes same task, allows other tasks, and honors cancel" {

@@ -35,11 +35,22 @@ const input = @import("input.zig");
 const prompt = @import("../agent/prompt.zig");
 const agent_model = @import("../agent/model.zig");
 const agent_registry = @import("../agent/registry.zig");
+const goal_types = @import("../goal/types.zig");
+const goal_templates = @import("../goal/templates.zig");
+const goal_manager = @import("../goal/Manager.zig");
 const exit_code = @import("exit_code.zig");
 const Allocator = std.mem.Allocator;
 
 /// What this program really does; also in `init` frames.
-pub const capabilities = [_][]const u8{ "interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1" };
+pub const capabilities = [_][]const u8{
+    "interrupt_receipt_v1",
+    "interrupt_cancel_queued_v1",
+    "msg_lifecycle_v1",
+    "goal_v1",
+    "goal_max_turns_v1",
+    "goal_max_turns_unlimited_v1",
+    "goal_resume_v1",
+};
 /// Capabilities supported by plain `--input-format stream-json` without an SDK host.
 pub const headless_capabilities = [_][]const u8{ "interrupt_receipt_v1", "interrupt_cancel_queued_v1" };
 
@@ -102,6 +113,8 @@ pub const ControlSession = struct {
     joined: std.ArrayList([]const u8) = .empty,
     /// Set when the input broke; the session ends with this error.
     broken: ?[]const u8 = null,
+    /// Set by `set_goal` / `resume_goal` when the session should start a kickoff turn once idle.
+    pending_goal_kickoff: bool = false,
     /// Agents of the host that cannot be used.
     agents_failed: []const agent_registry.Failure = &.{},
 
@@ -145,6 +158,7 @@ pub const ControlSession = struct {
             o.hooks.caller = .{ .ptr = s, .call = callHook };
             o.hooks.warn = .{ .ptr = s, .func = warn };
             session.o.mcp.o.client.bridge = sdk_mcp.bridge(&s.control);
+            if (o.text_prompt == null) if (session.o.goal) |g| g.setEventListener(.{ .ptr = s, .on_event = onGoalEvent });
         }
         o.hooks.session.model = .{ .ptr = s, .get = modelName };
         if (o.stdio_prompts) executor.asker = s.asker.asker();
@@ -161,6 +175,7 @@ pub const ControlSession = struct {
 
     /// Only after `session.run` returned and the runtime is idle.
     pub fn deinit(s: *ControlSession) void {
+        if (s.session.o.goal) |g| g.setEventListener(null);
         s.rt.on_cancel = null;
         if (s.o.custom) |p| p.policy = null;
         if (s.policy) |*p| p.deinit();
@@ -216,6 +231,9 @@ pub const ControlSession = struct {
                 s.handle(r.id, r.name, r.body);
             } else if (s.phase == .ready and hasInput(s)) {
                 try next(s);
+            } else if (s.phase == .ready and s.pending_goal_kickoff) {
+                s.pending_goal_kickoff = false;
+                try s.runGoalKickoff();
             } else if (s.input_ended or s.o.text_prompt != null) {
                 break;
             } else s.rt.pumpOnce();
@@ -592,6 +610,11 @@ pub const ControlSession = struct {
         end_session,
         interrupt,
         cancel_async_message,
+        set_goal,
+        set_goal_max_turns,
+        get_goal,
+        resume_goal,
+        clear_goal,
         set_model,
         set_permission_mode,
         mcp_status,
@@ -671,6 +694,11 @@ pub const ControlSession = struct {
                 if (removed) s.takenBack(uuid);
                 k.reply(id, try json.object(a, .{ .cancelled = removed }));
             },
+            .set_goal => try s.handleSetGoal(a, id, body),
+            .set_goal_max_turns => try s.handleSetGoalMaxTurns(a, id, body),
+            .get_goal => try s.handleGetGoal(a, id),
+            .resume_goal => try s.handleResumeGoal(a, id),
+            .clear_goal => try s.handleClearGoal(a, id),
             .set_model => {
                 const key = util.trimSpace(json.str(body, "model"));
                 if (s.o.headless_stream) {
@@ -711,6 +739,182 @@ pub const ControlSession = struct {
     fn takenBack(s: *ControlSession, uuid: []const u8) void {
         s.lifecycle(uuid, .cancelled);
         s.queue.forget(uuid);
+    }
+
+    // ---- goal control -------------------------------------------------------
+
+    fn onGoalEvent(ptr: *anyopaque, ev: goal_types.GoalEvent) void {
+        const s = from(ptr);
+        if (s.phase == .closing) return;
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const frame = switch (ev) {
+            .updated => |u| blk: {
+                var obj = json.emptyObject();
+                json.put(a, &obj, "type", .{ .string = "system" }) catch return;
+                json.put(a, &obj, "subtype", .{ .string = "goal_updated" }) catch return;
+                json.put(a, &obj, "goal", goal_types.snapshotJson(a, u.goal) catch return) catch return;
+                if (u.reason) |r| if (r.len > 0) json.put(a, &obj, "reason", .{ .string = r }) catch return;
+                break :blk obj;
+            },
+            .cleared => |cl| blk: {
+                var obj = json.emptyObject();
+                json.put(a, &obj, "type", .{ .string = "system" }) catch return;
+                json.put(a, &obj, "subtype", .{ .string = "goal_cleared" }) catch return;
+                json.put(a, &obj, "goal_id", .{ .string = cl.goal_id }) catch return;
+                if (cl.reason) |r| if (r.len > 0) json.put(a, &obj, "reason", .{ .string = r }) catch return;
+                break :blk obj;
+            },
+        };
+        s.session.emitter.emit(s.session.scope, .{ .system = frame });
+    }
+
+    fn continueGoalIfIdle(s: *ControlSession) void {
+        if (s.phase == .closing or s.rt.root_cancel.requested()) {
+            s.pending_goal_kickoff = false;
+            return;
+        }
+        const g = s.session.o.goal orelse return;
+        if (!g.isGoalActive()) {
+            s.pending_goal_kickoff = false;
+            return;
+        }
+        if (s.running and !s.session.turn_finishing) return;
+        s.pending_goal_kickoff = true;
+    }
+
+    fn runGoalKickoff(s: *ControlSession) error{OutOfMemory}!void {
+        const g = s.session.o.goal orelse return;
+        g.refresh();
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const goal = (try g.getGoal(a)) orelse return;
+        if (goal.status != .active) return;
+
+        const kickoff = try goal_templates.renderGoalKickoffPrompt(a, goal, try time.iso(a, g.nowMs()));
+        defer s.session.o.tasks.retry();
+        try s.describeServers(s.arena.allocator());
+        s.clearJoined();
+        s.running = true;
+        defer {
+            s.running = false;
+            s.session.scope.cancel.reset();
+            s.session.message_uuid = null;
+            s.session.replay_string = false;
+        }
+        s.session.failed = false;
+        s.session.replay_string = false;
+        s.session.message_uuid = null;
+        try s.session.submitSynthetic(kickoff);
+    }
+
+    fn goalReply(s: *ControlSession, a: Allocator, id: []const u8, goal: ?goal_types.Goal) Allocator.Error!void {
+        var out = json.emptyObject();
+        try json.put(a, &out, "goal", if (goal) |val| try goal_types.snapshotJson(a, val) else .null);
+        s.control.reply(id, out);
+    }
+
+    fn parseCustomContext(a: Allocator, v: ?json.Value) Allocator.Error!?json.Value {
+        const val = v orelse return null;
+        if (val != .object) return null;
+        var out = json.emptyObject();
+        for (val.object.keys(), val.object.values()) |k, entry| {
+            if (k.len == 0 or entry != .string) return null;
+            try json.put(a, &out, k, entry);
+        }
+        return out;
+    }
+
+    fn parseJsonSafeMaxTurns(a: Allocator, v: json.Value) Allocator.Error!union(enum) { ok: i64, err: []const u8 } {
+        return switch (v) {
+            .integer => |n| .{ .ok = n },
+            .float => |f| blk: {
+                const bound = @as(f64, @floatFromInt(goal_types.max_safe_integer));
+                if (std.math.isFinite(f) and f == @trunc(f) and f >= -bound and f <= bound) {
+                    break :blk .{ .ok = @intFromFloat(f) };
+                }
+                break :blk .{ .err = try std.fmt.allocPrint(a, "Goal maxTurns must be a positive safe integer or -1, received {d}.", .{f}) };
+            },
+            .number_string => |s| blk: {
+                if (std.fmt.parseInt(i64, s, 10)) |n| break :blk .{ .ok = n } else |_| {}
+                break :blk .{ .err = try std.fmt.allocPrint(a, "Goal maxTurns must be a positive safe integer or -1, received {s}.", .{s}) };
+            },
+            else => .{ .err = "max_turns must be a number or null" },
+        };
+    }
+
+    fn handleSetGoal(s: *ControlSession, a: Allocator, id: []const u8, body: json.Value) Allocator.Error!void {
+        const k = &s.control;
+        const g = s.session.o.goal orelse return k.fail(id, "set_goal failed", null);
+
+        var params: goal_manager.SetParams = .{};
+        if (json.get(body, "objective")) |v| {
+            if (v != .string) return k.fail(id, "invalid objective", null);
+            params.objective = v.string;
+        }
+        if (json.get(body, "status")) |v| {
+            if (v != .string) return k.fail(id, "invalid status", null);
+            params.status = goal_types.GoalStatus.fromWire(v.string) orelse return k.fail(id, "invalid status", null);
+        }
+        if (json.get(body, "credits_budget")) |v| {
+            switch (v) {
+                .null => params.credits_budget = .clear,
+                .integer => |n| params.credits_budget = .{ .set = @floatFromInt(n) },
+                .float => |f| params.credits_budget = .{ .set = f },
+                .number_string => |ns| {
+                    const parsed = std.fmt.parseFloat(f64, ns) catch std.math.inf(f64);
+                    params.credits_budget = .{ .set = parsed };
+                },
+                else => return k.fail(id, "invalid credits_budget", null),
+            }
+        }
+        params.custom_context = try parseCustomContext(a, json.get(body, "custom_context"));
+
+        switch (try g.setGoal(a, params)) {
+            .ok => {},
+            .err => |why| return k.fail(id, why, null),
+        }
+        const current = try g.getGoal(a);
+        s.continueGoalIfIdle();
+        try s.goalReply(a, id, current);
+    }
+
+    fn handleSetGoalMaxTurns(s: *ControlSession, a: Allocator, id: []const u8, body: json.Value) Allocator.Error!void {
+        const k = &s.control;
+        const g = s.session.o.goal orelse return k.fail(id, "set_goal_max_turns failed", null);
+
+        const raw = json.get(body, "max_turns") orelse return k.fail(id, "max_turns must be a number or null", null);
+        const max_turns: ?i64 = if (raw == .null) null else switch (try parseJsonSafeMaxTurns(a, raw)) {
+            .ok => |n| n,
+            .err => |why| return k.fail(id, why, null),
+        };
+        switch (try g.setGoalMaxTurns(a, max_turns)) {
+            .ok => |n| k.reply(id, try json.object(a, .{ .goal_max_turns = n })),
+            .err => |why| k.fail(id, why, null),
+        }
+    }
+
+    fn handleGetGoal(s: *ControlSession, a: Allocator, id: []const u8) Allocator.Error!void {
+        const g = s.session.o.goal orelse return s.control.fail(id, "get_goal failed", null);
+        g.refresh();
+        try s.goalReply(a, id, try g.getGoal(a));
+    }
+
+    fn handleResumeGoal(s: *ControlSession, a: Allocator, id: []const u8) Allocator.Error!void {
+        const g = s.session.o.goal orelse return s.control.fail(id, "resume_goal failed", null);
+        _ = g.activateAfterResume(true);
+        const current = try g.getGoal(a);
+        s.continueGoalIfIdle();
+        try s.goalReply(a, id, current);
+    }
+
+    fn handleClearGoal(s: *ControlSession, a: Allocator, id: []const u8) Allocator.Error!void {
+        const g = s.session.o.goal orelse return s.control.fail(id, "clear_goal failed", null);
+        const cleared = g.clearGoal("user");
+        s.pending_goal_kickoff = false;
+        s.control.reply(id, try json.object(a, .{ .cleared = cleared }));
     }
 
     /// The running request keeps its model; the next one uses the new one.
@@ -945,7 +1149,10 @@ pub const ControlSession = struct {
     fn commandList(s: *ControlSession, a: Allocator, skills: bool) Allocator.Error!json.Value {
         const catalog = s.session.o.skills;
         var out = json.emptyArray(a);
-        if (!skills) try json.push(&out, try json.object(a, .{ .name = "compact", .description = "Summarizes the conversation to free up context", .argumentHint = "[instructions]" }));
+        if (!skills) {
+            try json.push(&out, try json.object(a, .{ .name = "compact", .description = "Summarizes the conversation to free up context", .argumentHint = "[instructions]" }));
+            try json.push(&out, try json.object(a, .{ .name = "goal", .description = "Set or manage a persistent goal for the current session", .argumentHint = "<objective> [--turns <number>] | status | clear | pause | resume" }));
+        }
         for (try catalog.commands(a)) |x| {
             if (skills and !catalog.allowed(x.name)) continue;
             try json.push(&out, try json.object(a, .{ .name = x.name, .description = x.description, .argumentHint = x.argument_hint }));
@@ -994,6 +1201,16 @@ pub const ControlSession = struct {
     /// everything before it changes anything.
     fn setUp(s: *ControlSession, a: Allocator, body: json.Value) error{OutOfMemory}!?[]const u8 {
         if (try problemWith(a, body)) |text| return text;
+        if (json.get(body, "goalMaxTurns")) |v| if (s.session.o.goal) |g| {
+            const mt = switch (try parseJsonSafeMaxTurns(a, v)) {
+                .ok => |n| n,
+                .err => |why| return why,
+            };
+            switch (try g.setGoalMaxTurns(a, mt)) {
+                .ok => {},
+                .err => |why| return why,
+            }
+        };
         const model = json.str(body, "model");
         if (model.len > 0 and !s.setModel(model)) return try std.fmt.allocPrint(a, "Unknown model: {s}", .{model});
         const mode = json.str(body, "permissionMode");
@@ -1079,12 +1296,20 @@ pub const ControlSession = struct {
     }
 
     fn problemWith(a: Allocator, body: json.Value) Allocator.Error!?[]const u8 {
+        if (json.get(body, "goalMaxTurns")) |v| {
+            if (v != .integer and v != .float and v != .number_string) return "goalMaxTurns must be a number";
+            const mt = switch (try parseJsonSafeMaxTurns(a, v)) {
+                .ok => |n| n,
+                .err => |why| return why,
+            };
+            if (try goal_types.validateMaxTurns(a, mt)) |why| return why;
+        }
         if (json.get(body, "skills")) |v| if (v != .null) {
             if (v != .array) return "invalid skills allowlist";
             for (v.array.items) |x| if (x != .string) return "invalid skills allowlist";
         };
         if (json.boolean(body, "enableFileCheckpointing")) return "File checkpointing is not supported by headless qodercli";
-        for ([_][]const u8{ "memory", "evolution", "hostActions", "goalMaxTurns", "resolveSessionArtifacts", "asyncUserInteraction", "modelRequestPatches" }) |name| {
+        for ([_][]const u8{ "memory", "evolution", "hostActions", "resolveSessionArtifacts", "asyncUserInteraction", "modelRequestPatches" }) |name| {
             if (json.get(body, name)) |v| if (filled(v)) return try std.fmt.allocPrint(a, "Unsupported initialize option: {s}", .{name});
         }
         return null;

@@ -11,7 +11,7 @@ UNSUPPORTED = """
 background_tasks account_info get_usage_info get_byok_config list_byok_configs create_byok_config update_byok_config
 delete_byok_config check_byok_config validate_byok_model apply_flag_settings get_settings set_proxy set_http_proxy
 set_context_window set_max_thinking_tokens add_directories seed_read_state get_context_usage rewind rewind_files
-generate_session_title side_question set_goal resume_goal get_goal clear_goal set_goal_max_turns set_plan_mode
+generate_session_title side_question set_plan_mode
 get_plan_mode reload_plugins list_plugins reload_skills get_skills_dialog flush_memory refresh_memory
 flush_skill_evolution enable_remote_projection disable_remote_projection channel_enable something_new
 """.split()
@@ -23,7 +23,18 @@ def test_initialize(model):
         kinds = [f["type"] for f in s.frames]
         equal(kinds, ["system", "control_response"], "init frame before the reply")
         equal(s.frames[0]["capabilities"], r["capabilities"], "capabilities")
-        equal(r["capabilities"], ["interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"])
+        equal(
+            r["capabilities"],
+            [
+                "interrupt_receipt_v1",
+                "interrupt_cancel_queued_v1",
+                "msg_lifecycle_v1",
+                "goal_v1",
+                "goal_max_turns_v1",
+                "goal_max_turns_unlimited_v1",
+                "goal_resume_v1",
+            ],
+        )
         equal(r["account"], {})
         equal([m["value"] for m in r["models"]], ["p/m1", "p/m2"])
         equal([m["isDefault"] for m in r["models"]], [True, False])

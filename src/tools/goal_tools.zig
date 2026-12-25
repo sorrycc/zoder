@@ -152,7 +152,7 @@ fn executeCreate(t: *GoalTools, call: *c.ToolCall) Allocator.Error!c.ToolResult 
     }
 
     if (existing) |g| {
-        if (g.status == .complete) _ = t.manager.clearGoal();
+        if (g.status == .complete) _ = t.manager.clearGoal("completed");
     }
 
     const goal = switch (try t.manager.setGoal(a, .{

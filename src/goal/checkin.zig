@@ -23,13 +23,16 @@ pub const WaitingTask = struct {
     started_ms: i64,
 };
 
-/// Collects running background tasks that defer goal evaluation, matching QC
+/// Collects running tasks that defer goal evaluation, matching QC
 /// `getGoalWaitingTasks()` for the task kinds present in zoder.
+/// Silent tasks are internal forked-skill entries (never announced and not
+/// tracked as waiting tasks in QC).
 pub fn collectWaitingTasks(a: Allocator, tasks: *const Tasks) Allocator.Error![]const WaitingTask {
     var out: std.ArrayList(WaitingTask) = .empty;
     for (tasks.list.items) |e| {
+        if (e.superseded) continue;
         const x = &e.task;
-        if (x.status != .running or x.silent or !x.backgrounded) continue;
+        if (x.status != .running or x.silent) continue;
         if (x.kind != .local_bash and x.kind != .local_agent) continue;
         try out.append(a, .{
             .public_id = x.public_id,
@@ -376,4 +379,101 @@ test "goal checkin: deferral, backoff, and idle cap" {
     const rendered = try renderCheckin(a, fake.goal, &long_cjk, 60_000, false);
     try testing.expect(std.unicode.utf8ValidateSlice(rendered.body));
     try testing.expect(std.unicode.utf8ValidateSlice(rendered.summary));
+}
+
+test "goal checkin: collectWaitingTasks includes foreground running tasks and excludes silent or settled tasks" {
+    const env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(env.rt, .{ .session_id = "s-wait", .cwd = "/w", .tools = &view });
+    defer scope.release();
+
+    var inbox: @import("../runtime/inbox.zig") = .{ .gpa = testing.allocator };
+    defer inbox.deinit();
+    const Noop = struct {
+        fn emit(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+        fn stop(_: *anyopaque, _: *c.Runtime, _: Tasks.StopReason) void {}
+    };
+    var dummy: u8 = 0;
+    var tasks: Tasks = .{
+        .rt = env.rt,
+        .output = .{ .ptr = &dummy, .emit = Noop.emit },
+        .inbox = &inbox,
+    };
+    defer tasks.deinit();
+
+    // Background shell -> waiting.
+    _ = try tasks.register(.{
+        .key = "b1",
+        .public_id = "b1",
+        .kind = .local_bash,
+        .owner_agent_id = null,
+        .tool_use_id = "t1",
+        .description = "bg shell",
+        .output_path = "",
+        .backgrounded = true,
+        .silent = false,
+        .started_ms = 100,
+        .stop_ctx = &dummy,
+        .stop_fn = Noop.stop,
+        .scope = scope,
+    });
+    // Foreground running agent -> waiting (matches QC getGoalWaitingTasks).
+    _ = try tasks.register(.{
+        .key = "a-fg",
+        .public_id = "afg",
+        .kind = .local_agent,
+        .owner_agent_id = null,
+        .tool_use_id = "t2",
+        .description = "fg agent",
+        .output_path = "",
+        .backgrounded = false,
+        .silent = false,
+        .started_ms = 200,
+        .stop_ctx = &dummy,
+        .stop_fn = Noop.stop,
+        .scope = scope,
+    });
+    // Silent forked skill -> excluded.
+    _ = try tasks.register(.{
+        .key = "a-fork",
+        .public_id = "afork",
+        .kind = .local_agent,
+        .owner_agent_id = null,
+        .tool_use_id = "t3",
+        .description = "fork skill",
+        .output_path = "",
+        .backgrounded = false,
+        .silent = true,
+        .started_ms = 300,
+        .stop_ctx = &dummy,
+        .stop_fn = Noop.stop,
+        .scope = scope,
+    });
+    // Completed shell -> excluded.
+    _ = try tasks.register(.{
+        .key = "b-done",
+        .public_id = "bdone",
+        .kind = .local_bash,
+        .owner_agent_id = null,
+        .tool_use_id = "t4",
+        .description = "done shell",
+        .output_path = "",
+        .backgrounded = true,
+        .silent = false,
+        .started_ms = 400,
+        .stop_ctx = &dummy,
+        .stop_fn = Noop.stop,
+        .scope = scope,
+    });
+    _ = tasks.settle("b-done", 1, .{ .status = .completed, .exit_code = 0 });
+
+    const waiting = try collectWaitingTasks(a, &tasks);
+    try testing.expectEqual(@as(usize, 2), waiting.len);
+    try testing.expectEqualStrings("b1", waiting[0].public_id);
+    try testing.expectEqualStrings("afg", waiting[1].public_id);
 }

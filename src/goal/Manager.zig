@@ -2,6 +2,7 @@
 //! Follows QC `packages/core/src/goal/GoalManager.ts` and `registerGoalHooks.ts`.
 
 const std = @import("std");
+const json = @import("../base/json.zig");
 const time = @import("../base/time.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
@@ -16,15 +17,33 @@ const GoalStatus = goal_types.GoalStatus;
 const GoalStorage = storage_mod.GoalStorage;
 const GoalCheckin = checkin_mod.GoalCheckin;
 
+pub const CreditsBudgetUpdate = union(enum) {
+    unchanged,
+    clear,
+    set: f64,
+};
+
 pub const SetParams = struct {
     objective: ?[]const u8 = null,
     status: ?GoalStatus = null,
     max_turns: ?i64 = null,
+    credits_budget: CreditsBudgetUpdate = .unchanged,
+    custom_context: ?json.Value = null,
 };
 
 pub const SetResult = union(enum) {
     ok: Goal,
     err: []const u8,
+};
+
+pub const MaxTurnsResult = union(enum) {
+    ok: i64,
+    err: []const u8,
+};
+
+pub const EventListener = struct {
+    ptr: *anyopaque,
+    on_event: *const fn (*anyopaque, goal_types.GoalEvent) void,
 };
 
 pub const StopDecision = struct {
@@ -47,6 +66,8 @@ pub const Manager = struct {
     goal_start_time_ms: ?i64 = null,
     wall_clock_last_accounted_ms: i64 = 0,
     wall_clock_active_goal_id: ?[]const u8 = null,
+    /// Optional lifecycle event observer (e.g. SDK `goal_updated`/`goal_cleared`).
+    listener: ?EventListener = null,
     /// Test-only fake clock override in epoch milliseconds.
     test_now_ms: ?i64 = null,
 
@@ -91,6 +112,30 @@ pub const Manager = struct {
 
     pub fn bindCheckinRuntime(m: *Manager, runtime: ?checkin_mod.RuntimeCallbacks) void {
         m.checkin.bindRuntime(runtime);
+    }
+
+    pub fn setEventListener(m: *Manager, listener: ?EventListener) void {
+        m.listener = listener;
+    }
+
+    fn emitUpdated(m: *const Manager, reason: ?[]const u8) void {
+        const l = m.listener orelse return;
+        var scratch: std.heap.ArenaAllocator = .init(m.gpa);
+        defer scratch.deinit();
+        const g = (m.getGoal(scratch.allocator()) catch return) orelse return;
+        l.on_event(l.ptr, .{ .updated = .{ .goal = g, .reason = reason } });
+    }
+
+    fn emitCleared(m: *const Manager, goal_id: []const u8, reason: ?[]const u8) void {
+        const l = m.listener orelse return;
+        l.on_event(l.ptr, .{ .cleared = .{ .goal_id = goal_id, .reason = reason } });
+    }
+
+    pub fn setGoalMaxTurns(m: *Manager, a: Allocator, max_turns: ?i64) Allocator.Error!MaxTurnsResult {
+        const next = max_turns orelse goal_types.default_max_turns;
+        if (try goal_types.validateMaxTurns(a, next)) |why| return .{ .err = why };
+        m.goal_max_turns = next;
+        return .{ .ok = m.goal_max_turns };
     }
 
     pub fn noteHumanInput(m: *Manager) void {
@@ -203,6 +248,10 @@ pub const Manager = struct {
         if (params.max_turns) |mt| {
             if (try goal_types.validateMaxTurns(a, mt)) |why| return .{ .err = why };
         }
+        switch (params.credits_budget) {
+            .set => |cb| if (try goal_types.validateCreditsBudget(a, cb)) |why| return .{ .err = why },
+            .unchanged, .clear => {},
+        }
 
         const now = m.nowMs();
         var next_goal: Goal = undefined;
@@ -218,15 +267,25 @@ pub const Manager = struct {
                     .max_turns = params.max_turns orelse m.goal_max_turns,
                     .turns_used = 0,
                     .time_used_seconds = 0,
+                    .credits_budget = switch (params.credits_budget) {
+                        .set => |cb| cb,
+                        .unchanged, .clear => null,
+                    },
                     .credits_used = 0,
                     .created_at = now,
                     .updated_at = now,
-                    .custom_context = cur.custom_context,
+                    .custom_context = params.custom_context orelse cur.custom_context,
                 };
             } else {
                 next_goal = try cur.clone(a);
                 if (params.status) |st| next_goal.status = st;
                 if (params.max_turns) |mt| next_goal.max_turns = mt;
+                switch (params.credits_budget) {
+                    .unchanged => {},
+                    .clear => next_goal.credits_budget = null,
+                    .set => |cb| next_goal.credits_budget = cb,
+                }
+                if (params.custom_context) |cc| next_goal.custom_context = cc;
                 next_goal.updated_at = now;
             }
         } else {
@@ -239,29 +298,41 @@ pub const Manager = struct {
                 .max_turns = params.max_turns orelse m.goal_max_turns,
                 .turns_used = 0,
                 .time_used_seconds = 0,
+                .credits_budget = switch (params.credits_budget) {
+                    .set => |cb| cb,
+                    .unchanged, .clear => null,
+                },
                 .credits_used = 0,
                 .created_at = now,
                 .updated_at = now,
+                .custom_context = params.custom_context,
             };
         }
 
         try m.replaceCurrent(next_goal);
         if (m.current.?.status == .active) {
-            if (is_new_goal or m.goal_start_time_ms == null) m.goal_start_time_ms = now;
-            m.markWallClockActiveGoal(m.current.?.id);
+            if (is_new_goal or m.goal_start_time_ms == null) {
+                m.goal_start_time_ms = now;
+                m.markWallClockActiveGoal(m.current.?.id);
+            } else if (m.wall_clock_active_goal_id == null or !std.mem.eql(u8, m.wall_clock_active_goal_id.?, m.current.?.id)) {
+                m.markWallClockActiveGoal(m.current.?.id);
+            }
         } else {
-            m.updateTimeUsed();
+            if (!is_new_goal) m.updateTimeUsed();
             m.goal_start_time_ms = null;
             m.clearWallClockActiveGoal();
         }
         m.storage.save(m.current.?);
         m.checkin.syncGoal(if (m.current) |*cur| cur else null);
+        m.emitUpdated(null);
         return .{ .ok = (try m.getGoal(a)).? };
     }
 
-    pub fn clearGoal(m: *Manager) bool {
+    pub fn clearGoal(m: *Manager, reason: ?[]const u8) bool {
         m.refresh();
-        if (m.current == null) return false;
+        const cur = m.current orelse return false;
+        const cleared_id = m.gpa.dupe(u8, cur.id) catch null;
+        defer if (cleared_id) |id| m.gpa.free(id);
         m.updateTimeUsed();
         m.replaceCurrent(null) catch {
             m.current = null;
@@ -270,6 +341,7 @@ pub const Manager = struct {
         m.clearWallClockActiveGoal();
         m.storage.delete();
         m.checkin.syncGoal(null);
+        if (cleared_id) |id| m.emitCleared(id, reason);
         return true;
     }
 
@@ -284,6 +356,7 @@ pub const Manager = struct {
         m.clearWallClockActiveGoal();
         m.goal_start_time_ms = null;
         m.checkin.syncGoal(cur);
+        m.emitUpdated("blocked");
         return true;
     }
 
@@ -294,6 +367,7 @@ pub const Manager = struct {
         cur.turns_used += 1;
         cur.updated_at = m.nowMs();
         m.storage.save(cur.*);
+        m.emitUpdated(null);
     }
 
     pub fn hardTurnLimit(m: *const Manager) i64 {
@@ -306,7 +380,15 @@ pub const Manager = struct {
         return goal_types.hasReachedTurnLimit(cur.turns_used, m.hardTurnLimit());
     }
 
+    pub fn pauseForInterrupt(m: *Manager) bool {
+        return m.pauseActive(null);
+    }
+
     pub fn pauseForSafetyLimit(m: *Manager) bool {
+        return m.pauseActive("safety-limit");
+    }
+
+    fn pauseActive(m: *Manager, reason: ?[]const u8) bool {
         m.refresh();
         const cur = &(m.current orelse return false);
         if (cur.status != .active) return false;
@@ -318,6 +400,43 @@ pub const Manager = struct {
         m.clearWallClockActiveGoal();
         m.goal_start_time_ms = null;
         m.checkin.syncGoal(cur);
+        m.emitUpdated(reason);
+        return true;
+    }
+
+    /// Reactivates a paused or blocked goal. When `grant_fresh_budget` is true
+    /// and the goal has reached its turn limit, tops up `max_turns` using the
+    /// manager's configured `goal_max_turns`.
+    pub fn activateAfterResume(m: *Manager, grant_fresh_budget: bool) bool {
+        m.refresh();
+        const cur = &(m.current orelse {
+            m.clearWallClockActiveGoal();
+            return false;
+        });
+        if (cur.status != .paused and cur.status != .blocked) {
+            if (cur.status == .active) {
+                m.markWallClockActiveGoal(cur.id);
+            } else {
+                m.clearWallClockActiveGoal();
+            }
+            return false;
+        }
+        cur.status = .active;
+        if (grant_fresh_budget and m.isOverHardTurnLimit()) {
+            if (goal_types.isUnlimitedTurns(m.goal_max_turns)) {
+                cur.max_turns = m.goal_max_turns;
+            } else {
+                const used_i64: i64 = @intCast(@min(cur.turns_used, @as(u64, @intCast(goal_types.max_safe_integer))));
+                cur.max_turns = @min(goal_types.max_safe_integer, used_i64 +| m.goal_max_turns);
+            }
+        }
+        const now = m.nowMs();
+        cur.updated_at = now;
+        m.goal_start_time_ms = now;
+        m.storage.save(cur.*);
+        m.markWallClockActiveGoal(cur.id);
+        m.checkin.syncGoal(cur);
+        m.emitUpdated(null);
         return true;
     }
 
@@ -335,7 +454,7 @@ pub const Manager = struct {
         const goal = (try m.getGoal(a)) orelse return .{ .allow = true };
 
         if (goal.status == .complete) {
-            _ = m.clearGoal();
+            _ = m.clearGoal("completed");
             return .{ .allow = true, .reason = "Goal completed via update_goal tool" };
         }
         if (goal.status == .paused) {
@@ -500,4 +619,108 @@ test "goal manager: replacement resets timer, resume tracks elapsed time, and st
     try testing.expect((try m2.stateReminder(a)) != null);
     std.Io.Dir.cwd().deleteFile(testing.io, path) catch {};
     try testing.expect((try m2.stateReminder(a)) == null);
+}
+
+test "goal manager: pause, resume with fresh budget, setGoalMaxTurns, and lifecycle events" {
+    const env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const m = try Manager.init(testing.allocator, env.rt, "s4", null);
+    defer m.deinit();
+    m.test_now_ms = 5_000_000;
+
+    const Recorder = struct {
+        events: std.ArrayList([]const u8) = .empty,
+        a: Allocator,
+
+        fn onEvent(ptr: *anyopaque, ev: goal_types.GoalEvent) void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            const line = switch (ev) {
+                .updated => |u| std.fmt.allocPrint(r.a, "updated:{s}:{s}", .{ u.goal.status.wireName(), u.reason orelse "" }) catch return,
+                .cleared => |cl| std.fmt.allocPrint(r.a, "cleared:{s}", .{cl.reason orelse ""}) catch return,
+            };
+            r.events.append(r.a, line) catch {};
+        }
+    };
+    var rec: Recorder = .{ .a = a };
+    m.setEventListener(.{ .ptr = &rec, .on_event = Recorder.onEvent });
+
+    // Configure goalMaxTurns, reset with null, then set to 3.
+    try testing.expectEqual(@as(i64, 5), (try m.setGoalMaxTurns(a, 5)).ok);
+    try testing.expectEqual(@as(i64, 100), (try m.setGoalMaxTurns(a, null)).ok);
+    try testing.expectEqual(@as(i64, 3), (try m.setGoalMaxTurns(a, 3)).ok);
+    try testing.expect((try m.setGoalMaxTurns(a, 0)) == .err);
+
+    // Create goal with default max_turns from goal_max_turns (= 3) and credits_budget.
+    const g1 = (try m.setGoal(a, .{ .objective = "Resume me", .credits_budget = .{ .set = 10 } })).ok;
+    try testing.expectEqual(@as(?i64, 3), g1.max_turns);
+    try testing.expectEqual(@as(?f64, 10), g1.credits_budget);
+
+    // Clear credits_budget explicitly.
+    const g2 = (try m.setGoal(a, .{ .credits_budget = .clear })).ok;
+    try testing.expectEqual(@as(?f64, null), g2.credits_budget);
+
+    // Exhaust 3 turns so it auto-pauses.
+    m.test_now_ms = 5_004_000;
+    _ = try m.goalLoopStopHook(a, null);
+    _ = try m.goalLoopStopHook(a, null);
+    const d3 = try m.goalLoopStopHook(a, null);
+    try testing.expect(d3.allow);
+    try testing.expectEqual(GoalStatus.paused, (try m.getGoal(a)).?.status);
+
+    // Resume grants a fresh budget of 3 turns (3 + 3 = 6).
+    try testing.expect(m.activateAfterResume(true));
+    const resumed = (try m.getGoal(a)).?;
+    try testing.expectEqual(GoalStatus.active, resumed.status);
+    try testing.expectEqual(@as(?i64, 6), resumed.max_turns);
+
+    // Pause by user, then resume without hitting limit preserves max_turns = 6.
+    try testing.expect(m.pauseForInterrupt());
+    try testing.expect(!m.pauseForInterrupt());
+    try testing.expect(m.activateAfterResume(true));
+    try testing.expectEqual(@as(?i64, 6), (try m.getGoal(a)).?.max_turns);
+
+    // Block, then resume reactivates blocked goal.
+    try testing.expect(m.markBlocked());
+    try testing.expect(m.activateAfterResume(true));
+    try testing.expectEqual(GoalStatus.active, (try m.getGoal(a)).?.status);
+
+    // Clear emits cleared:user.
+    try testing.expect(m.clearGoal("user"));
+    try testing.expect(!m.clearGoal("user"));
+
+    const expected = [_][]const u8{
+        "updated:active:",
+        "updated:active:",
+        "updated:active:",
+        "updated:active:",
+        "updated:active:",
+        "updated:paused:safety-limit",
+        "updated:active:",
+        "updated:paused:",
+        "updated:active:",
+        "updated:blocked:blocked",
+        "updated:active:",
+        "cleared:user",
+    };
+    try testing.expectEqual(expected.len, rec.events.items.len);
+    for (expected, rec.events.items) |want, got| try testing.expectEqualStrings(want, got);
+
+    // Incremental update on an active goal does not reset wall-clock accounting;
+    // replacing an active goal with a new paused goal does not leak old elapsed time.
+    m.test_now_ms = 6_000_000;
+    _ = (try m.setGoal(a, .{ .objective = "Timer check" })).ok;
+    m.test_now_ms = 6_060_000;
+    _ = (try m.setGoal(a, .{ .credits_budget = .{ .set = 5 } })).ok;
+    m.test_now_ms = 6_065_000;
+    try testing.expect(m.pauseForInterrupt());
+    try testing.expectEqual(@as(u64, 65), (try m.getGoal(a)).?.time_used_seconds);
+
+    try testing.expect(m.activateAfterResume(true));
+    m.test_now_ms = 6_125_000;
+    const replaced_paused = (try m.setGoal(a, .{ .objective = "Fresh paused", .status = .paused })).ok;
+    try testing.expectEqual(@as(u64, 0), replaced_paused.time_used_seconds);
 }

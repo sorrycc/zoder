@@ -10,7 +10,7 @@ const Skill = Catalog.Skill;
 const Allocator = std.mem.Allocator;
 
 /// Commands of this program.
-pub const own = [_][]const u8{"compact"};
+pub const own = [_][]const u8{ "compact", "goal" };
 const compact_names = [_][]const u8{ "compact", "compress", "summarize" };
 const max_named = 40;
 
@@ -18,7 +18,7 @@ const max_named = 40;
 const missing = [_][]const u8{
     "about",       "release-notes", "agents",  "btw",        "branch",       "subtask",        "clear", "new",      "commands", "copy",   "corgi",
     "editor",      "effort",        "export",  "help",       "shortcuts",    "hooks",          "diff",  "insights", "init",     "mcp",    "memory",
-    "model",       "marketplace",   "plugins", "goal",       "crontab",      "profile",        "quit",  "rewind",   "continue", "rename", "resume",
+    "model",       "marketplace",   "plugins", "crontab",    "profile",      "quit",           "rewind", "continue", "rename",  "resume",
     "permissions", "usage",         "status",  "add-dir",    "context",      "theme",          "tools", "skills",   "settings", "tasks",  "workflows",
     "vim",         "auth",          "logout",  "statusline", "output-style", "context-window",
 };
@@ -28,6 +28,8 @@ pub const Command = union(enum) {
     none,
     /// With further instructions for the summary, or "".
     compact: []const u8,
+    /// `/goal ...` with trimmed arguments (or "").
+    goal: []const u8,
     skill: struct { skill: *const Skill, args: []const u8 },
     /// `/mcp__<server>__<prompt> args` (or malformed `/mcp__...`).
     mcp_prompt: struct { name: []const u8, args: []const u8 },
@@ -46,6 +48,7 @@ pub fn parse(a: Allocator, io: std.Io, catalog: *const Catalog, prompt: []const 
     if (name.len == 0) return .none;
     if (std.mem.eql(u8, name, "plan")) return .{ .rejected = "Plan mode is not available in headless mode." };
     for (compact_names) |s| if (std.mem.eql(u8, s, name)) return .{ .compact = args };
+    if (std.mem.eql(u8, name, "goal")) return .{ .goal = args };
     if (std.mem.startsWith(u8, name, "mcp__")) return .{ .mcp_prompt = .{ .name = name, .args = args } };
     const skills = try catalog.commands(a);
     for (skills) |x| if (std.mem.eql(u8, x.name, name)) return .{ .skill = .{ .skill = x, .args = args } };
@@ -120,11 +123,13 @@ test "skills slash" {
     defer catalog.destroy();
     for ([_][]const u8{ "hi", "/", "/ x", "/usr/bin", "/tmp", "// x", "/a.b", "/*x" }) |s| try testing.expect(try parse(a, io, catalog, s) == .none);
     try testing.expectEqualStrings("be short", (try parse(a, io, catalog, " /compress  be short ")).compact);
+    try testing.expectEqualStrings("resume", (try parse(a, io, catalog, " /goal  resume ")).goal);
+    try testing.expectEqualStrings("", (try parse(a, io, catalog, "/goal")).goal);
     const x = (try parse(a, io, catalog, "/skill-creator make\nit")).skill;
     try testing.expectEqualStrings("make\nit", x.args);
     try testing.expectEqualStrings("/clear is not supported by headless qodercli", (try parse(a, io, catalog, "/clear")).rejected);
     const text = (try parse(a, io, catalog, "/skil-creator x")).unknown;
-    try testing.expect(std.mem.find(u8, text, "The closest available command is /skill-creator. Ask the user before running it. Slash commands available in this session: /agent-creator, /hook-config, /skill-creator, and 1 more. Treat") != null);
+    try testing.expect(std.mem.find(u8, text, "The closest available command is /skill-creator. Ask the user before running it. Slash commands available in this session: /agent-creator, /hook-config, /skill-creator, and 2 more. Treat") != null);
     try testing.expectEqualStrings("<command-message>a</command-message>\n<command-name>/a</command-name>\n<command-args>b</command-args>", try metadata(a, "a", "b"));
     const mp = (try parse(a, io, catalog, "/mcp__t__hi --x=\"1 2\"")).mcp_prompt;
     try testing.expectEqualStrings("mcp__t__hi", mp.name);

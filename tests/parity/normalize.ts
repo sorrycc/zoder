@@ -57,6 +57,7 @@ const OWN_FILES: [RegExp, string][] = [
   [/current time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, 'current time: <time>'],
   [/"time_used_seconds":\d+/g, '"time_used_seconds":0'],
   [/time used: \d+s/g, 'time used: 0s'],
+  [/\*\*Time:\*\* \d+s/g, '**Time:** 0s'],
   [/Time spent pursuing goal: \d+ seconds/g, 'Time spent pursuing goal: 0 seconds'],
   [/; time used: \d+ seconds/g, ''],
 ];
@@ -135,6 +136,9 @@ export function frames(stdout: string, p: Paths, unordered = false): any[] {
   ];
 }
 
+const QC_UI_INFO_PREFIXES = ['Skill **', 'Goal set: ', 'Goal resumed: ', 'Note: "/goal set" is deprecated'];
+const isQcUiInfoLine = (line: string | undefined) => !!line && QC_UI_INFO_PREFIXES.some((p) => line.startsWith(p));
+
 function parse(stdout: string, p: Paths): any[] {
   return stdout
     .split('\n')
@@ -146,8 +150,8 @@ function parse(stdout: string, p: Paths): any[] {
         return { unparsed: line };
       }
     })
-    // QC prints a line that is not JSON when the user starts a skill.
-    .filter((f) => !f.unparsed?.startsWith?.('Skill **') && !(f.type === 'system' && SKIPPED_FRAMES.has(f.subtype)))
+    // QC prints non-JSON UI info lines on stdout when starting a skill or /goal.
+    .filter((f) => !isQcUiInfoLine(f.unparsed) && !(f.type === 'system' && SKIPPED_FRAMES.has(f.subtype)))
     // `opening` checks that it comes; here an empty one would only shift every index.
     .filter((f) => !(f.subtype === 'hook_diagnostics' && f.diagnostics.length === 0))
     // QC can report the end of a compaction twice.
@@ -172,7 +176,7 @@ function parse(stdout: string, p: Paths): any[] {
 export function opening(stdout: string): string[] {
   const out: string[] = [];
   for (const line of stdout.split('\n').filter(Boolean)) {
-    if (line.startsWith('Skill **')) continue;
+    if (isQcUiInfoLine(line)) continue;
     if (line[0] !== '{') return [];
     const f = JSON.parse(line);
     // Their position depends on timing.

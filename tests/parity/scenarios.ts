@@ -4459,6 +4459,96 @@ PY`;
     },
     exit: 0,
   },
+  {
+    name: 'goal-slash-pause-resume-clear',
+    args: ['-p', '/goal Ship feature --turns 2', '--session-id', sessionId],
+    replies: [
+      // Run 1: /goal Ship feature --turns 2 runs 2 turns and auto-pauses
+      say('working 1'),
+      say('working 2'),
+      // Run 2: /goal status (direct output, no model call)
+      // Run 3: /goal resume across --resume extends turn budget and completes
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('completed after slash resume'),
+      // Run 4: /goal status (empty after completion)
+    ],
+    then: [
+      ['-p', '/goal status', '--resume', sessionId],
+      ['-p', '/goal resume', '--resume', sessionId],
+      ['-p', '/goal status', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'goal-slash-blocked-resume-and-pause-clear',
+    args: ['-p', '/goal Unblock me --turns 4', '--session-id', sessionId],
+    replies: [
+      // Run 1: mark blocked
+      use(['UpdateGoal', { status: 'blocked' }]),
+      say('blocked now'),
+      // Run 2: /goal resume revives blocked goal -> pause in Run 3 -> clear in Run 4
+      say('resumed once'),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('done after resume'),
+    ],
+    then: [
+      ['-p', '/goal resume', '--resume', sessionId],
+      ['-p', '/goal clear', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'goal-slash-invalid-turns',
+    args: ['-p', '/goal Work --turns abc'],
+    replies: [],
+    exit: 1,
+    requests: 0,
+  },
+  {
+    name: 'goal-slash-missing-objective',
+    args: ['-p', '/goal --turns 5'],
+    replies: [],
+    exit: 1,
+    requests: 0,
+  },
+  {
+    name: 'goal-slash-pause-backtrack-clear',
+    args: ['-p', '/goal status check pods', '--max-turns', '1', '--session-id', sessionId],
+    replies: [
+      // Run 1: /goal status check pods backtracks to set objective and hits --max-turns 1 (goal stays active)
+      say('started backtracked goal'),
+      // Run 2: /goal pause (direct output, exit 0)
+      // Run 3: /goal status (shows paused, exit 0)
+      // Run 4: /goal clear (direct output, exit 0)
+      // Run 5: /goal resume (no goal -> direct output, exit 0)
+    ],
+    then: [
+      ['-p', '/goal pause', '--resume', sessionId],
+      ['-p', '/goal status', '--resume', sessionId],
+      ['-p', '/goal clear', '--resume', sessionId],
+      ['-p', '/goal resume', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'goal-slash-stream-json',
+    args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--session-id', sessionId],
+    stdin:
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '/goal Stream work --turns 1' } }) + '\n' +
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '/goal status' } }) + '\n' +
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '/goal resume' } }) + '\n',
+    replies: [
+      say('stream turn 1'),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('stream completed'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
 
   // ---- e219ffcd0b parity coverage: output limit recovery, tool errors, headless control, bash env, hooks
   {

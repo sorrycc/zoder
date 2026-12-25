@@ -100,6 +100,7 @@ pub const goal_storage = @import("goal/storage.zig");
 pub const goal_templates = @import("goal/templates.zig");
 pub const goal_checkin = @import("goal/checkin.zig");
 pub const goal_manager = @import("goal/Manager.zig");
+pub const goal_command = @import("goal/command.zig");
 pub const goal_tools = @import("tools/goal_tools.zig");
 pub const process = @import("tools/shell/process.zig");
 pub const child_env = @import("base/env.zig");

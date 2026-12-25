@@ -26,6 +26,7 @@ const Compactor = compact.Compactor;
 const prompt = @import("../agent/prompt.zig");
 const plan_mod = @import("../agent/plan.zig");
 const GoalManager = @import("../goal/Manager.zig").Manager;
+const goal_command = @import("../goal/command.zig");
 const attachments = @import("../agent/attachments.zig");
 const agent_registry = @import("../agent/registry.zig");
 const InputQueue = @import("../protocol/InputQueue.zig");
@@ -197,6 +198,8 @@ pub const Session = struct {
     custom_title: ?[]const u8 = null,
     turn_done: bool = false,
     turn_running: bool = false,
+    /// True once `Turn` has called `onDone` and is waiting on transcript flush/report.
+    turn_finishing: bool = false,
     failed: bool = false,
     /// Nothing that happens later can succeed, such as a wrong key.
     hopeless: bool = false,
@@ -792,8 +795,9 @@ pub const Session = struct {
         const command = try commandOf(a, s.rt.io, s.o.skills, user);
         var started: ?Started = null;
         var started_mcp: ?StartedMcp = null;
+        var started_goal: ?struct { metadata: []const u8, prompt: []const u8, restore_plan: bool } = null;
         switch (command) {
-            .none, .unknown => {},
+            .none, .unknown, .goal => {},
             .rejected => |message| return s.reject(message, 500),
             .compact => |extra| return s.compactNow(a, extra),
             .skill => |x| started = try s.expand(a, x.skill, x.args) orelse return,
@@ -801,6 +805,27 @@ pub const Session = struct {
         }
         const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
         if (said.stop or said.decision == .deny) return s.refuse(a, &said);
+        if (command == .goal) {
+            switch (try goal_command.execute(a, s.o.goal, command.goal)) {
+                .direct => |res| {
+                    if (res.is_error) {
+                        s.finish(.{ .outcome = .err, .numeric_code = 500, .err = .{ .kind = .invalid_request, .message = res.text } });
+                        s.failed = true;
+                        return;
+                    }
+                    return s.finish(.{ .outcome = .end_turn, .text = res.text });
+                },
+                .query => |q| {
+                    started_goal = .{ .metadata = q.metadata, .prompt = q.prompt, .restore_plan = q.restore_plan };
+                    if (q.restore_plan and s.o.plan != null) {
+                        const mode = s.o.engine.effectiveMode(s.scope);
+                        if (mode != .dont_ask and mode != .bypass_permissions) {
+                            s.o.engine.setMode(.plan) catch {};
+                        }
+                    }
+                },
+            }
+        }
         try s.record(firstText(user));
         if (s.o.args.replay_user_messages) {
             const content: json.Value = if (s.replay_string and user.len == 1 and user[0] == .text)
@@ -833,7 +858,16 @@ pub const Session = struct {
         const has_bypass = about.len > cut and about[about.len - 1] == .text and std.mem.eql(u8, about[about.len - 1].text.text, prompt.bypass_text);
         const before_bypass = if (has_bypass) about.len - 1 else about.len;
         try blocks.appendSlice(a, about[cut..before_bypass]);
-        const mention_input = if (started) |x| x.text else if (started_mcp != null) "" else if (user.len > 0 and user[user.len - 1] == .text) user[user.len - 1].text.text else "";
+        const mention_input = if (started) |x|
+            x.text
+        else if (started_goal) |x|
+            x.prompt
+        else if (started_mcp != null)
+            ""
+        else if (user.len > 0 and user[user.len - 1] == .text)
+            user[user.len - 1].text.text
+        else
+            "";
         const model_override = if (started) |x| x.skill.model else null;
         const attached = try s.collectAttachments(a, mention_input, model_override);
         try blocks.appendSlice(a, attached.blocks);
@@ -848,6 +882,8 @@ pub const Session = struct {
         if (has_bypass) try blocks.append(a, about[before_bypass]);
         for (try s.planReminders(a, true)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
         if (started) |x|
+            try blocks.append(a, .{ .text = .{ .text = x.metadata } })
+        else if (started_goal) |x|
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
         else if (started_mcp) |x|
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
@@ -867,7 +903,14 @@ pub const Session = struct {
         if (started_mcp) |x| {
             for (x.messages) |m| try messages.append(a, .{ .message = m, .synthetic = true });
         } else {
-            const more: ?[]const u8 = if (started) |x| x.text else if (command == .unknown) command.unknown else null;
+            const more: ?[]const u8 = if (started) |x|
+                x.text
+            else if (started_goal) |x|
+                x.prompt
+            else if (command == .unknown)
+                command.unknown
+            else
+                null;
             if (more) |text| {
                 const note = try a.dupe(Block, &.{.{ .text = .{ .text = text } }});
                 try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
@@ -881,6 +924,46 @@ pub const Session = struct {
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
         if (s.o.goal) |g| g.noteHumanInput();
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
+    }
+
+    /// Runs a synthetic kickoff prompt (e.g. from SDK `set_goal` / `resume_goal`)
+    /// without slash-command parsing, user replay, or `UserPromptSubmit` hooks.
+    pub fn submitSynthetic(s: *Session, text: []const u8) error{OutOfMemory}!void {
+        s.hopeless = false;
+        s.announce();
+        try s.begin();
+        if (s.takeInitialUserMessage()) |init_msg| {
+            const init_blocks = [_]Block{.{ .text = .{ .text = init_msg } }};
+            try s.submitWithImageMeta(&init_blocks, &.{});
+            if (s.failed or s.rt.root_cancel.requested()) return;
+            s.announce();
+        }
+        var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try s.record("");
+
+        var blocks: std.ArrayList(Block) = .empty;
+        try blocks.appendSlice(a, s.greeting);
+        s.greeting = &.{};
+        for (try s.o.hooks.drainAsync(a)) |t| try blocks.append(a, .{ .text = .{ .text = t } });
+        try s.ensureStartupInstructions();
+        const about = if (s.first) try s.context.wait(s, a) else &.{};
+        s.first = false;
+        const cut = @min(prompt.general_blocks, about.len);
+        try blocks.appendSlice(a, about[0..cut]);
+        for (try s.news(a)) |t| try blocks.append(a, .{ .text = .{ .text = t } });
+        try blocks.appendSlice(a, about[cut..]);
+        for (try s.planReminders(a, false)) |t| try blocks.append(a, .{ .text = .{ .text = t } });
+        try blocks.append(a, .{ .text = .{ .text = text } });
+
+        var messages: std.ArrayList(c.PendingInput) = .empty;
+        if (try s.taskReminder(a)) |t| {
+            const note = try a.dupe(Block, &.{.{ .text = .{ .text = t } }});
+            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+        }
+        try messages.append(a, .{ .message = .{ .role = .user, .blocks = blocks.items }, .synthetic = true });
+        try s.runTurn(messages.items, null);
     }
 
     /// Resolves `@file` and `@directory` references on a worker thread.
@@ -1429,8 +1512,10 @@ pub const Session = struct {
 
     fn runTurn(s: *Session, messages: []const c.PendingInput, overlay: ?c.QueryOverlay) error{OutOfMemory}!void {
         s.turn_running = true;
+        s.turn_finishing = false;
         defer {
             s.turn_running = false;
+            s.turn_finishing = false;
             if (!s.rt.root_cancel.requested() and !s.hopeless) if (s.o.cron) |cm| cm.poke();
         }
         s.turn_done = false;
@@ -1459,6 +1544,7 @@ pub const Session = struct {
     /// The result appears only once the conversation is on disk.
     fn onDone(ctx: *anyopaque, _: *Runtime, r: *const c.TurnResult) void {
         const s: *Session = @ptrCast(@alignCast(ctx));
+        s.turn_finishing = true;
         s.keep(r) catch {
             s.result = .{ .outcome = .err, .err = .{ .kind = .unknown, .message = "Out of memory." } };
         };

@@ -27,6 +27,12 @@ Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
 `CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`, and (with an SDK or
 `--permission-prompt-tool`) `EnterPlanMode` and `ExitPlanMode`.
 
+The `/goal` slash command works in `-p` and `stream-json` sessions (including
+after `--resume`): `/goal <objective> [--turns <number>]` (or `/goal set ...`)
+starts a persistent goal, `/goal` or `/goal status` shows its state, `/goal pause`
+pauses it, `/goal resume` reactivates a paused or blocked goal (extending an
+exhausted turn budget), and `/goal clear` removes it.
+
 `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, and the built-in
 `/loop` skill run session-only timers in long-lived `--input-format stream-json`
 and Agent SDK sessions. Cron fires that come due while a turn is running are
@@ -280,8 +286,10 @@ directory.
 
 An SDK starts one `zoder` process per session and talks to it over stdin and
 stdout. Turns, interrupts, permission callbacks, hooks, skills, agents, MCP
-servers with their sign-in (including servers inside the SDK program), and
-`resolve_model` work.
+servers with their sign-in (including servers inside the SDK program),
+`resolve_model`, and session goals (`goalMaxTurns` in `initialize`, `set_goal`,
+`set_goal_max_turns`, `get_goal`, `resume_goal`, `clear_goal`, and
+`goal_updated`/`goal_cleared` system events) work.
 
 Models come from `providers` in `~/.qoder/settings.json` or from
 `resolve_model`. The Qoder account that the SDKs ask for is not used, so

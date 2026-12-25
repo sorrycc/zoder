@@ -66,6 +66,41 @@ pub const Goal = struct {
     }
 };
 
+pub const GoalEvent = union(enum) {
+    updated: struct {
+        goal: Goal,
+        reason: ?[]const u8 = null,
+    },
+    cleared: struct {
+        goal_id: []const u8,
+        reason: ?[]const u8 = null,
+    },
+};
+
+/// Projects a Goal into the SDK wire snapshot shape (`SDKGoalSnapshot`).
+pub fn snapshotJson(a: Allocator, g: Goal) Allocator.Error!json.Value {
+    var obj = json.emptyObject();
+    try json.put(a, &obj, "id", .{ .string = g.id });
+    try json.put(a, &obj, "objective", .{ .string = g.objective });
+    try json.put(a, &obj, "status", .{ .string = g.status.wireName() });
+    try json.put(a, &obj, "turns_used", .{ .integer = @intCast(g.turns_used) });
+    if (g.max_turns) |mt| try json.put(a, &obj, "max_turns", .{ .integer = mt });
+    try json.put(a, &obj, "time_used_seconds", .{ .integer = @intCast(g.time_used_seconds) });
+    if (g.credits_budget) |cb| try json.put(a, &obj, "credits_budget", numberValue(cb));
+    if (g.credits_used) |cu| try json.put(a, &obj, "credits_used", numberValue(cu));
+    try json.put(a, &obj, "created_at", .{ .integer = g.created_at });
+    try json.put(a, &obj, "updated_at", .{ .integer = g.updated_at });
+    return obj;
+}
+
+fn numberValue(n: f64) json.Value {
+    const bound = @as(f64, @floatFromInt(max_safe_integer));
+    if (std.math.isFinite(n) and n == @trunc(n) and n >= -bound and n <= bound) {
+        return .{ .integer = @intFromFloat(n) };
+    }
+    return .{ .float = n };
+}
+
 pub fn isUnlimitedTurns(max_turns: i64) bool {
     return max_turns == unlimited_turns;
 }
@@ -97,6 +132,14 @@ pub fn validateMaxTurns(a: Allocator, max_turns: i64) Allocator.Error!?[]const u
     if (max_turns == unlimited_turns) return null;
     if (max_turns <= 0 or max_turns > max_safe_integer) {
         return try std.fmt.allocPrint(a, "Goal maxTurns must be a positive safe integer or -1, received {d}.", .{max_turns});
+    }
+    return null;
+}
+
+/// Validates that `credits_budget` is a positive finite number.
+pub fn validateCreditsBudget(a: Allocator, credits_budget: f64) Allocator.Error!?[]const u8 {
+    if (!std.math.isFinite(credits_budget) or credits_budget <= 0) {
+        return try std.fmt.allocPrint(a, "Goal creditsBudget must be a positive number, received {d}.", .{credits_budget});
     }
     return null;
 }

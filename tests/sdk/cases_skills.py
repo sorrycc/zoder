@@ -38,9 +38,9 @@ def test_allowlist(model):
     with s:
         first = s.frames_of_init
         equal(first["skills"], [{"name": "one", "description": "First", "argumentHint": "[x]"}])
-        equal([x["name"] for x in first["commands"]], ["compact", "one", "two"])
+        equal([x["name"] for x in first["commands"]], ["compact", "goal", "one", "two"])
         frame = next(f for f in s.frames if f["type"] == "system")
-        equal((frame["skills"], frame["slash_commands"]), (["one", "pack", "two"], ["compact", "one", "two"]))
+        equal((frame["skills"], frame["slash_commands"]), (["one", "pack", "two"], ["compact", "goal", "one", "two"]))
         s.user("go")
         equal(s.tool_result()["content"], "<tool_use_error>Skill \"two\" is not in this session's skills allowlist.</tool_use_error>")
         equal(s.tool_result()["content"], "Launching skill: one")
