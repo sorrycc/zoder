@@ -472,6 +472,9 @@ test "settings_validate: valid, invalid, legacy model, forbidden fields, qoder_u
         "https://a b/",
         "https://user:pass@a b/",
         "ftp://",
+        "file://a b/c",
+        "custom://user@/",
+        "custom://:80/",
         "\u{00A0}https://x.com/\u{00A0}",
         "${}",
     }) |invalid_url| {

@@ -287,7 +287,17 @@ fn isValidUnsupportedSchemeTail(a: Allocator, scheme: []const u8, after_colon: [
         std.mem.eql(u8, scheme, "wss") or
         std.mem.eql(u8, scheme, "file");
     if (is_special) {
-        if (std.mem.eql(u8, scheme, "file")) return true;
+        if (std.mem.eql(u8, scheme, "file")) {
+            if (after_colon.len < 2 or !isSlash(after_colon[0]) or !isSlash(after_colon[1])) return true;
+            const rest = after_colon[2..];
+            if (rest.len == 0 or isSlash(rest[0]) or rest[0] == '?' or rest[0] == '#') return true;
+            const host_end = std.mem.findAny(u8, rest, "/\\?#") orelse rest.len;
+            const host = rest[0..host_end];
+            if (host.len == 2 and std.ascii.isAlphabetic(host[0]) and (host[1] == ':' or host[1] == '|')) return true;
+            const parsed_host = try parseHost(a, host) orelse return false;
+            if (parsed_host.ptr != host.ptr) a.free(parsed_host);
+            return true;
+        }
         var rest = after_colon;
         while (rest.len > 0 and isSlash(rest[0])) rest = rest[1..];
         const auth_end = std.mem.findAny(u8, rest, "/\\?#") orelse rest.len;
@@ -311,14 +321,16 @@ fn isValidUnsupportedSchemeTail(a: Allocator, scheme: []const u8, after_colon: [
         const auth_rest = after_colon[2..];
         const auth_end = std.mem.findAny(u8, auth_rest, "/?#") orelse auth_rest.len;
         const auth = auth_rest[0..auth_end];
-        const hostport = if (std.mem.findScalarLast(u8, auth, '@')) |at| auth[at + 1 ..] else auth;
-        if (hostport.len == 0) return true;
+        const at_idx = std.mem.findScalarLast(u8, auth, '@');
+        const hostport = if (at_idx) |at| auth[at + 1 ..] else auth;
+        if (hostport.len == 0) return at_idx == null;
         if (hostport[0] == '[') {
             const close = std.mem.findScalar(u8, hostport, ']') orelse return false;
             if (parseOptionalPort(hostport[close + 1 ..], false) == null) return false;
             return parseIpv6(hostport[1..close]) != null;
         }
         const port_at = std.mem.findScalar(u8, hostport, ':') orelse hostport.len;
+        if (port_at == 0) return false;
         if (parseOptionalPort(hostport[port_at..], false) == null) return false;
         for (hostport[0..port_at]) |b| {
             if (isForbiddenOpaqueHostByte(b)) return false;
@@ -772,6 +784,27 @@ test "web_url: normalizes spaces, non-ASCII path/query, and IDNA hostnames" {
     const empty_creds = (try parseDetailedWithOptions(a, "https://:@example.com/#", .{ .allow_credentials = true })).ok;
     try testing.expect(!empty_creds.has_credentials and !empty_creds.has_fragment);
     try testing.expect((try parseDetailedWithOptions(a, "https://user:pass@a b/", .{ .allow_credentials = true })) == .invalid);
+    for ([_][]const u8{
+        "file://a b/c",
+        "file://example.com:80/a",
+        "file://user@localhost/a",
+        "file://[::1/",
+        "custom://user@/",
+        "custom://@/",
+        "custom://:80/",
+        "custom://:/",
+    }) |bad_non_http| {
+        try testing.expect((try parseDetailed(a, bad_non_http)) == .invalid);
+    }
+    for ([_][]const u8{
+        "file:///",
+        "file://localhost/etc/hosts",
+        "file://C:/a",
+        "custom://",
+        "custom://host:/",
+    }) |ok_non_http| {
+        try testing.expect((try parseDetailed(a, ok_non_http)) == .unsupported_scheme);
+    }
 
     const long_host = "https://" ++ @as([std.Io.net.HostName.max_len + 1]u8, @splat('a')) ++ ".com/";
     for ([_][]const u8{

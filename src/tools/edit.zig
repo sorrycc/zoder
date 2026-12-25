@@ -175,7 +175,7 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     };
     if (old.not_text) |why| return prepProblem(a, true, "{s}", .{try why.refusal(a)});
     if (wanted.len == 0) {
-        if (util.trimSpace(old.content).len > 0) {
+        if (util.trimJsSpace(old.content).len > 0) {
             const raw = try std.fmt.allocPrint(a, "File already exists, cannot create: {s}", .{s.path});
             return xmlProblem(a, false, "Cannot create new file - file already exists.", raw);
         }
@@ -556,6 +556,16 @@ test "edit: preserves CRLF in new_string, matches CRLF old_string, and keeps rea
     remember(&s, &res);
     try std.testing.expect(!res.is_error);
     try std.testing.expectEqualStrings("a\r\nB\nc\n", try tmp.dir.readFileAlloc(io, "lf_convert.txt", a, .limited(4096)));
+
+    // 4. Existing file containing only JS Unicode whitespace is treated as empty when old_string is "".
+    try tmp.dir.writeFile(io, .{ .sub_path = "uws_empty.txt", .data = "\u{00A0}\u{3000}\n" });
+    const uws_path = try std.fs.path.join(a, &.{ root, "uws_empty.txt" });
+    call.input = try json.object(a, .{ .file_path = uws_path, .old_string = "", .new_string = "fresh\n" });
+    s = state(&host, &call);
+    res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expectEqualStrings("fresh\n", try tmp.dir.readFileAlloc(io, "uws_empty.txt", a, .limited(4096)));
 }
 
 test "edit: validates .qoder/settings*.json and allows repairing already-invalid files" {
