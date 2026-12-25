@@ -13,11 +13,24 @@ const Manager = @import("cron/manager.zig").Manager;
 const manager_mod = @import("cron/manager.zig");
 const Allocator = std.mem.Allocator;
 
+const create_validation_schema_json =
+    \\{"type":"object","properties":{"cron":{"type":"string"},"prompt":{"type":"string"},"recurring":{"type":"boolean"},"durable":{"type":"boolean"},"permanent":{"type":"boolean"},"expiresDays":{"type":"number"},"maxTurns":{"type":"number"},"maxCredits":{"type":"number"}},"required":["cron","prompt"],"additionalProperties":true}
+;
+
+const wakeup_validation_schema_json =
+    \\{"type":"object","properties":{"delaySeconds":{"type":"number"},"reason":{"type":"string"},"maxTurns":{"type":"number"},"maxCredits":{"type":"number"},"prompt":{"type":"string"},"stop":{"type":"boolean"}},"required":[],"additionalProperties":true}
+;
+
 pub const CronTools = struct {
     manager: *Manager,
 
     pub fn createTool(t: *CronTools, arena: Allocator) Allocator.Error!c.Tool {
-        return .{ .ptr = t, .spec = try Host.spec(arena, "CronCreate"), .vtable = &create_vtable };
+        return .{
+            .ptr = t,
+            .spec = try Host.spec(arena, "CronCreate"),
+            .validation_schema = json.parseBorrowedOrNull(arena, create_validation_schema_json) orelse return error.OutOfMemory,
+            .vtable = &create_vtable,
+        };
     }
 
     pub fn deleteTool(t: *CronTools, arena: Allocator) Allocator.Error!c.Tool {
@@ -29,7 +42,12 @@ pub const CronTools = struct {
     }
 
     pub fn wakeupTool(t: *CronTools, arena: Allocator) Allocator.Error!c.Tool {
-        return .{ .ptr = t, .spec = try Host.spec(arena, "ScheduleWakeup"), .vtable = &wakeup_vtable };
+        return .{
+            .ptr = t,
+            .spec = try Host.spec(arena, "ScheduleWakeup"),
+            .validation_schema = json.parseBorrowedOrNull(arena, wakeup_validation_schema_json) orelse return error.OutOfMemory,
+            .vtable = &wakeup_vtable,
+        };
     }
 };
 
@@ -229,7 +247,7 @@ fn execCreate(t: *CronTools, a: Allocator, in: json.Value) Allocator.Error!c.Too
     }
 
     if (t.manager.listTasks().len >= manager_mod.max_jobs) {
-        return Host.failed(a, true, "Too many scheduled jobs (max {d}).", .{manager_mod.max_jobs});
+        return Host.failed(a, true, "Too many scheduled jobs (max {d}). Cancel one first.", .{manager_mod.max_jobs});
     }
 
     if (!t.manager.can_fire_timers) {
@@ -473,4 +491,14 @@ test "cron tools: create, list, delete, validation, and refusals" {
     try testing.expect(p_wk.is_error and std.mem.find(u8, p_wk.content.string, "plain -p mode") != null);
     const p_stop = try execWakeup(&tools, a, try json.parse(a, "{\"stop\":true}"));
     try testing.expect(!p_stop.is_error);
+
+    // Exceeding max_jobs reports "Cancel one first." matching QC.
+    m.can_fire_timers = true;
+    while (m.listTasks().len < manager_mod.max_jobs) {
+        const added = try execCreate(&tools, a, try json.parse(a, "{\"cron\":\"*/5 * * * *\",\"prompt\":\"fill\"}"));
+        try testing.expect(!added.is_error);
+    }
+    const overflow = try execCreate(&tools, a, try json.parse(a, "{\"cron\":\"*/5 * * * *\",\"prompt\":\"one too many\"}"));
+    try testing.expect(overflow.is_error);
+    try testing.expectEqualStrings("Error: Too many scheduled jobs (max 50). Cancel one first.", overflow.content.string);
 }

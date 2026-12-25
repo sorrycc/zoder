@@ -277,6 +277,7 @@ pub const Session = struct {
         if (o.cron) |cm| {
             cm.is_busy = .{ .ptr = s, .func = cronBusy };
             cm.deliver = .{ .ptr = s, .func = cronDeliver };
+            cm.get_cwd = .{ .ptr = s, .func = cronCwd };
         }
         o.agents.used = .{ .ptr = s, .func = agentUsed };
         s.showAgents(o.args.include_partial_messages, o.args.forward_subagent_text);
@@ -289,6 +290,7 @@ pub const Session = struct {
             cm.stop();
             cm.is_busy = null;
             cm.deliver = null;
+            cm.get_cwd = null;
         }
         if (s.o.goal) |g| g.dispose();
         s.o.engine.on_mode_change = null;
@@ -1399,6 +1401,11 @@ pub const Session = struct {
         const s: *Session = @ptrCast(@alignCast(ptr));
         const main = s.o.tasks.main_input orelse return;
         main.push(main.ptr, .{ .target_agent_id = null, .text = text, .origin = .cron }) catch {};
+    }
+
+    fn cronCwd(ptr: *const anyopaque) []const u8 {
+        const s: *const Session = @ptrCast(@alignCast(ptr));
+        return s.scope.cwd;
     }
 
     fn goalContinuationCap(s: *const Session) u32 {

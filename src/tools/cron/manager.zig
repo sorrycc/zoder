@@ -84,6 +84,8 @@ pub const Manager = struct {
     is_busy: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque) bool } = null,
     /// Delivers a fired prompt to the owning session's input queue.
     deliver: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, text: []const u8) void } = null,
+    /// Returns the live session working directory (follows EnterWorktree/ExitWorktree).
+    get_cwd: ?struct { ptr: *const anyopaque, func: *const fn (*const anyopaque) []const u8 } = null,
 
     /// Test-only clock override. Null uses wall clock (`Io.Clock.real`).
     clock: ?struct { ptr: ?*anyopaque = null, now_ms: *const fn (?*anyopaque) i64 } = null,
@@ -348,7 +350,7 @@ pub const Manager = struct {
             if (t.max_turns) |limit| if (t.fire_count >= limit) {
                 const msg = std.fmt.allocPrint(
                     a,
-                    "Scheduled task {s} stopped: it used {d} of {d} turns. The task has been removed and will not fire again. Do not recreate it unless the user asks; report the stop instead.",
+                    "Scheduled task {s} stopped: it used {d} of {d} turns. The task has been removed and will not fire again. Do not recreate it unless the user asks; report the stop instead, and mention that a new limit can be set with /loop --max-turns.",
                     .{ &t.id, t.fire_count, limit },
                 ) catch "";
                 if (msg.len > 0) m.emit(msg);
@@ -408,7 +410,7 @@ pub const Manager = struct {
             _ = m.cancelWakeup();
             const msg = try std.fmt.allocPrint(
                 a,
-                "Loop stopped: it used {d} of {d} turns. The dynamic loop has been cancelled and will not wake again. Do not reschedule it unless the user asks; report the stop instead.",
+                "Loop stopped: it used {d} of {d} turns. The dynamic loop has been cancelled and will not wake again. Do not reschedule it unless the user asks; report the stop instead, and mention that a new limit can be set with /loop --max-turns.",
                 .{ used, limit },
             );
             m.emit(msg);
@@ -423,20 +425,20 @@ pub const Manager = struct {
 
     const LoopMd = struct { content: []const u8, truncated: bool, hash: [32]u8 };
 
+    fn activeCwd(m: *const Manager) []const u8 {
+        return if (m.get_cwd) |g| g.func(g.ptr) else m.cwd;
+    }
+
     fn readLoopMd(m: *const Manager, a: Allocator) Allocator.Error!?LoopMd {
-        if (m.cwd.len == 0) return null;
-        const path = try std.fs.path.join(a, &.{ m.cwd, m.config_dir_name, "loop.md" });
+        const dir = m.activeCwd();
+        if (dir.len == 0) return null;
+        const path = try std.fs.path.join(a, &.{ dir, m.config_dir_name, "loop.md" });
         const st = Io.Dir.cwd().statFile(m.rt.io, path, .{}) catch return null;
         if (st.kind != .file) return null;
         var f = Io.Dir.cwd().openFile(m.rt.io, path, .{}) catch return null;
         defer f.close(m.rt.io);
         var buf: [max_loop_md_bytes + 1]u8 = undefined;
-        var total: usize = 0;
-        while (total < buf.len) {
-            const n = f.readStreaming(m.rt.io, &.{buf[total..]}) catch return null;
-            if (n == 0) break;
-            total += n;
-        }
+        const total = f.readPositionalAll(m.rt.io, &buf, 0) catch return null;
         const truncated = total > max_loop_md_bytes;
         const slice = if (truncated) util.cutUtf8(buf[0..total], max_loop_md_bytes) else buf[0..total];
         const content = try a.dupe(u8, slice);
@@ -611,6 +613,8 @@ test "cron manager: one-shot, recurring, expiry, maxTurns, and busy deferral" {
     m.tick();
     try testing.expectEqual(@as(usize, 4), sink.messages.items.len);
     try testing.expect(std.mem.find(u8, sink.messages.items[3], "stopped: it used 2 of 2 turns") != null);
+    try testing.expect(std.mem.find(u8, sink.messages.items[3], "/loop --max-turns") != null);
+    try testing.expect(std.mem.find(u8, sink.messages.items[3], "--max-credits") == null);
     try testing.expectEqual(@as(usize, 0), m.listTasks().len);
 
     // Expiry: recurring task ages out after 7 days; permanent task does not.
@@ -663,6 +667,8 @@ test "cron manager: wakeup clamping, sticky maxTurns, stop, and autonomous senti
     m.tick();
     try testing.expectEqual(@as(usize, 3), sink.messages.items.len);
     try testing.expect(std.mem.find(u8, sink.messages.items[2], "Loop stopped: it used 2 of 2 turns") != null);
+    try testing.expect(std.mem.find(u8, sink.messages.items[2], "/loop --max-turns") != null);
+    try testing.expect(std.mem.find(u8, sink.messages.items[2], "--max-credits") == null);
     try testing.expectEqual(@as(?u32, null), m.wakeup_max_turns);
 
     // cancelWakeup reports true when pending and false when idle.
@@ -670,4 +676,72 @@ test "cron manager: wakeup clamping, sticky maxTurns, stop, and autonomous senti
     try testing.expect(m.cancelWakeup());
     try testing.expect(!m.cancelWakeup());
     try testing.expectEqual(@as(?u32, null), m.wakeup_max_turns);
+}
+
+test "cron manager: loop.md follows live working directory across worktree switches" {
+    const t: Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.rt.io, ".", a);
+    const main_dir = try std.fs.path.join(a, &.{ root, "main" });
+    const wt_dir = try std.fs.path.join(a, &.{ root, "wt" });
+    try util.writeFile(t.rt.io, try std.fs.path.join(a, &.{ main_dir, ".qoder", "loop.md" }), "- main task\n");
+    try util.writeFile(t.rt.io, try std.fs.path.join(a, &.{ wt_dir, ".qoder", "loop.md" }), "- worktree task\n");
+
+    const CwdBox = struct {
+        dir: []const u8,
+        fn read(ptr: *const anyopaque) []const u8 {
+            return @as(*const @This(), @ptrCast(@alignCast(ptr))).dir;
+        }
+    };
+    var cwd_box: CwdBox = .{ .dir = main_dir };
+    var clk: FakeClock = .{ .now = 1_750_000_000_000 };
+    var sink: Sink = .{ .gpa = testing.allocator };
+    defer sink.deinit();
+
+    var m = Manager.init(t.rt, main_dir, ".qoder", true);
+    defer m.deinit();
+    m.clock = .{ .ptr = &clk, .now_ms = FakeClock.read };
+    m.is_busy = .{ .ptr = &sink, .func = Sink.busy };
+    m.deliver = .{ .ptr = &sink, .func = Sink.push };
+    m.get_cwd = .{ .ptr = &cwd_box, .func = CwdBox.read };
+    m.jitter = .{ .recurring_frac = 0, .recurring_cap_ms = 0, .one_shot_max_ms = 0, .one_shot_floor_ms = 0, .one_shot_minute_mod = 0, .recurring_max_age_ms = 7 * parser.ms_per_day };
+
+    // Cron sentinel reads from main checkout first, sends reminder when unchanged, then follows switch into worktree.
+    const cid = try m.addTask("* * * * *", "<<loop.md>>", .{ .recurring = true });
+    clk.now += 2 * parser.ms_per_minute;
+    m.tick();
+    try testing.expectEqual(@as(usize, 1), sink.messages.items.len);
+    try testing.expect(std.mem.find(u8, sink.messages.items[0], "- main task") != null);
+
+    clk.now += 2 * parser.ms_per_minute;
+    m.tick();
+    try testing.expectEqual(@as(usize, 2), sink.messages.items.len);
+    try testing.expect(std.mem.find(u8, sink.messages.items[1], "Reminder: continue working through the loop.md tasks") != null);
+
+    cwd_box.dir = wt_dir;
+    clk.now += 2 * parser.ms_per_minute;
+    m.tick();
+    try testing.expectEqual(@as(usize, 3), sink.messages.items.len);
+    try testing.expect(std.mem.find(u8, sink.messages.items[2], "- worktree task") != null);
+    try testing.expect(m.removeTask(&cid));
+
+    // Wakeup reads from worktree while inside, then returns to main after exit.
+    _ = try m.scheduleWakeup(60_000, "<<loop.md-dynamic>>", "wt", null);
+    clk.now += 60_000;
+    m.tick();
+    try testing.expectEqual(@as(usize, 4), sink.messages.items.len);
+    try testing.expect(std.mem.find(u8, sink.messages.items[3], "- worktree task") != null);
+
+    cwd_box.dir = main_dir;
+    _ = try m.scheduleWakeup(60_000, "<<loop.md-dynamic>>", "main", null);
+    clk.now += 60_000;
+    m.tick();
+    try testing.expectEqual(@as(usize, 5), sink.messages.items.len);
+    try testing.expect(std.mem.find(u8, sink.messages.items[4], "- main task") != null);
 }

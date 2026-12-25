@@ -11,6 +11,7 @@ const ToolHost = @import("../tools/Host.zig");
 const model_errors = @import("../tools/model_errors.zig");
 const body = @import("body.zig");
 const listing = @import("listing.zig");
+const loop_skill = @import("loop.zig");
 const Catalog = @import("Catalog.zig");
 const Skill = Catalog.Skill;
 const Allocator = std.mem.Allocator;
@@ -105,6 +106,10 @@ fn check(s: *SkillTool, call: *c.ToolCall) Allocator.Error!?c.ToolResult {
     const a = call.arena;
     const name = json.str(call.input, "skill");
     const skill = s.catalog.get(name) orelse {
+        const trimmed = std.mem.trimStart(u8, util.trimSpace(name), "/");
+        if (!s.catalog.scheduling_enabled and std.ascii.eqlIgnoreCase(trimmed, loop_skill.skill_name)) {
+            return failure(call, loop_skill.plain_print_refusal, false);
+        }
         const raw = try s.catalog.notFound(a, name, isMain(call));
         const requested = try listing.oneLine(a, util.trimSpace(name));
         const model_msg = try std.fmt.allocPrint(a, "Unknown skill: {s}", .{requested});

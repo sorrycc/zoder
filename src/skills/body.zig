@@ -12,6 +12,7 @@ const bash = @import("../tools/bash.zig");
 const Process = @import("../tools/shell/process.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Skill = @import("loader.zig").Skill;
+const loop_skill = @import("loop.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -33,6 +34,8 @@ pub const Host = struct {
     config_dir_name: []const u8,
     /// The user configuration root.
     user_root: []const u8,
+    /// Hard deadline passed to Monitor in dynamic `/loop` prompts.
+    monitor_timeout_ms: u64 = 1_800_000,
 };
 
 /// The text is valid during the call.
@@ -51,20 +54,27 @@ pub fn render(h: *const Host, scope: *c.Scope, skill: *const Skill, args: ?[]con
     r.* = .{ .h = h, .scope = scope, .skill = skill, .arena = .init(gpa), .cancel = cancel, .cont = cont };
     errdefer r.arena.deinit();
     const a = r.arena.allocator();
-    r.text = try substitute(a, skill, args orelse "", .{ .session_id = scope.session_id, .config_dir_name = h.config_dir_name, .user_root = h.user_root });
-    const found = try commands(a, r.text);
-    if (h.no_shell and skill.source != .builtin) {
-        const texts = try a.alloc([]const u8, found.len);
-        @memset(texts, disabled_text);
-        r.text = try replaced(a, r.text, found, texts);
-    } else if (found.len > 0 and std.mem.eql(u8, skill.shell, "powershell")) {
-        // Bash would make something else of them.
-        r.failed = "The shell commands of this skill are written for PowerShell, which is not supported.";
-    } else if (found.len > max_commands) {
-        r.failed = "The skill has too many shell commands.";
+    if (skill.dynamic) |kind| switch (kind) {
+        .loop => switch (try loop_skill.render(a, h.rt.io, scope.cwd, h.config_dir_name, h.monitor_timeout_ms, args orelse "")) {
+            .ok => |text| r.text = text,
+            .failed => |why| r.failed = why,
+        },
     } else {
-        r.commands = try a.alloc(Command, found.len);
-        for (r.commands, found) |*x, p| x.* = .{ .r = r, .place = p, .call = undefined };
+        r.text = try substitute(a, skill, args orelse "", .{ .session_id = scope.session_id, .config_dir_name = h.config_dir_name, .user_root = h.user_root });
+        const found = try commands(a, r.text);
+        if (h.no_shell and skill.source != .builtin) {
+            const texts = try a.alloc([]const u8, found.len);
+            @memset(texts, disabled_text);
+            r.text = try replaced(a, r.text, found, texts);
+        } else if (found.len > 0 and std.mem.eql(u8, skill.shell, "powershell")) {
+            // Bash would make something else of them.
+            r.failed = "The shell commands of this skill are written for PowerShell, which is not supported.";
+        } else if (found.len > max_commands) {
+            r.failed = "The skill has too many shell commands.";
+        } else {
+            r.commands = try a.alloc(Command, found.len);
+            for (r.commands, found) |*x, p| x.* = .{ .r = r, .place = p, .call = undefined };
+        }
     }
     scope.retain();
     r.open = 1;

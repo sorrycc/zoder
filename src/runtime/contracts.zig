@@ -856,6 +856,13 @@ pub const HookCont = struct {
 
 // ---- session ----------------------------------------------------------------
 
+pub const PlanAttachmentEvent = struct {
+    kind: enum { exit, active, reentry },
+    plan_file_path: []const u8 = "",
+    /// UUID of the nearest preceding non-link entry on the active chain, or null.
+    after_uuid: ?Uuid = null,
+};
+
 pub const Entry = struct {
     uuid: Uuid,
     parent: ?Uuid,
@@ -865,6 +872,7 @@ pub const Entry = struct {
 
     pub const Meta = struct {
         synthetic: bool = false,
+        forked: bool = false,
         kind: enum { message, compact_boundary, compact_summary } = .message,
         /// `tool_use_result` of each block; empty when there is none.
         structured: []const ?json.Value = &.{},

@@ -27,12 +27,17 @@ Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
 `CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`, and (with an SDK or
 `--permission-prompt-tool`) `EnterPlanMode` and `ExitPlanMode`.
 
-`CronCreate`, `CronDelete`, `CronList`, and `ScheduleWakeup` run session-only
-timers in long-lived `--input-format stream-json` and Agent SDK sessions,
-starting a turn when idle and waiting while a turn is running. In plain `-p`
-mode (which exits when the turn finishes), `CronCreate` and `ScheduleWakeup`
-(other than `stop: true`) return an error instead of promising a timer that
-cannot fire. `durable: true` and `maxCredits` are refused with an error.
+`CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, and the built-in
+`/loop` skill run session-only timers in long-lived `--input-format stream-json`
+and Agent SDK sessions. Cron fires that come due while a turn is running are
+deferred until idle and merged into one fire, and a wakeup waits until the turn
+finishes instead of interrupting it. In a worktree session, `.qoder/loop.md` is
+read from the active worktree directory. In plain `-p` mode (which exits when
+the turn finishes), `CronCreate`, `ScheduleWakeup` (other than `stop: true`),
+and `/loop` return an error instead of promising a timer that cannot fire.
+`durable: true` (and `/loop --durable`, `--permanent`, `-p`) and `maxCredits`
+(and `/loop --max-credits`) are omitted from tool schemas and refused with an
+error.
 
 `Monitor` watches a long-running shell command and sends stdout lines as
 task-notification events (with batching, rate limiting, and a hard timeout cap
@@ -45,7 +50,10 @@ With `--permission-mode plan` (or `general.defaultPermissionMode: "plan"`),
 project files cannot be modified, and non-read-only commands, non-read-only MCP
 tools and `Agent` are refused even when allow rules or `--allowed-tools` name
 them. Only the session plan file below `~/.qoder/plans/` may be written.
-`--yolo` overrides `--permission-mode plan`.
+`--yolo` overrides `--permission-mode plan`. On `ExitPlanMode`, if the
+approved `permissionMode` is unsupported or disabled, `zoder` reports the
+warning in the tool result and on stderr and falls back without granting more
+than was approved.
 
 ## Data directories
 
@@ -156,6 +164,8 @@ blocking events instead of letting guarded calls through.
 ## Skills
 
 Skills are loaded from `SKILL.md` files in `.qoder/skills`, matching qodercli.
+Built-in skills include `agent-creator`, `skill-creator`, `hook-config`, and
+(in `--input-format stream-json` and Agent SDK sessions) `loop`.
 
 A skill with `context: fork` runs in an agent of its own, and only its answer
 comes back. When you start it with `/name`, that answer is the result.

@@ -24,11 +24,14 @@ const confirmation_fields = [_][]const u8{
     "permissionMode",
 };
 
+pub const Warn = struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void };
+
 pub const PlanTools = struct {
     rt: *c.Runtime,
     engine: *Engine,
     plan: *plan_mod.PlanState,
     goal: ?*GoalManager = null,
+    warn: ?Warn = null,
 
     pub fn enterTool(t: *PlanTools, arena: Allocator) Allocator.Error!c.Tool {
         return .{
@@ -220,6 +223,14 @@ fn parseRequestedMode(raw: []const u8) ?c.PermissionMode {
     return null;
 }
 
+/// Picks a fallback mode when the requested approval mode cannot be applied,
+/// never granting more permissions than were approved.
+fn safeFallbackMode(pre: c.PermissionMode, requested: ?c.PermissionMode) c.PermissionMode {
+    if (pre == .dont_ask) return .dont_ask;
+    if (requested == .bypass_permissions and pre == .accept_edits) return .accept_edits;
+    return .default;
+}
+
 fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
     const a = call.arena;
     const plan_path = try t.plan.planFilePath(a, t.rt.io);
@@ -256,12 +267,48 @@ fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
     t.plan.exit();
     try t.plan.setApprovedPlanPath(plan_path);
 
-    const requested_mode = parseRequestedMode(json.str(call.input, "permissionMode"));
-    t.engine.exitPlanMode(requested_mode) catch {
-        // Requested mode is restricted/unsupported (e.g. disabled yolo or auto);
-        // exit plan mode cleanly back to the prior mode (or default if restricted).
+    const pre_mode = t.engine.pre_plan_mode;
+    const raw_mode_val = json.get(call.input, "permissionMode");
+    var raw_mode: []const u8 = "";
+    var mode_error: ?[]const u8 = null;
+    if (raw_mode_val == null or raw_mode_val.? == .null) {
         t.engine.exitPlanMode(null) catch unreachable;
-    };
+    } else if (raw_mode_val.? == .string) {
+        raw_mode = util.trimSpace(raw_mode_val.?.string);
+        if (raw_mode.len == 0) {
+            mode_error = "Permission mode cannot be empty";
+            t.engine.exitPlanMode(safeFallbackMode(pre_mode, null)) catch unreachable;
+        } else if (parseRequestedMode(raw_mode)) |requested_mode| {
+            t.engine.exitPlanMode(requested_mode) catch |err| {
+                mode_error = switch (err) {
+                    error.UnsupportedMode => try std.fmt.allocPrint(a, "Permission mode \"{s}\" is not supported by headless qodercli", .{raw_mode}),
+                    error.Disabled => Engine.disabled_text,
+                };
+                t.engine.exitPlanMode(safeFallbackMode(pre_mode, requested_mode)) catch unreachable;
+            };
+        } else {
+            mode_error = try std.fmt.allocPrint(a, "Unknown permission mode \"{s}\"", .{raw_mode});
+            t.engine.exitPlanMode(safeFallbackMode(pre_mode, null)) catch unreachable;
+        }
+    } else {
+        raw_mode = try json.stringify(a, raw_mode_val.?);
+        mode_error = try std.fmt.allocPrint(a, "Invalid permission mode {s}", .{raw_mode});
+        t.engine.exitPlanMode(safeFallbackMode(pre_mode, null)) catch unreachable;
+    }
+
+    const effective_mode = t.engine.mode.wireName();
+    const mode_warning: []const u8 = if (mode_error) |err_msg| blk: {
+        const line = try std.fmt.allocPrint(
+            a,
+            "Failed to switch permission mode to \"{s}\": {s}. Continuing in \"{s}\" mode.",
+            .{ raw_mode, err_msg, effective_mode },
+        );
+        if (t.warn) |w| {
+            const stderr_msg = try std.fmt.allocPrint(a, "Warning: [ExitPlanMode] {s}", .{line});
+            w.func(w.ptr, stderr_msg);
+        }
+        break :blk try std.fmt.allocPrint(a, "\n\nWarning: {s}", .{line});
+    } else "";
 
     if (json.boolean(call.input, "startGoal")) {
         if (t.goal) |mgr| {
@@ -272,14 +319,21 @@ fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
 
     const edited = json.boolean(call.input, "planWasEdited");
     if (plan_content.len == 0) {
+        const llm = try std.fmt.allocPrint(
+            a,
+            "User has approved exiting plan mode. You can now proceed.{s}",
+            .{mode_warning},
+        );
         return .{
-            .content = .{ .string = "User has approved exiting plan mode. You can now proceed." },
+            .content = .{ .string = llm },
             .structured = try json.object(a, .{
                 .plan = @as(?[]const u8, null),
                 .isAgent = false,
                 .status = "approved",
                 .filePath = plan_path,
                 .planWasEdited = @as(?bool, if (json.get(call.input, "planWasEdited") != null) edited else null),
+                .permissionModeError = mode_error,
+                .effectivePermissionMode = @as(?[]const u8, if (mode_error != null) effective_mode else null),
             }),
         };
     }
@@ -291,8 +345,8 @@ fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
             "Start with updating your todo list if applicable.\n\n" ++
             "Your plan has been saved to: {s}\n" ++
             "You can refer back to it if needed during implementation.\n\n" ++
-            "{s}\n{s}",
-        .{ plan_path, header, plan_content },
+            "{s}\n{s}{s}",
+        .{ plan_path, header, plan_content, mode_warning },
     );
     return .{
         .content = .{ .string = llm },
@@ -302,6 +356,8 @@ fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
             .status = "approved",
             .filePath = plan_path,
             .planWasEdited = @as(?bool, if (json.get(call.input, "planWasEdited") != null) edited else null),
+            .permissionModeError = mode_error,
+            .effectivePermissionMode = @as(?[]const u8, if (mode_error != null) effective_mode else null),
         }),
     };
 }
@@ -424,4 +480,184 @@ test "plan_mode tools: strip forged confirmation fields and approve/reject exit"
     try testing.expectEqual(c.PermissionMode.accept_edits, engine.mode);
     try testing.expect(std.mem.find(u8, cap.got.?.content.string, "# Fix sum.js") != null);
     try testing.expectEqualStrings("approved", json.str(cap.got.?.structured.?, "status"));
+    try testing.expect(json.get(cap.got.?.structured.?, "permissionModeError") == null);
+}
+
+test "plan_mode tools: ExitPlanMode reports unavailable permissionMode without over-granting" {
+    const env: c.Runtime.Testing = try .init();
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(env.rt.io, ".", a);
+    const data: @import("../config/paths.zig").DataPaths = .{ .root = root, .project = try std.fs.path.join(a, &.{ root, "p" }) };
+    const view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(env.rt, .{ .session_id = "s1", .cwd = root, .tools = &view });
+    defer scope.release();
+
+    const Capture = struct {
+        got: ?c.ToolResult = null,
+        warnings: std.ArrayList([]const u8) = .empty,
+        a: Allocator,
+        fn on(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx))).got = r.?.*;
+        }
+        fn warn(ctx: *anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.warnings.append(self.a, self.a.dupe(u8, text) catch return) catch {};
+        }
+    };
+
+    // Case 1: pre-plan mode was bypassPermissions; requesting unsupported "auto" must NOT restore bypassPermissions.
+    {
+        const empty_settings: @import("../config/settings.zig").Settings = .{
+            .merged = json.emptyObject(),
+            .layers = .initFill(json.emptyObject()),
+            .warnings = &.{},
+        };
+        const engine = try Engine.init(env.rt, .{
+            .settings = empty_settings,
+            .home = root,
+            .data = data,
+            .config_dir_name = ".qoder",
+            .mode = .bypass_permissions,
+        });
+        defer engine.deinit();
+        var plan = try plan_mod.PlanState.init(testing.allocator, try data.plansDir(a), .control);
+        defer plan.deinit();
+        try plan.setSlug("calm-cove-otter");
+        plan.enter();
+        try engine.setMode(.plan);
+
+        var cap: Capture = .{ .a = a };
+        var tools: PlanTools = .{ .rt = env.rt, .engine = engine, .plan = &plan, .warn = .{ .ptr = &cap, .func = Capture.warn } };
+        const exit_t = try tools.exitTool(a);
+
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "c1",
+            .name = "ExitPlanMode",
+            .input = try json.object(a, .{ .approved = true, .permissionMode = "auto" }),
+            .approved_by_host = true,
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &env.rt.root_cancel,
+        };
+        exit_t.vtable.run(exit_t.ptr, &call, .{ .ctx = &cap, .func = Capture.on });
+        try testing.expect(!plan.active);
+        try testing.expectEqual(c.PermissionMode.default, engine.mode);
+        try testing.expect(std.mem.find(u8, cap.got.?.content.string, "Failed to switch permission mode to \"auto\"") != null);
+        try testing.expect(std.mem.find(u8, cap.got.?.content.string, "Continuing in \"default\" mode.") != null);
+        try testing.expectEqualStrings("default", json.str(cap.got.?.structured.?, "effectivePermissionMode"));
+        try testing.expect(json.str(cap.got.?.structured.?, "permissionModeError").len > 0);
+        try testing.expectEqual(@as(usize, 1), cap.warnings.items.len);
+    }
+
+    // Case 2: pre-plan mode was acceptEdits; requesting disabled bypassPermissions reports error and stays in acceptEdits (<= approved).
+    {
+        const disabled_json = try json.parse(a, "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}");
+        const settings: @import("../config/settings.zig").Settings = .{
+            .merged = disabled_json,
+            .layers = .initFill(json.emptyObject()),
+            .warnings = &.{},
+        };
+        const engine = try Engine.init(env.rt, .{
+            .settings = settings,
+            .home = root,
+            .data = data,
+            .config_dir_name = ".qoder",
+            .mode = .accept_edits,
+        });
+        defer engine.deinit();
+        var plan = try plan_mod.PlanState.init(testing.allocator, try data.plansDir(a), .control);
+        defer plan.deinit();
+        try plan.setSlug("amber-brook-fox");
+        plan.enter();
+        try engine.setMode(.plan);
+
+        var cap: Capture = .{ .a = a };
+        var tools: PlanTools = .{ .rt = env.rt, .engine = engine, .plan = &plan, .warn = .{ .ptr = &cap, .func = Capture.warn } };
+        const exit_t = try tools.exitTool(a);
+
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "c2",
+            .name = "ExitPlanMode",
+            .input = try json.object(a, .{ .approved = true, .permissionMode = "bypassPermissions" }),
+            .approved_by_host = true,
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &env.rt.root_cancel,
+        };
+        exit_t.vtable.run(exit_t.ptr, &call, .{ .ctx = &cap, .func = Capture.on });
+        try testing.expect(!plan.active);
+        try testing.expectEqual(c.PermissionMode.accept_edits, engine.mode);
+        try testing.expect(std.mem.find(u8, cap.got.?.content.string, "Failed to switch permission mode to \"bypassPermissions\"") != null);
+        try testing.expectEqualStrings("acceptEdits", json.str(cap.got.?.structured.?, "effectivePermissionMode"));
+        try testing.expectEqual(@as(usize, 1), cap.warnings.items.len);
+    }
+
+    // Case 3: pre-plan mode was acceptEdits; requesting unknown mode reports error and falls back to default.
+    {
+        const empty_settings: @import("../config/settings.zig").Settings = .{
+            .merged = json.emptyObject(),
+            .layers = .initFill(json.emptyObject()),
+            .warnings = &.{},
+        };
+        const engine = try Engine.init(env.rt, .{
+            .settings = empty_settings,
+            .home = root,
+            .data = data,
+            .config_dir_name = ".qoder",
+            .mode = .accept_edits,
+        });
+        defer engine.deinit();
+        var plan = try plan_mod.PlanState.init(testing.allocator, try data.plansDir(a), .control);
+        defer plan.deinit();
+        try plan.setSlug("bold-cove-lynx");
+        plan.enter();
+        try engine.setMode(.plan);
+
+        var cap: Capture = .{ .a = a };
+        var tools: PlanTools = .{ .rt = env.rt, .engine = engine, .plan = &plan, .warn = .{ .ptr = &cap, .func = Capture.warn } };
+        const exit_t = try tools.exitTool(a);
+
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "c3",
+            .name = "ExitPlanMode",
+            .input = try json.object(a, .{ .approved = true, .permissionMode = "bogusMode" }),
+            .approved_by_host = true,
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &env.rt.root_cancel,
+        };
+        exit_t.vtable.run(exit_t.ptr, &call, .{ .ctx = &cap, .func = Capture.on });
+        try testing.expectEqual(c.PermissionMode.default, engine.mode);
+        try testing.expect(std.mem.find(u8, cap.got.?.content.string, "Unknown permission mode \"bogusMode\"") != null);
+        try testing.expectEqualStrings("default", json.str(cap.got.?.structured.?, "effectivePermissionMode"));
+
+        // Non-string permissionMode also fails safely to default instead of restoring bypassPermissions.
+        try engine.setMode(.bypass_permissions);
+        plan.enter();
+        try engine.setMode(.plan);
+        var bad_type_call: c.ToolCall = .{
+            .scope = scope,
+            .id = "c4",
+            .name = "ExitPlanMode",
+            .input = try json.object(a, .{ .approved = true, .permissionMode = @as(i64, 123) }),
+            .approved_by_host = true,
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &env.rt.root_cancel,
+        };
+        cap = .{ .a = a };
+        exit_t.vtable.run(exit_t.ptr, &bad_type_call, .{ .ctx = &cap, .func = Capture.on });
+        try testing.expectEqual(c.PermissionMode.default, engine.mode);
+        try testing.expect(std.mem.find(u8, cap.got.?.content.string, "Invalid permission mode 123") != null);
+        try testing.expectEqualStrings("default", json.str(cap.got.?.structured.?, "effectivePermissionMode"));
+    }
 }

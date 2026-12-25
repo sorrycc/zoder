@@ -18,6 +18,8 @@ const max_file_bytes = 1 << 20;
 
 pub const Source = enum { builtin, project, user };
 
+pub const DynamicKind = enum { loop };
+
 pub const Skill = struct {
     /// Of its directory; what everybody calls it.
     name: []const u8,
@@ -47,6 +49,8 @@ pub const Skill = struct {
     root: []const u8,
     real_path: []const u8,
     source: Source,
+    /// Programmatic built-in skill whose body is generated per invocation.
+    dynamic: ?DynamicKind = null,
 };
 
 pub const Scan = struct {

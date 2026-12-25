@@ -11,6 +11,7 @@ const util = @import("../base/util.zig");
 const glob = @import("../base/glob.zig");
 const tokens = @import("../model/tokens.zig");
 const loader = @import("loader.zig");
+const loop_skill = @import("loop.zig");
 const listing = @import("listing.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -35,6 +36,8 @@ pub const LoadOptions = struct {
     agents_dir: bool = true,
     /// Built-in skills to load; null means all.
     builtin: ?[]const []const u8 = null,
+    /// True in long-lived sessions (`stream-json` / SDK) where `/loop` timers can fire.
+    scheduling_enabled: bool = false,
     /// `skillOverrides` and `skills.disabled` of the settings files, from the
     /// strongest to the weakest.
     overrides: []const Layer = &.{},
@@ -88,6 +91,8 @@ awake: []bool = &.{},
 main: Memory = .{},
 /// Of other agents, by id. Keys are in `gpa`.
 agents: std.StringArrayHashMapUnmanaged(Memory) = .empty,
+/// True when the session can fire scheduled timers (`stream-json` / SDK).
+scheduling_enabled: bool = false,
 
 const builtin_files = [_][2][]const u8{
     .{ "agent-creator", @embedFile("builtin/agent-creator.md") },
@@ -97,7 +102,7 @@ const builtin_files = [_][2][]const u8{
 
 pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
     const c = try gpa.create(Catalog);
-    c.* = .{ .gpa = gpa, .arena = .init(gpa) };
+    c.* = .{ .gpa = gpa, .arena = .init(gpa), .scheduling_enabled = o.scheduling_enabled };
     errdefer c.destroy();
     const a = c.arena.allocator();
     var s: loader.Scan = .{ .a = a, .io = io };
@@ -110,7 +115,16 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
         skill.root = "";
         try s.skills.append(a, skill);
     };
+    if (o.scheduling_enabled and wanted(o.builtin, loop_skill.skill_name)) {
+        try s.skills.append(a, loop_skill.builtinSkill());
+    }
     if (o.builtin) |list| for (list) |name| {
+        if (std.mem.eql(u8, name, loop_skill.skill_name)) {
+            if (!o.scheduling_enabled) {
+                try s.warnings.append(a, "Built-in skill \"loop\" requires --input-format stream-json or an Agent SDK (plain -p mode exits when the turn finishes).");
+            }
+            continue;
+        }
         for (builtin_files) |f| {
             if (std.mem.eql(u8, f[0], name)) break;
         } else try s.warnings.append(a, try std.fmt.allocPrint(a, "There is no built-in skill \"{s}\" in this program.", .{name}));
@@ -532,6 +546,22 @@ test "skills catalog: precedence, visibility and overrides" {
     defer own.destroy();
     try testing.expectEqual(3, own.skills.len);
     for (own.skills) |x| try testing.expect(x.description.len > 20 and x.allowed_tools.len == 2 and x.source == .builtin);
+
+    // Scheduling sessions add the dynamic built-in `loop` skill, which project skills can override.
+    o.scheduling_enabled = true;
+    const with_loop = try load(testing.allocator, testing.io, o);
+    defer with_loop.destroy();
+    try testing.expectEqual(4, with_loop.skills.len);
+    try testing.expect(with_loop.get("loop").?.dynamic == .loop);
+
+    // Asking for built-in `loop` in plain -p warns specifically about stream-json/SDK.
+    o.scheduling_enabled = false;
+    o.builtin = &.{"loop"};
+    const plain_loop = try load(testing.allocator, testing.io, o);
+    defer plain_loop.destroy();
+    try testing.expectEqual(0, plain_loop.skills.len);
+    try testing.expectEqual(1, plain_loop.warnings.len);
+    try testing.expect(std.mem.find(u8, plain_loop.warnings[0], "stream-json") != null);
 }
 
 test "skills catalog: after a compaction" {

@@ -56,6 +56,99 @@ async function sentTools(env: Record<string, string> = {}, extraArgs: string[] =
   return sent;
 }
 
+function replaceExact(text: string, from: string, to: string, label: string): string {
+  if (!text.includes(from)) {
+    throw new Error(`generate.ts: expected ${label} text not found (QC wording changed): ${JSON.stringify(from)}`);
+  }
+  return text.replace(from, to);
+}
+
+/** Without AskUserQuestion, which does not exist here. */
+function enterPlanModeTool(t: any): any {
+  let description = t.description;
+  description = replaceExact(
+    description,
+    'If you would use AskUserQuestion to clarify the approach, use EnterPlanMode instead',
+    'If you would ask the user to clarify the approach, use EnterPlanMode instead',
+    'EnterPlanMode',
+  );
+  description = replaceExact(
+    description,
+    '5. Use AskUserQuestion if you need to clarify approaches',
+    '5. Ask the user directly in your response if you need to clarify approaches',
+    'EnterPlanMode',
+  );
+  if (description.includes('AskUserQuestion')) {
+    throw new Error('generate.ts: EnterPlanMode description still mentions AskUserQuestion');
+  }
+  return { ...t, description };
+}
+
+/** Without AskUserQuestion, which does not exist here. */
+function exitPlanModeTool(t: any): any {
+  let description = t.description;
+  description = replaceExact(
+    description,
+    '- If you have unresolved questions about requirements or approach, use AskUserQuestion first (in earlier phases)',
+    '- If you have unresolved questions about requirements or approach, ask the user in your response first (in earlier phases)',
+    'ExitPlanMode',
+  );
+  description = replaceExact(
+    description,
+    '**Important:** Do NOT use AskUserQuestion to ask "Is this plan okay?" or "Should I proceed?" - that\'s exactly what THIS tool does.',
+    '**Important:** Do NOT ask "Is this plan okay?" or "Should I proceed?" in text - that\'s exactly what THIS tool does.',
+    'ExitPlanMode',
+  );
+  description = replaceExact(
+    description,
+    'If unsure about auth method (OAuth, JWT, etc.), use AskUserQuestion first, then use exit plan mode tool after clarifying the approach.',
+    'If unsure about auth method (OAuth, JWT, etc.), ask the user in your response first, then use exit plan mode tool after clarifying the approach.',
+    'ExitPlanMode',
+  );
+  if (description.includes('AskUserQuestion')) {
+    throw new Error('generate.ts: ExitPlanMode description still mentions AskUserQuestion');
+  }
+  return { ...t, description };
+}
+
+/** Without durable disk persistence and credit caps, which are refused here. */
+function cronCreateTool(t: any): any {
+  const props = t.parameters?.properties;
+  if (!props || !('durable' in props) || !('maxCredits' in props) || !props.maxTurns?.description) {
+    throw new Error('generate.ts: CronCreate schema changed (expected durable, maxCredits, and maxTurns)');
+  }
+  const { durable: _durable, maxCredits: _maxCredits, ...rest } = props;
+  rest.maxTurns = {
+    ...rest.maxTurns,
+    description: replaceExact(
+      rest.maxTurns.description,
+      " Counted over the task's whole life, not per session, so a restart does not reset it.",
+      '',
+      'CronCreate.maxTurns',
+    ),
+  };
+  const parameters = { ...t.parameters, properties: rest };
+  const paramsJson = JSON.stringify(parameters);
+  if (t.description.includes('durable') || t.description.includes('maxCredits') || paramsJson.includes('durable') || paramsJson.includes('maxCredits')) {
+    throw new Error('generate.ts: CronCreate still mentions durable or maxCredits');
+  }
+  return { ...t, parameters };
+}
+
+/** Without credit caps, which are refused here. */
+function scheduleWakeupTool(t: any): any {
+  const props = t.parameters?.properties;
+  if (!props || !('maxCredits' in props)) {
+    throw new Error('generate.ts: ScheduleWakeup schema changed (expected maxCredits)');
+  }
+  const { maxCredits: _maxCredits, ...rest } = props;
+  const parameters = { ...t.parameters, properties: rest };
+  if (t.description.includes('maxCredits') || JSON.stringify(parameters).includes('maxCredits')) {
+    throw new Error('generate.ts: ScheduleWakeup still mentions maxCredits');
+  }
+  return { ...t, parameters };
+}
+
 /** Without the WebSocket source, which is not supported here. */
 function monitorTool(t: any, name = t.name): any {
   const { ws: _ws, ...properties } = t.parameters.properties;
@@ -108,10 +201,19 @@ async function tools() {
   sent.push(sendMessage(team.find((t) => t.name === 'SendMessage')));
   // Plan lifecycle tools are exposed only when an external approval surface exists.
   const interactive = await sentTools({}, ['--permission-prompt-tool', 'stdio', '-o', 'stream-json']);
-  for (const planTool of ['EnterPlanMode', 'ExitPlanMode']) {
-    const found = interactive.find((t) => t.name === planTool);
-    if (found) sent.push(found);
-  }
+  const enterPlan = interactive.find((t) => t.name === 'EnterPlanMode');
+  if (!enterPlan) throw new Error('generate.ts: EnterPlanMode missing from QC interactive tools');
+  sent.push(enterPlanModeTool(enterPlan));
+  const exitPlan = interactive.find((t) => t.name === 'ExitPlanMode');
+  if (!exitPlan) throw new Error('generate.ts: ExitPlanMode missing from QC interactive tools');
+  sent.push(exitPlanModeTool(exitPlan));
+  // CronCreate and ScheduleWakeup omit unsupported durable and maxCredits parameters.
+  const cronCreate = sent.find((t) => t.name === 'CronCreate');
+  if (!cronCreate) throw new Error('generate.ts: CronCreate missing from QC tools');
+  Object.assign(cronCreate, cronCreateTool(cronCreate));
+  const scheduleWakeup = sent.find((t) => t.name === 'ScheduleWakeup');
+  if (!scheduleWakeup) throw new Error('generate.ts: ScheduleWakeup missing from QC tools');
+  Object.assign(scheduleWakeup, scheduleWakeupTool(scheduleWakeup));
   // Monitor has a 10m cap in single-shot -p and a 30m cap in stream-json / SDK sessions.
   const monitorPrint = sent.find((t) => t.name === 'Monitor');
   if (monitorPrint) Object.assign(monitorPrint, monitorTool(monitorPrint));

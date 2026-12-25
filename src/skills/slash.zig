@@ -5,6 +5,7 @@
 const std = @import("std");
 const util = @import("../base/util.zig");
 const Catalog = @import("Catalog.zig");
+const loop_skill = @import("loop.zig");
 const Skill = Catalog.Skill;
 const Allocator = std.mem.Allocator;
 
@@ -48,6 +49,9 @@ pub fn parse(a: Allocator, io: std.Io, catalog: *const Catalog, prompt: []const 
     if (std.mem.startsWith(u8, name, "mcp__")) return .{ .mcp_prompt = .{ .name = name, .args = args } };
     const skills = try catalog.commands(a);
     for (skills) |x| if (std.mem.eql(u8, x.name, name)) return .{ .skill = .{ .skill = x, .args = args } };
+    if (!catalog.scheduling_enabled and std.mem.eql(u8, name, loop_skill.skill_name) and catalog.get(loop_skill.skill_name) == null) {
+        return .{ .rejected = loop_skill.plain_print_refusal };
+    }
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "_-:", ch) == null) return .none;
     for (missing) |s| if (std.mem.eql(u8, s, name)) return .{ .rejected = try std.fmt.allocPrint(a, "/{s} is not supported by headless qodercli", .{name}) };
     // A path that somebody pasted.
@@ -127,4 +131,12 @@ test "skills slash" {
     try testing.expectEqualStrings("--x=\"1 2\"", mp.args);
     const mp_dot = (try parse(a, io, catalog, "/mcp__t__v1.0 arg")).mcp_prompt;
     try testing.expectEqualStrings("mcp__t__v1.0", mp_dot.name);
+
+    // /loop is rejected clearly in plain -p (scheduling disabled) and matched as a skill when enabled.
+    try testing.expectEqualStrings(loop_skill.plain_print_refusal, (try parse(a, io, catalog, "/loop 5m check")).rejected);
+    const sched_catalog = try Catalog.load(testing.allocator, io, .{ .cwd = "/no", .config_dir_name = ".q", .user_root = "/no", .home = "/no", .project = false, .user = false, .scheduling_enabled = true });
+    defer sched_catalog.destroy();
+    const lp = (try parse(a, io, sched_catalog, "/loop 5m check")).skill;
+    try testing.expectEqualStrings("loop", lp.skill.name);
+    try testing.expectEqualStrings("5m check", lp.args);
 }

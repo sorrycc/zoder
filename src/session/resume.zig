@@ -37,9 +37,13 @@ pub const WorktreeState = struct {
     entered_existing: bool = false,
 };
 
+pub const PlanEvent = c.PlanAttachmentEvent;
+
 pub const Loaded = struct {
     /// Oldest first; each is the parent of the next.
     entries: []const c.Entry = &.{},
+    /// Non-forked QC plan attachments along the active chain, oldest first.
+    plan_events: []const PlanEvent = &.{},
     /// Of the last `runtime-config` record.
     model: ?[]const u8 = null,
     /// Of the last `custom-title` record.
@@ -151,6 +155,7 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     };
 
     var chain: std.ArrayList(transcript.Record) = .empty;
+    var full_chain: std.ArrayList(transcript.Record) = .empty;
     var seen: std.AutoHashMapUnmanaged(c.Uuid, void) = .empty;
     var next: ?c.Uuid = tip;
     while (next) |id| {
@@ -162,10 +167,30 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
             out.broken_chain = true;
             break;
         }
+        try full_chain.append(a, records.items[at]);
         if (!records.items[at].link) try chain.append(a, records.items[at]);
         next = records.items[at].parent;
     }
     std.mem.reverse(transcript.Record, chain.items);
+    std.mem.reverse(transcript.Record, full_chain.items);
+    var plan_events: std.ArrayList(PlanEvent) = .empty;
+    var last_entry_uuid: ?c.Uuid = null;
+    for (full_chain.items) |r| {
+        if (!r.link) {
+            last_entry_uuid = r.uuid;
+        } else if (!r.forked) if (r.plan_attachment) |att| {
+            try plan_events.append(a, .{
+                .kind = switch (att.kind) {
+                    .exit => .exit,
+                    .active => .active,
+                    .reentry => .reentry,
+                },
+                .plan_file_path = att.plan_file_path,
+                .after_uuid = last_entry_uuid,
+            });
+        };
+    }
+    out.plan_events = plan_events.items;
     out.entries = try join(a, try withSiblings(a, records.items, chain.items, &seen));
     if (out.broken_chain and out.entries.len > 0 and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
     if (out.recovery.strip_images_through) |through| {
@@ -943,4 +968,23 @@ test "resume: worktree-state entries parse enter, exit, and pendingExit" {
     const l2 = try parse(a, exited);
     try std.testing.expect(l2.worktree_session == null);
     try std.testing.expect(l2.worktree_pending_exit);
+}
+
+test "resume: decodes forkedFrom and QC plan attachments without re-sending them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw =
+        \\{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"forkedFrom":{"sessionId":"src","messageUuid":"00000000-0000-4000-8000-000000000001"},"message":{"role":"user","content":"forked"}}
+        \\{"type":"user","uuid":"22222222-2222-4222-8222-222222222222","parentUuid":"11111111-1111-4111-8111-111111111111","message":{"role":"user","content":"live"}}
+        \\{"type":"attachment","uuid":"33333333-3333-4333-8333-333333333333","parentUuid":"22222222-2222-4222-8222-222222222222","attachment":{"type":"plan_mode_exit"}}
+        \\
+    ;
+    const loaded = try parse(a, raw);
+    try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+    try std.testing.expect(loaded.entries[0].meta.forked);
+    try std.testing.expect(!loaded.entries[1].meta.forked);
+    try std.testing.expectEqual(@as(usize, 1), loaded.plan_events.len);
+    try std.testing.expectEqual(@as(@TypeOf(loaded.plan_events[0].kind), .exit), loaded.plan_events[0].kind);
+    try std.testing.expectEqualStrings("22222222-2222-4222-8222-222222222222", &loaded.plan_events[0].after_uuid.?);
 }

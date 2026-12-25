@@ -194,6 +194,11 @@ fn decodeBlock(v: Value) ?types.Block {
     };
 }
 
+pub const PlanAttachment = struct {
+    kind: enum { exit, active, reentry },
+    plan_file_path: []const u8 = "",
+};
+
 /// One line that is part of the conversation.
 pub const Record = struct {
     uuid: Uuid,
@@ -203,6 +208,10 @@ pub const Record = struct {
     message_id: []const u8 = "",
     request_id: []const u8 = "",
     sidechain: bool = false,
+    /// True when the transcript record carries `forkedFrom`.
+    forked: bool = false,
+    /// Plan lifecycle attachment from a QC transcript (never re-sent to the model).
+    plan_attachment: ?PlanAttachment = null,
     /// Something of QC between two messages: only its place counts.
     link: bool = false,
 };
@@ -221,10 +230,22 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
     if (link and !problem and !std.mem.eql(u8, kind, "attachment") and !std.mem.eql(u8, kind, "system")) return null;
     const uuid = toUuid(optional(v, "uuid")) orelse return null;
     const parent = toUuid(optional(v, "parentUuid"));
+    const forked = json.get(v, "forkedFrom") != null;
+    const plan_attachment: ?PlanAttachment = if (queued) |q| blk: {
+        const att_type = json.str(q, "type");
+        if (std.mem.eql(u8, att_type, "plan_mode_exit")) break :blk .{ .kind = .exit };
+        if (std.mem.eql(u8, att_type, "plan_mode_reentry")) break :blk .{ .kind = .reentry, .plan_file_path = json.str(q, "planFilePath") };
+        if (std.mem.eql(u8, att_type, "plan_mode") and !json.boolean(q, "isSubAgent")) {
+            break :blk .{ .kind = .active, .plan_file_path = json.str(q, "planFilePath") };
+        }
+        break :blk null;
+    } else null;
     if (link) return .{
         .uuid = uuid,
         .parent = parent,
         .entry = .{ .uuid = uuid, .parent = parent, .timestamp_ms = 0, .message = .{ .role = .user, .blocks = &.{} } },
+        .forked = forked,
+        .plan_attachment = plan_attachment,
         .link = true,
     };
     const message = json.get(v, "message") orelse .null;
@@ -236,7 +257,10 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
         } else if (decodeBlock(x)) |b| try blocks.append(a, b),
         else => {},
     };
-    var meta: c.Entry.Meta = .{ .synthetic = json.boolean(v, "isMeta") or (prompt != null and json.boolean(queued.?, "isMeta")) };
+    var meta: c.Entry.Meta = .{
+        .synthetic = json.boolean(v, "isMeta") or (prompt != null and json.boolean(queued.?, "isMeta")),
+        .forked = forked,
+    };
     if (boundary) {
         meta.kind = .compact_boundary;
         meta.boundary = json.get(v, "compactMetadata");
@@ -277,6 +301,7 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
         .message_id = meta.message_id orelse "",
         .request_id = meta.request_id orelse "",
         .sidechain = json.boolean(v, "isSidechain"),
+        .forked = forked,
     };
 }
 

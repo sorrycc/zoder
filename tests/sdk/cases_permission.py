@@ -437,3 +437,41 @@ def test_plan_mode_exit_without_approval_surface(model):
         check(r2.get("is_error") and "Plan mode is active" in r2["content"], r2["content"])
         equal(s.result()["result"], "done")
         equal(os.listdir(s.cwd), [])
+
+
+def test_plan_mode_exit_unavailable_mode_reports_and_falls_back_safely(model):
+    """ExitPlanMode with unsupported 'auto' after --yolo reports a warning and falls back to default (not bypassPermissions)."""
+    with Session(model, args=STDIO + ["--permission-mode", "bypassPermissions"]) as s:
+        model.scripts[s.key] = [
+            tools(("EnterPlanMode", {})),
+            tools(("ExitPlanMode", {})),
+            tools(write(s.path("project.txt"), "ok\n")),
+            text("done"),
+        ]
+        s.init()
+        s.user("go")
+        q_enter = s.incoming_request("can_use_tool")
+        equal(q_enter["request"]["tool_name"], "EnterPlanMode")
+        s.reply(q_enter, {"behavior": "allow"})
+        enter_res = s.tool_result()
+        check(not enter_res.get("is_error"), enter_res["content"])
+
+        q_exit = s.incoming_request("can_use_tool")
+        equal(q_exit["request"]["tool_name"], "ExitPlanMode")
+        s.reply(q_exit, {"behavior": "allow", "updatedInput": {"approved": True, "permissionMode": "auto"}})
+        exit_frame = s.until(lambda f: f.get("type") == "user" and any(b.get("type") == "tool_result" for b in f["message"]["content"]), "tool_result")
+        exit_res = exit_frame["message"]["content"][0]
+        check(not exit_res.get("is_error"), exit_res["content"])
+        check('Failed to switch permission mode to "auto"' in exit_res["content"], exit_res["content"])
+        check('Continuing in "default" mode.' in exit_res["content"], exit_res["content"])
+        tur = exit_frame.get("tool_use_result") or {}
+        equal(tur.get("effectivePermissionMode"), "default")
+        check(bool(tur.get("permissionModeError")), tur)
+
+        # Because mode fell back to default (not bypassPermissions), Write must now prompt via can_use_tool.
+        q_write = s.incoming_request("can_use_tool")
+        equal(q_write["request"]["tool_name"], "Write")
+        s.reply(q_write, {"behavior": "allow"})
+        w_res = s.tool_result()
+        check(not w_res.get("is_error"), w_res["content"])
+        equal(s.result()["result"], "done")

@@ -84,6 +84,13 @@ pub const PlanState = struct {
         if (p.has_exited) p.reentry_pending = true;
     }
 
+    /// Marks an already-active resumed plan iteration active without triggering
+    /// a spurious re-entry reminder when an earlier plan iteration had exited.
+    pub fn resumeActive(p: *PlanState) void {
+        p.active = true;
+        p.needs_exit_attachment = false;
+    }
+
     pub fn exit(p: *PlanState) void {
         p.active = false;
         p.needs_exit_attachment = true;
@@ -140,19 +147,34 @@ pub const PlanState = struct {
 
     /// Recovers the plan slug from a resumed transcript (from EnterPlanMode's
     /// structured payload or from an earlier plan reminder's path under
-    /// `plans_dir`). When `forked` is true, copies any existing plan content
-    /// into a freshly allocated slug file so the fork does not overwrite the
-    /// source session's plan file.
+    /// `plans_dir`). For non-forked resumes, follows QC
+    /// `extractActivePlanSlugFromMessages`: ignores forked-in history and stops
+    /// when an approved main-agent ExitPlanMode or plan_mode_exit record is
+    /// newer than the last plan entry so an approved plan file is not reused.
+    /// When `forked` is true, copies any existing plan content into a freshly
+    /// allocated slug file so the fork does not overwrite the source session's
+    /// plan file.
     pub fn restoreFromEntries(p: *PlanState, a: Allocator, io: Io, entries: []const c.Entry, forked: bool) Allocator.Error!void {
-        for (entries) |e| if (containsMarker(e.message, plan_exit_marker)) {
+        return p.restoreFromEntriesWithEvents(a, io, entries, &.{}, forked);
+    }
+
+    pub fn restoreFromEntriesWithEvents(
+        p: *PlanState,
+        a: Allocator,
+        io: Io,
+        entries: []const c.Entry,
+        plan_events: []const c.PlanAttachmentEvent,
+        forked: bool,
+    ) Allocator.Error!void {
+        if (hasExitedPlanModeInHistory(a, entries, plan_events)) {
             p.has_exited = true;
-            break;
-        };
-        const recovered = try extractSlugFromEntries(a, io, entries, p.plans_dir) orelse return;
+        }
         if (!forked) {
-            try p.setSlug(recovered);
+            const active = try extractActivePlanSlugFromEntries(a, io, entries, plan_events, p.plans_dir) orelse return;
+            try p.setSlug(active);
             return;
         }
+        const recovered = try extractPlanSlugFromEntries(a, io, entries, p.plans_dir) orelse return;
         const source_path = try std.fs.path.join(a, &.{ p.plans_dir, try std.fmt.allocPrint(a, "{s}.md", .{recovered}) });
         const content = util.readFile(a, io, source_path, 4 << 20) orelse return;
         if (util.trimSpace(content).len == 0) return;
@@ -168,11 +190,15 @@ pub const PlanState = struct {
         if (p.active) {
             // Discard any stale exit flag while active.
             _ = p.consumeExitFlag();
+            const plan_path = try p.planFilePath(a, io);
             const hist = scanHistory(messages);
-            if (!hist.found_plan_attachment or hist.turn_count >= turns_between_attachments) {
+            const same_plan_path = if (hist.last_plan_file_path) |last|
+                last.len > 0 and paths.same(last, plan_path)
+            else
+                false;
+            if (!hist.found_plan_attachment or !same_plan_path or hist.turn_count >= turns_between_attachments) {
                 const count = countPlanAttachmentsSinceLastExit(messages) + 1;
-                const full = (count % full_reminder_every_n) == 1;
-                const plan_path = try p.planFilePath(a, io);
+                const full = !same_plan_path or (count % full_reminder_every_n) == 1;
                 const exists = util.exists(io, plan_path);
                 const is_reentry = p.consumeReentryFlag();
                 if (is_reentry and exists) {
@@ -270,6 +296,7 @@ pub const PlanState = struct {
 const HistoryScan = struct {
     turn_count: usize = 0,
     found_plan_attachment: bool = false,
+    last_plan_file_path: ?[]const u8 = null,
 };
 
 fn isSystemReminder(text: []const u8) bool {
@@ -282,6 +309,30 @@ fn containsMarker(m: Message, marker: []const u8) bool {
         if (isSystemReminder(b.text.text) and std.mem.find(u8, b.text.text, marker) != null) return true;
     };
     return false;
+}
+
+fn extractBetween(text: []const u8, prefix: []const u8, suffix: []const u8) ?[]const u8 {
+    const start_at = std.mem.find(u8, text, prefix) orelse return null;
+    const rest = text[start_at + prefix.len ..];
+    const end_at = std.mem.find(u8, rest, suffix) orelse return null;
+    const candidate = util.trimSpace(rest[0..end_at]);
+    return if (candidate.len > 0) candidate else null;
+}
+
+/// Extracts the plan file path embedded in a rendered `plan_mode` or
+/// `plan_mode_reentry` reminder block, or null if the reminder carries none.
+fn extractReminderPlanPath(text: []const u8) ?[]const u8 {
+    const patterns = [_][2][]const u8{
+        .{ "Read-only except plan file (", ")." },
+        .{ "If you write a plan file, only ", " is writable." },
+        .{ "A plan file already exists at ", ". You can read" },
+        .{ "You should create your plan at ", " using the Write tool." },
+        .{ "A plan file exists at ", " from your previous planning session." },
+    };
+    for (patterns) |pat| {
+        if (extractBetween(text, pat[0], pat[1])) |path| return path;
+    }
+    return null;
 }
 
 fn isToolResultMessage(m: Message) bool {
@@ -301,11 +352,13 @@ fn isHumanPromptMessage(m: Message) bool {
 }
 
 /// Scans `messages` backward up to the last `plan_mode_exit` or `plan_mode`
-/// reminder, counting human prompts since that reminder. Mirrors QC
-/// `planHistory()` in `plan-generators.ts`.
+/// reminder, counting human prompts since that reminder and recording the
+/// last reminded plan file path. Mirrors QC `planHistory()` in
+/// `plan-generators.ts`.
 fn scanHistory(messages: []const Message) HistoryScan {
     var turn_count: usize = 0;
     var found_reentry = false;
+    var last_path: ?[]const u8 = null;
     var i = messages.len;
     while (i > 0) {
         i -= 1;
@@ -316,19 +369,38 @@ fn scanHistory(messages: []const Message) HistoryScan {
         var saw_exit = false;
         var saw_plan = false;
         var saw_reentry = false;
+        var plan_path: ?[]const u8 = null;
+        var reentry_path: ?[]const u8 = null;
         for (m.blocks) |b| if (b == .text and isSystemReminder(b.text.text)) {
             if (std.mem.find(u8, b.text.text, plan_exit_marker) != null) saw_exit = true;
-            if (std.mem.find(u8, b.text.text, plan_mode_marker) != null) saw_plan = true;
-            if (std.mem.find(u8, b.text.text, plan_reentry_marker) != null) saw_reentry = true;
+            if (std.mem.find(u8, b.text.text, plan_mode_marker) != null) {
+                saw_plan = true;
+                plan_path = extractReminderPlanPath(b.text.text);
+            }
+            if (std.mem.find(u8, b.text.text, plan_reentry_marker) != null) {
+                saw_reentry = true;
+                reentry_path = extractReminderPlanPath(b.text.text);
+            }
         };
         if (saw_exit) break;
         if (saw_plan) {
-            return .{ .turn_count = turn_count, .found_plan_attachment = true };
+            return .{
+                .turn_count = turn_count,
+                .found_plan_attachment = true,
+                .last_plan_file_path = last_path orelse plan_path,
+            };
         }
-        if (saw_reentry) found_reentry = true;
+        if (saw_reentry) {
+            found_reentry = true;
+            if (last_path == null) last_path = reentry_path;
+        }
         if (!found_reentry and isHumanPromptMessage(m)) turn_count += 1;
     }
-    return .{ .turn_count = turn_count, .found_plan_attachment = found_reentry };
+    return .{
+        .turn_count = turn_count,
+        .found_plan_attachment = found_reentry,
+        .last_plan_file_path = last_path,
+    };
 }
 
 fn countPlanAttachmentsSinceLastExit(messages: []const Message) usize {
@@ -348,14 +420,161 @@ fn countPlanAttachmentsSinceLastExit(messages: []const Message) usize {
     return count;
 }
 
-/// Recovers the plan slug from EnterPlanMode's structured `payload` or from a
-/// prior plan reminder mentioning `{plans_dir}/{slug}.md`. Rejects paths that
-/// resolve outside `plans_dir`.
-fn extractSlugFromEntries(a: Allocator, io: Io, entries: []const c.Entry, plans_dir: []const u8) Allocator.Error!?[]const u8 {
+const PlanToolKind = enum { enter, exit };
+
+/// Resolves the `toolUseResult` entry for `block_idx`, handling both zoder's
+/// per-block `structured` slice and QC's single-line multi-result JSON array.
+fn structuredAt(structured: []const ?json.Value, block_idx: usize) ?json.Value {
+    if (structured.len == 1) if (structured[0]) |only| if (only == .array) {
+        return if (block_idx < only.array.items.len) only.array.items[block_idx] else null;
+    };
+    return if (block_idx < structured.len) structured[block_idx] else null;
+}
+
+fn isApprovedMainExitResult(v: json.Value) bool {
+    if (v != .object) return false;
+    if (json.boolean(v, "isAgent")) return false;
+    return std.mem.eql(u8, json.str(v, "status"), "approved");
+}
+
+fn hasExitedPlanModeInHistory(a: Allocator, entries: []const c.Entry, plan_events: []const c.PlanAttachmentEvent) bool {
+    for (plan_events) |ev| {
+        if (ev.kind == .exit) return true;
+    }
+    var exit_ids: std.StringHashMapUnmanaged(void) = .empty;
+    for (entries) |e| {
+        if (e.meta.forked) continue;
+        if (e.message.role == .user and containsMarker(e.message, plan_exit_marker)) return true;
+        if (e.message.role == .assistant) {
+            for (e.message.blocks) |b| if (b == .tool_use and std.mem.eql(u8, b.tool_use.name, "ExitPlanMode")) {
+                exit_ids.put(a, b.tool_use.id, {}) catch {};
+            };
+        }
+    }
+    if (exit_ids.count() == 0) return false;
+    for (entries) |e| {
+        if (e.meta.forked or e.message.role != .user) continue;
+        for (e.message.blocks, 0..) |b, idx| {
+            if (b == .tool_result and !b.tool_result.is_error and exit_ids.contains(b.tool_result.tool_use_id)) {
+                if (structuredAt(e.meta.structured, idx)) |st| {
+                    if (isApprovedMainExitResult(st)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn latestPlanEventFor(
+    a: Allocator,
+    io: Io,
+    real_plans: []const u8,
+    plan_events: []const c.PlanAttachmentEvent,
+    after_uuid: ?c.Uuid,
+) Allocator.Error!?struct { slug: ?[]const u8 } {
+    var j = plan_events.len;
+    while (j > 0) {
+        j -= 1;
+        const ev = plan_events[j];
+        const matches = if (after_uuid) |u|
+            (ev.after_uuid != null and std.mem.eql(u8, &ev.after_uuid.?, &u))
+        else
+            ev.after_uuid == null;
+        if (!matches) continue;
+        if (ev.kind == .exit) return .{ .slug = null };
+        return .{ .slug = try slugIfInsidePlansDir(a, io, real_plans, ev.plan_file_path) };
+    }
+    return null;
+}
+
+/// Finds the plan draft still active on the main thread of the current session.
+/// Mirrors QC `extractActivePlanSlugFromMessages` in `planStateManager.ts`:
+/// forked-in history is ignored, a `plan_mode_exit` attachment/reminder or an
+/// approved main-agent ExitPlanMode result means no draft is active, and the
+/// most recent plan record decides on its own without falling back to older
+/// records.
+fn extractActivePlanSlugFromEntries(
+    a: Allocator,
+    io: Io,
+    entries: []const c.Entry,
+    plan_events: []const c.PlanAttachmentEvent,
+    plans_dir: []const u8,
+) Allocator.Error!?[]const u8 {
     const plans_facts = try paths.resolve(a, io, plans_dir);
     const real_plans = plans_facts.real orelse plans_facts.lexical;
 
-    // 1. Collect EnterPlanMode tool_use ids and look up the latest successful tool_result payload.
+    var plan_tool_kinds: std.StringHashMapUnmanaged(PlanToolKind) = .empty;
+    for (entries) |e| {
+        if (e.meta.forked or e.message.role != .assistant) continue;
+        for (e.message.blocks) |b| if (b == .tool_use) {
+            if (std.mem.eql(u8, b.tool_use.name, "EnterPlanMode")) {
+                try plan_tool_kinds.put(a, b.tool_use.id, .enter);
+            } else if (std.mem.eql(u8, b.tool_use.name, "ExitPlanMode")) {
+                try plan_tool_kinds.put(a, b.tool_use.id, .exit);
+            }
+        };
+    }
+
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const e = entries[i];
+
+        // Check QC plan attachments recorded chronologically after `entries[i]`.
+        if (try latestPlanEventFor(a, io, real_plans, plan_events, e.uuid)) |decided| {
+            return decided.slug;
+        }
+
+        if (e.meta.forked or e.message.role != .user) continue;
+
+        // Check plan reminders embedded in this user entry (newest block wins).
+        var bi = e.message.blocks.len;
+        while (bi > 0) {
+            bi -= 1;
+            const b = e.message.blocks[bi];
+            switch (b) {
+                .text => |t| {
+                    if (!isSystemReminder(t.text)) continue;
+                    if (std.mem.find(u8, t.text, plan_exit_marker) != null) return null;
+                    if (std.mem.find(u8, t.text, plan_reentry_marker) != null or std.mem.find(u8, t.text, plan_mode_marker) != null) {
+                        const candidate = extractReminderPlanPath(t.text) orelse
+                            extractPrefixedPlanPath(a, t.text, plans_dir) orelse
+                            return null;
+                        return try slugIfInsidePlansDir(a, io, real_plans, candidate);
+                    }
+                },
+                .tool_result => |tr| {
+                    if (tr.is_error) continue;
+                    const kind = plan_tool_kinds.get(tr.tool_use_id) orelse continue;
+                    const st = structuredAt(e.meta.structured, bi);
+                    switch (kind) {
+                        .exit => {
+                            if (st) |v| if (isApprovedMainExitResult(v)) return null;
+                            continue;
+                        },
+                        .enter => {
+                            const payload = if (st) |v| json.str(v, "payload") else "";
+                            return try slugIfInsidePlansDir(a, io, real_plans, payload);
+                        },
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    if (try latestPlanEventFor(a, io, real_plans, plan_events, null)) |decided| {
+        return decided.slug;
+    }
+    return null;
+}
+
+/// Recovers the latest plan slug from a source session for `--fork-session`.
+/// Mirrors QC `extractPlanSlugFromMessages` in `planStateManager.ts`.
+fn extractPlanSlugFromEntries(a: Allocator, io: Io, entries: []const c.Entry, plans_dir: []const u8) Allocator.Error!?[]const u8 {
+    const plans_facts = try paths.resolve(a, io, plans_dir);
+    const real_plans = plans_facts.real orelse plans_facts.lexical;
+
     var enter_ids: std.StringHashMapUnmanaged(void) = .empty;
     for (entries) |e| if (e.message.role == .assistant) {
         for (e.message.blocks) |b| if (b == .tool_use and std.mem.eql(u8, b.tool_use.name, "EnterPlanMode")) {
@@ -370,16 +589,14 @@ fn extractSlugFromEntries(a: Allocator, io: Io, entries: []const c.Entry, plans_
         if (e.message.role != .user) continue;
         for (e.message.blocks, 0..) |b, idx| {
             if (b == .tool_result and !b.tool_result.is_error and enter_ids.contains(b.tool_result.tool_use_id)) {
-                if (idx < e.meta.structured.len) if (e.meta.structured[idx]) |st| {
+                if (structuredAt(e.meta.structured, idx)) |st| {
                     const payload = json.str(st, "payload");
                     if (try slugIfInsidePlansDir(a, io, real_plans, payload)) |slug| return slug;
-                };
+                }
             }
         }
     }
 
-    // 2. Fallback: look for `{plans_dir}/{slug}.md` mentioned inside a prior plan reminder.
-    const prefix = try std.fmt.allocPrint(a, "{s}/", .{std.mem.trimEnd(u8, plans_dir, "/")});
     i = entries.len;
     while (i > 0) {
         i -= 1;
@@ -387,16 +604,20 @@ fn extractSlugFromEntries(a: Allocator, io: Io, entries: []const c.Entry, plans_
         if (e.message.role != .user) continue;
         for (e.message.blocks) |b| if (b == .text and isSystemReminder(b.text.text)) {
             if (std.mem.find(u8, b.text.text, plan_mode_marker) == null) continue;
-            if (std.mem.find(u8, b.text.text, prefix)) |at| {
-                const rest = b.text.text[at..];
-                if (std.mem.find(u8, rest, ".md")) |end| {
-                    const candidate = rest[0 .. end + 3];
-                    if (try slugIfInsidePlansDir(a, io, real_plans, candidate)) |slug| return slug;
-                }
+            if (extractPrefixedPlanPath(a, b.text.text, plans_dir)) |candidate| {
+                if (try slugIfInsidePlansDir(a, io, real_plans, candidate)) |slug| return slug;
             }
         };
     }
     return null;
+}
+
+fn extractPrefixedPlanPath(a: Allocator, text: []const u8, plans_dir: []const u8) ?[]const u8 {
+    const prefix = std.fmt.allocPrint(a, "{s}/", .{std.mem.trimEnd(u8, plans_dir, "/")}) catch return null;
+    const at = std.mem.find(u8, text, prefix) orelse return null;
+    const rest = text[at..];
+    const end = std.mem.find(u8, rest, ".md") orelse return null;
+    return rest[0 .. end + 3];
 }
 
 fn slugIfInsidePlansDir(a: Allocator, io: Io, real_plans: []const u8, candidate: []const u8) Allocator.Error!?[]const u8 {
@@ -825,4 +1046,200 @@ test "plan: reminder throttling, full/sparse cycling, reentry, exit, and verify"
     const r1 = try rot.reminders(a, io, &.{}, .{ .is_human_turn = true });
     try testing.expectEqual(1, r1.len);
     try testing.expect(!rot.reentry_pending);
+}
+
+test "plan: resume ignores approved plan, forked entries, and invalid newest record" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const plans_dir = try std.fs.path.join(a, &.{ root, "plans" });
+    try Io.Dir.cwd().createDirPath(io, plans_dir);
+
+    const slug_a_path = try std.fs.path.join(a, &.{ plans_dir, "calm-river-otter.md" });
+    const slug_b_path = try std.fs.path.join(a, &.{ plans_dir, "amber-brook-fox.md" });
+    try util.writeFile(io, slug_a_path, "# Plan A\n");
+    try util.writeFile(io, slug_b_path, "# Plan B\n");
+
+    const id1: c.Uuid = "11111111-1111-4111-8111-111111111111".*;
+    const id2: c.Uuid = "22222222-2222-4222-8222-222222222222".*;
+    const id3: c.Uuid = "33333333-3333-4333-8333-333333333333".*;
+    const id4: c.Uuid = "44444444-4444-4444-8444-444444444444".*;
+    const id5: c.Uuid = "55555555-5555-4555-8555-555555555555".*;
+    const id6: c.Uuid = "66666666-6666-4666-8666-666666666666".*;
+
+    const enter_a_use = [_]types.Block{.{ .tool_use = .{ .id = "enter_a", .name = "EnterPlanMode", .input = json.emptyObject() } }};
+    const enter_a_res = [_]types.Block{.{ .tool_result = .{ .tool_use_id = "enter_a", .content = .{ .string = "Entered." } } }};
+    const enter_a_st = [_]?json.Value{try json.object(a, .{ .summary = "s", .payload = slug_a_path })};
+
+    const exit_use = [_]types.Block{.{ .tool_use = .{ .id = "exit_1", .name = "ExitPlanMode", .input = json.emptyObject() } }};
+    const exit_res = [_]types.Block{.{ .tool_result = .{ .tool_use_id = "exit_1", .content = .{ .string = "Approved." } } }};
+    const exit_approved_st = [_]?json.Value{try json.object(a, .{ .status = "approved", .isAgent = false, .filePath = slug_a_path })};
+    const exit_rejected_st = [_]?json.Value{try json.object(a, .{ .status = "rejected", .isAgent = false, .filePath = slug_a_path })};
+    const exit_agent_st = [_]?json.Value{try json.object(a, .{ .status = "approved", .isAgent = true, .filePath = "" })};
+
+    // 1. Approved main ExitPlanMode before exit reminder was written: do not reuse slug A.
+    const approved_entries = [_]c.Entry{
+        .{ .uuid = id1, .parent = null, .timestamp_ms = 1, .message = .{ .role = .assistant, .blocks = &enter_a_use } },
+        .{ .uuid = id2, .parent = id1, .timestamp_ms = 2, .message = .{ .role = .user, .blocks = &enter_a_res }, .meta = .{ .structured = &enter_a_st } },
+        .{ .uuid = id3, .parent = id2, .timestamp_ms = 3, .message = .{ .role = .assistant, .blocks = &exit_use } },
+        .{ .uuid = id4, .parent = id3, .timestamp_ms = 4, .message = .{ .role = .user, .blocks = &exit_res }, .meta = .{ .structured = &exit_approved_st } },
+    };
+    var s_approved = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_approved.deinit();
+    try s_approved.restoreFromEntries(a, io, &approved_entries, false);
+    try testing.expect(s_approved.slug == null);
+    try testing.expect(s_approved.has_exited);
+
+    // 2. Rejected ExitPlanMode keeps slug A active.
+    const rejected_entries = [_]c.Entry{
+        approved_entries[0],
+        approved_entries[1],
+        approved_entries[2],
+        .{ .uuid = id4, .parent = id3, .timestamp_ms = 4, .message = .{ .role = .user, .blocks = &exit_res }, .meta = .{ .structured = &exit_rejected_st } },
+    };
+    var s_rejected = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_rejected.deinit();
+    try s_rejected.restoreFromEntries(a, io, &rejected_entries, false);
+    try testing.expectEqualStrings("calm-river-otter", s_rejected.slug.?);
+    try testing.expect(!s_rejected.has_exited);
+
+    // 3. Subagent approved ExitPlanMode keeps main session's slug A active.
+    const agent_exit_entries = [_]c.Entry{
+        approved_entries[0],
+        approved_entries[1],
+        approved_entries[2],
+        .{ .uuid = id4, .parent = id3, .timestamp_ms = 4, .message = .{ .role = .user, .blocks = &exit_res }, .meta = .{ .structured = &exit_agent_st } },
+    };
+    var s_agent = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_agent.deinit();
+    try s_agent.restoreFromEntries(a, io, &agent_exit_entries, false);
+    try testing.expectEqualStrings("calm-river-otter", s_agent.slug.?);
+
+    // 4. Re-entering plan mode after approval recovers the newer slug B.
+    const enter_b_use = [_]types.Block{.{ .tool_use = .{ .id = "enter_b", .name = "EnterPlanMode", .input = json.emptyObject() } }};
+    const enter_b_res = [_]types.Block{.{ .tool_result = .{ .tool_use_id = "enter_b", .content = .{ .string = "Entered." } } }};
+    const enter_b_st = [_]?json.Value{try json.object(a, .{ .summary = "s", .payload = slug_b_path })};
+    const reentered_entries = [_]c.Entry{
+        approved_entries[0],
+        approved_entries[1],
+        approved_entries[2],
+        approved_entries[3],
+        .{ .uuid = id5, .parent = id4, .timestamp_ms = 5, .message = .{ .role = .assistant, .blocks = &enter_b_use } },
+        .{ .uuid = id6, .parent = id5, .timestamp_ms = 6, .message = .{ .role = .user, .blocks = &enter_b_res }, .meta = .{ .structured = &enter_b_st } },
+    };
+    var s_reentered = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_reentered.deinit();
+    try s_reentered.restoreFromEntries(a, io, &reentered_entries, false);
+    try testing.expectEqualStrings("amber-brook-fox", s_reentered.slug.?);
+    try testing.expect(s_reentered.has_exited);
+
+    // 5. Invalid newest EnterPlanMode path does not fall back to older valid slug A.
+    const bad_st = [_]?json.Value{try json.object(a, .{ .summary = "s", .payload = "/etc/passwd" })};
+    const bad_newest = [_]c.Entry{
+        approved_entries[0],
+        approved_entries[1],
+        .{ .uuid = id5, .parent = id2, .timestamp_ms = 5, .message = .{ .role = .assistant, .blocks = &enter_b_use } },
+        .{ .uuid = id6, .parent = id5, .timestamp_ms = 6, .message = .{ .role = .user, .blocks = &enter_b_res }, .meta = .{ .structured = &bad_st } },
+    };
+    var s_bad = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_bad.deinit();
+    try s_bad.restoreFromEntries(a, io, &bad_newest, false);
+    try testing.expect(s_bad.slug == null);
+
+    // 6. Forked-in entries are ignored on non-forked resume.
+    const forked_in = [_]c.Entry{
+        .{ .uuid = id1, .parent = null, .timestamp_ms = 1, .message = .{ .role = .assistant, .blocks = &enter_a_use }, .meta = .{ .forked = true } },
+        .{ .uuid = id2, .parent = id1, .timestamp_ms = 2, .message = .{ .role = .user, .blocks = &enter_a_res }, .meta = .{ .forked = true, .structured = &enter_a_st } },
+    };
+    var s_forked_in = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_forked_in.deinit();
+    try s_forked_in.restoreFromEntries(a, io, &forked_in, false);
+    try testing.expect(s_forked_in.slug == null);
+
+    // 7. QC plan_mode_exit attachment event after EnterPlanMode prevents reusing slug A.
+    const events = [_]c.PlanAttachmentEvent{.{ .kind = .exit, .after_uuid = id2 }};
+    var s_qc_exit = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_qc_exit.deinit();
+    try s_qc_exit.restoreFromEntriesWithEvents(a, io, approved_entries[0..2], &events, false);
+    try testing.expect(s_qc_exit.slug == null);
+    try testing.expect(s_qc_exit.has_exited);
+
+    // 8. Multi-result QC user line storing toolUseResult as an array still detects approved ExitPlanMode.
+    const multi_use = [_]types.Block{
+        .{ .tool_use = .{ .id = "read_1", .name = "Read", .input = json.emptyObject() } },
+        .{ .tool_use = .{ .id = "exit_1", .name = "ExitPlanMode", .input = json.emptyObject() } },
+    };
+    const multi_res = [_]types.Block{
+        .{ .tool_result = .{ .tool_use_id = "read_1", .content = .{ .string = "ok" } } },
+        .{ .tool_result = .{ .tool_use_id = "exit_1", .content = .{ .string = "Approved." } } },
+    };
+    var arr = json.emptyArray(a);
+    try json.push(&arr, json.emptyObject());
+    try json.push(&arr, try json.object(a, .{ .status = "approved", .isAgent = false, .filePath = slug_a_path }));
+    const multi_st = [_]?json.Value{arr};
+    const multi_entries = [_]c.Entry{
+        approved_entries[0],
+        approved_entries[1],
+        .{ .uuid = id3, .parent = id2, .timestamp_ms = 3, .message = .{ .role = .assistant, .blocks = &multi_use } },
+        .{ .uuid = id4, .parent = id3, .timestamp_ms = 4, .message = .{ .role = .user, .blocks = &multi_res }, .meta = .{ .structured = &multi_st } },
+    };
+    var s_multi = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer s_multi.deinit();
+    try s_multi.restoreFromEntries(a, io, &multi_entries, false);
+    try testing.expect(s_multi.slug == null);
+    try testing.expect(s_multi.has_exited);
+}
+
+test "plan: changing plan file path immediately emits a full reminder" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const plans_dir = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "plans" });
+    try Io.Dir.cwd().createDirPath(io, plans_dir);
+
+    var state = try PlanState.init(testing.allocator, plans_dir, .control);
+    defer state.deinit();
+    try state.setSlug("amber-brook-fox");
+    state.enter();
+
+    var history: std.ArrayList(Message) = .empty;
+    const first = try state.reminders(a, io, history.items, .{ .is_human_turn = true, .has_plan_tools = true });
+    try testing.expectEqual(1, first.len);
+    try testing.expect(std.mem.find(u8, first[0], "amber-brook-fox.md") != null);
+    try history.append(a, .{ .role = .user, .blocks = try a.dupe(types.Block, &.{ .{ .text = .{ .text = first[0] } }, .{ .text = .{ .text = "turn 1" } } }) });
+
+    // Same plan path is throttled on turn 2.
+    try testing.expectEqual(0, (try state.reminders(a, io, history.items, .{ .is_human_turn = true, .has_plan_tools = true })).len);
+
+    // Changing slug immediately bypasses the 5-turn throttle and sends a FULL reminder.
+    try state.setSlug("calm-river-otter");
+    const changed = try state.reminders(a, io, history.items, .{ .is_human_turn = true, .has_plan_tools = true });
+    try testing.expectEqual(1, changed.len);
+    try testing.expect(std.mem.find(u8, changed[0], "## Plan Workflow") != null);
+    try testing.expect(std.mem.find(u8, changed[0], "calm-river-otter.md") != null);
+    try history.append(a, .{ .role = .user, .blocks = try a.dupe(types.Block, &.{ .{ .text = .{ .text = changed[0] } }, .{ .text = .{ .text = "turn 2" } } }) });
+
+    // Back to throttled now that the latest reminder matches the new path.
+    try testing.expectEqual(0, (try state.reminders(a, io, history.items, .{ .is_human_turn = true, .has_plan_tools = true })).len);
+
+    // Sparse no-tools reminder (plain -p) extracts the exact plan path instead of matching "Read-only mode".
+    const plan_path = try state.planFilePath(a, io);
+    const sparse_no_tools = try formatPlanReminder(a, .{
+        .full = false,
+        .plan_file_path = plan_path,
+        .plan_exists = false,
+        .has_plan_tools = false,
+        .agent_available = false,
+        .phase4_variant = .control,
+    });
+    try testing.expectEqualStrings(plan_path, extractReminderPlanPath(sparse_no_tools).?);
+    try history.append(a, .{ .role = .user, .blocks = try a.dupe(types.Block, &.{ .{ .text = .{ .text = sparse_no_tools } }, .{ .text = .{ .text = "turn 3" } } }) });
+    try testing.expectEqual(0, (try state.reminders(a, io, history.items, .{ .is_human_turn = true, .has_plan_tools = false })).len);
 }

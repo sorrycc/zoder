@@ -514,7 +514,7 @@ const App = struct {
             .single_shot_print = args.input_format == .text,
         };
         var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
-        const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk));
+        const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk, lines));
         defer if (!app.leave_now) skills.destroy();
         for (skills.warnings) |w| app.warn("[skills] {s}", .{w});
         if (args.debug) for (skills.replaced) |w| app.warn("[skills] {s}", .{w});
@@ -526,6 +526,7 @@ const App = struct {
             .no_shell = no_shell != null and no_shell.? == .bool and no_shell.?.bool,
             .config_dir_name = plan.paths.dir_name,
             .user_root = plan.paths.user_root,
+            .monitor_timeout_ms = monitor.maxTimeoutMs(),
         };
         var hooks: q.HookEngine = .{ .rt = rt };
         defer if (!app.leave_now) hooks.deinit();
@@ -539,9 +540,13 @@ const App = struct {
         hooks.system_stop = .{ .ptr = &goal_stop_ctx, .run = GoalStopCtx.run };
         var plan_state = try q.plan.PlanState.init(app.gpa, try plan.data.plansDir(a), q.plan.Phase4Variant.fromEnv(app.env));
         defer if (!app.leave_now) plan_state.deinit();
-        try plan_state.restoreFromEntries(a, app.io, loaded.entries, choice.source != null);
+        try plan_state.restoreFromEntriesWithEvents(a, app.io, loaded.entries, loaded.plan_events, choice.source != null);
         const initial_plan_file: ?[]const u8 = if (mode == .plan) blk: {
-            plan_state.enter();
+            if (choice.source == null and plan_state.slug != null) {
+                plan_state.resumeActive();
+            } else {
+                plan_state.enter();
+            }
             break :blk try plan_state.planFilePath(a, app.io);
         } else null;
         const prompt_tool = if (stdio_prompts) null else args.deferred.permission_prompt_tool;
@@ -628,7 +633,7 @@ const App = struct {
             .local = try app.alwaysAllowed(servers),
         });
         defer if (!app.leave_now) engine.deinit();
-        plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state, .goal = goal_mgr };
+        plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state, .goal = goal_mgr, .warn = .{ .ptr = app, .func = warnText } };
         host.engine = engine;
         skill_body.engine = engine;
         if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "ZODER_TEST_RECHECK_MS"), 10) catch 0;
@@ -965,7 +970,7 @@ const App = struct {
         return code;
     }
 
-    fn skillOptions(app: *App, plan: Plan, add_dirs: []const []const u8, sdk: bool) Error!q.SkillCatalog.LoadOptions {
+    fn skillOptions(app: *App, plan: Plan, add_dirs: []const []const u8, sdk: bool, scheduling_enabled: bool) Error!q.SkillCatalog.LoadOptions {
         const s = plan.settings;
         const Source = q.settings.Source;
         const agents = s.get(&.{ "skills", "loadFromAgentsDirectory" });
@@ -992,6 +997,7 @@ const App = struct {
             .user = from(plan.args.setting_sources, .user),
             .agents_dir = if (agents) |v| v != .bool or v.bool else !sdk,
             .builtin = plan.args.deferred.enable_builtin_skills orelse if (plan.args.deferred.disable_builtin_skills) &.{} else null,
+            .scheduling_enabled = scheduling_enabled,
             .overrides = layers.items,
         };
     }

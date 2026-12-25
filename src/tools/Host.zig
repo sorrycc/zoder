@@ -134,12 +134,17 @@ test "tools: every definition is complete" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    inline for (.{ "Bash", "CreateGoal", "CronCreate", "CronDelete", "CronList", "Edit", "GetGoal", "Glob", "Grep", "Monitor", "Monitor stream", "NotebookEdit", "Read", "ScheduleWakeup", "TaskCreate", "TaskGet", "TaskList", "TaskStop", "TaskUpdate", "UpdateGoal", "WebFetch", "Write" }) |name| {
+    inline for (.{ "Bash", "CreateGoal", "CronCreate", "CronDelete", "CronList", "Edit", "EnterPlanMode", "ExitPlanMode", "GetGoal", "Glob", "Grep", "Monitor", "Monitor stream", "NotebookEdit", "Read", "ScheduleWakeup", "TaskCreate", "TaskGet", "TaskList", "TaskStop", "TaskUpdate", "UpdateGoal", "WebFetch", "Write" }) |name| {
         const s = try spec(a, name);
         try std.testing.expect(s.description.len > 50 and json.get(s.input_schema, "properties") != null);
         // These features do not exist here.
-        for ([_][]const u8{ "agent-team", "**ws source**" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
+        for ([_][]const u8{ "agent-team", "**ws source**", "AskUserQuestion" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
     }
+    const cron_props = json.get((try spec(a, "CronCreate")).input_schema, "properties").?;
+    try std.testing.expect(json.get(cron_props, "durable") == null);
+    try std.testing.expect(json.get(cron_props, "maxCredits") == null);
+    const wakeup_props = json.get((try spec(a, "ScheduleWakeup")).input_schema, "properties").?;
+    try std.testing.expect(json.get(wakeup_props, "maxCredits") == null);
 }
 
 test "Host.relative: matches NFD workspace root against NFC paths on macOS" {

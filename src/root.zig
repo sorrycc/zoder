@@ -186,6 +186,7 @@ pub const mcp_tools = @import("mcp/tools.zig");
 pub const McpManager = @import("mcp/Manager.zig");
 pub const skill_frontmatter = @import("skills/frontmatter.zig");
 pub const skill_loader = @import("skills/loader.zig");
+pub const skill_loop = @import("skills/loop.zig");
 pub const skill_listing = @import("skills/listing.zig");
 pub const SkillCatalog = @import("skills/Catalog.zig");
 pub const skill_body = @import("skills/body.zig");

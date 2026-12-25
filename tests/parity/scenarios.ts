@@ -3480,6 +3480,129 @@ PY`;
     exit: 0,
     requests: 5,
   },
+  {
+    name: 'cron-loop-stream',
+    args: streamIn,
+    stdin: [
+      user('/loop 5m check build'),
+      user('/loop watch CI --max-turns 2'),
+      user('/loop'),
+    ].join(''),
+    replies: [
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'check build', recurring: true }]),
+      say('scheduled fixed'),
+      use(['ScheduleWakeup', { delaySeconds: 120, reason: 'check CI', prompt: 'watch CI', maxTurns: 2 }]),
+      say('scheduled dynamic'),
+      say('showed usage'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const req0 = JSON.stringify(zig.requests[0]?.body?.messages ?? []);
+      if (!req0.includes('The interval is: `5m`')) errs.push('missing fixed-interval /loop prompt in req 0');
+      const req2 = JSON.stringify(zig.requests[2]?.body?.messages ?? []);
+      if (!req2.includes('dynamic-pacing mode') || !req2.includes('`maxTurns`: `2`')) errs.push('missing dynamic /loop prompt with maxTurns in req 2');
+      const req4 = JSON.stringify(zig.requests[4]?.body?.messages ?? []);
+      if (!req4.includes('Usage: /loop [interval] <prompt>')) errs.push('missing /loop usage message in req 4');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'cron-loop-plain-print-refused',
+    differs: ['exit', 'opening', 'stdout', 'request'],
+    args: ['-p', '/loop 5m check build'],
+    replies: [hello],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      if (zig.exit !== 1) errs.push(`expected exit 1, got ${zig.exit}`);
+      if (zig.requests.length !== 0) errs.push(`expected 0 model requests, got ${zig.requests.length}`);
+      const res = zig.stdout.find((f: any) => f.type === 'result');
+      const errors = Array.isArray(res?.errors) ? res.errors.join(' ') : String(res?.result ?? '');
+      if (!res || !res.is_error || !errors.includes('plain -p mode')) {
+        errs.push(`expected plain -p refusal in result frame, got ${JSON.stringify(res)}`);
+      }
+      return errs;
+    },
+    exit: 0,
+    zigExit: 1,
+    requests: 1,
+  },
+  {
+    name: 'cron-loop-skill-plain-print-refused',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'try calling loop skill'],
+    replies: [
+      use(['Skill', { skill: 'loop', args: '5m check build' }]),
+      say('noted'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const results = zig.stdout.filter((f: any) => f.type === 'user').flatMap((f: any) => f.message?.content ?? []);
+      if (results.length !== 1) return [`expected 1 tool result, got ${results.length}`];
+      if (!results[0].is_error || !String(results[0].content).includes('plain -p mode')) {
+        errs.push(`expected plain -p refusal from Skill(loop), got ${JSON.stringify(results[0])}`);
+      }
+      return errs;
+    },
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'cron-loop-unsupported-flags',
+    differs: ['stdout', 'request'],
+    args: streamIn,
+    stdin: user('try unsupported loop flags'),
+    replies: [
+      use(['Skill', { skill: 'loop', args: '--durable 5m check' }]),
+      use(['Skill', { skill: 'loop', args: '--max-credits 10 monitor CI' }]),
+      say('done'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const results = zig.stdout.filter((f: any) => f.type === 'user').flatMap((f: any) => f.message?.content ?? []);
+      if (results.length !== 2) return [`expected 2 tool results, got ${results.length}`];
+      if (!results[0].is_error || !String(results[0].content).includes('--durable')) {
+        errs.push(`expected --durable refusal, got ${JSON.stringify(results[0])}`);
+      }
+      if (!results[1].is_error || !String(results[1].content).includes('--max-credits')) {
+        errs.push(`expected --max-credits refusal, got ${JSON.stringify(results[1])}`);
+      }
+      return errs;
+    },
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'cron-worktree-loop-md',
+    args: [...streamIn, '--yolo'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    stdin: user('enter worktree and run loop'),
+    replies: [
+      use(['EnterWorktree', { name: 'loop-wt' }]),
+      use(['Write', { file_path: '.qoder/loop.md', content: '- worktree loop item\n' }]),
+      use(['Skill', { skill: 'loop', args: '' }]),
+      use(['ExitWorktree', { action: 'keep' }]),
+      use(['Skill', { skill: 'loop', args: '' }]),
+      say('done'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const req3 = JSON.stringify(zig.requests[3]?.body?.messages ?? []);
+      if (!req3.includes('<<loop.md-dynamic>>')) {
+        errs.push('expected /loop inside worktree to detect worktree .qoder/loop.md');
+      }
+      const req5 = JSON.stringify(zig.requests[5]?.body?.messages ?? []);
+      if (!req5.includes('Usage: /loop [interval] <prompt>')) {
+        errs.push('expected /loop after ExitWorktree to fall back to usage when main checkout has no loop.md');
+      }
+      return errs;
+    },
+    exit: 0,
+    requests: 6,
+  },
   // ---- Monitor tool
   {
     name: 'monitor-events-exit',
