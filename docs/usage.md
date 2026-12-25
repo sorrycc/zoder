@@ -140,7 +140,8 @@ Hooks run for these events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
 `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`,
 `Notification`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`,
 `SubagentStart`, `SubagentStop`, `TaskCreated`, `TaskCompleted`,
-`WorktreeCreate`, and `WorktreeRemove`.
+`WorktreeCreate`, `WorktreeRemove`, and `FileChanged` (fired by `Write`,
+`Edit`, and `NotebookEdit`).
 
 Each synchronous hook field is limited to 10,000 characters before merging:
 larger outputs are saved to the session `tool-results/` directory with a 2 KB

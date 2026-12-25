@@ -785,7 +785,7 @@ pub const HookEvent = enum {
     /// Whether anything in this program raises the event yet.
     pub fn fired(e: HookEvent) bool {
         return switch (e) {
-            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted, .WorktreeCreate, .WorktreeRemove => true,
+            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted, .WorktreeCreate, .WorktreeRemove, .FileChanged => true,
             else => false,
         };
     }

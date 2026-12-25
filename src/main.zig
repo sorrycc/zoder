@@ -478,6 +478,11 @@ const App = struct {
         net.init(app.gpa, app.io, app.env);
         const test_tools = std.mem.eql(u8, q.util.getenv(app.env, "ZODER_TEST_TOOLS"), "1");
         var host: q.ToolHost = .{ .rt = rt, .data = plan.data, .home = plan.paths.home, .config_dir_name = plan.paths.dir_name };
+        if (test_tools) {
+            if (std.fmt.parseInt(u64, q.util.trimSpace(q.util.getenv(app.env, "ZODER_TEST_READ_TIMEOUT_MS")), 10)) |ms| {
+                if (ms > 0) host.read_timeout_ms = ms;
+            } else |_| {}
+        }
         var web_fetch: q.web_fetch_tool = .{
             .host = &host,
             .client = &net,
@@ -908,6 +913,7 @@ const App = struct {
         }
         host.touched = .{ .ctx = &session, .func = q.headless.Session.touched };
         host.read_ok = .{ .ctx = &session, .func = q.headless.Session.onRead };
+        host.file_changed = .{ .ctx = &hooks, .func = fireFileChanged };
         try session.jit_rules.restoreFromEntries(loaded.entries);
         // Only then can another Turn follow.
         if (lines) hooks.rewake = .{ .ptr = &session, .func = q.headless.Session.rewake };
@@ -947,7 +953,7 @@ const App = struct {
             rt.pumpOnce();
             rt.cancelTimer(id);
         }
-        if (session.abandoned_reader or session.stuck or mcp.running() or (controlled and !control.finishInput())) {
+        if (session.abandoned_reader or session.stuck or host.abandoned_reads.load(.acquire) > 0 or mcp.running() or (controlled and !control.finishInput())) {
             app.leave_now = true;
             return code;
         }
@@ -1269,6 +1275,11 @@ const App = struct {
         };
     }
 };
+
+fn fireFileChanged(ctx: *anyopaque, scope: *q.contracts.Scope, path: []const u8, event: []const u8) void {
+    const h: *q.HookEngine = @ptrCast(@alignCast(ctx));
+    h.fireFileChanged(scope, path, event);
+}
 
 const AllowedHttpHookUrls = struct {
     urls: ?[]const []const u8,

@@ -8,6 +8,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
+const settings_validate = @import("../config/settings_validate.zig");
 const Host = @import("Host.zig");
 const model_errors = @import("model_errors.zig");
 const text_file = @import("text_file.zig");
@@ -66,6 +67,7 @@ const State = struct {
     before: ?c.FileState.State,
     access: Engine.Access,
     written: ?c.FileState.State = null,
+    created: bool = false,
 };
 
 fn state(ptr: *anyopaque, call: *c.ToolCall) State {
@@ -88,6 +90,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 fn remember(s: *State, _: *c.ToolResult) void {
     const known = &s.call.scope.read_state;
     if (s.written) |w| known.put(s.path, w) catch known.remove(s.path);
+    if (s.host.file_changed) |cb| cb.func(cb.ctx, s.call.scope, s.path, if (s.created) "add" else "change");
 }
 
 const Plan = struct {
@@ -139,7 +142,7 @@ fn matchFailure(s: *State, a: Allocator, stale: bool, count: usize) Allocator.Er
 fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     const io = s.host.rt.io;
     const wanted = try std.mem.replaceOwned(u8, a, json.str(s.call.input, "old_string"), "\r\n", "\n");
-    const replacement = try std.mem.replaceOwned(u8, a, json.str(s.call.input, "new_string"), "\r\n", "\n");
+    const replacement = json.str(s.call.input, "new_string");
     const all = json.boolean(s.call.input, "replace_all");
     const facts = try paths.resolve(a, io, s.path);
     const real = facts.real orelse {
@@ -200,6 +203,11 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         .ready => |r| r,
     };
     const like = plan.old orelse text_file.Text{ .content = "", .bytes = 0, .mtime_ms = 0, .mode = 0 };
+    const old_raw = if (plan.old) |o| try text_file.preserveBom(a, o.has_bom, o.content) else null;
+    const new_raw = if (plan.old) |o| try text_file.preserveBom(a, o.has_bom, plan.content) else plan.content;
+    if (try settings_validate.validateWrite(a, s.path, plan.real, s.host.config_dir_name, s.host.data.root, new_raw, old_raw)) |why| {
+        return Host.failure(a, why, plan.old == null);
+    }
     const data = if (plan.old != null) try text_file.encode(a, plan.content, like) else plan.content;
     const mtime = text_file.replace(a, io, plan.real, data, plan.old) catch |e| {
         const message = try text_file.describeWrite(a, s.path, e);
@@ -209,7 +217,8 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const by_hook = s.call.input_modified_by_hook;
     // The agent knows the whole file only if it knew it before.
     const knows = !by_hook and !plan.stale and (plan.old == null or (s.before != null and s.before.?.full and !s.before.?.not_in_context));
-    s.written = .{ .hash = text_file.hash(plan.content), .mtime_ms = mtime, .full = true, .not_in_context = !knows };
+    s.created = plan.old == null;
+    s.written = .{ .hash = text_file.hashNormalized(plan.content), .mtime_ms = mtime, .full = true, .not_in_context = !knows };
 
     var out: std.ArrayList(u8) = .empty;
     if (plan.old == null) {
@@ -218,14 +227,13 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     if (by_hook) try out.appendSlice(a, " A hook modified the edit parameters. Read the affected code before relying on its contents.");
     if (plan.stale) try out.appendSlice(a, " The file changed since your last read. Your edit was applied to the current contents; read it before relying on surrounding changes you have not seen.");
     if (knows) try out.appendSlice(a, text_file.current_hint);
-    const mark = if (like.has_bom) "\u{FEFF}" else "";
     return .{
         .content = .{ .string = out.items },
         .structured = try text_file.changeResult(
             a,
             s.path,
-            try std.mem.concat(a, u8, &.{ mark, like.content }),
-            try std.mem.concat(a, u8, &.{ mark, plan.content }),
+            try text_file.preserveBom(a, like.has_bom, like.content),
+            if (plan.old != null) try text_file.preserveBom(a, like.has_bom, plan.content) else plan.content,
             null,
             true,
         ),
@@ -474,4 +482,109 @@ test "edit: refuses .ipynb files" {
         "File must be a Jupyter notebook (.ipynb file). Use the NotebookEdit tool to edit notebook files.",
         validate(&host, &call).?,
     );
+}
+
+test "edit: preserves CRLF in new_string, matches CRLF old_string, and keeps read_state hashes valid" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.read_state = .init(std.testing.allocator);
+    defer scope.read_state.deinit();
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Edit", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // 1. Creating a new file with CRLF in new_string keeps CRLF on disk.
+    const new_path = try std.fs.path.join(a, &.{ root, "new.bat" });
+    call.input = try json.object(a, .{ .file_path = new_path, .old_string = "", .new_string = "x\r\ny\r\n" });
+    var s = state(&host, &call);
+    var res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expectEqualStrings("x\r\ny\r\n", try tmp.dir.readFileAlloc(io, "new.bat", a, .limited(4096)));
+
+    // Follow-up Edit on the new CRLF file with shifted mtime succeeds because read_state hash is LF-normalized.
+    var saved = scope.read_state.get(new_path).?;
+    saved.mtime_ms -= 1000;
+    try scope.read_state.put(new_path, saved);
+    call.input = try json.object(a, .{ .file_path = new_path, .old_string = "x\r\ny", .new_string = "a\nb\r\nc" });
+    s = state(&host, &call);
+    res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expect(std.mem.find(u8, res.content.string, "The file changed since your last read") == null);
+    // Existing CRLF file normalizes mixed new_string to clean CRLF without \r\r\n.
+    try std.testing.expectEqualStrings("a\r\nb\r\nc\r\n", try tmp.dir.readFileAlloc(io, "new.bat", a, .limited(4096)));
+
+    // 2. Existing LF file: CRLF old_string still matches, and CRLF in new_string is written verbatim.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lf.txt", .data = "one\ntwo\nthree\n" });
+    const lf_path = try std.fs.path.join(a, &.{ root, "lf.txt" });
+    call.input = try json.object(a, .{ .file_path = lf_path, .old_string = "one\r\ntwo", .new_string = "ONE\r\nTWO" });
+    s = state(&host, &call);
+    res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expectEqualStrings("ONE\r\nTWO\nthree\n", try tmp.dir.readFileAlloc(io, "lf.txt", a, .limited(4096)));
+}
+
+test "edit: validates .qoder/settings*.json and allows repairing already-invalid files" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, ".qoder");
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.read_state = .init(std.testing.allocator);
+    defer scope.read_state.deinit();
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Edit", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    const settings_path = try std.fs.path.join(a, &.{ root, ".qoder", "settings.json" });
+
+    // Creating a new invalid settings.json via Edit (empty old_string) is refused.
+    call.input = try json.object(a, .{ .file_path = settings_path, .old_string = "", .new_string = "{\"permissions\":5}" });
+    var s = state(&host, &call);
+    const bad_new = (try work(&s, a)).?;
+    try std.testing.expect(bad_new.is_error);
+    try std.testing.expect(std.mem.find(u8, bad_new.content.string, "Error in: permissions") != null);
+
+    // Valid existing settings.json cannot be edited into an invalid one.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qoder/settings.json", .data = "{\"model\":{\"name\":\"m1\"}}" });
+    call.input = try json.object(a, .{ .file_path = settings_path, .old_string = "\"m1\"", .new_string = "123" });
+    s = state(&host, &call);
+    const bad_edit = (try work(&s, a)).?;
+    try std.testing.expect(bad_edit.is_error and !bad_edit.hard_failure);
+    try std.testing.expect(std.mem.find(u8, bad_edit.content.string, "Error in: model.name") != null);
+    try std.testing.expectEqualStrings("{\"model\":{\"name\":\"m1\"}}", try tmp.dir.readFileAlloc(io, ".qoder/settings.json", a, .limited(4096)));
+
+    // Valid edit succeeds.
+    call.input = try json.object(a, .{ .file_path = settings_path, .old_string = "\"m1\"", .new_string = "\"m2\"" });
+    s = state(&host, &call);
+    const ok_edit = (try work(&s, a)).?;
+    try std.testing.expect(!ok_edit.is_error);
+    try std.testing.expectEqualStrings("{\"model\":{\"name\":\"m2\"}}", try tmp.dir.readFileAlloc(io, ".qoder/settings.json", a, .limited(4096)));
+
+    // Already-invalid settings.local.json can be edited to repair it.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qoder/settings.local.json", .data = "{\"permissions\":5}" });
+    const local_path = try std.fs.path.join(a, &.{ root, ".qoder", "settings.local.json" });
+    call.input = try json.object(a, .{ .file_path = local_path, .old_string = "5", .new_string = "6" });
+    s = state(&host, &call);
+    const repair = (try work(&s, a)).?;
+    try std.testing.expect(!repair.is_error);
+    try std.testing.expectEqualStrings("{\"permissions\":6}", try tmp.dir.readFileAlloc(io, ".qoder/settings.local.json", a, .limited(4096)));
 }

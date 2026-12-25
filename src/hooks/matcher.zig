@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
 const Regex = @import("../base/regex.zig").Regex;
 const c = @import("../runtime/contracts.zig");
 const analyze = @import("../permission/shell/analyze.zig");
@@ -18,6 +19,10 @@ pub fn isToolEvent(event: c.HookEvent) bool {
 
 /// What the matcher looks at; null when the event has nothing to match.
 pub fn subject(event: c.HookEvent, input: json.Value) ?[]const u8 {
+    if (event == .FileChanged) {
+        const p = json.str(input, "file_path");
+        return if (p.len > 0) util.basename(p) else null;
+    }
     const key: []const u8 = switch (event) {
         .PreToolUse, .PostToolUse, .PostToolUseFailure, .PermissionRequest, .PermissionDenied => "tool_name",
         .SessionStart => "source",
@@ -42,6 +47,7 @@ pub fn matches(a: Allocator, event: c.HookEvent, matcher: ?[]const u8, value: ?[
     const pattern = std.mem.trim(u8, matcher orelse return .{ .yes = true }, " \t\r\n");
     const text = value orelse return .{ .yes = true };
     if (pattern.len == 0 or std.mem.eql(u8, pattern, "*")) return .{ .yes = true };
+    if (event == .FileChanged) return regex(a, pattern, text, false);
     const tool = isToolEvent(event);
     if (!tool and std.mem.findAny(u8, pattern, "\\^$.*+?()[]{}") == null) {
         var it = std.mem.splitScalar(u8, pattern, '|');

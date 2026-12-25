@@ -18,6 +18,7 @@ pub const jsonc = @import("base/jsonc.zig");
 pub const ids = @import("base/ids.zig");
 pub const paths = @import("config/paths.zig");
 pub const settings_edit = @import("config/settings_edit.zig");
+pub const settings_validate = @import("config/settings_validate.zig");
 pub const DirLock = @import("runtime/DirLock.zig");
 pub const env = @import("config/env.zig");
 pub const settings = @import("config/settings.zig");

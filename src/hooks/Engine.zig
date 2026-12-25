@@ -482,7 +482,7 @@ const Call = struct {
             .command => |x| {
                 if (try command.pluginProblem(a, x)) |why| return call.refuse(why);
                 call.announce();
-                var o = try commandOptions(e, a, h, run.scope, run.input, call.index);
+                var o = try commandOptions(e, a, h, run.scope, run.input, call.index, &call.id);
                 o.timeout_ms = run.timeoutOf(h);
                 o.cancel = run.cancel();
                 o.bg_cancel = &e.background_cancel;
@@ -561,7 +561,7 @@ const Call = struct {
     fn onCommand(ctx: *anyopaque, _: *c.Runtime, ended_: *const types.Ended, exports: []const u8) void {
         const call: *Call = @ptrCast(@alignCast(ctx));
         // One without a file must not wipe what an earlier hook with its number left.
-        if (hasEnvFile(call.chosen.hook)) if (call.run.e.session_env) |s| s.set(call.index, exports) catch {};
+        if (hasEnvFile(call.chosen.hook)) if (call.run.e.session_env) |s| s.setFor(call.chosen.hook.event, call.index, exports) catch {};
         call.ended(ended_);
     }
 
@@ -656,10 +656,10 @@ const Call = struct {
 
 /// Whether the hook can prepare the environment of later commands.
 fn hasEnvFile(h: *const Hook) bool {
-    return h.event == .SessionStart and h.action == .command and h.action.command.args == null and h.action.command.shell == .bash;
+    return (h.event == .SessionStart or h.event == .FileChanged) and h.action == .command and h.action.command.args == null and h.action.command.shell == .bash;
 }
 
-fn commandOptions(e: *Engine, a: Allocator, h: *const Hook, scope: *c.Scope, input: json.Value, index: usize) Allocator.Error!command.Options {
+fn commandOptions(e: *Engine, a: Allocator, h: *const Hook, scope: *c.Scope, input: json.Value, index: usize, call_id: ?[]const u8) Allocator.Error!command.Options {
     var root = scope;
     while (root.parent) |p| root = p;
     const x = h.action.command;
@@ -672,9 +672,22 @@ fn commandOptions(e: *Engine, a: Allocator, h: *const Hook, scope: *c.Scope, inp
         .env = e.env,
         .timeout_ms = h.timeout_ms,
         .cancel = &scope.cancel,
-        .env_file = if (hasEnvFile(h)) if (e.session_env) |s| try s.path(a, index) else null else null,
+        .env_file = if (hasEnvFile(h)) if (e.session_env) |s| try s.pathForCall(a, h.event, index, call_id) else null else null,
         .on_progress = null,
     };
+}
+
+/// Fires `FileChanged` asynchronously (fire-and-forget, observability and
+/// `QODER_ENV_FILE` updates only) after `Write`, `Edit`, or `NotebookEdit`.
+pub fn fireFileChanged(e: *Engine, scope: *c.Scope, file_path: []const u8, event: []const u8) void {
+    if (!e.enabled or !e.hasEvent(.FileChanged)) return;
+    var tmp: std.heap.ArenaAllocator = .init(e.rt.gpa);
+    defer tmp.deinit();
+    const input = json.object(tmp.allocator(), .{ .file_path = file_path, .event = event }) catch return;
+    const Noop = struct {
+        fn done(_: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {}
+    };
+    fire(e, scope, .FileChanged, input, .{ .ctx = e, .func = Noop.done });
 }
 
 fn fire(ptr: *anyopaque, scope: *c.Scope, event: c.HookEvent, input: json.Value, cont: c.HookCont) void {
@@ -702,7 +715,11 @@ fn start(e: *Engine, run: *Run, input: json.Value) Allocator.Error!void {
     const list = try e.choose(a, run.scope, run.event, input);
     if (list.len == 0) return;
     run.input = try e.describe(a, run.scope, run.event, input);
-    if (matcher.isToolEvent(run.event)) run.tool_name = try a.dupe(u8, json.str(input, "tool_name"));
+    if (matcher.isToolEvent(run.event)) {
+        run.tool_name = try a.dupe(u8, json.str(input, "tool_name"));
+    } else if (run.event == .FileChanged) {
+        run.tool_name = try a.dupe(u8, util.basename(json.str(input, "file_path")));
+    }
     if (run.event == .SessionStart) run.session_source = try a.dupe(u8, json.str(input, "source"));
 
     var calls: std.ArrayList(Call) = .empty;
@@ -818,7 +835,7 @@ const Background = struct {
         switch (b.hook.action) {
             .command => |x| {
                 if (try command.pluginProblem(a, x) != null) return b.drop();
-                var o = try commandOptions(e, a, &b.hook, scope, b.input, 0);
+                var o = try commandOptions(e, a, &b.hook, scope, b.input, 0, &b.id);
                 o.lenient = true;
                 o.async_response = b.hook.rewake == null or e.rewake == null;
                 o.cancel = &e.background_cancel;
@@ -898,6 +915,8 @@ const Background = struct {
             json.str(b.input, "source")
         else if (matcher.isToolEvent(b.hook.event))
             json.str(b.input, "tool_name")
+        else if (b.hook.event == .FileChanged)
+            util.basename(json.str(b.input, "file_path"))
         else
             "";
         const hook_key = try b.hook.key(a);
@@ -1094,7 +1113,7 @@ const DetachedCommand = struct {
             return;
         }
         const e = ds.e;
-        if (ds.has_env_file) if (e.session_env) |se| se.set(ds.call_index, exports) catch {};
+        if (ds.has_env_file) if (e.session_env) |se| se.setFor(ds.event, ds.call_index, exports) catch {};
         if (ended_.response) |*r| {
             const h: Hook = .{ .event = ds.event, .source = .runtime, .name = ds.hook_name, .action = .{ .callback = "" } };
             frameResponse(e, ds.scope, &ds.id, &h, r, util.monoMs(e.rt.io) - ds.started_ms);
@@ -1557,4 +1576,65 @@ test "hooks engine: agent hooks fail closed on blocking events and respect match
     try testing.expect(!f.run(.PreToolUse, bash_rm).ran);
     try testing.expect(!f.run(.UserPromptSubmit, "{\"prompt\":\"hi\"}").ran);
     try testing.expect(!f.run(.Stop, "{}").ran);
+}
+
+test "hooks engine: FileChanged matches basename, delivers file_path and event, and writes QODER_ENV_FILE" {
+    var f: Fixture = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const io = f.t.rt.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const marker = try std.fs.path.join(a, &.{ root, "seen.txt" });
+
+    var se: SessionEnv = .{ .gpa = testing.allocator, .root = try std.fs.path.join(a, &.{ root, "env" }), .session_id = "S" };
+    defer se.deinit();
+    try se.setFor(.SessionStart, 0, "export FROM_START=1");
+    f.e.session_env = &se;
+
+    var loaded: config.Loaded = .{};
+    const cfg = try std.fmt.allocPrint(a,
+        \\{{"FileChanged":[{{"matcher":"target\\.txt|\\.env","hooks":[{{"type":"command","command":"cat > '{s}'; printf 'export FROM_FC=2\\n' >> \"$QODER_ENV_FILE\""}}]}}]}}
+    , .{marker});
+    try config.read(a, &loaded, json.parseOrNull(a, cfg).?, .project);
+    try f.e.add(loaded.hooks.items);
+
+    // Non-matching basename does not fire.
+    f.e.fireFileChanged(f.scope, "/tmp/other.txt", "change");
+    while (f.t.rt.busy()) f.t.rt.pumpOnce();
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "seen.txt", .{}));
+
+    // Matching basename fires asynchronously, receives file_path + event, and appends to SessionEnv after SessionStart.
+    f.e.fireFileChanged(f.scope, "/tmp/sub/target.txt", "add");
+    while (f.t.rt.busy()) f.t.rt.pumpOnce();
+    const payload = try tmp.dir.readFileAlloc(io, "seen.txt", a, .limited(4096));
+    const parsed = try json.parse(a, payload);
+    try testing.expectEqualStrings("FileChanged", json.str(parsed, "hook_event_name"));
+    try testing.expectEqualStrings("/tmp/sub/target.txt", json.str(parsed, "file_path"));
+    try testing.expectEqualStrings("add", json.str(parsed, "event"));
+    const script = se.script("S").?;
+    try testing.expect(std.mem.find(u8, script, "FROM_START=1").? < std.mem.find(u8, script, "FROM_FC=2").?);
+
+    // Per-call env file is cleaned up after reading so overlapping fires do not collide or accumulate.
+    const env_dir_path = try std.fs.path.join(a, &.{ root, "env", "S" });
+    var env_dir = try std.Io.Dir.cwd().openDir(io, env_dir_path, .{ .iterate = true });
+    defer env_dir.close(io);
+    var it = env_dir.iterate();
+    while (try it.next(io)) |entry| {
+        try testing.expect(!std.mem.startsWith(u8, entry.name, "filechanged-hook-"));
+    }
+
+    // Async FileChanged hook preserves matched basename in reminder identity (`FileChanged:<basename>`).
+    var async_loaded: config.Loaded = .{};
+    try config.read(a, &async_loaded, json.parseOrNull(a,
+        \\{"FileChanged":[{"matcher":"async\\.txt","async":true,"hooks":[{"type":"command","command":"printf '{\"hookSpecificOutput\":{\"hookEventName\":\"FileChanged\",\"additionalContext\":\"reloaded\"}}'"}]}]}
+    ).?, .project);
+    try f.e.add(async_loaded.hooks.items);
+    f.e.fireFileChanged(f.scope, "/tmp/sub/async.txt", "change");
+    while (f.t.rt.busy()) f.t.rt.pumpOnce();
+    const drained = try f.e.drainAsync(a);
+    try testing.expectEqual(@as(usize, 1), drained.len);
+    try testing.expect(std.mem.find(u8, drained[0], "FileChanged:async.txt hook additional context: reloaded") != null);
 }

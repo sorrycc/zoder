@@ -500,7 +500,138 @@ async function builtinAgents() {
   save('agent/tool_names.zig', text);
 }
 
-for (const dir of ['tools/search', 'permission/shell', 'skills/builtin']) mkdirSync(join(src, dir), { recursive: true });
-const parts = { fileTypes, unicodeRanges, unicodeNfc, tools, readOnlyFlags, compactPrompt, builtinSkills, builtinAgents };
+// ---- settings validation schema -----------------------------------------------
+
+/** Compact JSON validation schema mirroring QC's `buildSettingsZodSchema`. */
+async function settingsSchema() {
+  const script = `
+import { SETTINGS_DEFAULTS } from './packages/cli/src/config/settingsSchema.ts';
+import { QoderSettingsService } from './packages/qoder/settings/qoderSettingsService.ts';
+import { getRemovedCustomProviderFieldMessage } from './packages/core/src/provider/custom/parser.ts';
+
+const service = new QoderSettingsService();
+let schema, references;
+try {
+  schema = service.getSchema(SETTINGS_DEFAULTS);
+  references = service.getSchemaReferences(SETTINGS_DEFAULTS);
+} finally {
+  await service.dispose();
+}
+
+const copyBounds = (src, dst) => {
+  for (const k of ['minimum', 'exclusiveMinimum', 'maximum', 'exclusiveMaximum']) {
+    if (typeof src?.[k] === 'number') dst[k] = src[k];
+  }
+};
+
+const fromJsonSchema = (def) => {
+  if (!def || typeof def !== 'object') return {};
+  if (typeof def.ref === 'string') return { ref: def.ref };
+  if (Array.isArray(def.anyOf)) return { anyOf: def.anyOf.map(fromJsonSchema) };
+  const out = {};
+  if (typeof def.type === 'string') out.type = def.type;
+  if (Array.isArray(def.enum)) out.enum = def.enum;
+  copyBounds(def, out);
+  if (def.type === 'array' && def.items) out.items = fromJsonSchema(def.items);
+  if (def.type === 'object') {
+    if (def.properties) {
+      out.properties = Object.fromEntries(Object.entries(def.properties).map(([k, v]) => [k, fromJsonSchema(v)]));
+    }
+    if (Array.isArray(def.required) && def.required.length > 0) out.required = def.required;
+    if (def.additionalProperties === false) out.additionalProperties = false;
+    else if (def.additionalProperties && typeof def.additionalProperties === 'object') {
+      out.additionalProperties = fromJsonSchema(def.additionalProperties);
+    }
+  }
+  return out;
+};
+
+const fromCollection = (col) => {
+  if (!col || typeof col !== 'object') return {};
+  if (typeof col.ref === 'string') return { ref: col.ref };
+  switch (col.type) {
+    case 'string':
+    case 'boolean':
+      return { type: col.type };
+    case 'number': {
+      const out = { type: 'number' };
+      copyBounds(col, out);
+      return out;
+    }
+    case 'enum':
+      return { enum: (col.options ?? []).map((o) => o.value) };
+    case 'array':
+      if (col.properties) {
+        return {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: Object.fromEntries(Object.entries(col.properties).map(([k, v]) => [k, fromDefinition(v)])),
+          },
+        };
+      }
+      return { type: 'array' };
+    case 'object': {
+      const out = { type: 'object' };
+      if (col.properties) {
+        out.properties = Object.fromEntries(Object.entries(col.properties).map(([k, v]) => [k, fromDefinition(v)]));
+      }
+      if (Array.isArray(col.forbiddenProperties) && col.forbiddenProperties.length > 0) {
+        out.forbidden = Object.fromEntries(col.forbiddenProperties.map((k) => [k, getRemovedCustomProviderFieldMessage(k)]));
+      }
+      return out;
+    }
+    default:
+      return {};
+  }
+};
+
+const fromDefinition = (def) => {
+  if (!def || typeof def !== 'object') return {};
+  if (typeof def.ref === 'string') return { ref: def.ref };
+  switch (def.type) {
+    case 'string':
+    case 'boolean':
+      return { type: def.type };
+    case 'number': {
+      const out = { type: 'number' };
+      copyBounds(def, out);
+      return out;
+    }
+    case 'enum':
+      return { enum: (def.options ?? []).map((o) => o.value) };
+    case 'array':
+      return def.items ? { type: 'array', items: fromCollection(def.items) } : { type: 'array' };
+    case 'object': {
+      const out = { type: 'object' };
+      if (def.properties) {
+        out.properties = Object.fromEntries(Object.entries(def.properties).map(([k, v]) => [k, fromDefinition(v)]));
+      }
+      if (def.additionalProperties) {
+        out.additionalProperties = fromCollection(def.additionalProperties);
+      }
+      return out;
+    }
+    default:
+      return {};
+  }
+};
+
+const defs = Object.fromEntries(Object.entries(references.definitions).map(([k, v]) => [k, fromJsonSchema(v)]));
+const root = {
+  type: 'object',
+  properties: Object.fromEntries(Object.entries(schema).map(([k, v]) => [k, fromDefinition(v)])),
+};
+process.stdout.write(JSON.stringify({ defs, root }) + '\\n');
+`;
+  const proc = Bun.spawnSync(['bun', '--tsconfig-override', 'packages/cli/tsconfig.json', '-e', script], { cwd: qcDir, env: { ...process.env, ...brand } });
+  if (proc.exitCode !== 0) {
+    throw new Error(`settingsSchema failed: ${proc.stderr.toString()}`);
+  }
+  save('config/settings_schema.json', proc.stdout.toString());
+}
+
+for (const dir of ['config', 'tools/search', 'permission/shell', 'skills/builtin']) mkdirSync(join(src, dir), { recursive: true });
+const parts = { fileTypes, unicodeRanges, unicodeNfc, tools, readOnlyFlags, compactPrompt, builtinSkills, builtinAgents, settingsSchema };
 for (const [name, make] of Object.entries(parts)) if (process.argv.length < 3 || process.argv.includes(name)) await make();
 process.exit(0);

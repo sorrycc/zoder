@@ -4527,4 +4527,96 @@ PY`;
     exit: 0,
     requests: 2,
   },
+  // ---- file tools parity (CRLF, settings validation, screenshot U+202F, FileChanged)
+  {
+    name: 'file-tools-crlf',
+    args: ['-p', 'hi', '--yolo'],
+    files: {
+      'lf.bat': 'echo one\necho two\n',
+      'mix.txt': 'line1\nline2\nline3\n',
+      'crlf.txt': 'a\r\nb\r\nc\r\n',
+    },
+    replies: [
+      use(['Read', { file_path: '<ws>/lf.bat' }]),
+      use(['Write', { file_path: '<ws>/lf.bat', content: 'echo a\r\necho b\r\n' }]),
+      use(['Edit', { file_path: '<ws>/lf.bat', old_string: 'echo b', new_string: 'echo B' }]),
+      use(['Edit', { file_path: '<ws>/new.bat', old_string: '', new_string: 'x\r\ny\r\n' }]),
+      use(['Edit', { file_path: '<ws>/new.bat', old_string: 'y', new_string: 'Y' }]),
+      use(['Edit', { file_path: '<ws>/mix.txt', old_string: 'line2', new_string: 'A\r\nB' }]),
+      use(['Edit', { file_path: '<ws>/crlf.txt', old_string: 'b', new_string: 'x\ny\r\nz' }]),
+      use(['Bash', { command: 'python3 -c "for n in [\'lf.bat\',\'new.bat\',\'mix.txt\',\'crlf.txt\']: print(n, repr(open(n,\'rb\').read()))"' }]),
+      hello,
+    ],
+    exit: 0,
+  },
+  {
+    name: 'file-tools-settings-validation',
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      // Creating an invalid settings.json is refused; valid creation succeeds.
+      use(['Write', { file_path: '<ws>/.qoder/settings.json', content: '{"permissions": 5}' }]),
+      use(['Write', { file_path: '<ws>/.qoder/settings.json', content: '{"model":{"name":"m1"}}' }]),
+      // Overwriting or editing valid settings.json into invalid JSON/schema is refused.
+      use(['Write', { file_path: '<ws>/.qoder/settings.json', content: '{"permissions": 5}' }]),
+      use(['Edit', { file_path: '<ws>/.qoder/settings.json', old_string: '"m1"', new_string: '123' }]),
+      // Valid edit succeeds.
+      use(['Edit', { file_path: '<ws>/.qoder/settings.json', old_string: '"m1"', new_string: '"m2"' }]),
+      // Already-invalid settings.local.json (created outside Write/Edit) can be repaired by Write and Edit.
+      use(['Bash', { command: "printf '{ broken' > .qoder/settings.local.json" }]),
+      use(['Read', { file_path: '<ws>/.qoder/settings.local.json' }]),
+      use(['Write', { file_path: '<ws>/.qoder/settings.local.json', content: '{"permissions": 5}' }]),
+      use(['Edit', { file_path: '<ws>/.qoder/settings.local.json', old_string: '5', new_string: '{}' }]),
+      // Non-settings JSON is unaffected.
+      use(['Write', { file_path: '<ws>/config.json', content: '{"permissions": 5}' }]),
+      use(['Read', { file_path: '<ws>/.qoder/settings.json' }]),
+      hello,
+    ],
+    exit: 0,
+  },
+  {
+    name: 'read-screenshot-thin-space',
+    provider: visionModel,
+    setup: `${writePng('Screenshot 2026-01-01 at 10.00.00\u202FAM.png')} && ${writePng('Screenshot 2026-01-01 at 2.00.00 PM.png')}`,
+    args: ['-p', 'hi'],
+    replies: [
+      use(['Read', { file_path: '<ws>/Screenshot 2026-01-01 at 10.00.00 AM.png' }]),
+      use(['Read', { file_path: '<ws>/Screenshot 2026-01-01 at 2.00.00\u202FPM.png' }]),
+      hello,
+    ],
+    exit: 0,
+  },
+  {
+    name: 'hooks_file-changed',
+    args: ['-p', 'hi', '--yolo'],
+    files: {
+      'nb.ipynb': JSON.stringify({
+        cells: [{ cell_type: 'code', id: 'c1', metadata: {}, source: ['x = 1'], execution_count: null, outputs: [] }],
+        metadata: {},
+        nbformat: 4,
+        nbformat_minor: 5,
+      }, null, 1),
+    },
+    settings: {
+      hooks: {
+        FileChanged: [
+          {
+            matcher: 'watched\\.txt|nb\\.ipynb',
+            hooks: [
+              sh('python3 -c "import json,os,sys; d=json.load(sys.stdin); open(os.path.join(d[\'cwd\'],\'fc.log\'),\'a\').write(json.dumps([os.path.basename(d[\'file_path\']),d[\'event\']])+\'\\n\')"'),
+            ],
+          },
+        ],
+      },
+    },
+    replies: [
+      use(['Write', { file_path: '<ws>/watched.txt', content: 'one\n' }]),
+      use(['Write', { file_path: '<ws>/ignored.txt', content: 'skip\n' }]),
+      use(['Edit', { file_path: '<ws>/watched.txt', old_string: 'one', new_string: 'two' }]),
+      use(['Read', { file_path: '<ws>/nb.ipynb' }]),
+      use(['NotebookEdit', { notebook_path: '<ws>/nb.ipynb', cell_id: 'c1', new_source: 'x = 2' }]),
+      use(['Bash', { command: 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f fc.log ] && [ "$(wc -l < fc.log)" -ge 3 ] && break; sleep 0.05; done; sort fc.log' }]),
+      hello,
+    ],
+    exit: 0,
+  },
 ];

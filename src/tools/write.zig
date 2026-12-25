@@ -7,6 +7,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
+const settings_validate = @import("../config/settings_validate.zig");
 const Host = @import("Host.zig");
 const model_errors = @import("model_errors.zig");
 const notebook = @import("notebook.zig");
@@ -55,6 +56,7 @@ const State = struct {
     before: ?c.FileState.State,
     access: Engine.Access,
     written: ?c.FileState.State = null,
+    created: bool = false,
 };
 
 fn state(ptr: *anyopaque, call: *c.ToolCall) State {
@@ -77,6 +79,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 fn remember(s: *State, _: *c.ToolResult) void {
     const known = &s.call.scope.read_state;
     if (s.written) |w| known.put(s.path, w) catch known.remove(s.path);
+    if (s.host.file_changed) |cb| cb.func(cb.ctx, s.call.scope, s.path, if (s.created) "add" else "change");
 }
 
 const Prepared = union(enum) {
@@ -104,41 +107,49 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     };
     const answer = try s.access.read(a, facts);
     if (answer == .denied) return .{ .problem = Host.failure(a, "Read permission denied for this file.", true) };
-    const old = text_file.read(a, io, s.path) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.NotFound => .{ .ready = .{ .old = null, .real = real } },
-        error.IsDirectory => .{ .problem = try model_errors.xmlFailure(
+    const old: ?text_file.Text = text_file.read(a, io, s.path) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound => null,
+        error.IsDirectory => return .{ .problem = try model_errors.xmlFailure(
             a,
             try std.fmt.allocPrint(a, "{s} is a directory, not a file. To create a file inside it, include the file name in file_path.", .{s.path}),
             try std.fmt.allocPrint(a, "Path is a directory, not a file: {s}", .{s.path}),
             true,
         ) },
-        error.NotDirectory => blk: {
+        error.NotDirectory => {
             const reason = try std.fmt.allocPrint(a, "ENOTDIR: not a directory, stat '{s}'", .{s.path});
             const raw = try std.fmt.allocPrint(a, "Error accessing path properties for validation: {s}. Reason: {s}", .{ s.path, reason });
-            break :blk .{ .problem = try model_errors.xmlFailure(a, try std.fmt.allocPrint(a, "Error calling tool (Write): {s}", .{reason}), raw, true) };
+            return .{ .problem = try model_errors.xmlFailure(a, try std.fmt.allocPrint(a, "Error calling tool (Write): {s}", .{reason}), raw, true) };
         },
-        error.AccessDenied => .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}': EACCES: permission denied, open '{s}' (EACCES)", .{ s.path, s.path }) },
-        error.NotRegular => .{ .problem = try Host.failed(a, true, "Path is not a regular file: {s}", .{s.path}) },
-        error.TooLarge, error.Failed => .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}'", .{s.path}) },
+        error.AccessDenied => return .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}': EACCES: permission denied, open '{s}' (EACCES)", .{ s.path, s.path }) },
+        error.NotRegular => return .{ .problem = try Host.failed(a, true, "Path is not a regular file: {s}", .{s.path}) },
+        error.TooLarge, error.Failed => return .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}'", .{s.path}) },
     };
-    if (old.not_text) |why| return .{ .problem = Host.failure(a, try why.refusal(a), true) };
+    if (old) |existing| {
+        if (existing.not_text) |why| return .{ .problem = Host.failure(a, try why.refusal(a), true) };
 
-    const last = s.before;
-    // A page that the agent asked for counts as read, as in QC; one that was
-    // cut by the default limit does not.
-    const unread = last == null or (!last.?.full and last.?.limit == null);
-    // Only a changed time makes the content worth comparing. It can also be
-    // older: `mv` and `cp -p` bring their own. Transcript-restored notebook
-    // baselines hold message time without raw JSON hash, so <= counts as fresh.
-    const mtime_changed = if (last) |l| (if (l.from_transcript) old.mtime_ms > l.mtime_ms else old.mtime_ms != l.mtime_ms) else true;
-    if (unread or mtime_changed) {
-        const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(old.content)) else false;
-        const is_ipynb = notebook.isExtension(std.fs.path.extension(s.path));
-        if (!same and !(last == null and answer == .automatic and !is_ipynb)) return .{ .problem = if (unread)
-            try model_errors.xmlFailure(a, "File has not been read yet. Read it first before writing to it.", null, true)
-        else
-            try model_errors.xmlFailure(a, model_errors.stale_file_message, "File has been modified since it was last read. Read it again before attempting to write it.", false) };
+        const last = s.before;
+        // A page that the agent asked for counts as read, as in QC; one that was
+        // cut by the default limit does not.
+        const unread = last == null or (!last.?.full and last.?.limit == null);
+        // Only a changed time makes the content worth comparing. It can also be
+        // older: `mv` and `cp -p` bring their own. Transcript-restored notebook
+        // baselines hold message time without raw JSON hash, so <= counts as fresh.
+        const mtime_changed = if (last) |l| (if (l.from_transcript) existing.mtime_ms > l.mtime_ms else existing.mtime_ms != l.mtime_ms) else true;
+        if (unread or mtime_changed) {
+            const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(existing.content)) else false;
+            const is_ipynb = notebook.isExtension(std.fs.path.extension(s.path));
+            if (!same and !(last == null and answer == .automatic and !is_ipynb)) return .{ .problem = if (unread)
+                try model_errors.xmlFailure(a, "File has not been read yet. Read it first before writing to it.", null, true)
+            else
+                try model_errors.xmlFailure(a, model_errors.stale_file_message, "File has been modified since it was last read. Read it again before attempting to write it.", false) };
+        }
+    }
+
+    const given = json.str(s.call.input, "content");
+    const old_raw = if (old) |existing| try text_file.preserveBom(a, existing.has_bom, existing.content) else null;
+    if (try settings_validate.validateWrite(a, s.path, real, s.host.config_dir_name, s.host.data.root, given, old_raw)) |why| {
+        return .{ .problem = Host.failure(a, why, false) };
     }
     return .{ .ready = .{ .old = old, .real = real } };
 }
@@ -152,9 +163,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     };
     const given = json.str(s.call.input, "content");
     const like = ready.old orelse text_file.Text{ .content = "", .bytes = 0, .mtime_ms = 0, .mode = 0 };
-    // Compared and hashed the way it will be read back.
-    const content = (try text_file.decode(a, given)).content;
-    const data = if (ready.old != null) try text_file.encode(a, content, like) else given;
+    const data = if (ready.old != null) try text_file.encode(a, given, like) else given;
 
     s.host.write_lock.lockUncancelable(io);
     defer s.host.write_lock.unlock(io);
@@ -167,11 +176,11 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         return Host.failure(a, message, true);
     };
     const by_hook = s.call.input_modified_by_hook;
-    s.written = .{ .hash = text_file.hash(content), .mtime_ms = mtime, .full = true, .not_in_context = by_hook };
+    s.created = ready.old == null;
+    s.written = .{ .hash = text_file.hashNormalized(given), .mtime_ms = mtime, .full = true, .not_in_context = by_hook };
 
-    const mark = if (like.has_bom and content.len > 0) "\u{FEFF}" else "";
-    const old_text = try std.mem.concat(a, u8, &.{ if (like.content.len > 0) mark else "", like.content });
-    const new_text = if (ready.old != null) try std.mem.concat(a, u8, &.{ mark, content }) else given;
+    const old_text = try text_file.preserveBom(a, like.has_bom, like.content);
+    const new_text = if (ready.old != null) try text_file.preserveBom(a, like.has_bom, given) else given;
     return .{
         .content = .{ .string = try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}", .{
             if (ready.old == null) "File created successfully at: " else "The file ",
@@ -265,4 +274,100 @@ test "write: existing .ipynb requires prior read even when auto-allowed" {
     while (try it.next(io)) |e| {
         try std.testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
     }
+}
+
+test "write: preserves requested CRLF over LF files, avoids double CR on CRLF files, and keeps read_state hashes valid" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.read_state = .init(std.testing.allocator);
+    defer scope.read_state.deinit();
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Write", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // Overwriting an LF file with CRLF content keeps CRLF verbatim.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lf.bat", .data = "echo one\necho two\n" });
+    const lf_path = try std.fs.path.join(a, &.{ root, "lf.bat" });
+    const st_lf = try tmp.dir.statFile(io, "lf.bat", .{});
+    try scope.read_state.put(lf_path, .{ .hash = text_file.hash("echo one\necho two\n"), .mtime_ms = st_lf.mtime.toMilliseconds(), .full = true });
+    call.input = try json.object(a, .{ .file_path = lf_path, .content = "echo a\r\necho b\r\n" });
+    var s = state(&host, &call);
+    var res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    const raw_lf = try tmp.dir.readFileAlloc(io, "lf.bat", a, .limited(4096));
+    try std.testing.expectEqualStrings("echo a\r\necho b\r\n", raw_lf);
+
+    // Hash stored in read_state matches text_file.read even if mtime shifts, so a follow-up Write succeeds.
+    var saved = scope.read_state.get(lf_path).?;
+    saved.mtime_ms -= 1000;
+    try scope.read_state.put(lf_path, saved);
+    call.input = try json.object(a, .{ .file_path = lf_path, .content = "echo c\necho d\r\n" });
+    s = state(&host, &call);
+    res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    // File is now CRLF, so mixed LF + CRLF input becomes clean CRLF without \r\r\n.
+    const raw_crlf = try tmp.dir.readFileAlloc(io, "lf.bat", a, .limited(4096));
+    try std.testing.expectEqualStrings("echo c\r\necho d\r\n", raw_crlf);
+}
+
+test "write: validates .qoder/settings*.json and allows repairing already-invalid files" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, ".qoder");
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.read_state = .init(std.testing.allocator);
+    defer scope.read_state.deinit();
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Write", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    const settings_path = try std.fs.path.join(a, &.{ root, ".qoder", "settings.json" });
+
+    // New settings file with invalid schema fails preflight.
+    call.input = try json.object(a, .{ .file_path = settings_path, .content = "{\"permissions\":5}" });
+    var s = state(&host, &call);
+    const bad_new = (try checkOnly(&s, a)).?;
+    try std.testing.expect(bad_new.is_error and !bad_new.hard_failure);
+    try std.testing.expect(std.mem.find(u8, bad_new.content.string, "Error in: permissions") != null);
+
+    // Valid new settings file succeeds.
+    call.input = try json.object(a, .{ .file_path = settings_path, .content = "{\"model\":{\"name\":\"m1\"}}" });
+    s = state(&host, &call);
+    var ok_res = (try work(&s, a)).?;
+    remember(&s, &ok_res);
+    try std.testing.expect(!ok_res.is_error);
+
+    // Breaking an existing valid settings file is refused without modifying disk.
+    call.input = try json.object(a, .{ .file_path = settings_path, .content = "{\"permissions\":5}" });
+    s = state(&host, &call);
+    const bad_upd = (try work(&s, a)).?;
+    try std.testing.expect(bad_upd.is_error and !bad_upd.hard_failure);
+    try std.testing.expectEqualStrings("{\"model\":{\"name\":\"m1\"}}", try tmp.dir.readFileAlloc(io, ".qoder/settings.json", a, .limited(4096)));
+
+    // Already-invalid settings file on disk can be rewritten to repair it (even partially).
+    try tmp.dir.writeFile(io, .{ .sub_path = ".qoder/settings.local.json", .data = "{ broken" });
+    const local_path = try std.fs.path.join(a, &.{ root, ".qoder", "settings.local.json" });
+    call.input = try json.object(a, .{ .file_path = local_path, .content = "{\"permissions\":5}" });
+    s = state(&host, &call);
+    const repair = (try work(&s, a)).?;
+    try std.testing.expect(!repair.is_error);
 }

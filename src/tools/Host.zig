@@ -22,10 +22,16 @@ config_dir_name: []const u8,
 /// Held while a file is compared and replaced, so that two agents cannot
 /// overwrite each other's change.
 write_lock: std.Io.Mutex = .init,
+/// Overall timeout for a Read tool call (default 60 s, matching QC).
+read_timeout_ms: u64 = 60_000,
+/// Read workers still blocked in kernel I/O after their timeout fired.
+abandoned_reads: std.atomic.Value(usize) = .init(0),
 /// Tells skills which files the agent touched.
 touched: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
 /// Tells on-demand instructions which file a successful Read accessed.
 read_ok: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
+/// Fires `FileChanged` hooks after `Write`, `Edit`, or `NotebookEdit` updates a file.
+file_changed: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, scope: *c.Scope, path: []const u8, event: []const u8) void } = null,
 
 const definitions_text = @embedFile("definitions.json");
 
@@ -72,16 +78,21 @@ pub fn pinPathNormalized(h: *const Host, call: *c.ToolCall, key: []const u8) voi
 
 /// Relative to the workspace, with `..` for files outside.
 pub fn relative(a: Allocator, scope: *const c.Scope, path: []const u8) Allocator.Error![]const u8 {
+    return relativeTo(a, scope.workspace.root, path);
+}
+
+/// Relative to `workspace_root`, with `..` for files outside.
+pub fn relativeTo(a: Allocator, workspace_root: []const u8, path: []const u8) Allocator.Error![]const u8 {
     if (builtin.os.tag.isDarwin()) {
-        if (paths.below(scope.workspace.root, path)) |rel| {
+        if (paths.below(workspace_root, path)) |rel| {
             return if (rel.len == 0) "." else rel;
         }
-        const norm_root = try nfc.normalize(a, scope.workspace.root);
+        const norm_root = try nfc.normalize(a, workspace_root);
         const norm_path = try nfc.normalize(a, path);
         const out = std.fs.path.relative(a, "/", null, norm_root, norm_path) catch return path;
         return if (out.len == 0) "." else out;
     }
-    const out = std.fs.path.relative(a, "/", null, scope.workspace.root, path) catch return path;
+    const out = std.fs.path.relative(a, "/", null, workspace_root, path) catch return path;
     return if (out.len == 0) "." else out;
 }
 

@@ -130,6 +130,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 fn remember(s: *State, _: *c.ToolResult) void {
     const known = &s.call.scope.read_state;
     if (s.written) |w| known.put(s.path, w) catch known.remove(s.path);
+    if (s.host.file_changed) |cb| cb.func(cb.ctx, s.call.scope, s.path, "change");
 }
 
 fn checkOnly(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {

@@ -5,6 +5,8 @@ const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
+const Engine = @import("../permission/Engine.zig");
+const paths = @import("../permission/paths.zig");
 const tokens = @import("../model/tokens.zig");
 const Host = @import("Host.zig");
 const model_errors = @import("model_errors.zig");
@@ -16,6 +18,8 @@ const Allocator = std.mem.Allocator;
 pub const default_lines = 2000;
 pub const max_output_bytes = 256 * 1024;
 pub const max_output_tokens = 25_000;
+pub const default_timeout_ms: u64 = 60_000;
+pub const timeout_message = "Read timed out after 60 seconds. Check that the file is accessible before trying again.";
 /// Stands for content that is somewhere earlier in the conversation.
 pub const unchanged_text = "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead.";
 
@@ -169,26 +173,157 @@ const State = struct {
     vision: bool,
     before: ?c.FileState.State,
     seen: ?c.FileState.State = null,
+    /// Copied overrides for timeout-safe worker execution without touching `call`.
+    cwd: ?[]const u8 = null,
+    workspace_root: ?[]const u8 = null,
+    has_grep: ?bool = null,
+    cancel: ?*const c.Cancel = null,
+    access: ?Engine.Access = null,
+
+    fn effectiveCwd(s: *const State) []const u8 {
+        return s.cwd orelse s.call.scope.cwd;
+    }
+
+    fn effectiveWorkspaceRoot(s: *const State) []const u8 {
+        return s.workspace_root orelse s.call.scope.workspace.root;
+    }
+
+    fn effectiveHasGrep(s: *const State) bool {
+        return s.has_grep orelse s.call.scope.tools.contains("Grep");
+    }
+
+    fn effectiveCancel(s: *const State) *const c.Cancel {
+        return s.cancel orelse s.call.cancel;
+    }
 };
+
+const ReadJob = struct {
+    host: *Host,
+    scope: *c.Scope,
+    call: *c.ToolCall,
+    cont: c.ToolCont,
+    arena: std.heap.ArenaAllocator,
+    cancel: c.Cancel,
+    state: State,
+    timer: ?c.Runtime.TimerId = null,
+    settled: bool = false,
+    result: ?c.ToolResult = null,
+
+    fn workerRun(work_arena: Allocator, j: *ReadJob) c.Runtime.Result {
+        // Worker uses `j.arena` (kept alive until `onWorkerDone` destroys `j`).
+        _ = work_arena;
+        j.result = work(&j.state, j.arena.allocator()) catch Host.failure(j.arena.allocator(), "Out of memory", false);
+        return .{};
+    }
+
+    fn onTimeout(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+        const j: *ReadJob = @ptrCast(@alignCast(ctx.?));
+        if (j.settled) return;
+        j.settled = true;
+        j.timer = null;
+        j.cancel.set();
+        _ = j.host.abandoned_reads.fetchAdd(1, .acq_rel);
+        var res = timeoutResult(j.call.arena);
+        j.cont.func(j.cont.ctx, rt, &res);
+    }
+
+    fn onWorkerDone(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+        const j: *ReadJob = @ptrCast(@alignCast(ctx.?));
+        if (j.settled) {
+            _ = j.host.abandoned_reads.fetchSub(1, .acq_rel);
+            j.destroy(rt);
+            return;
+        }
+        j.settled = true;
+        if (j.timer) |tid| {
+            rt.cancelTimer(tid);
+            j.timer = null;
+        }
+        const call = j.call;
+        const cont = j.cont;
+        const cloned: ?c.ToolResult = if (j.result) |r|
+            cloneResult(call.arena, r) catch Host.failure(call.arena, "Out of memory", false)
+        else
+            null;
+        if (cloned) |r| if (!r.is_error) remember(&j.state);
+        j.destroy(rt);
+        var out = cloned;
+        cont.func(cont.ctx, rt, if (out) |*r| r else null);
+    }
+
+    fn destroy(j: *ReadJob, rt: *c.Runtime) void {
+        if (j.state.access) |acc| acc.deinit();
+        j.scope.release();
+        j.arena.deinit();
+        rt.gpa.destroy(j);
+    }
+};
+
+fn timeoutResult(a: Allocator) c.ToolResult {
+    return .{
+        .content = .{ .string = timeout_message },
+        .is_error = true,
+        .hard_failure = true,
+        .error_message = timeout_message,
+        .structured = json.object(a, .{ .errorType = "read_content_failure", .isHardFailure = true }) catch null,
+    };
+}
+
+fn cloneResult(a: Allocator, r: c.ToolResult) Allocator.Error!c.ToolResult {
+    return .{
+        .content = try json.clone(a, r.content),
+        .is_error = r.is_error,
+        .hard_failure = r.hard_failure,
+        .error_message = if (r.error_message) |m| try a.dupe(u8, m) else null,
+        .structured = if (r.structured) |v| try json.clone(a, v) else null,
+    };
+}
 
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const host: *Host = @ptrCast(@alignCast(ptr));
     const path = json.str(call.input, "file_path");
     const pages_raw = util.trimSpace(json.str(call.input, "pages"));
     if (host.touched) |t| t.func(t.ctx, path);
-    Host.background(call, cont, State{
+
+    const rt = call.scope.rt;
+    const j = rt.gpa.create(ReadJob) catch @panic("out of memory");
+    j.* = .{
+        .host = host,
+        .scope = call.scope,
+        .call = call,
+        .cont = cont,
+        .arena = .init(rt.gpa),
+        .cancel = .{ .parent = call.cancel },
+        .state = undefined,
+    };
+    const ja = j.arena.allocator();
+    const path_copy = ja.dupe(u8, path) catch @panic("out of memory");
+    const pages_copy: ?[]const u8 = if (pages_raw.len > 0) (ja.dupe(u8, pages_raw) catch @panic("out of memory")) else null;
+    const cwd_copy = ja.dupe(u8, call.scope.cwd) catch @panic("out of memory");
+    const ws_copy = ja.dupe(u8, call.scope.workspace.root) catch @panic("out of memory");
+    j.state = .{
         .host = host,
         .call = call,
-        .path = path,
+        .path = path_copy,
         .offset = std.math.lossyCast(u32, @max(json.intOr(call.input, "offset", 1), 1)),
         .limit = if (json.get(call.input, "limit") != null) std.math.lossyCast(u32, json.int(call.input, "limit")) else null,
-        .pages = if (pages_raw.len > 0) pages_raw else null,
+        .pages = pages_copy,
         .vision = if (call.scope.selection) |sel| sel.model.vision else false,
         .before = call.scope.read_state.get(path),
-    }, work, remember);
+        .cwd = cwd_copy,
+        .workspace_root = ws_copy,
+        .has_grep = call.scope.tools.contains("Grep"),
+        .cancel = &j.cancel,
+        .access = .init(host.engine, call.scope),
+    };
+    call.scope.retain();
+    if (host.read_timeout_ms > 0) {
+        j.timer = rt.after(host.read_timeout_ms, .{ .ctx = j, .func = ReadJob.onTimeout }) catch null;
+    }
+    rt.spawn(.{ .ctx = j, .func = ReadJob.onWorkerDone }, ReadJob.workerRun, j) catch @panic("out of memory");
 }
 
-fn remember(s: *State, _: *c.ToolResult) void {
+fn remember(s: *State) void {
     if (s.call.scope.agent_id == null) if (s.host.read_ok) |cb| cb.func(cb.ctx, s.path);
     const state = s.seen orelse return;
     s.call.scope.read_state.put(s.path, state) catch {}; // an unknown file only costs another Read
@@ -214,35 +349,77 @@ fn notDirResult(a: Allocator, path: []const u8) Allocator.Error!c.ToolResult {
     return model_errors.rawFailure(a, msg, msg, true);
 }
 
-fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolResult {
+/// For macOS screenshot paths ending in ` AM.png` / ` PM.png`, swaps the space
+/// before AM/PM between ASCII space and U+202F (narrow no-break space).
+/// Follows QC `getAlternateScreenshotPath` in `utils/fileSuggestions.ts`.
+pub fn alternateScreenshotPath(a: Allocator, file_path: []const u8) Allocator.Error!?[]const u8 {
+    const thin_space = "\u{202F}";
+    const base = util.basename(file_path);
+    const suffix_len: usize = 6; // "AM.png" or "PM.png"
+    if (base.len <= suffix_len) return null;
+    const suffix = base[base.len - suffix_len ..];
+    if (!std.mem.eql(u8, suffix, "AM.png") and !std.mem.eql(u8, suffix, "PM.png")) return null;
+    const before = base[0 .. base.len - suffix_len];
+    const dir_prefix = file_path[0 .. file_path.len - base.len];
+    if (before.len >= 2 and before[before.len - 1] == ' ') {
+        return try std.mem.concat(a, u8, &.{ dir_prefix, before[0 .. before.len - 1], thin_space, suffix });
+    }
+    if (before.len > thin_space.len and std.mem.endsWith(u8, before, thin_space)) {
+        return try std.mem.concat(a, u8, &.{ dir_prefix, before[0 .. before.len - thin_space.len], " ", suffix });
+    }
+    return null;
+}
+
+fn altPathAllowed(s: *const State, a: Allocator, io: std.Io, alt_path: []const u8) Allocator.Error!bool {
+    if (s.effectiveCancel().requested()) return false;
+    const facts = try paths.resolve(a, io, alt_path);
+    const real = facts.real orelse return false;
+    const acc = s.access orelse Engine.Access.init(s.host.engine, s.call.scope);
+    defer if (s.access == null) acc.deinit();
+    const answer = try acc.read(a, facts);
+    if (answer == .automatic) return true;
+    if (answer == .denied) return false;
+    // Only allow `.asks` when the original path was also `.asks` (an
+    // out-of-workspace read already approved by the user) and `alt_path` is a
+    // direct sibling in the same real directory. Never bypass an explicit
+    // `permissions.ask` rule targeting `alt_path` inside allowed roots.
+    const orig_facts = try paths.resolve(a, io, s.path);
+    if (try acc.read(a, orig_facts) != .asks) return false;
+    const orig_dir = (try paths.resolve(a, io, util.dirname(s.path))).real orelse return false;
+    return std.mem.eql(u8, util.dirname(real), orig_dir);
+}
+
+const ImageAttempt = union(enum) { not_found, done: c.ToolResult };
+
+fn readImageAt(s: *State, a: Allocator, ext: []const u8, target: []const u8) Allocator.Error!ImageAttempt {
     const io = s.host.rt.io;
     if (!s.vision) {
-        const st = std.Io.Dir.cwd().statFile(io, s.path, .{}) catch |e| return switch (e) {
-            error.FileNotFound => try notFoundResult(a, io, s.call.scope.cwd, s.path),
-            error.NotDir => try notDirResult(a, s.path),
-            error.IsDir => try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-            error.AccessDenied, error.PermissionDenied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-            else => try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
+        const st = std.Io.Dir.cwd().statFile(io, target, .{}) catch |e| return switch (e) {
+            error.FileNotFound => .not_found,
+            error.NotDir => .{ .done = try notDirResult(a, target) },
+            error.IsDir => .{ .done = try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{target}) },
+            error.AccessDenied, error.PermissionDenied => .{ .done = try readFail(a, true, "EACCES: permission denied, open '{s}'", .{target}) },
+            else => .{ .done = try readFail(a, true, "Cannot read '{s}'.", .{target}) },
         };
-        if (st.kind == .directory) return try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path});
-        if (st.kind != .file) return try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path});
+        if (st.kind == .directory) return .{ .done = try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{target}) };
+        if (st.kind != .file) return .{ .done = try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{target}) };
         const bare = try std.ascii.allocLowerString(a, ext[1..]);
-        return .{
+        return .{ .done = .{
             .content = .{ .string = try std.fmt.allocPrint(a, "This file is an image ({s}). The current model does not support reading image files. You can describe what you need from this image, and the user can switch to a vision-capable model, or you can suggest an alternative approach.", .{bare}) },
             .is_error = false,
-        };
+        } };
     }
-    const img = switch (try image_mod.readFileWithOptions(a, io, s.path, .{ .scratch = s.host.rt.gpa })) {
+    const img = switch (try image_mod.readFileWithOptions(a, io, target, .{ .scratch = s.host.rt.gpa })) {
         .ok => |v| v,
-        .not_found => return try notFoundResult(a, io, s.call.scope.cwd, s.path),
-        .not_directory => return try notDirResult(a, s.path),
-        .is_directory => return try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-        .access_denied => return try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        .not_regular => return try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
-        .too_large => |info| return try readFail(a, false, "Image file '{s}' is too large: {s}", .{ s.path, try image_mod.tooLargeDetail(a, info) }),
-        .corrupt => |why| return try readFail(a, false, "Unable to read image: {s}. Use a valid image file before retrying.", .{why}),
-        .not_an_image => return try readFail(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
-        .failed => return try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
+        .not_found => return .not_found,
+        .not_directory => return .{ .done = try notDirResult(a, target) },
+        .is_directory => return .{ .done = try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{target}) },
+        .access_denied => return .{ .done = try readFail(a, true, "EACCES: permission denied, open '{s}'", .{target}) },
+        .not_regular => return .{ .done = try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{target}) },
+        .too_large => |info| return .{ .done = try readFail(a, false, "Image file '{s}' is too large: {s}", .{ target, try image_mod.tooLargeDetail(a, info) }) },
+        .corrupt => |why| return .{ .done = try readFail(a, false, "Unable to read image: {s}. Use a valid image file before retrying.", .{why}) },
+        .not_an_image => return .{ .done = try readFail(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{target}) },
+        .failed => return .{ .done = try readFail(a, true, "Cannot read '{s}'.", .{target}) },
     };
     var blocks = json.emptyArray(a);
     try json.push(&blocks, try image_mod.toJsonBlock(a, img));
@@ -252,10 +429,27 @@ fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolRes
         .originalSize = img.original_bytes,
     });
     if (img.dimensions) |d| try json.put(a, &file, "dimensions", try image_mod.dimensionsJson(a, d));
-    return .{
+    return .{ .done = .{
         .content = blocks,
         .structured = try json.object(a, .{ .type = "image", .file = file }),
-    };
+    } };
+}
+
+fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolResult {
+    const io = s.host.rt.io;
+    switch (try readImageAt(s, a, ext, s.path)) {
+        .done => |res| return res,
+        .not_found => {},
+    }
+    if (try alternateScreenshotPath(a, s.path)) |alt_path| {
+        if (try altPathAllowed(s, a, io, alt_path)) {
+            switch (try readImageAt(s, a, ext, alt_path)) {
+                .done => |res| return res,
+                .not_found => {},
+            }
+        }
+    }
+    return try notFoundResult(a, io, s.effectiveCwd(), s.path);
 }
 
 fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
@@ -264,12 +458,12 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
     const outcome = try pdf_mod.read(a, io, s.host.rt.env, s.path, .{
         .mode = if (s.vision) .images else .text,
         .range = range,
-        .cancel = s.call.cancel,
+        .cancel = s.effectiveCancel(),
         .scratch = s.host.rt.gpa,
     });
     return switch (outcome) {
         .canceled => model_errors.rawFailure(a, "[Request interrupted by user for tool use]", null, false),
-        .not_found => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        .not_found => try notFoundResult(a, io, s.effectiveCwd(), s.path),
         .not_directory => try notDirResult(a, s.path),
         .access_denied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
         .stat_failed => try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
@@ -300,7 +494,7 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
                 .structured = try json.object(a, .{
                     .type = "parts",
                     .file = .{
-                        .filePath = try Host.relative(a, s.call.scope, s.path),
+                        .filePath = try Host.relativeTo(a, s.effectiveWorkspaceRoot(), s.path),
                         .originalSize = r.original_size,
                         .count = r.pages.len,
                         .outputDir = r.output_dir,
@@ -330,7 +524,7 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
                 .structured = try json.object(a, .{
                     .type = "text",
                     .file = .{
-                        .filePath = try Host.relative(a, s.call.scope, s.path),
+                        .filePath = try Host.relativeTo(a, s.effectiveWorkspaceRoot(), s.path),
                         .content = r.content,
                         .numLines = num_lines,
                         .startLine = @as(u32, 1),
@@ -347,7 +541,7 @@ fn readNotebook(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
     const io = s.host.rt.io;
     const t = text_file.read(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        error.NotFound => try notFoundResult(a, io, s.effectiveCwd(), s.path),
         error.NotDirectory => try notDirResult(a, s.path),
         error.IsDirectory => try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
         error.AccessDenied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
@@ -391,7 +585,7 @@ fn readNotebook(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
         .structured = try json.object(a, .{
             .type = "notebook",
             .file = .{
-                .filePath = try Host.relative(a, s.call.scope, s.path),
+                .filePath = try Host.relativeTo(a, s.effectiveWorkspaceRoot(), s.path),
                 .cells = cells_val,
             },
         }),
@@ -414,7 +608,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     };
     const t = text_file.read(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        error.NotFound => try notFoundResult(a, io, s.effectiveCwd(), s.path),
         error.NotDirectory => try notDirResult(a, s.path),
         error.IsDirectory => try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
         error.AccessDenied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
@@ -463,14 +657,14 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
             try out.print(a, "{d}\t{s}", .{ n, line });
         }
         if (cut) try out.print(a, "\n\n<system-reminder>Showing lines {d}-{d} of {d} using the default {d}-line limit. Call Read with offset={d} limit={d} for the next page{s}. Do NOT answer from this page alone if the answer may be further in the file.</system-reminder>", .{
-            s.offset, end, page.total, default_lines, end + 1, page.lines, if (s.call.scope.tools.contains("Grep")) ", or Grep to find a specific section" else "",
+            s.offset, end, page.total, default_lines, end + 1, page.lines, if (s.effectiveHasGrep()) ", or Grep to find a specific section" else "",
         });
     }
     if (t.not_text) |why| try out.print(a, "\n\n{s}", .{try why.readNote(a)});
     return .{
         .content = .{ .string = out.items },
         .structured = try json.object(a, .{ .type = "text", .file = .{
-            .filePath = try Host.relative(a, s.call.scope, s.path),
+            .filePath = try Host.relativeTo(a, s.effectiveWorkspaceRoot(), s.path),
             .content = page.text,
             .numLines = page.lines,
             .startLine = s.offset,
@@ -914,4 +1108,169 @@ test "read: image size limit, PNG scaling, and JPEG refusal" {
     try std.testing.expect(std.mem.find(u8, r_over_jpg.content.string, "3,932,160 raw bytes") != null);
     try std.testing.expect(std.mem.find(u8, r_over_jpg.content.string, "sips -Z 2000") != null);
     try std.testing.expect(std.mem.find(u8, r_over_jpg.content.string, "ImageMagick") != null);
+}
+
+test "read: macOS screenshot U+202F space fallback and deny protection" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // Pure path mapping matches QC getAlternateScreenshotPath.
+    try std.testing.expectEqualStrings(
+        "/tmp/Screenshot 2026-01-01 at 10.00.00\u{202F}AM.png",
+        (try alternateScreenshotPath(a, "/tmp/Screenshot 2026-01-01 at 10.00.00 AM.png")).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/tmp/Screenshot 2026-01-01 at 10.00.00 PM.png",
+        (try alternateScreenshotPath(a, "/tmp/Screenshot 2026-01-01 at 10.00.00\u{202F}PM.png")).?,
+    );
+    try std.testing.expect((try alternateScreenshotPath(a, "/tmp/ AM.png")) == null);
+    try std.testing.expect((try alternateScreenshotPath(a, "/tmp/a AM.jpg")) == null);
+    try std.testing.expect((try alternateScreenshotPath(a, "/tmp/a am.png")) == null);
+
+    const png = (try image_mod.decodeBase64(a, image_mod.test_png_b64)).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "Screenshot 2026-01-01 at 10.00.00\u{202F}AM.png", .data = png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Screenshot 2026-01-01 at 2.00.00 PM.png", .data = png });
+
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+    var scope: c.Scope = undefined;
+    scope.cwd = root;
+    scope.parent = null;
+    scope.declared_permission_mode = null;
+    scope.session_id = "test";
+    scope.workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+    var call: c.ToolCall = .{ .scope = &scope, .id = "1", .name = "Read", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &t.rt.root_cancel };
+
+    // Vision model finds U+202F file when asked with normal space, and vice versa.
+    var s: State = .{ .host = &host, .call = &call, .path = try std.fs.path.join(a, &.{ root, "Screenshot 2026-01-01 at 10.00.00 AM.png" }), .offset = 1, .limit = null, .vision = true, .before = null };
+    const r_thin = (try work(&s, a)).?;
+    try std.testing.expect(!r_thin.is_error);
+    try std.testing.expectEqualStrings("image/png", json.str(json.get(r_thin.content.array.items[0], "source").?, "media_type"));
+
+    s.path = try std.fs.path.join(a, &.{ root, "Screenshot 2026-01-01 at 2.00.00\u{202F}PM.png" });
+    const r_space = (try work(&s, a)).?;
+    try std.testing.expect(!r_space.is_error);
+    try std.testing.expectEqualStrings("image/png", json.str(json.get(r_space.content.array.items[0], "source").?, "media_type"));
+
+    // Non-vision model also finds the U+202F file and returns the non-vision note rather than ENOENT.
+    s.vision = false;
+    s.path = try std.fs.path.join(a, &.{ root, "Screenshot 2026-01-01 at 10.00.00 AM.png" });
+    const r_novis = (try work(&s, a)).?;
+    try std.testing.expect(!r_novis.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, r_novis.content.string, "This file is an image (png)."));
+
+    // A Read deny rule on the actual U+202F file blocks the fallback.
+    const engine = try Engine.init(t.rt, .{
+        .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = root,
+        .data = .{ .root = root, .project = root },
+        .config_dir_name = ".qoder",
+        .disallowed = &.{"Read(/Screenshot 2026-01-01 at 10.00.00\u{202F}AM.png)"},
+    });
+    defer engine.deinit();
+    host.engine = engine;
+    s.vision = true;
+    const r_denied = (try work(&s, a)).?;
+    try std.testing.expect(r_denied.is_error);
+    try std.testing.expectEqualStrings("file_not_found", json.str(r_denied.structured.?, "errorType"));
+
+    // An explicit Read ask rule on the actual U+202F file inside the workspace also blocks silent fallback.
+    const ask_settings = try json.parse(a, "{\"permissions\":{\"ask\":[\"Read(/Screenshot 2026-01-01 at 10.00.00\u{202F}AM.png)\"]}}");
+    var ask_layers: std.EnumArray(@import("../config/settings.zig").Layer, json.Value) = .initFill(json.emptyObject());
+    ask_layers.set(.project, ask_settings);
+    const ask_engine = try Engine.init(t.rt, .{
+        .settings = .{ .merged = ask_settings, .layers = ask_layers, .warnings = &.{} },
+        .home = root,
+        .data = .{ .root = root, .project = root },
+        .config_dir_name = ".qoder",
+    });
+    defer ask_engine.deinit();
+    host.engine = ask_engine;
+    const r_asked = (try work(&s, a)).?;
+    try std.testing.expect(r_asked.is_error);
+    try std.testing.expectEqualStrings("file_not_found", json.str(r_asked.structured.?, "errorType"));
+}
+
+test "read: overall timeout cancels stuck read and returns timeout error" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdfinfo", .data =
+        \\#!/bin/sh
+        \\[ "$1" = "-v" ] && exit 0
+        \\sleep 2
+        \\printf 'Pages: 1\n'
+        \\
+    , .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/pdftotext", .data = "#!/bin/sh\nexit 0\n", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "slow.pdf", .data = "%PDF-1.4" });
+    try t.env.put("PATH", try std.fmt.allocPrint(a, "{s}/bin:/usr/bin:/bin", .{root}));
+
+    var host: Host = .{
+        .rt = t.rt,
+        .data = .{ .root = root, .project = root },
+        .home = root,
+        .config_dir_name = ".qoder",
+        .read_timeout_ms = 120,
+    };
+    const Scope = @import("../runtime/Scope.zig");
+    var reg: c.Registry = .init(std.testing.allocator);
+    defer reg.deinit();
+    const view = try c.ToolView.mainView(a, &reg, .{});
+    const scope = try Scope.create(t.rt, .{
+        .session_id = "test",
+        .model_key = "m",
+        .max_turns = 1,
+        .cwd = root,
+        .permission_mode = .default,
+        .tools = view,
+    });
+    defer scope.release();
+
+    const pdf_path = try std.fs.path.join(a, &.{ root, "slow.pdf" });
+    var call: c.ToolCall = .{
+        .scope = scope,
+        .id = "1",
+        .name = "Read",
+        .input = try json.object(a, .{ .file_path = pdf_path }),
+        .message_uuid = undefined,
+        .arena = a,
+        .cancel = &t.rt.root_cancel,
+    };
+
+    const Sink = struct {
+        done: bool = false,
+        res: ?c.ToolResult = null,
+        fn finish(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.res = if (r) |v| v.* else null;
+            self.done = true;
+        }
+    };
+    var sink: Sink = .{};
+    const started = util.monoMs(io);
+    run(&host, &call, .{ .ctx = &sink, .func = Sink.finish });
+    t.rt.pumpUntil(&sink.done);
+    const elapsed = util.monoMs(io) - started;
+
+    const r = sink.res.?;
+    try std.testing.expect(r.is_error and r.hard_failure);
+    try std.testing.expectEqualStrings(timeout_message, r.content.string);
+    try std.testing.expect(elapsed < 1500);
+    // Let the cancelled pdfinfo worker unwind so abandoned_reads returns to 0.
+    while (t.rt.busy()) t.rt.pumpOnce();
+    try std.testing.expectEqual(@as(usize, 0), host.abandoned_reads.load(.acquire));
 }

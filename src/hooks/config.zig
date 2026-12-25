@@ -194,10 +194,10 @@ test "hooks config: diagnostics are those of QC" {
     const a = arena.allocator();
     var out: Loaded = .{};
     try read(a, &out, json.parseOrNull(a,
-        \\{"enabled":true,"Nope":[],"PreToolUse":[{"hooks":[{"type":"zzz"},{"type":"command"}]},{}],"Stop":3,"FileChanged":[{"hooks":[{"type":"command","command":"true"}]}]}
+        \\{"enabled":true,"Nope":[],"PreToolUse":[{"hooks":[{"type":"zzz"},{"type":"command"}]},{}],"Stop":3,"CwdChanged":[{"hooks":[{"type":"command","command":"true"}]}]}
     ).?, .user);
     try testing.expectEqual(1, out.hooks.items.len);
-    try testing.expectEqualStrings("FileChanged", out.unfired.items[0]);
+    try testing.expectEqualStrings("CwdChanged", out.unfired.items[0]);
     const want = [_]Diagnostic{
         .{ .event = "Nope", .message = "Invalid hook event name." },
         // The references were captured from QC.
@@ -260,7 +260,7 @@ test "hooks config: agent hooks keep diagnostic and register guard when prompt i
 
     // An agent hook on an unfired event does not also trigger `unfired` warnings.
     var unfired: Loaded = .{};
-    try read(a, &unfired, json.parseOrNull(a, "{\"FileChanged\":[{\"hooks\":[{\"type\":\"agent\",\"prompt\":\"watch\"}]}]}").?, .user);
+    try read(a, &unfired, json.parseOrNull(a, "{\"CwdChanged\":[{\"hooks\":[{\"type\":\"agent\",\"prompt\":\"watch\"}]}]}").?, .user);
     try testing.expectEqual(0, unfired.unfired.items.len);
     try testing.expectEqual(1, unfired.diagnostics.items.len);
 }

@@ -128,18 +128,54 @@ pub fn hash(content: []const u8) [32]u8 {
     return out;
 }
 
-/// `content` (LF, no byte-order mark) in the format of `like`.
+/// SHA-256 of raw UTF-8 `content` normalized the same way `decode` normalizes
+/// text read from disk: leading UTF-8 BOM stripped and `\r\n` treated as `\n`.
+/// Matches QC `normalizeFileStateContent`.
+pub fn hashNormalized(content: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const s = if (std.mem.startsWith(u8, content, bom)) content[bom.len..] else content;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, s, i, "\r\n")) |cr| {
+        h.update(s[i..cr]);
+        h.update("\n");
+        i = cr + 2;
+    }
+    h.update(s[i..]);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Prepends a UTF-8 BOM when the original file had one, `content` is non-empty,
+/// and `content` does not already begin with a BOM. Matches QC `preserveBOM`.
+pub fn preserveBom(a: Allocator, has_bom: bool, content: []const u8) Allocator.Error![]const u8 {
+    if (has_bom and content.len > 0 and !std.mem.startsWith(u8, content, bom)) {
+        return std.mem.concat(a, u8, &.{ bom, content });
+    }
+    return content;
+}
+
+/// `content` (LF or raw model text) in the format of `like`.
+/// When `like.crlf` is true, normalizes `\r\n` to `\n` before expanding to
+/// `\r\n` so CRLF in `content` never becomes `\r\r\n`. When `like.crlf` is
+/// false, leaves `content` line endings verbatim (matching QC `writeTextContent`).
 pub fn encode(a: Allocator, content: []const u8, like: Text) Allocator.Error![]const u8 {
-    const text = if (like.crlf) try std.mem.replaceOwned(u8, a, content, "\n", "\r\n") else content;
+    const text = if (like.crlf) blk: {
+        const lf = if (std.mem.find(u8, content, "\r\n") != null)
+            try std.mem.replaceOwned(u8, a, content, "\r\n", "\n")
+        else
+            content;
+        break :blk try std.mem.replaceOwned(u8, a, lf, "\n", "\r\n");
+    } else content;
     if (like.encoding == .utf16le) {
-        const units = std.unicode.utf8ToUtf16LeAlloc(a, text) catch |e| switch (e) {
+        const body = if (std.mem.startsWith(u8, text, bom)) text[bom.len..] else text;
+        const units = std.unicode.utf8ToUtf16LeAlloc(a, body) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidUtf8 => return text, // decoded input is always valid
         };
         return std.mem.concat(a, u8, &.{ "\xff\xfe", std.mem.sliceAsBytes(units) });
     }
-    if (like.has_bom and text.len > 0) return std.mem.concat(a, u8, &.{ bom, text });
-    return text;
+    return preserveBom(a, like.has_bom, text);
 }
 
 pub const ReplaceError = error{
@@ -402,6 +438,23 @@ test "read text_file: encodings survive a round trip" {
     try std.testing.expectEqualStrings("A\u{FFFD}B", (try decode(a, "A\xe9B")).content);
     try std.testing.expectEqual(NotText.nul, (try decode(a, "A\x00")).not_text.?);
     try std.testing.expectEqual(NotText.utf16be, (try decode(a, "\xfe\xff\x00a")).not_text.?);
+
+    // LF template preserves CRLF in model content; CRLF template avoids \r\r\n.
+    const lf_like = try decode(a, "old\nline\n");
+    try std.testing.expectEqualStrings("a\r\nb\r\n", try encode(a, "a\r\nb\r\n", lf_like));
+    const crlf_like = try decode(a, "old\r\nline\r\n");
+    try std.testing.expectEqualStrings("a\r\nb\r\nc\r\n", try encode(a, "a\nb\r\nc\n", crlf_like));
+
+    // UTF-8 BOM is not doubled when input already has one; UTF-16LE does not emit double BOM.
+    const bom_like = try decode(a, "\xEF\xBB\xBFold\n");
+    try std.testing.expectEqualStrings("\xEF\xBB\xBFa\r\n", try encode(a, "a\r\n", bom_like));
+    try std.testing.expectEqualStrings("\xEF\xBB\xBFa\r\n", try encode(a, "\xEF\xBB\xBFa\r\n", bom_like));
+    const utf16_like = try decode(a, "\xff\xfeh\x00\n\x00");
+    try std.testing.expectEqualStrings("\xff\xfea\x00\r\x00\n\x00", try encode(a, "\xEF\xBB\xBFa\r\n", utf16_like));
+
+    // hashNormalized matches decode + hash across BOM, CRLF, and bare CR.
+    try std.testing.expectEqualSlices(u8, &hash("a\nb\rc\n"), &hashNormalized("\xEF\xBB\xBFa\r\nb\rc\r\n"));
+    try std.testing.expectEqualSlices(u8, &hash("a\nb\n"), &hashNormalized("a\r\nb\n"));
 }
 
 test "read text_file: replace" {
