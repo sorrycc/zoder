@@ -178,6 +178,16 @@ test "workflow parser: rejects reserved keys and invalid inputSchema" {
     });
     try std.testing.expect(res2 == .err);
     try std.testing.expectEqualStrings("meta.inputSchema is invalid: unknown keyword 'bogus'", res2.err);
+
+    // Default schema validator rejects malformed inputSchema and accepts valid non-object type schemas (matching QC).
+    const invalid_meta_schema = "export const meta = { name: 'x', description: 'y', inputSchema: { type: 'bogus' } };";
+    const res3 = try parser.parseWorkflowScript(std.testing.allocator, arena, invalid_meta_schema, .{ .io = std.testing.io });
+    try std.testing.expect(res3 == .err);
+    try std.testing.expect(std.mem.find(u8, res3.err, "meta.inputSchema is invalid:") != null);
+
+    const num_input_schema = "export const meta = { name: 'x', description: 'y', inputSchema: { type: 'number' } };";
+    const res4 = try parser.parseWorkflowScript(std.testing.allocator, arena, num_input_schema, .{ .io = std.testing.io });
+    try std.testing.expect(res4 == .ok);
 }
 
 test "workflow parser: reports TypeScript syntax and includes line excerpt" {

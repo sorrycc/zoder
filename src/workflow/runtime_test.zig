@@ -528,6 +528,26 @@ test "workflow runtime: structured schema validation success and failure telemet
     try std.testing.expect(std.mem.find(u8, r2.result.failures[0], "agent[1] structured-worker failed") != null);
     try std.testing.expectEqualStrings("structured_output_invalid", r2.result.error_telemetry.?.error_code);
     try std.testing.expectEqual(types.ErrorOrigin.workflow_agent, r2.result.error_telemetry.?.error_origin);
+
+    // Default validator enforces pattern, format, and $ref on structured output.
+    var bad_pat: Good = .{ .val = try json.parse(arena, "{\"email\":\"not-an-email\",\"tag\":\"BAD\"}") };
+    const r3 = try runSync(t.rt, .{
+        .invoke_agent = .{ .ctx = &bad_pat, .func = Good.invoke },
+        .script_body =
+        \\return await agent({
+        \\  prompt: 'return json',
+        \\  schema: {
+        \\    type: 'object',
+        \\    $defs: { tag: { type: 'string', pattern: '^[a-z]+$' } },
+        \\    properties: { email: { type: 'string', format: 'email' }, tag: { $ref: '#/$defs/tag' } },
+        \\    required: ['email', 'tag'],
+        \\  },
+        \\});
+        ,
+    });
+    defer r3.deinit();
+    try std.testing.expect(r3.result.error_message != null);
+    try std.testing.expect(std.mem.find(u8, r3.result.error_message.?, "must match format \"email\"") != null);
 }
 
 test "workflow runtime: retries, transcript preservation, skip, user retry, and API error null" {

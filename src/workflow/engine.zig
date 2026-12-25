@@ -1157,6 +1157,163 @@ fn jsMallocUsableSize(ptr: ?*const anyopaque) callconv(.c) usize {
     return hdr.size;
 }
 
+// ---- bounded ECMA-262 RegExp runner (for JSON Schema pattern / format) ------
+
+pub const RegExpTestResult = enum {
+    matched,
+    no_match,
+    invalid_pattern,
+    timeout,
+    @"error",
+};
+
+/// Lightweight, bounded ECMA-262 regular expression runner backed by QuickJS
+/// `libregexp`. Enforces a deterministic interrupt poll cap (each poll fires
+/// every 10,000 regex VM steps in `libregexp`) plus memory and stack caps so
+/// pathological patterns cannot run forever.
+pub const RegExpRunner = struct {
+    rt: *c.JSRuntime,
+    ctx: *c.JSContext,
+    regexp_ctor: c.JSValue,
+    polls: u32 = 0,
+    max_polls: u32 = default_max_polls,
+    timed_out: bool = false,
+
+    /// 200 polls = ~2,000,000 `libregexp` VM steps; finishes ReDoS in milliseconds
+    /// without tripping on normal inputs.
+    pub const default_max_polls: u32 = 200;
+
+    pub fn init(max_polls: u32) error{ OutOfMemory, InitFailed }!RegExpRunner {
+        const rt = c.JS_NewRuntime() orelse return error.OutOfMemory;
+        errdefer c.JS_FreeRuntime(rt);
+        if (builtin.is_test) {
+            c.JS_SetDumpFlags(rt, c.JS_ABORT_ON_LEAKS);
+        }
+        c.JS_SetMemoryLimit(rt, 8 * 1024 * 1024);
+        c.JS_SetMaxStackSize(rt, 256 * 1024);
+        c.JS_SetCanBlock(rt, false);
+
+        const ctx = c.JS_NewContextRaw(rt) orelse return error.OutOfMemory;
+        errdefer c.JS_FreeContext(ctx);
+        if (c.JS_AddIntrinsicBaseObjects(ctx) != 0) return error.InitFailed;
+        c.JS_AddIntrinsicRegExpCompiler(ctx);
+        if (c.JS_AddIntrinsicRegExp(ctx) != 0) return error.InitFailed;
+
+        const global = c.JS_GetGlobalObject(ctx);
+        defer c.JS_FreeValue(ctx, global);
+        const ctor = c.JS_GetPropertyStr(ctx, global, "RegExp");
+        if (c.JS_IsException(ctor) or !c.JS_IsFunction(ctx, ctor)) {
+            if (c.JS_IsException(ctor)) {
+                const exc = c.JS_GetException(ctx);
+                c.JS_FreeValue(ctx, exc);
+            } else {
+                c.JS_FreeValue(ctx, ctor);
+            }
+            return error.InitFailed;
+        }
+        return .{
+            .rt = rt,
+            .ctx = ctx,
+            .regexp_ctor = ctor,
+            .max_polls = max_polls,
+        };
+    }
+
+    pub fn deinit(self: *RegExpRunner) void {
+        c.JS_SetInterruptHandler(self.rt, null, null);
+        c.JS_FreeValue(self.ctx, self.regexp_ctor);
+        c.JS_FreeContext(self.ctx);
+        c.JS_FreeRuntime(self.rt);
+        self.* = undefined;
+    }
+
+    fn compile(self: *RegExpRunner, pattern: []const u8, flags: []const u8) ?c.JSValue {
+        self.polls = 0;
+        self.timed_out = false;
+        c.JS_SetInterruptHandler(self.rt, regexInterruptHandler, self);
+        defer c.JS_SetInterruptHandler(self.rt, null, null);
+
+        const pat_v = c.JS_NewStringLen(self.ctx, pattern.ptr, pattern.len);
+        if (c.JS_IsException(pat_v)) {
+            const exc = c.JS_GetException(self.ctx);
+            c.JS_FreeValue(self.ctx, exc);
+            return null;
+        }
+        defer c.JS_FreeValue(self.ctx, pat_v);
+
+        const flags_v = c.JS_NewStringLen(self.ctx, flags.ptr, flags.len);
+        if (c.JS_IsException(flags_v)) {
+            const exc = c.JS_GetException(self.ctx);
+            c.JS_FreeValue(self.ctx, exc);
+            return null;
+        }
+        defer c.JS_FreeValue(self.ctx, flags_v);
+
+        var argv = [_]c.JSValueConst{ pat_v, flags_v };
+        const re = c.JS_CallConstructor(self.ctx, self.regexp_ctor, 2, &argv);
+        if (c.JS_IsException(re)) {
+            const exc = c.JS_GetException(self.ctx);
+            c.JS_FreeValue(self.ctx, exc);
+            return null;
+        }
+        return re;
+    }
+
+    pub fn isValidPattern(self: *RegExpRunner, pattern: []const u8, flags: []const u8) bool {
+        const re = self.compile(pattern, flags) orelse return false;
+        c.JS_FreeValue(self.ctx, re);
+        return true;
+    }
+
+    pub fn testMatch(self: *RegExpRunner, pattern: []const u8, flags: []const u8, input: []const u8) RegExpTestResult {
+        const re = self.compile(pattern, flags) orelse {
+            return if (self.timed_out) .timeout else .invalid_pattern;
+        };
+        defer c.JS_FreeValue(self.ctx, re);
+
+        self.polls = 0;
+        self.timed_out = false;
+        c.JS_SetInterruptHandler(self.rt, regexInterruptHandler, self);
+        defer c.JS_SetInterruptHandler(self.rt, null, null);
+
+        const test_fn = c.JS_GetPropertyStr(self.ctx, re, "test");
+        if (c.JS_IsException(test_fn)) {
+            const exc = c.JS_GetException(self.ctx);
+            c.JS_FreeValue(self.ctx, exc);
+            return .@"error";
+        }
+        defer c.JS_FreeValue(self.ctx, test_fn);
+
+        const str_v = c.JS_NewStringLen(self.ctx, input.ptr, input.len);
+        if (c.JS_IsException(str_v)) {
+            const exc = c.JS_GetException(self.ctx);
+            c.JS_FreeValue(self.ctx, exc);
+            return .@"error";
+        }
+        defer c.JS_FreeValue(self.ctx, str_v);
+
+        var argv = [_]c.JSValueConst{str_v};
+        const res = c.JS_Call(self.ctx, test_fn, re, 1, &argv);
+        if (c.JS_IsException(res)) {
+            const exc = c.JS_GetException(self.ctx);
+            c.JS_FreeValue(self.ctx, exc);
+            return if (self.timed_out) .timeout else .@"error";
+        }
+        defer c.JS_FreeValue(self.ctx, res);
+        return if (c.JS_ToBool(self.ctx, res) > 0) .matched else .no_match;
+    }
+
+    fn regexInterruptHandler(_: ?*c.JSContext, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
+        const self: *RegExpRunner = @ptrCast(@alignCast(opaque_ptr orelse return 0));
+        self.polls +|= 1;
+        if (self.max_polls > 0 and self.polls > self.max_polls) {
+            self.timed_out = true;
+            return 1;
+        }
+        return 0;
+    }
+};
+
 // ---- tests ------------------------------------------------------------------
 
 test "workflow engine: evaluates js and round-trips JSON values without leaks" {
@@ -1357,4 +1514,22 @@ test "workflow engine: checkSyntax reports line and column" {
     try std.testing.expectEqual(@as(?usize, 2), err.line);
     try std.testing.expect(err.column != null);
     try std.testing.expectEqualStrings("SyntaxError", err.name);
+}
+
+test "workflow engine: RegExpRunner supports ECMA-262 unicode regexes and stops ReDoS" {
+    var runner = try RegExpRunner.init(RegExpRunner.default_max_polls);
+    defer runner.deinit();
+
+    try std.testing.expectEqual(RegExpTestResult.matched, runner.testMatch("^[a-z]+$", "u", "hello"));
+    try std.testing.expectEqual(RegExpTestResult.no_match, runner.testMatch("^[a-z]+$", "u", "123"));
+    try std.testing.expectEqual(RegExpTestResult.matched, runner.testMatch("^\\p{L}+$" , "u", "你好café"));
+    try std.testing.expectEqual(RegExpTestResult.matched, runner.testMatch("^(?=.*\\d)[a-z\\d]+$", "u", "abc1"));
+    try std.testing.expectEqual(RegExpTestResult.no_match, runner.testMatch("^\\d+$", "u", "٠١٢")); // ECMA-262 \d is ASCII
+    try std.testing.expectEqual(RegExpTestResult.invalid_pattern, runner.testMatch("[unclosed", "u", "a"));
+    try std.testing.expect(runner.isValidPattern("^[a-z]+$", "u"));
+    try std.testing.expect(!runner.isValidPattern("[unclosed", "u"));
+
+    // Catastrophic backtracking must terminate with .timeout instead of hanging.
+    const evil_input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    try std.testing.expectEqual(RegExpTestResult.timeout, runner.testMatch("^(a+)+$", "u", evil_input));
 }

@@ -94,11 +94,12 @@ pub fn build(b: *std.Build) void {
     for ([_][2][]const u8{
         .{ "rg-diff", "tests/diff/rg.ts" },
         .{ "shell-diff", "tests/diff/shell.ts" },
+        .{ "schema-diff", "tests/diff/schema.ts" },
     }) |x| {
         const step = b.addSystemCommand(&.{ "bun", x[1] });
         step.addArtifactArg(probe);
         step.has_side_effects = true;
-        b.step(x[0], "Compare with ripgrep or tree-sitter-bash").dependOn(&step.step);
+        b.step(x[0], "Compare with ripgrep, tree-sitter-bash, or QC SchemaValidator").dependOn(&step.step);
     }
     // Talks to the program like an SDK does.
     const control = b.addSystemCommand(&.{ "python3", "tests/sdk/control_test.py" });

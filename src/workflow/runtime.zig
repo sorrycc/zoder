@@ -8,6 +8,7 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
+const schema_validator = @import("../tools/schema.zig");
 const Cancel = @import("../runtime/Cancel.zig");
 const Runtime = @import("../runtime/Runtime.zig");
 const Engine = @import("engine.zig");
@@ -1443,9 +1444,10 @@ fn hostAgent(eng: *Engine, ctx: ?*anyopaque, args: []const Engine.Val) Engine.Ho
     }
 
     // Cached journal hit.
-    if (cached_result) |cached| {
+    if (cached_result) |cached_in| {
+        var cached = cached_in;
         if (request.schema) |schema| {
-            if (validateStructured(run, a, schema, cached.structured) catch null) |val_err| {
+            if (validateStructured(run, a, schema, &cached.structured) catch null) |val_err| {
                 const msg = std.fmt.allocPrint(a, "agent structured output does not match schema: {s}", .{val_err}) catch "agent structured output does not match schema";
                 _ = eng.rejectPromiseNested(a, &call.promise, .{
                     .name = "WorkflowStructuredOutputInvalidError",
@@ -1736,7 +1738,7 @@ fn onAgentAttemptComplete(ctx: ?*anyopaque, attempt_id: u64, outcome: types.Agen
                 return;
             }
             if (call.request.schema) |schema| {
-                if (validateStructured(run, a, schema, res.structured) catch null) |val_err| {
+                if (validateStructured(run, a, schema, &res.structured) catch null) |val_err| {
                     const msg = std.fmt.allocPrint(a, "agent structured output does not match schema: {s}", .{val_err}) catch
                         "agent structured output does not match schema";
                     run.handleAttemptFailure(call, .{ .kind = .structured_invalid, .message = msg });
@@ -2276,50 +2278,14 @@ fn validateStructured(
     run: *WorkflowRun,
     arena: Allocator,
     schema: json.Value,
-    structured: ?json.Value,
+    structured: *?json.Value,
 ) Allocator.Error!?[]const u8 {
     if (run.validate_value) |vv| {
-        return vv.func(vv.ctx, arena, schema, structured);
+        return vv.func(vv.ctx, arena, schema, structured.*);
     }
-    // Minimal built-in fallback when no external JSON Schema validator (part B)
-    // is supplied: ensures structured output is present when a schema is given.
-    const val = structured orelse return "value must be defined";
-    const want = json.str(schema, "type");
-    if (want.len > 0) {
-        const matches = switch (val) {
-            .object => std.mem.eql(u8, want, "object"),
-            .array => std.mem.eql(u8, want, "array"),
-            .string => std.mem.eql(u8, want, "string"),
-            .bool => std.mem.eql(u8, want, "boolean"),
-            .integer => std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "number"),
-            .float, .number_string => std.mem.eql(u8, want, "number"),
-            .null => std.mem.eql(u8, want, "null"),
-        };
-        if (!matches) return try std.fmt.allocPrint(arena, "must be {s}", .{want});
-    }
-    if (val == .object) {
-        for (json.arr(schema, "required")) |req| {
-            if (req == .string and val.object.get(req.string) == null) {
-                return try std.fmt.allocPrint(arena, "must have required property '{s}'", .{req.string});
-            }
-        }
-        if (json.get(schema, "properties")) |props| if (props == .object) {
-            if (!json.boolOr(schema, "additionalProperties", true)) {
-                for (val.object.keys()) |k| {
-                    if (props.object.get(k) == null) {
-                        return try std.fmt.allocPrint(arena, "must NOT have additional property '{s}'", .{k});
-                    }
-                }
-            }
-            var it = props.object.iterator();
-            while (it.next()) |e| {
-                const sub = val.object.get(e.key_ptr.*) orelse continue;
-                if (try validateStructured(run, arena, e.value_ptr.*, sub)) |sub_err| {
-                    return try std.fmt.allocPrint(arena, "/{s} {s}", .{ e.key_ptr.*, sub_err });
-                }
-            }
-        };
-    }
+    var val = structured.* orelse return "Value of params must be an object";
+    if (try schema_validator.validate(arena, schema, &val)) |err| return err;
+    structured.* = val;
     return null;
 }
 

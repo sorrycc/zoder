@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const schema_validator = @import("../tools/schema.zig");
 const Engine = @import("engine.zig");
 const types = @import("types.zig");
 
@@ -854,10 +855,12 @@ fn validateMeta(
         if (schema != .object) {
             return .{ .err = "meta.inputSchema must be an object literal" };
         }
-        if (validate_schema) |vs| {
-            if (try vs.func(vs.ctx, arena, schema)) |schema_err| {
-                return .{ .err = try std.fmt.allocPrint(arena, "meta.inputSchema is invalid: {s}", .{schema_err}) };
-            }
+        const schema_err = if (validate_schema) |vs|
+            try vs.func(vs.ctx, arena, schema)
+        else
+            try schema_validator.validateSchema(arena, schema);
+        if (schema_err) |err_msg| {
+            return .{ .err = try std.fmt.allocPrint(arena, "meta.inputSchema is invalid: {s}", .{err_msg}) };
         }
         meta.input_schema = schema;
     }

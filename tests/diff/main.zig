@@ -21,7 +21,12 @@ pub fn main(init: std.process.Init) !void {
         in.interface.toss(1);
         const request = try json.parse(a, line.written());
         const start = q.util.monoMs(init.io);
-        var answer = if (json.get(request, "command")) |c| try shell(a, c.string) else try grep(a, init.gpa, init.io, request);
+        var answer = if (json.get(request, "schema_op") != null)
+            try checkSchema(a, request)
+        else if (json.get(request, "command")) |c|
+            try shell(a, c.string)
+        else
+            try grep(a, init.gpa, init.io, request);
         try json.put(a, &answer, "ms", .{ .integer = q.util.monoMs(init.io) - start });
         try json.write(&out.interface, answer, .{});
         try out.interface.writeByte('\n');
@@ -63,4 +68,28 @@ fn shell(a: Allocator, command: []const u8) !json.Value {
         try json.push(&commands, .{ .string = cmd.words[0].raw });
     };
     return json.object(a, .{ .incomplete = x.base.incomplete, .commands = commands });
+}
+
+fn checkSchema(a: Allocator, r: json.Value) !json.Value {
+    const op = json.str(r, "schema_op");
+    const schema = json.get(r, "schema") orelse .null;
+    if (std.mem.eql(u8, op, "validate_schema")) {
+        const err = try q.schema.validateSchema(a, schema);
+        return json.object(a, .{ .ok = err == null, .@"error" = err });
+    }
+    if (std.mem.eql(u8, op, "validate_strict")) {
+        const val = json.get(r, "value") orelse .null;
+        const err = try q.schema.validateStrict(a, schema, val);
+        return json.object(a, .{ .ok = err == null, .@"error" = err });
+    }
+    const mode_s = json.strOr(r, "mode", "coerce");
+    const mode: q.schema.Mode = if (std.mem.eql(u8, mode_s, "strict"))
+        .strict
+    else if (std.mem.eql(u8, mode_s, "coerce-on-failure"))
+        .coerce_on_failure
+    else
+        .coerce;
+    var val = try json.clone(a, json.get(r, "value") orelse .null);
+    const err = try q.schema.validateWithMode(a, schema, &val, mode);
+    return json.object(a, .{ .ok = err == null, .@"error" = err, .value = val });
 }
