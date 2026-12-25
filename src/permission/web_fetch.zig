@@ -156,7 +156,9 @@ pub fn check(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error!
     if (parsed) |p| {
         const host = normalizeHost(p.host);
         if (try matchRules(a, s, host, p.path)) |d| return d;
-        if (isPreapprovedHost(host, p.path)) return .{ .allow = .{} };
+        // Preapproved hosts match the canonical WHATWG hostname (without
+        // stripping trailing dots), so `docs.python.org.` asks like QC.
+        if (isPreapprovedHost(p.host, p.path)) return .{ .allow = .{} };
     }
     const suggestion_rule = if (parsed) |p|
         try std.fmt.allocPrint(a, "WebFetch({s})", .{normalizeHost(p.host)})
@@ -408,12 +410,14 @@ test "permission web_fetch: canonical IP deny, RTL hosts, double-slash paths, an
         try testing.expect((try denied(a, s, u)) != null);
     }
 
-    // Item 3: double leading slash must NOT match preapproved github.com/QwenLM.
+    // Item 3: double leading slash and trailing-dot domains must NOT auto-allow as preapproved.
     const clean = try Snapshot.create(testing.allocator, .{ .home = "/h", .data_root = "/d", .config_dir_name = ".qoder" });
     defer clean.release();
     try testing.expect((try check(a, clean, "https://github.com/QwenLM/x")) == .allow);
     try testing.expect((try check(a, clean, "https://github.com//QwenLM/x")) == .ask);
     try testing.expect((try check(a, clean, "https://github.com//a/../QwenLM/x")) == .ask);
+    try testing.expect((try check(a, clean, "https://docs.python.org./3/")) == .ask);
+    try testing.expect((try check(a, clean, "https://docs.python.org../3/")) == .ask);
     try testing.expect((try check(a, clean, "https:docs.python.org/")) == .allow);
     try testing.expect((try check(a, clean, "https:\\\\docs.python.org\\a")) == .allow);
     try testing.expect((try check(a, clean, "https://docs.\tpython.org/3/")) == .allow);

@@ -73,7 +73,7 @@ pub fn parseDetailed(a: Allocator, raw: []const u8) Allocator.Error!ParseResult 
     const scheme = try std.ascii.allocLowerString(a, raw_scheme);
     const tls = std.mem.eql(u8, scheme, "https");
     if (!tls and !std.mem.eql(u8, scheme, "http")) {
-        if (!isValidUnsupportedSchemeTail(scheme, cleaned[colon + 1 ..])) return .invalid;
+        if (!try isValidUnsupportedSchemeTail(a, scheme, cleaned[colon + 1 ..])) return .invalid;
         return .{ .unsupported_scheme = scheme };
     }
 
@@ -128,6 +128,8 @@ pub fn parseDetailed(a: Allocator, raw: []const u8) Allocator.Error!ParseResult 
 /// Parses and canonicalizes a WHATWG special-scheme host (bracketed IPv6,
 /// IPv4 in hex/octal/short/trailing-dot/fullwidth forms, or UTS #46 domain).
 /// Rejects invalid IPv4-like names such as `1.2.3.256` and `foo.1`.
+/// Safe with both arena and general-purpose allocators (owns returned slice
+/// unless it aliases `raw`).
 pub fn parseHost(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
     if (raw.len == 0) return null;
     if (raw[0] == '[') {
@@ -137,7 +139,15 @@ pub fn parseHost(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
     }
 
     const decoded = try percentDecodeHost(a, raw) orelse return null;
+    const decoded_owned = decoded.ptr != raw.ptr;
+    var keep_decoded = false;
+    defer if (decoded_owned and !keep_decoded) a.free(decoded);
+
     const ascii_host = try idna.toAscii(a, decoded) orelse return null;
+    const ascii_owned = ascii_host.ptr != decoded.ptr;
+    var keep_ascii = false;
+    defer if (ascii_owned and !keep_ascii) a.free(ascii_host);
+
     if (endsInANumber(ascii_host)) {
         const ipv4 = parseIpv4(ascii_host) orelse return null;
         return try std.fmt.allocPrint(a, "{d}.{d}.{d}.{d}", .{
@@ -148,6 +158,11 @@ pub fn parseHost(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
         });
     }
     if (ascii_host.len > std.Io.net.HostName.max_len) return null;
+    if (ascii_owned) {
+        keep_ascii = true;
+    } else if (decoded_owned) {
+        keep_decoded = true;
+    }
     return ascii_host;
 }
 
@@ -205,6 +220,7 @@ fn preprocess(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
 
     if (std.mem.findAny(u8, trimmed, "\t\n\r") == null) return trimmed;
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
     try out.ensureTotalCapacity(a, trimmed.len);
     for (trimmed) |b| {
         if (b != '\t' and b != '\n' and b != '\r') try out.append(a, b);
@@ -232,9 +248,9 @@ fn isValidScheme(s: []const u8) bool {
 }
 
 /// Validates authority shape for non-http(s) schemes so malformed inputs like
-/// `ftp://` or `ftp://ex ample.com/` report Invalid URL instead of Unsupported
-/// protocol (matching WHATWG URL).
-fn isValidUnsupportedSchemeTail(scheme: []const u8, after_colon: []const u8) bool {
+/// `ftp://`, `ftp://1.2.3.256/`, `ws://[::1/`, or `custom://a[b/` report
+/// Invalid URL instead of Unsupported protocol (matching WHATWG URL).
+fn isValidUnsupportedSchemeTail(a: Allocator, scheme: []const u8, after_colon: []const u8) Allocator.Error!bool {
     const is_special = std.mem.eql(u8, scheme, "ftp") or
         std.mem.eql(u8, scheme, "ws") or
         std.mem.eql(u8, scheme, "wss") or
@@ -246,16 +262,46 @@ fn isValidUnsupportedSchemeTail(scheme: []const u8, after_colon: []const u8) boo
         const auth_end = std.mem.findAny(u8, rest, "/\\?#") orelse rest.len;
         const auth = rest[0..auth_end];
         if (auth.len == 0) return false;
-        for (auth) |b| if (b <= 0x20 or b == 0x7f) return false;
+        const hostport = if (std.mem.findScalarLast(u8, auth, '@')) |at| auth[at + 1 ..] else auth;
+        if (hostport.len == 0) return false;
+        if (hostport[0] == '[') {
+            const close = std.mem.findScalar(u8, hostport, ']') orelse return false;
+            if (parseOptionalPort(hostport[close + 1 ..], false) == null) return false;
+            return parseIpv6(hostport[1..close]) != null;
+        }
+        const port_at = std.mem.findScalar(u8, hostport, ':') orelse hostport.len;
+        if (port_at == 0) return false;
+        if (parseOptionalPort(hostport[port_at..], false) == null) return false;
+        const parsed_host = try parseHost(a, hostport[0..port_at]) orelse return false;
+        if (parsed_host.ptr != hostport[0..port_at].ptr) a.free(parsed_host);
         return true;
     }
     if (std.mem.startsWith(u8, after_colon, "//")) {
         const auth_rest = after_colon[2..];
         const auth_end = std.mem.findAny(u8, auth_rest, "/?#") orelse auth_rest.len;
         const auth = auth_rest[0..auth_end];
-        for (auth) |b| if (b <= 0x20 or b == 0x7f) return false;
+        const hostport = if (std.mem.findScalarLast(u8, auth, '@')) |at| auth[at + 1 ..] else auth;
+        if (hostport.len == 0) return true;
+        if (hostport[0] == '[') {
+            const close = std.mem.findScalar(u8, hostport, ']') orelse return false;
+            if (parseOptionalPort(hostport[close + 1 ..], false) == null) return false;
+            return parseIpv6(hostport[1..close]) != null;
+        }
+        const port_at = std.mem.findScalar(u8, hostport, ':') orelse hostport.len;
+        if (parseOptionalPort(hostport[port_at..], false) == null) return false;
+        for (hostport[0..port_at]) |b| {
+            if (isForbiddenOpaqueHostByte(b)) return false;
+        }
     }
     return true;
+}
+
+fn isForbiddenOpaqueHostByte(b: u8) bool {
+    if (b <= 0x20 or b == 0x7f) return true;
+    return switch (b) {
+        '#', '/', ':', '<', '>', '?', '@', '[', '\\', ']', '^', '|' => true,
+        else => false,
+    };
 }
 
 fn parseOptionalPort(after: []const u8, tls: bool) ?struct { port: u16, explicit: bool } {
@@ -526,28 +572,51 @@ const EncodeKind = enum { path, query };
 /// Normalizes a WHATWG special-scheme path: strips at most one leading slash
 /// (preserving empty segments such as `//QwenLM/x`), converts `\` to `/`,
 /// resolves `.` and `..` segments (including `%2e`/`%2E`), and percent-encodes
-/// path bytes.
+/// path bytes. Always returns an allocated slice (or static `"/"` when empty).
 pub fn normalizePath(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    if (raw.len == 0) return "/";
+    if (raw.len == 0) return try a.dupe(u8, "/");
     const body = if (isSlash(raw[0])) raw[1..] else raw;
-    var parts: std.ArrayList([]const u8) = .empty;
-    defer parts.deinit(a);
+    const Seg = struct { text: []const u8, owned: bool };
+    var parts: std.ArrayList(Seg) = .empty;
+    defer {
+        for (parts.items) |p| if (p.owned) a.free(p.text);
+        parts.deinit(a);
+    }
 
     var it = std.mem.splitAny(u8, body, "/\\");
     while (it.next()) |seg| {
         const is_last = it.peek() == null;
         const dots = dotCount(seg);
         if (dots == 2) {
-            _ = parts.pop();
-            if (is_last) try parts.append(a, "");
+            if (parts.pop()) |popped| if (popped.owned) a.free(popped.text);
+            if (is_last) try parts.append(a, .{ .text = "", .owned = false });
         } else if (dots == 1) {
-            if (is_last) try parts.append(a, "");
+            if (is_last) try parts.append(a, .{ .text = "", .owned = false });
         } else {
-            try parts.append(a, try percentEncode(a, seg, .path));
+            const enc = try percentEncode(a, seg, .path);
+            const owned = enc.ptr != seg.ptr;
+            errdefer if (owned) a.free(enc);
+            try parts.append(a, .{ .text = enc, .owned = owned });
         }
     }
-    if (parts.items.len == 0) return "/";
-    return std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", parts.items)});
+    if (parts.items.len == 0) return try a.dupe(u8, "/");
+    var total: usize = 1;
+    for (parts.items, 0..) |p, idx| {
+        if (idx > 0) total += 1;
+        total += p.text.len;
+    }
+    const out = try a.alloc(u8, total);
+    out[0] = '/';
+    var pos: usize = 1;
+    for (parts.items, 0..) |p, idx| {
+        if (idx > 0) {
+            out[pos] = '/';
+            pos += 1;
+        }
+        @memcpy(out[pos .. pos + p.text.len], p.text);
+        pos += p.text.len;
+    }
+    return out;
 }
 
 fn dotCount(name: []const u8) usize {
@@ -561,10 +630,6 @@ fn dotCount(name: []const u8) usize {
         } else return 0;
     }
     return if (n <= 2) n else 0;
-}
-
-pub fn percentEncodePath(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-    return percentEncode(a, s, .path);
 }
 
 /// Percent-encodes bytes in the WHATWG path or special-query encode set while
@@ -765,4 +830,28 @@ test "web_url: canonical IPv4/IPv6, RTL IDN, double-slash paths, and WHATWG slas
     try testing.expectEqualStrings("https://example.com/root", (try resolve(a, "https://example.com/a/b", "\\root")).?);
     try testing.expectEqualStrings("https://example.com/c", (try resolve(a, "https://example.com/a/b", "../c")).?);
     try testing.expectEqualStrings("https://docs.python.org/3/", (try resolve(a, "https://example.com/", "https://docs.\tpython.org/3/")).?);
+
+    // Malformed unsupported-scheme authorities report `.invalid` like WHATWG new URL.
+    for ([_][]const u8{
+        "ftp://1.2.3.256/",
+        "ftp://foo.1/",
+        "ftp://a%20b.com/",
+        "ws://[::1/",
+        "custom://a[b/",
+        "custom://example.com:99999/",
+    }) |bad| {
+        try testing.expect((try parseDetailed(a, bad)) == .invalid);
+    }
+    try testing.expect((try parseDetailed(a, "ftp://user:pass@example.com:21/")) == .unsupported_scheme);
+    try testing.expect((try parseDetailed(a, "custom://a%20b.com/")) == .unsupported_scheme);
+
+    // Public helpers `parseHost` and `normalizePath` must not leak under a GPA.
+    const gpa = testing.allocator;
+    const h1 = (try parseHost(gpa, "%30%78%38.%38.%38.%38")).?;
+    defer gpa.free(h1);
+    try testing.expectEqualStrings("8.8.8.8", h1);
+    try testing.expect((try parseHost(gpa, "%31.2.3.256")) == null);
+    const p1 = try normalizePath(gpa, "//a b/../QwenLM/路径");
+    defer gpa.free(p1);
+    try testing.expectEqualStrings("//QwenLM/%E8%B7%AF%E5%BE%84", p1);
 }

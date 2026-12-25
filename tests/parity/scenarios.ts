@@ -1201,8 +1201,9 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     replies: [
       use(['WebFetch', { url: 'https://github.com//QwenLM/x', prompt: 'read' }]),
       use(['WebFetch', { url: 'https://github.com//a/../QwenLM/x', prompt: 'read' }]),
+      use(['WebFetch', { url: 'https://docs.python.org./3/', prompt: 'read' }]),
       hello,
-    ], exit: 0, requests: 3 },
+    ], exit: 0, requests: 4 },
   // ---- L2 CLI options (--list-models, --max-model-request-retries, --name, --delete-session)
   { name: 'list-models', args: ['--list-models'], model: null, format: 'text',
     provider: { models: [{ model: 'm1' }, { model: 'm2', displayName: 'Model Two' }, { model: 'very-long-model-name-that-exceeds-forty-characters' }] },
