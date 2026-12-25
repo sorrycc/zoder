@@ -15,6 +15,7 @@ const plan = "Plan";
 const Texts = struct {
     name: []const u8,
     description: []const u8,
+    description_lean: ?[]const u8 = null,
     /// Which prompt belongs to a set of tools; bit 0 is the first tool.
     variants: []const usize,
     prompts: []const []const u8,
@@ -51,6 +52,17 @@ pub const Builtin = struct {
         return out;
     }
 
+    /// The description of `d` for the agent listing; uses `description_lean`
+    /// when `lean` is true and the built-in agent defines one.
+    pub fn description(b: *const Builtin, d: *const Definition, lean: bool) []const u8 {
+        if (lean and d.source == .builtin) {
+            for (b.file.agents) |t| if (std.mem.eql(u8, t.name, d.name)) {
+                if (t.description_lean) |dl| return dl;
+            };
+        }
+        return d.description;
+    }
+
     /// The prompt of `d` for an agent with the tools in `view`. It names only
     /// tools that are declared to the model.
     pub fn prompt(b: *const Builtin, d: *const Definition, view: *const c.ToolView, registry: *const c.Registry) []const u8 {
@@ -85,6 +97,15 @@ test "agent definition: built-in agents" {
         for (t.prompts) |p| try std.testing.expect(std.mem.find(u8, p, "Qoder") != null and std.mem.find(u8, p, "Qwen") == null);
     }
     try std.testing.expect(!list[0].bare and list[1].bare and list[2].bare);
+    // Explore switches to its lean description under QODER_SIMPLE_SYSTEM_PROMPT, while non-builtin definitions keep theirs.
+    const explore_full = b.description(&list[1], false);
+    const explore_lean = b.description(&list[1], true);
+    try std.testing.expect(!std.mem.eql(u8, explore_full, explore_lean));
+    try std.testing.expect(std.mem.find(u8, explore_lean, "broad fan-out searches") != null);
+    var custom = list[1];
+    custom.source = .project;
+    custom.description = "custom explore";
+    try std.testing.expectEqualStrings("custom explore", b.description(&custom, true));
 
     const T = struct {
         fn tool(name: []const u8, deferred: bool) c.Tool {

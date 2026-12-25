@@ -82,6 +82,8 @@ pub const Bash = struct {
     env: env_mod.Options = .{},
     /// Single-shot `-p` text mode uses a 10m background default; stream-json/SDK uses 30m.
     single_shot_print: bool = true,
+    /// Whether the session started in bypassPermissions (`--yolo`) mode.
+    started_in_yolo: bool = false,
     /// Terminate a command whose output file exceeds this size.
     max_output_bytes: u64 = Process.default_max_output_bytes,
     /// Maximum bytes kept on disk when spilling oversized output (default 64 MiB).
@@ -93,6 +95,11 @@ pub const Bash = struct {
     session_env: ?struct { ctx: *anyopaque, script: *const fn (*anyopaque, session_id: []const u8) ?[]const u8 } = null,
     /// Shared login-shell snapshot cache (PATH, aliases, functions, options).
     snapshot: ShellSnapshot = .{},
+    /// Timeout-adjusted base description and dynamic slots set by `tool()`.
+    base_description: []const u8 = "",
+    dynamic: Host.DynamicDesc = .{},
+    lean: bool = false,
+    lean_bash_guidance: bool = true,
 
     pub fn applyTestOverrides(b: *Bash, env: *const std.process.Environ.Map, test_tools: bool) void {
         if (!test_tools) return;
@@ -126,31 +133,56 @@ pub const Bash = struct {
     }
 
     pub fn tool(b: *Bash, arena: Allocator) Allocator.Error!c.Tool {
-        var s = try Host.spec(arena, "Bash");
+        b.lean = Host.isLeanPrompt(b.host.rt.env);
+        b.lean_bash_guidance = Host.isLeanBashGuidanceEnabled(b.host.rt.env);
+        const entry = try Host.entryByName(arena, if (b.lean) "Bash lean" else "Bash");
+        var s = entry.spec;
+        s.name = "Bash";
         const t = b.timeouts();
         const default_fg_changed = t.fg_default_ms != default_timeout_ms or t.fg_max_ms != max_timeout_ms;
         const default_bg_changed = t.bg_default_ms != single_shot_background_timeout_ms or t.bg_max_ms != max_background_timeout_ms;
         if (default_fg_changed or default_bg_changed) {
-            const fg_pair = try std.fmt.allocPrint(arena, "(default {d}, max {d})", .{ t.fg_default_ms, t.fg_max_ms });
-            const fg_param = try std.fmt.allocPrint(arena, "(foreground default {d}, max {d})", .{ t.fg_default_ms, t.fg_max_ms });
             const bg_pair = try std.fmt.allocPrint(arena, "(default {d}, max {d})", .{ t.bg_default_ms, t.bg_max_ms });
-            // Replace background first so a custom fg_pair equal to "(default 600000, max 7200000)" cannot be overwritten.
-            if (default_bg_changed) s.description = try util.replaceAll(arena, s.description, "(default 600000, max 7200000)", bg_pair);
-            if (default_fg_changed) s.description = try util.replaceAll(arena, s.description, "(default 120000, max 600000)", fg_pair);
-            var schema_copy = try json.clone(arena, s.input_schema);
-            if (schema_copy == .object) if (schema_copy.object.getPtr("properties")) |props| if (props.* == .object) {
-                if (default_bg_changed) if (props.object.getPtr("run_in_background")) |rib| if (rib.* == .object) if (rib.object.getPtr("description")) |d| if (d.* == .string) {
-                    d.* = .{ .string = try util.replaceAll(arena, d.string, "(default 600000, max 7200000)", bg_pair) };
+            if (b.lean) {
+                const fg_lean = try std.fmt.allocPrint(arena, "default {d}, max {d}", .{ t.fg_default_ms, t.fg_max_ms });
+                const bg_ms_pair = try std.fmt.allocPrint(arena, "(default {d} ms, max {d})", .{ t.bg_default_ms, t.bg_max_ms });
+                const fg_max_param = try std.fmt.allocPrint(arena, "(max {d} for a foreground command)", .{t.fg_max_ms});
+                // Replace background first so a custom fg_lean equal to "default 600000, max 7200000" cannot collide.
+                if (default_bg_changed) s.description = try util.replaceAll(arena, s.description, "(default 600000, max 7200000)", bg_pair);
+                if (default_fg_changed) s.description = try util.replaceAll(arena, s.description, "default 120000, max 600000", fg_lean);
+                var schema_copy = try json.clone(arena, s.input_schema);
+                if (schema_copy == .object) if (schema_copy.object.getPtr("properties")) |props| if (props.* == .object) {
+                    if (default_bg_changed) if (props.object.getPtr("run_in_background")) |rib| if (rib.* == .object) if (rib.object.getPtr("description")) |d| if (d.* == .string) {
+                        d.* = .{ .string = try util.replaceAll(arena, d.string, "(default 600000 ms, max 7200000)", bg_ms_pair) };
+                    };
+                    if (t.fg_max_ms != max_timeout_ms) if (props.object.getPtr("timeout")) |to| if (to.* == .object) if (to.object.getPtr("description")) |d| if (d.* == .string) {
+                        d.* = .{ .string = try util.replaceAll(arena, d.string, "(max 600000 for a foreground command)", fg_max_param) };
+                    };
                 };
-                if (props.object.getPtr("timeout")) |to| if (to.* == .object) if (to.object.getPtr("description")) |d| if (d.* == .string) {
-                    var desc = d.string;
-                    if (default_bg_changed) desc = try util.replaceAll(arena, desc, "(default 600000, max 7200000)", bg_pair);
-                    if (default_fg_changed) desc = try util.replaceAll(arena, desc, "(foreground default 120000, max 600000)", fg_param);
-                    d.* = .{ .string = desc };
+                s.input_schema = schema_copy;
+            } else {
+                const fg_pair = try std.fmt.allocPrint(arena, "(default {d}, max {d})", .{ t.fg_default_ms, t.fg_max_ms });
+                const fg_param = try std.fmt.allocPrint(arena, "(foreground default {d}, max {d})", .{ t.fg_default_ms, t.fg_max_ms });
+                // Replace background first so a custom fg_pair equal to "(default 600000, max 7200000)" cannot be overwritten.
+                if (default_bg_changed) s.description = try util.replaceAll(arena, s.description, "(default 600000, max 7200000)", bg_pair);
+                if (default_fg_changed) s.description = try util.replaceAll(arena, s.description, "(default 120000, max 600000)", fg_pair);
+                var schema_copy = try json.clone(arena, s.input_schema);
+                if (schema_copy == .object) if (schema_copy.object.getPtr("properties")) |props| if (props.* == .object) {
+                    if (default_bg_changed) if (props.object.getPtr("run_in_background")) |rib| if (rib.* == .object) if (rib.object.getPtr("description")) |d| if (d.* == .string) {
+                        d.* = .{ .string = try util.replaceAll(arena, d.string, "(default 600000, max 7200000)", bg_pair) };
+                    };
+                    if (props.object.getPtr("timeout")) |to| if (to.* == .object) if (to.object.getPtr("description")) |d| if (d.* == .string) {
+                        var desc = d.string;
+                        if (default_bg_changed) desc = try util.replaceAll(arena, desc, "(default 600000, max 7200000)", bg_pair);
+                        if (default_fg_changed) desc = try util.replaceAll(arena, desc, "(foreground default 120000, max 600000)", fg_param);
+                        d.* = .{ .string = desc };
+                    };
                 };
-            };
-            s.input_schema = schema_copy;
+                s.input_schema = schema_copy;
+            }
         }
+        b.base_description = s.description;
+        b.dynamic = entry.dynamic;
         return .{ .ptr = b, .spec = s, .vtable = &vtable };
     }
 };
@@ -162,7 +194,14 @@ const vtable: c.Tool.VTable = .{
     .preflight = preflight,
     .permission_target = permissionTarget,
     .run = run,
+    .describe = describeTool,
 };
+
+fn describeTool(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
+    const b: *Bash = @ptrCast(@alignCast(ptr));
+    const strip_yolo = b.lean and b.started_in_yolo and b.lean_bash_guidance and view.is_main;
+    return Host.renderDynamic(a, b.base_description, b.dynamic, view, strip_yolo);
+}
 
 fn traits(ptr: *anyopaque, call: *const c.ToolCall) c.Traits {
     const b: *Bash = @ptrCast(@alignCast(ptr));
@@ -2078,4 +2117,50 @@ test "bash: background exit-1 rules, cd detection, truncated save wording, stall
     try std.testing.expect(std.mem.find(u8, stall_msg, "Continue? (y/n)") != null);
     _ = runCall(env.rt, &st, scope, stop_tool, a, try json.object(a, .{ .task_id = stall_id }));
     while (tasks.running() > 0) env.rt.pumpOnce();
+}
+
+test "bash: dynamic description composes with timeouts, lean mode, and lean yolo" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const rt = try c.Runtime.init(std.testing.allocator, std.testing.io, .{ .env = &env });
+    defer rt.deinit();
+    var host: Host = .{ .rt = rt, .data = undefined, .home = "/tmp", .config_dir_name = ".qoder" };
+    var inbox: @import("../runtime/inbox.zig") = .init(std.testing.allocator);
+    defer inbox.deinit();
+    var tasks: Tasks = .{ .rt = rt, .output = undefined, .inbox = &inbox };
+    defer tasks.deinit();
+
+    // Full mode with custom timeout and Glob/Grep excluded.
+    try env.put("QODER_BASH_DEFAULT_TIMEOUT_MS", "30000");
+    var bash_full: Bash = .{ .host = &host, .tasks = &tasks, .single_shot_print = true };
+    const full_tool = try bash_full.tool(a);
+    const no_search: c.ToolView = .{ .names = &.{"Bash"}, .is_main = true };
+    const full_desc = try full_tool.vtable.describe.?(full_tool.ptr, a, &no_search);
+    try std.testing.expect(std.mem.find(u8, full_desc, "(default 30000, max 600000)") != null);
+    try std.testing.expect(std.mem.find(u8, full_desc, "When using `find -regex`") != null);
+    try std.testing.expect(std.mem.find(u8, full_desc, "- File search: Use Glob") == null);
+
+    // Lean mode with custom timeout + YOLO: strips guidance on main view, keeps on subagent view.
+    try env.put("QODER_SIMPLE_SYSTEM_PROMPT", "1");
+    var bash_lean: Bash = .{ .host = &host, .tasks = &tasks, .single_shot_print = false, .started_in_yolo = true };
+    const lean_tool = try bash_lean.tool(a);
+    const props = json.get(lean_tool.spec.input_schema, "properties").?;
+    try std.testing.expect(std.mem.find(u8, json.str(json.get(props, "run_in_background").?, "description"), "(default 1800000 ms, max 7200000)") != null);
+    const lean_main = try lean_tool.vtable.describe.?(lean_tool.ptr, a, &.{ .names = &.{ "Bash", "Glob", "Grep" }, .is_main = true });
+    try std.testing.expect(std.mem.find(u8, lean_main, "default 30000, max 600000") != null);
+    try std.testing.expect(std.mem.find(u8, lean_main, "(default 1800000, max 7200000)") != null);
+    try std.testing.expect(std.mem.find(u8, lean_main, "Avoid using this tool to run") == null);
+    const lean_sub = try lean_tool.vtable.describe.?(lean_tool.ptr, a, &.{ .names = &.{"Bash"}, .is_main = false });
+    try std.testing.expect(std.mem.find(u8, lean_sub, "Avoid using this tool to run `cat`") != null);
+
+    // QODER_LEAN_BASH_GUIDANCE=0 disables YOLO stripping.
+    try env.put("QODER_LEAN_BASH_GUIDANCE", "0");
+    var bash_lean_keep: Bash = .{ .host = &host, .tasks = &tasks, .single_shot_print = true, .started_in_yolo = true };
+    const lean_keep_tool = try bash_lean_keep.tool(a);
+    const lean_keep_desc = try lean_keep_tool.vtable.describe.?(lean_keep_tool.ptr, a, &.{ .names = &.{ "Bash", "Glob", "Grep" }, .is_main = true });
+    try std.testing.expect(std.mem.find(u8, lean_keep_desc, "Avoid using this tool to run `find`, `grep`, `cat`") != null);
 }

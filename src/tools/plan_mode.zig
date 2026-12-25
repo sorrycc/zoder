@@ -73,7 +73,12 @@ const enter_vtable: c.Tool.VTable = .{
     .refuse = enterRefuse,
     .permission_target = enterTarget,
     .run = enterRun,
+    .describe = enterDescribe,
 };
+
+fn enterDescribe(_: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
+    return Host.renderNamed(a, "EnterPlanMode", view, false);
+}
 
 fn formatEnterValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
     return try model_errors.formatValidationWithFallback(call.arena, "EnterPlanMode", call.input, detail);

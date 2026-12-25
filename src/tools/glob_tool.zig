@@ -21,7 +21,7 @@ const vtable: c.Tool.VTable = .{
 };
 
 pub fn tool(arena: Allocator, host: *Host) Allocator.Error!c.Tool {
-    return .{ .ptr = host, .spec = try Host.spec(arena, "Glob"), .vtable = &vtable, .align_model_validation_errors = false };
+    return .{ .ptr = host, .spec = try Host.specForBundle(arena, "Glob", "Glob lean", Host.isLeanPrompt(host.rt.env)), .vtable = &vtable, .align_model_validation_errors = false };
 }
 
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {

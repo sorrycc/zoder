@@ -201,7 +201,7 @@ function hookInput(raw: string, p: Paths): any {
 export const plain = (s: string, p: Paths) => text(s, p);
 
 /** The request with only the names of its tools, and the system prompt split off. */
-export function request(r: Recorded, p: Paths): { route: string; path: string; headers: any; body: any; system: string[]; mcp_meta_tools: any[] } {
+export function request(r: Recorded, p: Paths, compareTools?: string[]): { route: string; path: string; headers: any; body: any; system: string[]; mcp_meta_tools: any[] } {
   const route = text(r.route, p);
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.headers)) {
@@ -215,9 +215,16 @@ export function request(r: Recorded, p: Paths): { route: string; path: string; h
     .filter((t: any) => MCP_META_TOOLS.has(t.function?.name))
     .sort((a: any, b: any) => (a.function.name < b.function.name ? -1 : 1));
   const names = (body.tools ?? []).map((t: any) => t.function?.name).filter((n: string) => SHARED_TOOLS.has(n));
+  const compared = compareTools?.length
+    ? (body.tools ?? [])
+        .filter((t: any) => compareTools.includes(t.function?.name))
+        .map((t: any) => t.function)
+        .sort((a: any, b: any) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    : [];
   delete body.tools;
   if (mcp.length > 0) body.mcp_tools = mcp;
   if (names.length > 0) body.shared_tools = names;
+  if (compared.length > 0) body.compared_tools = compared;
   const system: string[] = [];
   const textOf = (c: any): string[] =>
     typeof c === 'string' ? [c] : (c ?? []).filter((b: any) => typeof b.text === 'string').map((b: any) => b.text);

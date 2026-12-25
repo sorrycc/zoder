@@ -523,6 +523,7 @@ const App = struct {
             .tasks = &tasks,
             .env = try app.childEnv(plan),
             .single_shot_print = args.input_format == .text,
+            .started_in_yolo = mode == .bypass_permissions,
         };
         bash_to_clean = &bash;
         bash.applyTestOverrides(app.env, test_tools);
@@ -589,6 +590,7 @@ const App = struct {
         var agents: q.subagent.Agents = undefined;
         agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
         agents.messages = agents.sessions and q.send_message.enabled(app.env);
+        agents.lean = q.ToolHost.isLeanPrompt(app.env);
         var background: q.background = undefined;
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
         if (agents.messages) try builtin.append(a, try q.send_message.tool(a, &background));
@@ -785,6 +787,7 @@ const App = struct {
 
         const definitions = try app.loadAgents(plan, catalog);
         defer if (!app.leave_now) definitions.destroy();
+        definitions.lean = q.ToolHost.isLeanPrompt(app.env);
         // The SDK can still define it.
         const main_agent = if (agent_name) |name| definitions.get(name) else null;
         if (agent_name != null and main_agent == null and args.debug) app.warn("There is no agent type \"{s}\" yet; going on without it.", .{agent_name.?});
@@ -833,6 +836,7 @@ const App = struct {
             .compaction = .fromEnv(app.env),
             .sessions = agents.sessions,
             .messages = agents.messages,
+            .lean = agents.lean,
             .instruction_files = .{
                 .user_root = plan.paths.user_root,
                 .cwd = session_original_cwd,

@@ -32,6 +32,100 @@ const dropped = [
   /^- (To create a teammate|A session has one implicit team|Teammates form)/,
 ];
 
+function dropUnsupported(text: string): string {
+  return text.split('\n').filter((l) => !dropped.some((d) => d.test(l))).join('\n');
+}
+
+function requireReplaceOnce(text: string, target: string, replacement: string, label: string): string {
+  if (!target) throw new Error(`${label}: empty target`);
+  const first = text.indexOf(target);
+  if (first < 0) throw new Error(`${label}: expected text not found in QC output`);
+  if (text.indexOf(target, first + 1) >= 0) throw new Error(`${label}: expected text matched more than once`);
+  return text.slice(0, first) + replacement + text.slice(first + target.length);
+}
+
+function assertEqual(got: string, want: string, label: string): void {
+  if (got === want) return;
+  let i = 0;
+  while (i < got.length && i < want.length && got[i] === want[i]) i++;
+  const ctxGot = JSON.stringify(got.slice(Math.max(0, i - 30), i + 60));
+  const ctxWant = JSON.stringify(want.slice(Math.max(0, i - 30), i + 60));
+  throw new Error(`${label}: mismatch at byte ${i}\n  got:  ${ctxGot}\n  want: ${ctxWant}`);
+}
+
+interface DynamicSlot {
+  tools: string[];
+  anchor: string;
+  variants: number[];
+  phrases: string[];
+}
+
+interface DynamicDesc {
+  empty?: string;
+  yolo_strip?: string;
+  slots: DynamicSlot[];
+}
+
+function diffSpan(tools: string[], outputs: string[], baseMask: number, label: string): DynamicSlot {
+  const expected = 1 << tools.length;
+  if (outputs.length !== expected) throw new Error(`${label}: expected ${expected} variants, got ${outputs.length}`);
+  const base = outputs[baseMask];
+  let pre = base.length;
+  let suf = base.length;
+  for (const s of outputs) {
+    let p = 0;
+    const maxP = Math.min(pre, s.length);
+    while (p < maxP && base[p] === s[p]) p++;
+    pre = p;
+  }
+  for (const s of outputs) {
+    let k = 0;
+    const maxS = Math.min(suf, base.length - pre, s.length - pre);
+    while (k < maxS && base[base.length - 1 - k] === s[s.length - 1 - k]) k++;
+    suf = k;
+  }
+  const raw = outputs.map((s) => s.slice(pre, s.length - suf));
+  const anchor = raw[baseMask];
+  if (!anchor) throw new Error(`${label}: empty anchor`);
+  if (base.indexOf(anchor) !== base.lastIndexOf(anchor)) throw new Error(`${label}: anchor is not unique in base description`);
+  const phrases: string[] = [];
+  const variants = raw.map((p) => {
+    const idx = phrases.indexOf(p);
+    if (idx >= 0) return idx;
+    phrases.push(p);
+    return phrases.length - 1;
+  });
+  for (let mask = 0; mask < outputs.length; mask++) {
+    const rebuilt = requireReplaceOnce(base, anchor, phrases[variants[mask]], `${label}[${mask}]`);
+    assertEqual(rebuilt, outputs[mask], `${label}[${mask}]`);
+  }
+  return { tools, anchor, variants, phrases };
+}
+
+function applyDynamic(base: string, dyn: DynamicDesc, available: ReadonlySet<string>, stripYolo = false): string {
+  let out = base;
+  if (stripYolo && dyn.yolo_strip) {
+    out = requireReplaceOnce(out, dyn.yolo_strip, '', 'applyDynamic(yolo_strip)');
+  }
+  for (const slot of dyn.slots) {
+    let mask = 0;
+    for (let i = 0; i < slot.tools.length; i++) {
+      if (available.has(slot.tools[i])) mask |= 1 << i;
+    }
+    const phrase = slot.phrases[slot.variants[mask]];
+    if (phrase !== slot.anchor && (!stripYolo || !dyn.yolo_strip?.includes(slot.anchor))) {
+      out = requireReplaceOnce(out, slot.anchor, phrase, `applyDynamic(${slot.tools.join(',')})`);
+    }
+  }
+  return out;
+}
+
+function findTool(list: any[], name: string, label: string): any {
+  const found = list.find((t: any) => t.name === name);
+  if (!found) throw new Error(`${label}: tool "${name}" missing from QC request`);
+  return found;
+}
+
 async function sentTools(env: Record<string, string> = {}, extraArgs: string[] = [], stdinText?: string): Promise<any[]> {
   const mock = startMock();
   mock.register('gen', [{ body: chat.text('ok') + chat.end() }]);
@@ -51,7 +145,13 @@ async function sentTools(env: Record<string, string> = {}, extraArgs: string[] =
     stderr: 'inherit',
   });
   await child.exited;
-  const sent = mock.requests('gen')[0].body.tools.map((t: any) => t.function);
+  const reqs = mock.requests('gen');
+  if (reqs.length === 0) {
+    mock.stop();
+    rmSync(root, { recursive: true, force: true });
+    throw new Error(`QC sent no model request for args=${JSON.stringify(extraArgs)} env=${JSON.stringify(env)}`);
+  }
+  const sent = reqs[0].body.tools.map((t: any) => t.function);
   mock.stop();
   rmSync(root, { recursive: true, force: true });
   return sent;
@@ -152,10 +252,12 @@ function scheduleWakeupTool(t: any): any {
 
 /** Without the WebSocket source, which is not supported here. */
 function monitorTool(t: any, name = t.name): any {
+  const marker = '\n**ws source**';
+  if (!t.description.includes(marker)) throw new Error(`Monitor(${name}): expected "${marker}" section`);
   const { ws: _ws, ...properties } = t.parameters.properties;
   return {
     name,
-    description: t.description.split('\n**ws source**')[0].trimEnd(),
+    description: t.description.split(marker)[0].trimEnd(),
     parameters: {
       ...t.parameters,
       properties,
@@ -177,6 +279,16 @@ function taskStopTool(t: any): any {
         },
       },
     },
+  };
+}
+
+/** Without plugin skills and directory-scoped skills, neither of which exist here. */
+function skillTool(t: any): any {
+  const unsupported =
+    ' Plugin skills use `plugin:skill`. Directory-scoped skills are listed with a path prefix (`apps/web:deploy`); when both scoped and unscoped variants of a name exist, pick the one whose directory contains the files you\'re working on (most specific wins; unscoped otherwise).';
+  return {
+    ...t,
+    description: requireReplaceOnce(t.description, unsupported, '', 'Skill plugin/directory-scoped guidance'),
   };
 }
 
@@ -206,46 +318,349 @@ function sendMessage(t: any): any {
 }
 
 async function tools() {
-  const sent = await sentTools();
-  // Without sessions agents never run in the background, and the tool says so.
-  const alone = (await sentTools({ QODER_ENABLE_AGENT_SESSIONS: '0' })).find((t) => t.name === 'Agent');
-  sent.push({ ...alone, name: 'Agent without sessions' });
-  // SendMessage comes with teams, which do not exist here otherwise.
-  const team = await sentTools({ QODER_AGENT_TEAMS: '1' });
-  const plain = sent.find((t) => t.name === 'Agent');
-  // The name of an agent is its type here, which several can have.
-  const about = team.find((t) => t.name === 'Agent').description.replace("with the agent's ID or name;", "with the agent's ID;");
-  sent.push({ name: 'Agent with messages', description: about, parameters: plain.parameters });
-  sent.push(sendMessage(team.find((t) => t.name === 'SendMessage')));
-  // Plan lifecycle tools are exposed only when an external approval surface exists.
-  const interactive = await sentTools({}, ['--permission-prompt-tool', 'stdio', '-o', 'stream-json']);
-  const enterPlan = interactive.find((t) => t.name === 'EnterPlanMode');
-  if (!enterPlan) throw new Error('generate.ts: EnterPlanMode missing from QC interactive tools');
-  sent.push(enterPlanModeTool(enterPlan));
-  const exitPlan = interactive.find((t) => t.name === 'ExitPlanMode');
-  if (!exitPlan) throw new Error('generate.ts: ExitPlanMode missing from QC interactive tools');
-  sent.push(exitPlanModeTool(exitPlan));
-  // CronCreate and ScheduleWakeup omit unsupported durable and maxCredits parameters.
-  const cronCreate = sent.find((t) => t.name === 'CronCreate');
-  if (!cronCreate) throw new Error('generate.ts: CronCreate missing from QC tools');
-  Object.assign(cronCreate, cronCreateTool(cronCreate));
-  const scheduleWakeup = sent.find((t) => t.name === 'ScheduleWakeup');
-  if (!scheduleWakeup) throw new Error('generate.ts: ScheduleWakeup missing from QC tools');
-  Object.assign(scheduleWakeup, scheduleWakeupTool(scheduleWakeup));
-  // Monitor has a 10m cap in single-shot -p and a 30m cap in stream-json / SDK sessions.
-  const monitorPrint = sent.find((t) => t.name === 'Monitor');
-  if (monitorPrint) Object.assign(monitorPrint, monitorTool(monitorPrint));
-  const taskStop = sent.find((t) => t.name === 'TaskStop');
-  if (taskStop) Object.assign(taskStop, taskStopTool(taskStop));
+  const planArgs = ['--permission-prompt-tool', 'stdio', '-o', 'stream-json'];
   const streamLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }) + '\n';
-  const streamSent = await sentTools({}, ['-p', '--input-format', 'stream-json', '-o', 'stream-json'], streamLine);
-  const monitorStream = streamSent.find((t) => t.name === 'Monitor');
-  if (monitorStream) sent.push(monitorTool(monitorStream, 'Monitor stream'));
-  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'CreateGoal', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'EnterWorktree', 'ExitPlanMode', 'ExitWorktree', 'GetGoal', 'Glob', 'Grep', 'Monitor', 'Monitor stream', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'UpdateGoal', 'WebFetch', 'Write'];
+  const leanEnv = { QODER_SIMPLE_SYSTEM_PROMPT: '1' };
+
+  // Run independent QC captures in small parallel batches to avoid CPU contention.
+  const [sent, aloneSent, teamSent, interactive, streamSent] = await Promise.all([
+    sentTools(),
+    sentTools({ QODER_ENABLE_AGENT_SESSIONS: '0' }),
+    sentTools({ QODER_AGENT_TEAMS: '1' }),
+    sentTools({}, planArgs),
+    sentTools({}, ['-p', '--input-format', 'stream-json', '-o', 'stream-json'], streamLine),
+  ]);
+  const [subNone, subBash, subGlobRead, subGrep] = await Promise.all([
+    sentTools({}, [...planArgs, '--tools', 'Agent,WebFetch,EnterPlanMode']),
+    sentTools({}, [...planArgs, '--tools', 'Bash,Agent,WebFetch,EnterPlanMode']),
+    sentTools({}, [...planArgs, '--tools', 'Bash,Glob,WebFetch,Read,Agent,EnterPlanMode']),
+    sentTools({}, [...planArgs, '--tools', 'Bash,Grep,WebFetch,Agent,EnterPlanMode']),
+  ]);
+  const [subReadOnly, subGrepOnly, subReadGrep, subNoFresh, subAloneNone] = await Promise.all([
+    sentTools({}, ['--tools', 'Agent,Read']),
+    sentTools({}, ['--tools', 'Agent,Grep']),
+    sentTools({}, ['--tools', 'Agent,Read,Grep']),
+    sentTools({}, ['--disallowed-tools', 'Agent(general-purpose),Agent(Explore),Agent(Plan),Agent(statusline-setup)']),
+    sentTools({ QODER_ENABLE_AGENT_SESSIONS: '0' }, ['--tools', 'Agent']),
+  ]);
+  const [leanSent, leanAloneSent, leanTeamSent, leanSubNone] = await Promise.all([
+    sentTools(leanEnv),
+    sentTools({ ...leanEnv, QODER_ENABLE_AGENT_SESSIONS: '0' }),
+    sentTools({ ...leanEnv, QODER_AGENT_TEAMS: '1' }),
+    sentTools(leanEnv, ['--tools', 'Bash,WebFetch,Agent']),
+  ]);
+  const [leanSubGlob, leanSubGrep, leanYoloNone, leanYoloDefault] = await Promise.all([
+    sentTools(leanEnv, ['--tools', 'Bash,Glob']),
+    sentTools(leanEnv, ['--tools', 'Bash,Grep']),
+    sentTools(leanEnv, ['--yolo', '--tools', 'Bash']),
+    sentTools(leanEnv, ['--yolo']),
+  ]);
+
+  // Import QC's EnterPlanMode helper to cross-check all 16 bitmask combinations.
+  const enterPlanMod = await import(join(qcDir, 'packages/core/src/tools/definitions/tool-prompts/enter-plan-mode.ts'));
+
+  // ---- Static adjustments on base tools ----
+  const skill = findTool(sent, 'Skill', 'default');
+  Object.assign(skill, skillTool(skill));
+  const cronCreate = findTool(sent, 'CronCreate', 'default');
+  Object.assign(cronCreate, cronCreateTool(cronCreate));
+  const scheduleWakeup = findTool(sent, 'ScheduleWakeup', 'default');
+  Object.assign(scheduleWakeup, scheduleWakeupTool(scheduleWakeup));
+  const monitorPrint = findTool(sent, 'Monitor', 'default');
+  Object.assign(monitorPrint, monitorTool(monitorPrint));
+  const taskStop = findTool(sent, 'TaskStop', 'default');
+  Object.assign(taskStop, taskStopTool(taskStop));
+  const monitorStream = findTool(streamSent, 'Monitor', 'stream');
+  sent.push(monitorTool(monitorStream, 'Monitor stream'));
+  sent.push(sendMessage(findTool(teamSent, 'SendMessage', 'team')));
+  sent.push(enterPlanModeTool(findTool(interactive, 'EnterPlanMode', 'interactive')));
+  sent.push(exitPlanModeTool(findTool(interactive, 'ExitPlanMode', 'interactive')));
+
+  // ---- Dynamic metadata: WebFetch (full) ----
+  const wfOutputs = [
+    findTool(subNone, 'WebFetch', 'subNone').description,
+    findTool(subGlobRead, 'WebFetch', 'subGlobRead').description,
+    findTool(subGrep, 'WebFetch', 'subGrep').description,
+    findTool(sent, 'WebFetch', 'default').description,
+  ];
+  const wfDynamic: DynamicDesc = {
+    slots: [diffSpan(['Read', 'Grep'], wfOutputs, 3, 'WebFetch')],
+  };
+  // Lean WebFetch must stay static (fail if QC ever makes it depend on Read/Grep).
+  assertEqual(
+    findTool(leanSubNone, 'WebFetch', 'leanSubNone').description,
+    findTool(leanSent, 'WebFetch', 'leanSent').description,
+    'WebFetch lean static check',
+  );
+
+  // ---- Dynamic metadata: EnterPlanMode ----
+  const epTools = ['Glob', 'Grep', 'Read', 'Bash'];
+  const epOutputs = Array.from({ length: 1 << epTools.length }, (_, mask) =>
+    enterPlanModeTool({
+      description: enterPlanMod.getEnterPlanModeDescription(new Set(epTools.filter((_, i) => mask & (1 << i)))),
+    }).description,
+  );
+  // Cross-check generated outputs against real QC requests (with AskUserQuestion wording stripped).
+  assertEqual(epOutputs[0], enterPlanModeTool(findTool(subNone, 'EnterPlanMode', 'subNone')).description, 'EnterPlanMode[0]');
+  assertEqual(epOutputs[8], enterPlanModeTool(findTool(subBash, 'EnterPlanMode', 'subBash')).description, 'EnterPlanMode[Bash]');
+  assertEqual(epOutputs[10], enterPlanModeTool(findTool(subGrep, 'EnterPlanMode', 'subGrep')).description, 'EnterPlanMode[Grep,Bash]');
+  assertEqual(epOutputs[13], enterPlanModeTool(findTool(subGlobRead, 'EnterPlanMode', 'subGlobRead')).description, 'EnterPlanMode[Glob,Read,Bash]');
+  assertEqual(epOutputs[15], enterPlanModeTool(findTool(interactive, 'EnterPlanMode', 'interactive')).description, 'EnterPlanMode[all]');
+  const epDynamic: DynamicDesc = {
+    slots: [diffSpan(epTools, epOutputs, 15, 'EnterPlanMode')],
+  };
+
+  // ---- Dynamic metadata: Bash (lean + full) ----
+  const bashTools = ['Glob', 'Grep'];
+  const leanBashReal = [
+    findTool(leanSubNone, 'Bash', 'leanSubNone').description,
+    findTool(leanSubGlob, 'Bash', 'leanSubGlob').description,
+    findTool(leanSubGrep, 'Bash', 'leanSubGrep').description,
+    findTool(leanSent, 'Bash', 'leanSent').description,
+  ];
+  // Lean Bash varies solely in the file-operation command list across Glob/Grep.
+  // Extract the full command list (between "to run " and " commands") so every variant is non-empty and self-contained.
+  const bashCmdPhrases = leanBashReal.map((desc, mask) => {
+    const startMark = 'to run ';
+    const endMark = ' commands';
+    const s = desc.indexOf(startMark);
+    const e = s >= 0 ? desc.indexOf(endMark, s + startMark.length) : -1;
+    if (s < 0 || e < 0) throw new Error(`Bash lean[${mask}]: command list markers not found`);
+    return desc.slice(s + startMark.length, e);
+  });
+  const bashCmdSlot: DynamicSlot = {
+    tools: bashTools,
+    anchor: bashCmdPhrases[3],
+    variants: [0, 1, 2, 3],
+    phrases: bashCmdPhrases,
+  };
+  // Lean YOLO strips the file-tool guidance line regardless of Glob/Grep.
+  const leanYoloNoneDesc = findTool(leanYoloNone, 'Bash', 'leanYoloNone').description;
+  const leanYoloDefaultDesc = findTool(leanYoloDefault, 'Bash', 'leanYoloDefault').description;
+  assertEqual(leanYoloNoneDesc, leanYoloDefaultDesc, 'Bash lean YOLO[0] == YOLO[all]');
+  const leanYoloSlot = diffSpan(['Yolo'], [leanBashReal[3], leanYoloDefaultDesc], 0, 'Bash lean YOLO');
+  if (leanYoloSlot.phrases[leanYoloSlot.variants[1]] !== '') {
+    throw new Error('Bash lean YOLO: expected pure deletion of guidance line');
+  }
+  const leanBashDynamic: DynamicDesc = {
+    yolo_strip: leanYoloSlot.anchor,
+    slots: [bashCmdSlot],
+  };
+  for (let mask = 0; mask < 4; mask++) {
+    const avail = new Set(bashTools.filter((_, i) => mask & (1 << i)));
+    assertEqual(applyDynamic(leanBashReal[3], leanBashDynamic, avail), leanBashReal[mask], `Bash lean[${mask}]`);
+  }
+  assertEqual(
+    applyDynamic(leanBashReal[3], leanBashDynamic, new Set(), true),
+    leanYoloNoneDesc,
+    'Bash lean YOLO[0]',
+  );
+  assertEqual(
+    applyDynamic(leanBashReal[3], leanBashDynamic, new Set(['Glob', 'Grep']), true),
+    leanYoloDefaultDesc,
+    'Bash lean YOLO[all]',
+  );
+
+  // Full Bash varies in 3 places: commands (same as lean), tool preferences, and find guidance.
+  const bashReal = [
+    findTool(subBash, 'Bash', 'subBash').description,
+    findTool(subGlobRead, 'Bash', 'subGlobRead').description,
+    findTool(subGrep, 'Bash', 'subGrep').description,
+    findTool(sent, 'Bash', 'default').description,
+  ];
+  // Normalize the command list out of all 4 real descriptions so only preferences + find guidance remain.
+  const bashNorm = bashReal.map((desc, mask) => {
+    const cur = bashCmdSlot.phrases[bashCmdSlot.variants[mask]];
+    return cur === bashCmdSlot.anchor ? desc : requireReplaceOnce(desc, cur, bashCmdSlot.anchor, `Bash norm[${mask}]`);
+  });
+  // Masks 3 vs 1 (both have Glob) differ ONLY by the single Grep preference line between Glob and Read preferences.
+  const lines1 = bashNorm[1].split('\n');
+  const lines3 = bashNorm[3].split('\n');
+  const grepIdx = lines3.findIndex((l, i) => lines1[i] !== l);
+  if (grepIdx <= 0 || grepIdx + 1 >= lines3.length) throw new Error('Bash: Grep preference line not found between masks 1 and 3');
+  const globPrefLine = lines3[grepIdx - 1];
+  const grepPrefLine = lines3[grepIdx];
+  const readPrefLine = lines3[grepIdx + 1];
+  if (lines1[grepIdx - 1] !== globPrefLine || lines1[grepIdx] !== readPrefLine) {
+    throw new Error('Bash: unexpected line layout around Glob/Grep/Read preferences');
+  }
+  const bashPrefPhrases = [
+    readPrefLine,
+    `${globPrefLine}\n${readPrefLine}`,
+    `${grepPrefLine}\n${readPrefLine}`,
+    `${globPrefLine}\n${grepPrefLine}\n${readPrefLine}`,
+  ];
+  const bashPrefSlot: DynamicSlot = {
+    tools: bashTools,
+    anchor: bashPrefPhrases[3],
+    variants: [0, 1, 2, 3],
+    phrases: bashPrefPhrases,
+  };
+  // Normalize preferences out of masks 0 and 1 so ONLY the find guidance differs.
+  const bashNoFindPref = [
+    requireReplaceOnce(bashNorm[0], bashPrefPhrases[0], bashPrefSlot.anchor, 'Bash pref norm[0]'),
+    requireReplaceOnce(bashNorm[1], bashPrefPhrases[1], bashPrefSlot.anchor, 'Bash pref norm[1]'),
+  ];
+  const rawFindSlot = diffSpan(['Glob'], bashNoFindPref, 0, 'Bash find guidance');
+  if (rawFindSlot.phrases[rawFindSlot.variants[1]] !== '') {
+    throw new Error('Bash: expected pure removal of find guidance when Glob is present');
+  }
+  const findGuidance = rawFindSlot.anchor;
+  const findIdx = bashNoFindPref[0].indexOf(findGuidance);
+  let anchorEnd = findIdx;
+  while (anchorEnd > 0 && bashNoFindPref[0][anchorEnd - 1] === '\n') anchorEnd--;
+  const prevNl = bashNoFindPref[0].lastIndexOf('\n', anchorEnd - 1);
+  const findAnchor = bashNoFindPref[0].slice(prevNl + 1, findIdx);
+  if (!findAnchor) throw new Error('Bash: empty anchor before find guidance');
+  const bashFindSlot: DynamicSlot = {
+    tools: ['Glob'],
+    anchor: findAnchor,
+    variants: [0, 1],
+    phrases: [findAnchor + findGuidance, findAnchor],
+  };
+  const bashDynamic: DynamicDesc = {
+    slots: [bashCmdSlot, bashPrefSlot, bashFindSlot],
+  };
+  for (let mask = 0; mask < 4; mask++) {
+    const avail = new Set(bashTools.filter((_, i) => mask & (1 << i)));
+    assertEqual(applyDynamic(bashReal[3], bashDynamic, avail), bashReal[mask], `Bash[${mask}]`);
+  }
+
+  // ---- Dynamic metadata: Agent (full & without sessions) ----
+  const agentDefault = dropUnsupported(findTool(sent, 'Agent', 'default').description);
+  const agentNone = dropUnsupported(findTool(subNone, 'Agent', 'subNone').description);
+  const agentRead = dropUnsupported(findTool(subReadOnly, 'Agent', 'subReadOnly').description);
+  const agentGrep = dropUnsupported(findTool(subGrepOnly, 'Agent', 'subGrepOnly').description);
+  const agentReadGrep = dropUnsupported(findTool(subReadGrep, 'Agent', 'subReadGrep').description);
+  const agentBash = dropUnsupported(findTool(subBash, 'Agent', 'subBash').description);
+  const agentReadBash = dropUnsupported(findTool(subGlobRead, 'Agent', 'subGlobRead').description);
+  const agentGrepBash = dropUnsupported(findTool(subGrep, 'Agent', 'subGrep').description);
+  const agentEmpty = dropUnsupported(findTool(subNoFresh, 'Agent', 'subNoFresh').description);
+  if (agentEmpty.includes('Usage notes:') || !agentDefault.startsWith(agentEmpty)) {
+    throw new Error('Agent empty: expected base intro description without Usage notes');
+  }
+  // Grep supersedes Bash in QC's "## When not to use".
+  assertEqual(agentGrepBash, agentGrep, 'Agent[Grep,Bash] == Agent[Grep]');
+  assertEqual(agentReadGrep, agentDefault, 'Agent[Read,Grep] == Agent[default]');
+
+  const agentWhenSlot = diffSpan(
+    ['Read', 'Grep', 'Bash'],
+    [agentNone, agentRead, agentGrep, agentReadGrep, agentBash, agentReadBash, agentGrepBash, agentDefault],
+    7,
+    'Agent When-not-to-use',
+  );
+  // SendMessage slot: zoder identifies agents by agentId (not name).
+  const agentWithMsg = requireReplaceOnce(
+    dropUnsupported(findTool(teamSent, 'Agent', 'team').description),
+    "with the agent's ID or name;",
+    "with the agent's ID;",
+    'Agent SendMessage wording',
+  );
+  const agentMsgSlot = diffSpan(['SendMessage'], [agentDefault, agentWithMsg], 0, 'Agent SendMessage');
+  const agentDynamic: DynamicDesc = {
+    empty: agentEmpty,
+    slots: [agentWhenSlot, agentMsgSlot],
+  };
+
+  // Agent without sessions shares the same When-not-to-use & empty base; verify against QC.
+  const aloneAgent = findTool(aloneSent, 'Agent', 'alone');
+  const aloneDefault = dropUnsupported(aloneAgent.description);
+  const aloneNone = dropUnsupported(findTool(subAloneNone, 'Agent', 'subAloneNone').description);
+  const agentAloneDynamic: DynamicDesc = {
+    empty: agentEmpty,
+    slots: [agentWhenSlot],
+  };
+  assertEqual(applyDynamic(aloneDefault, agentAloneDynamic, new Set()), aloneNone, 'Agent without sessions[0]');
+  sent.push({ ...aloneAgent, name: 'Agent without sessions' });
+
+  // ---- Dynamic metadata: Agent (lean & lean without sessions) ----
+  const leanAgentTool = findTool(leanSent, 'Agent', 'leanSent');
+  const leanAgentDefault = dropUnsupported(leanAgentTool.description);
+  const leanAgentNone = dropUnsupported(findTool(leanSubNone, 'Agent', 'leanSubNone').description);
+  // Lean Agent has no "## When not to use"; fail if QC ever makes it depend on Read/Grep/Bash.
+  assertEqual(leanAgentNone, leanAgentDefault, 'Agent lean static When-not-to-use check');
+  const leanAgentWithMsg = requireReplaceOnce(
+    dropUnsupported(findTool(leanTeamSent, 'Agent', 'leanTeam').description),
+    "with the agent's ID or name to continue",
+    "with the agent's ID to continue",
+    'Agent lean SendMessage wording',
+  );
+  const leanAgentMsgSlot = diffSpan(['SendMessage'], [leanAgentDefault, leanAgentWithMsg], 0, 'Agent lean SendMessage');
+  const leanAgentDynamic: DynamicDesc = {
+    empty: agentEmpty,
+    slots: [leanAgentMsgSlot],
+  };
+  const leanAgentAloneDynamic: DynamicDesc = {
+    empty: agentEmpty,
+    slots: [],
+  };
+
+  // Add the 8 lean tool definitions (+ Agent lean without sessions).
+  const leanTools = ['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'WebFetch', 'Write'];
+  for (const name of leanTools) {
+    const t = findTool(leanSent, name, 'leanSent');
+    sent.push({ ...t, name: `${name} lean` });
+  }
+  const leanAloneAgent = findTool(leanAloneSent, 'Agent', 'leanAlone');
+  sent.push({ ...leanAloneAgent, name: 'Agent lean without sessions' });
+
+  const dynamicByName: Record<string, DynamicDesc> = {
+    Agent: agentDynamic,
+    'Agent without sessions': agentAloneDynamic,
+    'Agent lean': leanAgentDynamic,
+    'Agent lean without sessions': leanAgentAloneDynamic,
+    Bash: bashDynamic,
+    'Bash lean': leanBashDynamic,
+    EnterPlanMode: epDynamic,
+    WebFetch: wfDynamic,
+  };
+
+  const names = [
+    'Agent',
+    'Agent lean',
+    'Agent lean without sessions',
+    'Agent without sessions',
+    'Bash',
+    'Bash lean',
+    'CreateGoal',
+    'CronCreate',
+    'CronDelete',
+    'CronList',
+    'Edit',
+    'Edit lean',
+    'EnterPlanMode',
+    'EnterWorktree',
+    'ExitPlanMode',
+    'ExitWorktree',
+    'GetGoal',
+    'Glob',
+    'Glob lean',
+    'Grep',
+    'Grep lean',
+    'Monitor',
+    'Monitor stream',
+    'NotebookEdit',
+    'Read',
+    'Read lean',
+    'ScheduleWakeup',
+    'SendMessage',
+    'Skill',
+    'TaskCreate',
+    'TaskGet',
+    'TaskList',
+    'TaskStop',
+    'TaskUpdate',
+    'UpdateGoal',
+    'WebFetch',
+    'WebFetch lean',
+    'Write',
+    'Write lean',
+  ];
   const out = names.map((name) => {
-    const t = sent.find((x: any) => x.name === name);
-    const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');
-    return { name, description, input_schema: t.parameters };
+    const t = findTool(sent, name, 'output');
+    const description = dropUnsupported(t.description);
+    const dynamic = dynamicByName[name];
+    return dynamic ? { name, description, input_schema: t.parameters, dynamic } : { name, description, input_schema: t.parameters };
   });
   save('tools/definitions.json', JSON.stringify(out, null, 1) + '\n');
 }
@@ -602,7 +1017,13 @@ async function builtinAgents() {
       if (!prompts.includes(text)) prompts.push(text);
       return prompts.indexOf(text);
     });
-    return { name: d.name, description: d.description, variants, prompts };
+    return {
+      name: d.name,
+      description: d.description,
+      ...(d.descriptionLean ? { description_lean: d.descriptionLean } : {}),
+      variants,
+      prompts,
+    };
   });
   save('agent/builtin.json', JSON.stringify({ prompt_tools: promptTools, agents }, null, 1) + '\n');
 

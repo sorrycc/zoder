@@ -45,6 +45,8 @@ export interface Scenario {
   between?: (string | undefined)[];
   /** Compare frames of background tasks without their position. */
   unordered?: boolean;
+  /** Tool names whose full declarations (description and input schema) are compared against QC. */
+  compareTools?: string[];
 }
 
 /** One answer that calls tools. `<ws>` stands for the working directory. */
@@ -4963,5 +4965,102 @@ PY`;
     agents: { done: [say('quick')] },
     then: [['-p', 'second', '--yolo', '--resume', sessionId]],
     exit: 0,
+  },
+  {
+    name: 'tool-desc-default',
+    args: ['-p', 'hi'],
+    compareTools: ['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'WebFetch', 'Write'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'tool-desc-exclude-read-grep',
+    args: ['-p', 'hi'],
+    settings: { tools: { exclude: ['Read', 'Grep'] } },
+    compareTools: ['Agent', 'Bash', 'WebFetch'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'tool-desc-exclude-all-search',
+    args: ['-p', 'hi'],
+    omitted: [' - Prefer dedicated tools over Bash'],
+    settings: { tools: { exclude: ['Read', 'Grep', 'Glob', 'Bash'] } },
+    compareTools: ['Agent', 'WebFetch'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'tool-desc-enter-plan-mode',
+    args: ['-p', 'hi', '--permission-prompt-tool', 'stdio'],
+    omitted: [' - Prefer dedicated tools over Bash', ' - For broad codebase exploration'],
+    differs: ['stdout[0].capabilities', 'request[0].body.compared_tools[1].description'],
+    zigCheck: (zig) => {
+      const desc: string = zig.requests[0]?.body?.compared_tools?.[1]?.description ?? '';
+      const errs: string[] = [];
+      if (!desc.includes('Thoroughly explore the codebase using Bash with find or grep, Read')) {
+        errs.push('EnterPlanMode description missing dynamic Bash/Read exploration guidance');
+      }
+      if (desc.includes('AskUserQuestion')) errs.push('EnterPlanMode description still mentions AskUserQuestion');
+      return errs;
+    },
+    settings: { tools: { exclude: ['Glob', 'Grep'] } },
+    compareTools: ['Bash', 'EnterPlanMode'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'tool-desc-subagent',
+    args: ['-p', 'hi'],
+    env: { QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH: '2' },
+    files: {
+      '.qoder/agents/narrow.md': '---\nname: narrow\ndescription: Narrow agent\ntools: Agent, Bash, WebFetch\n---\nWork with your tools.',
+    },
+    compareTools: ['Agent', 'Bash', 'WebFetch'],
+    replies: [use(['Agent', { subagent_type: 'narrow', description: 'run narrow', prompt: 'go', run_in_background: false }]), hello],
+    agents: { go: [say('done')] },
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'tool-desc-lean',
+    args: ['-p', 'hi'],
+    env: { QODER_SIMPLE_SYSTEM_PROMPT: '1' },
+    compareTools: ['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'Read', 'WebFetch', 'Write'],
+    differs: ['system'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'tool-desc-lean-yolo',
+    args: ['-p', 'hi', '--yolo'],
+    env: { QODER_SIMPLE_SYSTEM_PROMPT: '1' },
+    compareTools: ['Bash'],
+    differs: ['system'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'tool-desc-skill',
+    args: ['-p', 'hi'],
+    compareTools: ['Skill'],
+    differs: ['request[0].body.compared_tools[0].description'],
+    zigCheck: (zig) => {
+      const desc: string = zig.requests[0]?.body?.compared_tools?.[0]?.description ?? '';
+      const errs: string[] = [];
+      if (desc.includes('plugin:skill')) errs.push('Skill description still mentions plugin:skill');
+      if (desc.includes('apps/web:deploy')) errs.push('Skill description still mentions directory-scoped skills');
+      if (!desc.includes('- `skill`: exact name from the listing, no leading slash.\n')) errs.push('Skill description missing expected skill bullet');
+      return errs;
+    },
+    replies: [hello],
+    exit: 0,
+    requests: 1,
   },
 ];

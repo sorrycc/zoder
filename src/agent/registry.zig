@@ -45,6 +45,8 @@ failures: std.ArrayList(Failure) = .empty,
 told: Told = .empty,
 /// Of other agents than the main one, by id. Keys are in `gpa`.
 agents: std.StringArrayHashMapUnmanaged(Told) = .empty,
+/// Whether `QODER_SIMPLE_SYSTEM_PROMPT` selects lean built-in agent descriptions.
+lean: bool = false,
 
 /// With the built-in agents. `catalog` must outlive the registry.
 pub fn init(gpa: Allocator, catalog: providers.Catalog) Allocator.Error!*Registry {
@@ -277,7 +279,7 @@ pub fn reminder(r: *Registry, a: Allocator, agent: ?[]const u8, view: *const c.T
     var now: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     if (view.contains("Agent")) for (r.active.values()) |d| {
         if (try refusal(a, d, view, denied) != null) continue;
-        try now.put(a, d.name, try std.fmt.allocPrint(a, "- {s}: {s} (Tools: {s})", .{ d.name, d.description, try toolPolicy(a, d, view) }));
+        try now.put(a, d.name, try std.fmt.allocPrint(a, "- {s}: {s} (Tools: {s})", .{ d.name, r.texts.description(d, r.lean), try toolPolicy(a, d, view) }));
     };
     var whole = told.count() == 0;
     for (now.keys(), now.values()) |name, line| if (told.get(name)) |old| {

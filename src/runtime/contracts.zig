@@ -416,6 +416,9 @@ pub const Tool = struct {
         preflight: ?*const fn (*anyopaque, *ToolCall, ToolCont) void = null,
         permission_target: *const fn (*anyopaque, *const ToolCall) PermissionTarget,
         run: *const fn (*anyopaque, *ToolCall, ToolCont) void,
+        /// Optional per-view description override, called by `ToolView.specs`
+        /// with a view containing only the non-deferred declared tools.
+        describe: ?*const fn (*anyopaque, Allocator, *const ToolView) Allocator.Error![]const u8 = null,
         /// Of tools that reach an MCP server: what hooks learn about it, or
         /// null when this call concerns none.
         hook_context: ?*const fn (*anyopaque, *const ToolCall) Allocator.Error!?json.Value = null,

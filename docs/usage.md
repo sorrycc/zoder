@@ -111,6 +111,8 @@ migrated from there.
 | `QODER_ENABLE_AGENT_SESSIONS` | Set to `0` to keep every subagent in the foreground |
 | `QODER_CLI_MAX_CONCURRENT_SUBAGENTS` | Maximum number of concurrent subagents (default `20`) |
 | `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` | Allows subagents to spawn nested subagents when greater than `1` |
+| `QODER_SIMPLE_SYSTEM_PROMPT` | Set to `1` or `true` to use shorter lean tool definitions for `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `Read`, `WebFetch`, and `Write`, plus the lean `Explore` agent description |
+| `QODER_LEAN_BASH_GUIDANCE` | When `QODER_SIMPLE_SYSTEM_PROMPT` is enabled and the session starts in `--yolo`, set to `0` or `false` to keep the file-tool avoidance line in `Bash`'s description (default `true`, stripping it in `--yolo`) |
 
 ## PDF and image handling
 

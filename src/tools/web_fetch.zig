@@ -48,15 +48,22 @@ const vtable: c.Tool.VTable = .{
     .format_validation_error = formatValidationError,
     .permission_target = permissionTarget,
     .run = run,
+    .describe = describe,
 };
 
 pub fn tool(wf: *WebFetch, arena: Allocator) Allocator.Error!c.Tool {
     return .{
         .ptr = wf,
-        .spec = try Host.spec(arena, "WebFetch"),
+        .spec = try Host.specForBundle(arena, "WebFetch", "WebFetch lean", Host.isLeanPrompt(wf.host.rt.env)),
         .vtable = &vtable,
         .max_result_chars = std.math.maxInt(u32),
     };
+}
+
+fn describe(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
+    const wf = from(ptr);
+    const entry_name: []const u8 = if (Host.isLeanPrompt(wf.host.rt.env)) "WebFetch lean" else "WebFetch";
+    return Host.renderNamed(a, entry_name, view, false);
 }
 
 pub fn deinit(wf: *WebFetch, gpa: Allocator) void {

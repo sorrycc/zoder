@@ -113,7 +113,7 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
         exit: last.exit,
         stdout: (s.format ?? 'stream-json') === 'text' ? plain(outcomes.map((o) => o.stdout).join(''), paths) : outcomes.flatMap((o) => frames(o.stdout, paths, s.unordered)),
         stderr: plain(outcomes.map((o) => o.stderr).join(''), paths),
-        requests: mock.requests(key).map((r) => request(r, paths)),
+        requests: mock.requests(key).map((r) => request(r, paths, s.compareTools)),
         opening: (s.format ?? 'stream-json') === 'stream-json' ? opening(outcomes[0].stdout) : [],
       }),
     ),
@@ -264,6 +264,7 @@ function compare(s: Scenario, qc: Outcome, zig: Outcome | null): string[] {
     const other = zig.requests[i];
     if (!other || known.has(r.route)) continue;
     known.add(r.route);
+    if (s.differs?.includes('system') || s.differs?.includes(`system[${i}]`)) continue;
     diffSystem(r.system, other.system, `system[${i}]`, problems, s.omitted);
   }
   return problems;

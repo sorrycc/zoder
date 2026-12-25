@@ -138,6 +138,8 @@ pub const ToolView = struct {
     denied_agent_types: []const []const u8 = &.{},
     /// null allows all. Child agents have the limit of their parent, too.
     allowed_agent_types: ?[]const []const u8 = null,
+    /// True for the main conversation, false for subagent views derived from it.
+    is_main: bool = true,
 
     pub fn contains(v: *const ToolView, canonical: []const u8) bool {
         for (v.names) |n| if (std.mem.eql(u8, n, canonical)) return true;
@@ -155,7 +157,7 @@ pub const ToolView = struct {
         }
         std.mem.sort([]const u8, names.items, {}, lessThan);
         const v = try arena.create(ToolView);
-        v.* = .{ .names = names.items, .denied_agent_types = f.deny_agent_types, .allowed_agent_types = f.allow_agent_types };
+        v.* = .{ .names = names.items, .denied_agent_types = f.deny_agent_types, .allowed_agent_types = f.allow_agent_types, .is_main = true };
         return v;
     }
 
@@ -179,6 +181,7 @@ pub const ToolView = struct {
             .names = names.items,
             .denied_agent_types = try std.mem.concat(arena, []const u8, &.{ parent.denied_agent_types, f.deny_agent_types }),
             .allowed_agent_types = parent.allowed_agent_types,
+            .is_main = false,
         };
         return v;
     }
@@ -190,6 +193,7 @@ pub const ToolView = struct {
             .names = try dupeList(a, v.names),
             .denied_agent_types = try dupeList(a, v.denied_agent_types),
             .allowed_agent_types = if (v.allowed_agent_types) |list| try dupeList(a, list) else null,
+            .is_main = v.is_main,
         };
         return out;
     }
@@ -202,10 +206,27 @@ pub const ToolView = struct {
 
     /// The declarations sent to the model; deferred tools are left out.
     pub fn specs(v: *const ToolView, registry: anytype, arena: Allocator) error{OutOfMemory}![]const types.ToolSpec {
-        var out: std.ArrayList(types.ToolSpec) = .empty;
+        var declared_names: std.ArrayList([]const u8) = .empty;
         for (v.names) |name| {
             const t = registry.find(name) orelse continue;
-            if (!t.deferred) try out.append(arena, t.spec);
+            if (!t.deferred) try declared_names.append(arena, name);
+        }
+        const declared_view: ToolView = .{
+            .names = declared_names.items,
+            .denied_agent_types = v.denied_agent_types,
+            .allowed_agent_types = v.allowed_agent_types,
+            .is_main = v.is_main,
+        };
+        var out: std.ArrayList(types.ToolSpec) = .empty;
+        for (declared_names.items) |name| {
+            const t = registry.find(name) orelse continue;
+            var spec = t.spec;
+            if (@hasField(@TypeOf(t.*), "vtable")) {
+                if (t.vtable.describe) |desc| {
+                    spec.description = try desc(t.ptr, arena, &declared_view);
+                }
+            }
+            try out.append(arena, spec);
         }
         return out.items;
     }
@@ -316,4 +337,51 @@ test "runtime registry: a child view never exceeds its parent" {
     try std.testing.expectError(error.NotPrivate, parent.derive(&r, a, .{ .add = &.{"B"} }));
     const less = try child.derive(&r, a, .{ .deny = &.{"P"} });
     try std.testing.expect(!less.contains("P"));
+    try std.testing.expect(parent.is_main and !child.is_main and !less.is_main);
+    const cloned_child = try child.clone(a);
+    try std.testing.expect(!cloned_child.is_main);
+}
+
+test "runtime registry: ToolView.specs invokes describe with declared tools only" {
+    const V = struct {
+        describe: ?*const fn (*anyopaque, Allocator, *const ToolView) Allocator.Error![]const u8 = null,
+    };
+    const T = struct {
+        ptr: *anyopaque = undefined,
+        spec: types.ToolSpec,
+        vtable: *const V,
+        deferred: bool = false,
+        private: bool = false,
+    };
+    const Probe = struct {
+        fn describe(_: *anyopaque, a: Allocator, view: *const ToolView) Allocator.Error![]const u8 {
+            return std.fmt.allocPrint(a, "main={any} read={any} late={any}", .{
+                view.is_main,
+                view.contains("Read"),
+                view.contains("Late"),
+            });
+        }
+    };
+    const probe_vt: V = .{ .describe = Probe.describe };
+    const plain_vt: V = .{};
+    var dummy: u8 = 0;
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Registry(T) = .init(std.testing.allocator);
+    defer r.deinit();
+    try r.setOwned(.builtin, &.{
+        .{ .ptr = &dummy, .spec = .{ .name = "Dyn", .description = "static", .input_schema = .null }, .vtable = &probe_vt },
+        .{ .ptr = &dummy, .spec = .{ .name = "Read", .description = "", .input_schema = .null }, .vtable = &plain_vt },
+        .{ .ptr = &dummy, .spec = .{ .name = "Late", .description = "", .input_schema = .null }, .vtable = &plain_vt, .deferred = true },
+    });
+
+    const main_view = try ToolView.mainView(a, &r, .{});
+    const main_specs = try main_view.specs(&r, a);
+    try std.testing.expectEqualStrings("main=true read=true late=false", main_specs[0].description);
+
+    const sub_view = try main_view.derive(&r, a, .{ .deny = &.{"Read"} });
+    const sub_specs = try sub_view.specs(&r, a);
+    try std.testing.expectEqualStrings("main=false read=false late=false", sub_specs[0].description);
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const json = @import("../base/json.zig");
 const nfc = @import("../base/unicode_nfc.zig");
+const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
@@ -35,15 +36,141 @@ file_changed: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, scope: *c.
 
 const definitions_text = @embedFile("definitions.json");
 
+pub const lean_prompt_env = "QODER_SIMPLE_SYSTEM_PROMPT";
+pub const lean_bash_guidance_env = "QODER_LEAN_BASH_GUIDANCE";
+
+/// Parses boolean environment flags like QC's `gateParseUtils.parseBoolean`:
+/// trimmed case-insensitive `1`/`true` -> true, `0`/`false` -> false, else null.
+pub fn parseBoolEnv(env: *const std.process.Environ.Map, key: []const u8) ?bool {
+    const raw = util.trimSpace(util.getenv(env, key));
+    if (raw.len == 0) return null;
+    if (std.mem.eql(u8, raw, "1") or std.ascii.eqlIgnoreCase(raw, "true")) return true;
+    if (std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "false")) return false;
+    return null;
+}
+
+/// Whether `QODER_SIMPLE_SYSTEM_PROMPT` selects lean tool descriptions.
+pub fn isLeanPrompt(env: *const std.process.Environ.Map) bool {
+    return parseBoolEnv(env, lean_prompt_env) orelse false;
+}
+
+/// Whether Lean YOLO Bash guidance stripping is enabled (`QODER_LEAN_BASH_GUIDANCE`, default true).
+pub fn isLeanBashGuidanceEnabled(env: *const std.process.Environ.Map) bool {
+    return parseBoolEnv(env, lean_bash_guidance_env) orelse true;
+}
+
+pub const DynamicSlot = struct {
+    tools: []const []const u8,
+    anchor: []const u8,
+    variants: []const usize,
+    phrases: []const []const u8,
+};
+
+pub const DynamicDesc = struct {
+    empty: ?[]const u8 = null,
+    yolo_strip: ?[]const u8 = null,
+    slots: []const DynamicSlot = &.{},
+};
+
+pub const SpecEntry = struct {
+    spec: @FieldType(c.Tool, "spec"),
+    dynamic: DynamicDesc = .{},
+};
+
 /// The name, description and schema that QC sends for `name`.
 pub fn spec(arena: Allocator, comptime name: []const u8) Allocator.Error!@FieldType(c.Tool, "spec") {
+    return (try entryByName(arena, name)).spec;
+}
+
+/// Loads `lean_name` when `lean` is true, or `name` otherwise, always naming the
+/// resulting `ToolSpec` as `name`.
+pub fn specForBundle(arena: Allocator, comptime name: []const u8, comptime lean_name: []const u8, lean: bool) Allocator.Error!@FieldType(c.Tool, "spec") {
+    var s = if (lean) try spec(arena, lean_name) else try spec(arena, name);
+    s.name = name;
+    return s;
+}
+
+/// Loads the `ToolSpec` and any `dynamic` description metadata for `name`.
+pub fn entryByName(arena: Allocator, name: []const u8) Allocator.Error!SpecEntry {
     const list = json.parseBorrowedOrNull(arena, definitions_text) orelse return error.OutOfMemory; // the file is valid
-    for (json.items(list)) |t| if (std.mem.eql(u8, json.str(t, "name"), name)) return .{
-        .name = name,
-        .description = json.str(t, "description"),
-        .input_schema = json.get(t, "input_schema").?,
+    for (json.items(list)) |t| if (std.mem.eql(u8, json.str(t, "name"), name)) {
+        return .{
+            .spec = .{
+                .name = json.str(t, "name"),
+                .description = json.str(t, "description"),
+                .input_schema = json.get(t, "input_schema").?,
+            },
+            .dynamic = try parseDynamic(arena, json.get(t, "dynamic")),
+        };
     };
     unreachable; // checked by a test
+}
+
+fn parseDynamic(arena: Allocator, maybe: ?json.Value) Allocator.Error!DynamicDesc {
+    const v = maybe orelse return .{};
+    if (v != .object) return .{};
+    const raw_slots = json.arr(v, "slots");
+    const slots = try arena.alloc(DynamicSlot, raw_slots.len);
+    for (slots, raw_slots) |*slot, sv| {
+        const raw_tools = json.arr(sv, "tools");
+        const tools = try arena.alloc([]const u8, raw_tools.len);
+        for (tools, raw_tools) |*dst, item| dst.* = item.string;
+
+        const raw_variants = json.arr(sv, "variants");
+        const variants = try arena.alloc(usize, raw_variants.len);
+        for (variants, raw_variants) |*dst, item| dst.* = @intCast(item.integer);
+
+        const raw_phrases = json.arr(sv, "phrases");
+        const phrases = try arena.alloc([]const u8, raw_phrases.len);
+        for (phrases, raw_phrases) |*dst, item| dst.* = item.string;
+
+        slot.* = .{
+            .tools = tools,
+            .anchor = json.str(sv, "anchor"),
+            .variants = variants,
+            .phrases = phrases,
+        };
+    }
+    return .{
+        .empty = if (json.get(v, "empty")) |e| (if (e == .string) e.string else null) else null,
+        .yolo_strip = if (json.get(v, "yolo_strip")) |y| (if (y == .string) y.string else null) else null,
+        .slots = slots,
+    };
+}
+
+/// Applies `dyn` to `base` for the declared tools in `view`. Returns `base`
+/// directly (no copy) when every slot matches its default anchor.
+pub fn renderDynamic(arena: Allocator, base: []const u8, dyn: DynamicDesc, view: *const c.ToolView, strip_yolo: bool) Allocator.Error![]const u8 {
+    var out = base;
+    if (strip_yolo) {
+        if (dyn.yolo_strip) |line| {
+            out = try replaceOnce(arena, out, line, "");
+        }
+    }
+    for (dyn.slots) |slot| {
+        var mask: usize = 0;
+        for (slot.tools, 0..) |tool_name, i| {
+            if (view.contains(tool_name)) mask |= @as(usize, 1) << @intCast(i);
+        }
+        const phrase = slot.phrases[slot.variants[mask]];
+        if (!std.mem.eql(u8, phrase, slot.anchor)) {
+            if (strip_yolo) if (dyn.yolo_strip) |line| if (std.mem.find(u8, line, slot.anchor) != null) continue;
+            out = try replaceOnce(arena, out, slot.anchor, phrase);
+        }
+    }
+    return out;
+}
+
+/// Renders the dynamic description of entry `name` in `definitions.json` for `view`.
+pub fn renderNamed(arena: Allocator, name: []const u8, view: *const c.ToolView, strip_yolo: bool) Allocator.Error![]const u8 {
+    const e = try entryByName(arena, name);
+    return renderDynamic(arena, e.spec.description, e.dynamic, view, strip_yolo);
+}
+
+fn replaceOnce(arena: Allocator, text: []const u8, target: []const u8, replacement: []const u8) Allocator.Error![]const u8 {
+    if (target.len == 0) return text;
+    const pos = std.mem.find(u8, text, target) orelse return text;
+    return std.mem.concat(arena, u8, &.{ text[0..pos], replacement, text[pos + target.len ..] });
 }
 
 /// `~` and relative paths become absolute. "" stays "".
@@ -145,7 +272,18 @@ test "tools: every definition is complete" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    inline for (.{ "Bash", "CreateGoal", "CronCreate", "CronDelete", "CronList", "Edit", "EnterPlanMode", "ExitPlanMode", "GetGoal", "Glob", "Grep", "Monitor", "Monitor stream", "NotebookEdit", "Read", "ScheduleWakeup", "TaskCreate", "TaskGet", "TaskList", "TaskStop", "TaskUpdate", "UpdateGoal", "WebFetch", "Write" }) |name| {
+    inline for (.{
+        "Agent",         "Agent lean",     "Agent lean without sessions", "Agent without sessions",
+        "Bash",          "Bash lean",      "CreateGoal",                  "CronCreate",
+        "CronDelete",    "CronList",       "Edit",                        "Edit lean",
+        "EnterPlanMode", "EnterWorktree",  "ExitPlanMode",                "ExitWorktree",
+        "GetGoal",       "Glob",           "Glob lean",                   "Grep",
+        "Grep lean",     "Monitor",        "Monitor stream",              "NotebookEdit",
+        "Read",          "Read lean",      "ScheduleWakeup",              "SendMessage",
+        "Skill",         "TaskCreate",     "TaskGet",                     "TaskList",
+        "TaskStop",      "TaskUpdate",     "UpdateGoal",                  "WebFetch",
+        "WebFetch lean", "Write",          "Write lean",
+    }) |name| {
         const s = try spec(a, name);
         try std.testing.expect(s.description.len > 50 and json.get(s.input_schema, "properties") != null);
         // These features do not exist here.
@@ -160,6 +298,111 @@ test "tools: every definition is complete" {
     try std.testing.expect(json.get(cron_props, "maxCredits") == null);
     const wakeup_props = json.get((try spec(a, "ScheduleWakeup")).input_schema, "properties").?;
     try std.testing.expect(json.get(wakeup_props, "maxCredits") == null);
+    // Skill omits plugin skills and directory-scoped skills, neither of which exist here.
+    const skill_spec = try spec(a, "Skill");
+    try std.testing.expect(std.mem.find(u8, skill_spec.description, "plugin:skill") == null);
+    try std.testing.expect(std.mem.find(u8, skill_spec.description, "apps/web:deploy") == null);
+    try std.testing.expect(std.mem.find(u8, skill_spec.description, "- `skill`: exact name from the listing, no leading slash.\n") != null);
+}
+
+test "Host: parseBoolEnv and lean env helpers match QC" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+
+    try std.testing.expect(!isLeanPrompt(&env));
+    try std.testing.expect(isLeanBashGuidanceEnabled(&env));
+
+    for ([_][]const u8{ "1", "true", "TRUE", " True " }) |v| {
+        try env.put(lean_prompt_env, v);
+        try std.testing.expect(isLeanPrompt(&env));
+    }
+    for ([_][]const u8{ "0", "false", "FALSE", " False ", "", "yes" }) |v| {
+        try env.put(lean_prompt_env, v);
+        try std.testing.expect(!isLeanPrompt(&env));
+    }
+
+    try env.put(lean_bash_guidance_env, "false");
+    try std.testing.expect(!isLeanBashGuidanceEnabled(&env));
+    try env.put(lean_bash_guidance_env, "0");
+    try std.testing.expect(!isLeanBashGuidanceEnabled(&env));
+    try env.put(lean_bash_guidance_env, "1");
+    try std.testing.expect(isLeanBashGuidanceEnabled(&env));
+}
+
+test "Host: dynamic tool descriptions adapt to declared tools" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Default tool view preserves every description byte-for-byte without copying.
+    const full_view: c.ToolView = .{ .names = &.{ "Agent", "Bash", "EnterPlanMode", "Glob", "Grep", "Read", "WebFetch" } };
+    inline for (.{ "Agent", "Agent without sessions", "Bash", "Bash lean", "EnterPlanMode", "WebFetch" }) |name| {
+        const e = try entryByName(a, name);
+        const rendered = try renderDynamic(a, e.spec.description, e.dynamic, &full_view, false);
+        try std.testing.expectEqualStrings(e.spec.description, rendered);
+        try std.testing.expectEqual(e.spec.description.ptr, rendered.ptr);
+    }
+
+    // WebFetch adapts to Read/Grep in full mode; lean WebFetch is static.
+    const wf_none = try renderNamed(a, "WebFetch", &.{ .names = &.{"WebFetch"} }, false);
+    const wf_read = try renderNamed(a, "WebFetch", &.{ .names = &.{ "Read", "WebFetch" } }, false);
+    const wf_grep = try renderNamed(a, "WebFetch", &.{ .names = &.{ "Grep", "WebFetch" } }, false);
+    try std.testing.expect(std.mem.find(u8, wf_none, "Inspect the saved file") != null);
+    try std.testing.expect(std.mem.find(u8, wf_none, "Use Read with line ranges") == null);
+    try std.testing.expect(std.mem.find(u8, wf_read, "Use Read with line ranges on the saved file") != null);
+    try std.testing.expect(std.mem.find(u8, wf_grep, "Use Grep on the saved file") != null);
+    const wf_lean = try entryByName(a, "WebFetch lean");
+    try std.testing.expectEqualStrings(wf_lean.spec.description, try renderDynamic(a, wf_lean.spec.description, wf_lean.dynamic, &.{ .names = &.{"WebFetch"} }, false));
+
+    // EnterPlanMode adapts exploration guidance while preserving its clarified user-question wording.
+    const ep_none = try renderNamed(a, "EnterPlanMode", &.{ .names = &.{"EnterPlanMode"} }, false);
+    const ep_bash = try renderNamed(a, "EnterPlanMode", &.{ .names = &.{ "Bash", "EnterPlanMode" } }, false);
+    const ep_read = try renderNamed(a, "EnterPlanMode", &.{ .names = &.{ "EnterPlanMode", "Read" } }, false);
+    try std.testing.expect(std.mem.find(u8, ep_none, "Thoroughly explore the codebase using the available tools") != null);
+    try std.testing.expect(std.mem.find(u8, ep_bash, "Thoroughly explore the codebase using Bash with find or grep") != null);
+    try std.testing.expect(std.mem.find(u8, ep_read, "Thoroughly explore the codebase using Read") != null);
+    try std.testing.expect(std.mem.find(u8, ep_none, "Ask the user directly in your response") != null);
+    try std.testing.expect(std.mem.find(u8, ep_none, "AskUserQuestion") == null);
+
+    // Bash adapts file-op command list, preferences, and find guidance across Glob/Grep.
+    const bash_none = try renderNamed(a, "Bash", &.{ .names = &.{"Bash"} }, false);
+    const bash_glob = try renderNamed(a, "Bash", &.{ .names = &.{ "Bash", "Glob" } }, false);
+    const bash_grep = try renderNamed(a, "Bash", &.{ .names = &.{ "Bash", "Grep" } }, false);
+    try std.testing.expect(std.mem.find(u8, bash_none, "to run `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands") != null);
+    try std.testing.expect(std.mem.find(u8, bash_none, "- File search: Use Glob") == null);
+    try std.testing.expect(std.mem.find(u8, bash_none, "- Content search: Use Grep") == null);
+    try std.testing.expect(std.mem.find(u8, bash_none, "When using `find -regex`") != null);
+    try std.testing.expect(std.mem.find(u8, bash_glob, "- File search: Use Glob") != null);
+    try std.testing.expect(std.mem.find(u8, bash_glob, "- Content search: Use Grep") == null);
+    try std.testing.expect(std.mem.find(u8, bash_glob, "When using `find -regex`") == null);
+    try std.testing.expect(std.mem.find(u8, bash_grep, "- Content search: Use Grep") != null);
+    try std.testing.expect(std.mem.find(u8, bash_grep, "When using `find -regex`") != null);
+
+    // Bash lean adapts commands and strips guidance in YOLO mode regardless of Glob/Grep.
+    const lean_bash_none = try renderNamed(a, "Bash lean", &.{ .names = &.{"Bash"} }, false);
+    const lean_bash_yolo_none = try renderNamed(a, "Bash lean", &.{ .names = &.{"Bash"} }, true);
+    const lean_bash_yolo_all = try renderNamed(a, "Bash lean", &full_view, true);
+    try std.testing.expect(std.mem.find(u8, lean_bash_none, "to run `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands") != null);
+    try std.testing.expect(std.mem.find(u8, lean_bash_yolo_none, "Avoid using this tool to run") == null);
+    try std.testing.expectEqualStrings(lean_bash_yolo_none, lean_bash_yolo_all);
+
+    // Agent adapts "## When not to use" (Grep supersedes Bash; omitting leaves no triple newline) and SendMessage.
+    const ag_none = try renderNamed(a, "Agent", &.{ .names = &.{"Agent"} }, false);
+    const ag_bash = try renderNamed(a, "Agent", &.{ .names = &.{ "Agent", "Bash" } }, false);
+    const ag_read_bash = try renderNamed(a, "Agent", &.{ .names = &.{ "Agent", "Bash", "Read" } }, false);
+    const ag_grep_bash = try renderNamed(a, "Agent", &.{ .names = &.{ "Agent", "Bash", "Grep" } }, false);
+    const ag_msg = try renderNamed(a, "Agent", &.{ .names = &.{ "Agent", "Bash", "Grep", "Read", "SendMessage" } }, false);
+    const ag_lean_msg = try renderNamed(a, "Agent lean", &.{ .names = &.{ "Agent", "SendMessage" } }, false);
+    try std.testing.expect(std.mem.find(u8, ag_none, "## When not to use") == null);
+    try std.testing.expect(std.mem.find(u8, ag_none, "\n\n\n") == null);
+    try std.testing.expect(std.mem.find(u8, ag_bash, "Bash for a direct text search") != null);
+    try std.testing.expect(std.mem.find(u8, ag_read_bash, "Read for a known path, Bash for a direct text search") != null);
+    try std.testing.expect(std.mem.find(u8, ag_grep_bash, "Grep for a specific symbol or string") != null);
+    try std.testing.expect(std.mem.find(u8, ag_grep_bash, "Bash for a direct text search") == null);
+    try std.testing.expect(std.mem.find(u8, ag_msg, "use SendMessage with the agent's ID;") != null);
+    try std.testing.expect(std.mem.find(u8, ag_msg, "ID or name") == null);
+    try std.testing.expect(std.mem.find(u8, ag_lean_msg, "Use SendMessage with the agent's ID to continue") != null);
+    try std.testing.expect(std.mem.find(u8, ag_lean_msg, "ID or name") == null);
 }
 
 test "Host.relative: matches NFD workspace root against NFC paths on macOS" {

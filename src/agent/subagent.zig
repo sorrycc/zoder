@@ -96,6 +96,8 @@ pub const Agents = struct {
     sessions: bool = true,
     /// There is a SendMessage tool.
     messages: bool = false,
+    /// True with `QODER_SIMPLE_SYSTEM_PROMPT=1`/`true`.
+    lean: bool = false,
     include_partial: bool = false,
     /// `--forward-subagent-text`
     forward_text: bool = false,
@@ -127,8 +129,13 @@ pub const Agents = struct {
         s.has_instructions = true;
     }
 
+    fn specEntryName(s: *const Agents) []const u8 {
+        if (s.lean) return if (s.sessions) "Agent lean" else "Agent lean without sessions";
+        return if (s.sessions) "Agent" else "Agent without sessions";
+    }
+
     pub fn tool(s: *Agents, arena: Allocator) Allocator.Error!c.Tool {
-        var spec = if (!s.sessions) try ToolHost.spec(arena, "Agent without sessions") else if (s.messages) try ToolHost.spec(arena, "Agent with messages") else try ToolHost.spec(arena, "Agent");
+        var spec = (try ToolHost.entryByName(arena, s.specEntryName())).spec;
         spec.name = "Agent";
         return .{ .ptr = s, .spec = spec, .vtable = &vtable };
     }
@@ -183,7 +190,21 @@ const vtable: c.Tool.VTable = .{
     .refuse = refuse,
     .permission_target = target,
     .run = run,
+    .describe = describe,
 };
+
+fn describe(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
+    const s = of(ptr);
+    const e = try ToolHost.entryByName(a, s.specEntryName());
+    if (e.dynamic.empty) |empty| {
+        const denied = try s.engine.deniedAgents(a);
+        const has_fresh = for (s.registry.active.values()) |d| {
+            if (try Registry.refusal(a, d, view, denied) == null) break true;
+        } else false;
+        if (!has_fresh) return empty;
+    }
+    return ToolHost.renderDynamic(a, e.spec.description, e.dynamic, view, false);
+}
 
 fn of(ptr: *anyopaque) *Agents {
     return @ptrCast(@alignCast(ptr));
@@ -1552,4 +1573,59 @@ test "subagent: what the parent reads" {
     try std.testing.expectEqualStrings("Agent 'Explore' failed. Error: no", never.content.string);
     for ([_][]const u8{ "fork", "Fo-rk", " FORK" }) |s| try std.testing.expect(isFork(s));
     for ([_][]const u8{ "", "for", "forks" }) |s| try std.testing.expect(!isFork(s));
+}
+
+test "subagent: Agent tool description adapts to view, SendMessage, lean mode, and empty agents" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const rt = try c.Runtime.init(std.testing.allocator, std.testing.io, .{ .env = &env });
+    defer rt.deinit();
+    const reg = try Registry.init(std.testing.allocator, .{});
+    defer reg.destroy();
+    const engine = try Engine.init(rt, .{
+        .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = "/tmp",
+        .data = undefined,
+        .config_dir_name = ".qoder",
+    });
+    defer engine.deinit();
+
+    var agents: Agents = undefined;
+    agents.registry = reg;
+    agents.engine = engine;
+    agents.sessions = true;
+    agents.messages = true;
+    agents.lean = false;
+    const t = try agents.tool(a);
+
+    // Without Read/Grep, recommends Bash; without SendMessage in view, omits continuation note even when globally enabled.
+    const no_rg = try t.vtable.describe.?(t.ptr, a, &.{ .names = &.{ "Agent", "Bash" } });
+    try std.testing.expect(std.mem.find(u8, no_rg, "Bash for a direct text search") != null);
+    try std.testing.expect(std.mem.find(u8, no_rg, "Read for a known path") == null);
+    try std.testing.expect(std.mem.find(u8, no_rg, "cannot be continued from here") != null);
+
+    // With SendMessage in view, includes continuation note using agent ID.
+    const with_msg = try t.vtable.describe.?(t.ptr, a, &.{ .names = &.{ "Agent", "Bash", "Grep", "Read", "SendMessage" } });
+    try std.testing.expect(std.mem.find(u8, with_msg, "use SendMessage with the agent's ID;") != null);
+
+    // When every registered agent type is denied, returns only the base intro.
+    const all_denied = try t.vtable.describe.?(t.ptr, a, &.{
+        .names = &.{ "Agent", "Bash", "Grep", "Read" },
+        .denied_agent_types = &.{ "general-purpose", "Explore", "Plan" },
+    });
+    try std.testing.expect(std.mem.find(u8, all_denied, "Usage notes:") == null);
+    try std.testing.expect(std.mem.find(u8, all_denied, "Available agent types are listed in <system-reminder>") != null);
+
+    // Lean mode omits "## When not to use" and still reflects SendMessage availability.
+    agents.lean = true;
+    const lean_t = try agents.tool(a);
+    const lean_no_msg = try lean_t.vtable.describe.?(lean_t.ptr, a, &.{ .names = &.{ "Agent", "Read" } });
+    const lean_with_msg = try lean_t.vtable.describe.?(lean_t.ptr, a, &.{ .names = &.{ "Agent", "Read", "SendMessage" } });
+    try std.testing.expect(std.mem.find(u8, lean_no_msg, "## When not to use") == null);
+    try std.testing.expect(std.mem.find(u8, lean_no_msg, "cannot be continued from here") != null);
+    try std.testing.expect(std.mem.find(u8, lean_with_msg, "Use SendMessage with the agent's ID to continue") != null);
 }

@@ -33,7 +33,7 @@ const vtable: c.Tool.VTable = .{
 };
 
 pub fn tool(arena: Allocator, host: *Host) Allocator.Error!c.Tool {
-    return .{ .ptr = host, .spec = try Host.spec(arena, "Read"), .vtable = &vtable, .max_result_chars = std.math.maxInt(u32) };
+    return .{ .ptr = host, .spec = try Host.specForBundle(arena, "Read", "Read lean", Host.isLeanPrompt(host.rt.env)), .vtable = &vtable, .max_result_chars = std.math.maxInt(u32) };
 }
 
 /// A limit that is not positive counts as not given; negative integer offset becomes 1.
