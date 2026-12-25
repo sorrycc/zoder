@@ -597,9 +597,10 @@ pub const ControlSession = struct {
         s.session.emitter.emit(s.session.scope, .{ .raw = frame });
     }
 
-    /// Cancels the main agent, its foreground children and what they asked.
+    /// Cancels the main agent, its foreground children, running workflows, and what they asked.
     fn interruptTurn(s: *ControlSession) void {
         s.control.pending.cancelOwned(s.session.scope, .interrupted);
+        s.session.o.tasks.stopWorkflows(.user_stop);
         if (s.running) s.session.scope.cancel.set();
     }
 

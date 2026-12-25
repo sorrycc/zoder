@@ -304,7 +304,7 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
     const request_id = ids.newUuid(t.rt.io);
     t.request_tip = t.log.vtable.tip(t.log.ptr);
     const active_recovery = recovery.merge(t.scope.recovery, t.pending_recovery);
-    const tools = try t.scope.tools.specs(t.svc.registry, a);
+    const tools = try t.scope.tools.specsWithExtra(t.svc.registry, t.scope.extra_tools, a);
     const normalized = try history.normalizeWithTools(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id, tools);
     const messages = if (t.opts.project_messages) |p| try p.func(p.ptr, a, normalized) else normalized;
     t.request = .{
@@ -841,6 +841,7 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
     try t.addResults(blocks, t.batch.results);
     var stop: ?[]const u8 = null;
     var hook_stop = false;
+    var ends_turn = false;
     for (t.batch.results) |r| if (r) |x| {
         for (x.followup) |m| try t.append(m, .{ .synthetic = true });
         if (x.denial) |d| try t.denials.append(t.arena.allocator(), try json.clone(t.arena.allocator(), d));
@@ -848,6 +849,7 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
         if (x.query_overlay) |o| t.overlay = try (t.overlay orelse c.QueryOverlay{}).with(o, t.arena.allocator());
         stop = stop orelse x.stop;
         hook_stop = hook_stop or x.hook_stop;
+        ends_turn = ends_turn or x.ends_turn;
     };
     if (stop) |message| return t.finish(.{
         .outcome = .err,
@@ -857,6 +859,7 @@ fn toolsDone(t: *Turn) error{OutOfMemory}!void {
     });
     if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .tools });
     if (hook_stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = t.last_stop, .terminal = "hook_stopped" });
+    if (ends_turn) return t.finish(.{ .outcome = .end_turn, .stop_reason = t.last_stop, .terminal = "tool_ended_turn" });
     t.after_tools = true;
     if (t.response.stop_reason == .max_tokens) return t.raiseOutputLimit();
     t.goto(prepare);

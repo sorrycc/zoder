@@ -5218,4 +5218,430 @@ PY`;
     exit: 0,
     requests: 1,
   },
+  // ---- Workflow tool parity scenarios (part C) ----
+  {
+    name: 'workflow-pipeline',
+    unordered: true,
+    args: ['-p', 'run pipeline', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = {
+  name: 'pipe-demo',
+  description: 'Two-stage pipeline',
+  phases: [{ title: 'Stage1' }, { title: 'Stage2' }],
+};
+const out = await pipeline(
+  ['alpha', 'beta'],
+  (item) => agent('s1:' + item, { label: 's1-' + item, phase: 'Stage1' }),
+  (prev, item) => agent('s2:' + item + ':' + prev, { label: 's2-' + item, phase: 'Stage2' }),
+);
+return { out };`,
+        },
+      ]),
+      say('launched'),
+      say('pipeline-done'),
+    ],
+    agents: {
+      's1:alpha': [say('A1')],
+      's1:beta': [say('B1')],
+      's2:alpha:A1': [say('A2')],
+      's2:beta:B1': [say('B2')],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-parallel',
+    unordered: true,
+    args: ['-p', 'run parallel', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = {
+  name: 'par-demo',
+  description: 'Parallel fan-out',
+};
+const res = await parallel([
+  () => agent('par-one', { label: 'one' }),
+  () => agent('par-two', { label: 'two' }),
+]);
+return res;`,
+        },
+      ]),
+      say('launched'),
+      say('parallel-done'),
+    ],
+    agents: {
+      'par-one': [say('R1')],
+      'par-two': [say('R2')],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-schema-retry',
+    unordered: true,
+    args: ['-p', 'run schema', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = {
+  name: 'schema-demo',
+  description: 'Structured output with retry',
+};
+const S = {
+  type: 'object',
+  required: ['score'],
+  properties: { score: { type: 'integer' } },
+};
+const ans = await agent('grade-item', { label: 'grader', schema: S });
+return ans;`,
+        },
+      ]),
+      say('launched'),
+      say('schema-done'),
+    ],
+    agents: {
+      'grade-item': [
+        use(['StructuredOutput', { wrong: 'nope' }]),
+        use(['StructuredOutput', { score: 9 }]),
+      ],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-agent-fail',
+    unordered: true,
+    args: ['-p', 'run fail', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = {
+  name: 'fail-demo',
+  description: 'Failing agent in parallel',
+};
+const res = await parallel([
+  () => agent('ok-worker', { label: 'ok' }),
+  () => agent('bad-worker', { label: 'bad', retries: 0 }),
+]);
+return res;`,
+        },
+      ]),
+      say('launched'),
+      say('handled-failure'),
+    ],
+    agents: {
+      'ok-worker': [say('good')],
+      'bad-worker': [httpError(500, { message: 'boom' })],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-script-error',
+    unordered: true,
+    args: ['-p', 'test errors', '--yolo'],
+    replies: [
+      use(['Workflow', {}]),
+      use(['Workflow', { resumeFromRunId: 'bad' }]),
+      use(['Workflow', { script: 'const x = 1;' }]),
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'boom-flow', description: 'Throws at runtime' };
+throw new Error('boom-runtime');`,
+        },
+      ]),
+      say('launched'),
+      say('saw-runtime-error'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-stop',
+    unordered: true,
+    args: ['-p', 'stop workflow', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'slow-flow', description: 'Slow workflow to stop' };
+return await agent('hang-agent', { label: 'hanger' });`,
+        },
+      ]),
+      { ...use(['TaskStop', { task_id: '<last_wf_task_id>' }]), delay: 300 },
+      say('stopped-ok'),
+    ],
+    agents: {
+      'hang-agent': [{ body: '', delay: 20_000, hang: true }],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-resume-unchanged',
+    unordered: true,
+    args: ['-p', 'run then resume', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'resume-same', description: 'Resume unchanged' };
+const a = await agent('step-a', { label: 'a' });
+const b = await agent('step-b:' + a, { label: 'b' });
+return { a, b };`,
+        },
+      ]),
+      say('first-launched'),
+      use(['Workflow', { scriptPath: '<last_wf_script_path>', resumeFromRunId: '<last_wf_run_id>' }]),
+      say('second-launched'),
+      say('all-done'),
+    ],
+    agents: {
+      'step-a': [say('ALPHA')],
+      'step-b:ALPHA': [say('BETA')],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-resume-edited',
+    unordered: true,
+    args: ['-p', 'run edit resume', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'resume-edit', description: 'Resume edited' };
+const a = await agent('edit-a', { label: 'a' });
+const b = await agent('edit-b1:' + a, { label: 'b' });
+return { a, b };`,
+        },
+      ]),
+      say('first-launched'),
+      use([
+        'Edit',
+        {
+          file_path: '<last_wf_script_path>',
+          old_string: 'edit-b1:',
+          new_string: 'edit-b2:',
+        },
+      ]),
+      use(['Workflow', { scriptPath: '<last_wf_script_path>', resumeFromRunId: '<last_wf_run_id>' }]),
+      say('second-launched'),
+      say('edited-done'),
+    ],
+    agents: {
+      'edit-a': [say('ONE')],
+      'edit-b1:ONE': [say('OLD_TWO')],
+      'edit-b2:ONE': [say('NEW_TWO')],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-print-wait-ceiling',
+    unordered: true,
+    args: ['-p', 'ceiling test', '--yolo'],
+    env: { QODERCLI_PRINT_BG_WAIT_CEILING_MS: '2500' },
+    differs: ['stdout'],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const started = zig.stdout
+        .filter((f: any) => f.type === 'system' && f.subtype === 'task_started')
+        .map((f: any) => f.description);
+      if (!started.includes('fast-step')) errs.push('missing task_started for fast-step');
+      if (!started.includes('slow-step:FAST_DONE')) errs.push('missing task_started for slow-step:FAST_DONE');
+      const notif = zig.stdout.find(
+        (f: any) => f.type === 'system' && f.subtype === 'task_notification' && f.status === 'stopped',
+      );
+      if (!notif || notif.summary !== 'Hits print ceiling') {
+        errs.push(`expected stopped task_notification for ceiling workflow, got ${JSON.stringify(notif)}`);
+      }
+      return errs;
+    },
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'ceiling-flow', description: 'Hits print ceiling' };
+const first = await agent('fast-step', { label: 'fast' });
+const second = await agent('slow-step:' + first, { label: 'slow' });
+return { first, second };`,
+        },
+      ]),
+      say('launched'),
+    ],
+    agents: {
+      'fast-step': [say('FAST_DONE')],
+      'slow-step:FAST_DONE': [{ body: '', delay: 20_000, hang: true }],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-goal',
+    unordered: true,
+    args: ['-p', 'goal with workflow', '--yolo'],
+    replies: [
+      use(['CreateGoal', { objective: 'Finish workflow task', max_turns: 5 }]),
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'goal-flow', description: 'Workflow under goal' };
+return await agent('goal-worker', { label: 'gw' });`,
+        },
+      ]),
+      say('waiting-for-workflow'),
+      use(['UpdateGoal', { status: 'complete', progress: 'Workflow finished' }]),
+      say('goal-finished'),
+    ],
+    agents: {
+      'goal-worker': [{ body: chat.text('WORK_DONE') + chat.end(), delay: 200 }],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-permission-default-denied',
+    args: ['-p', 'try workflow'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'perm-flow', description: 'Needs approval' };
+return 'ok';`,
+        },
+      ]),
+      say('denied'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-permission-allowed',
+    unordered: true,
+    args: ['-p', 'allow workflow', '--allowed-tools', 'Workflow'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'allowed-flow', description: 'Bare allow does not cover inline script' };
+return 'ok';`,
+        },
+      ]),
+      say('denied-without-content-rule'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-permission-content-allowed',
+    unordered: true,
+    args: ['-p', 'allow workflow by path', '--allowed-tools', 'Workflow(wf.js)'],
+    files: {
+      'wf.js': `export const meta = { name: 'allowed-path', description: 'Allowed by path rule' };
+return await agent('allowed-worker', { label: 'aw' });\n`,
+    },
+    replies: [
+      use(['Workflow', { scriptPath: 'wf.js' }]),
+      say('launched'),
+      say('done'),
+    ],
+    agents: {
+      'allowed-worker': [say('OK')],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-plan-mode',
+    args: ['-p', 'workflow in plan mode', '--permission-mode', 'plan', '--allowed-tools', 'Workflow'],
+    differs: ['stdout', 'request'],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (!text.includes('Plan mode is active: the Workflow tool is not allowed in plan mode.')) {
+        errs.push('Expected plan mode Workflow denial in stdout');
+      }
+      return errs;
+    },
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'plan-flow', description: 'Refused in plan mode' };
+return 'ok';`,
+        },
+      ]),
+      say('plan-refused'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-agent-constraints',
+    unordered: true,
+    args: ['-p', 'constrained workflow', '--yolo'],
+    replies: [
+      use([
+        'Workflow',
+        {
+          script: `export const meta = { name: 'clamp-flow', description: 'Constrained agent' };
+return await agent('clamped-worker', {
+  label: 'cw',
+  disallowedTools: ['Write'],
+  bashCommandClamp: ['Bash(echo *)'],
+});`,
+        },
+      ]),
+      say('launched'),
+      say('constraints-done'),
+    ],
+    agents: {
+      'clamped-worker': [
+        use(['Bash', { command: 'echo ok' }]),
+        use(['Bash', { command: 'pwd' }]),
+        say('done-clamp'),
+      ],
+    },
+    exit: 0,
+  },
+  {
+    name: 'workflow-tools-flag',
+    omitted: [' - Prefer dedicated tools over Bash'],
+    args: ['-p', 'hi', '--tools', 'Read'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-disallowed-tools',
+    args: ['-p', 'hi', '--disallowed-tools', 'Workflow'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-tools-exclude',
+    args: ['-p', 'hi'],
+    settings: { tools: { exclude: ['Workflow'] } },
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-feature-disabled',
+    args: ['-p', 'hi'],
+    env: { QODER_FEATURE_WORKFLOWS_DISABLE: '1' },
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-subagent-lacks-tool',
+    unordered: true,
+    args: ['-p', 'check subagent tools', '--yolo'],
+    replies: [
+      use(['Agent', { description: 'check tools', prompt: 'sub-check', run_in_background: false }]),
+      say('checked'),
+    ],
+    agents: {
+      'sub-check': [say('no-workflow')],
+    },
+    exit: 0,
+  },
 ];

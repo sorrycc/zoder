@@ -24,8 +24,8 @@ unimplemented features fail with a message.
 Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
 `Bash`, `Monitor`, `WebFetch`, `Skill`, `TaskCreate`, `TaskGet`, `TaskList`,
 `TaskUpdate`, `TaskStop`, `CreateGoal`, `GetGoal`, `UpdateGoal`, `CronCreate`,
-`CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`, and (with an SDK or
-`--permission-prompt-tool`) `EnterPlanMode` and `ExitPlanMode`.
+`CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`, `Workflow`, and (with an
+SDK or `--permission-prompt-tool`) `EnterPlanMode` and `ExitPlanMode`.
 
 The `/goal` slash command works in `-p` and `stream-json` sessions (including
 after `--resume`): `/goal <objective> [--turns <number>]` (or `/goal set ...`)
@@ -63,8 +63,9 @@ not supported.
 
 With `--permission-mode plan` (or `general.defaultPermissionMode: "plan"`),
 project files cannot be modified, and non-read-only commands, non-read-only MCP
-tools and `Agent` are refused even when allow rules or `--allowed-tools` name
-them. Only the session plan file below `~/.qoder/plans/` may be written.
+tools, `Agent`, and `Workflow` are refused even when allow rules or
+`--allowed-tools` name them. Only the session plan file below `~/.qoder/plans/`
+may be written.
 `--yolo` overrides `--permission-mode plan`. On `ExitPlanMode`, if the
 approved `permissionMode` is unsupported or disabled, `zoder` reports the
 warning in the tool result and on stderr and falls back without granting more
@@ -107,7 +108,9 @@ migrated from there.
 | `QODER_SHELL_PREFIX` / `CLAUDE_CODE_SHELL_PREFIX` | Wraps Bash commands, embedded skill shell commands, POSIX shell command hooks, and stdio MCP servers (`CLAUDE_CODE_SHELL_PREFIX` is used when `QODER_SHELL_PREFIX` is unset). Project `.qoder/.env` and `settings.json` `env` cannot set or override either variable |
 | `QODER_FORCE_ENCRYPTED_FILE_STORAGE` | When set to `true` (qodercli's encrypted credential storage mode), `zoder` refuses to read or write MCP OAuth credentials |
 | `QODER_AGENT_TEAMS` | Set to `1` to enable the `SendMessage` tool for subagents |
-| `QODERCLI_PRINT_BG_WAIT_CEILING_MS` | Overrides the 10-minute wait limit for background agents and commands after the last turn (`0` waits indefinitely) |
+| `QODERCLI_PRINT_BG_WAIT_CEILING_MS` | Overrides the 10-minute idle wait limit in `-p` mode for background workflows, agents, and commands after the last turn (`0` waits indefinitely) |
+| `QODER_FEATURE_WORKFLOWS_DISABLE` | Set to `1` or `true` to disable the `Workflow` tool |
+| `MAX_STRUCTURED_OUTPUT_RETRIES` | Overrides the maximum number of failed `StructuredOutput` validation attempts per workflow `agent({ schema })` call (default `5`) |
 | `QODER_ENABLE_AGENT_SESSIONS` | Set to `0` to keep every subagent in the foreground |
 | `QODER_CLI_MAX_CONCURRENT_SUBAGENTS` | Maximum number of concurrent subagents (default `20`) |
 | `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` | Allows subagents to spawn nested subagents when greater than `1` |
@@ -237,10 +240,13 @@ by itself when that command ends. With `QODER_AGENT_TEAMS=1`, a `SendMessage`
 tool is available: it sends a message to an agent, which resumes where it left
 off, including after `--resume`.
 
-After the last turn, `zoder` waits up to ten minutes for background agents and
-commands, then stops them. `QODERCLI_PRINT_BG_WAIT_CEILING_MS` changes that
-limit, and `0` waits indefinitely. `QODER_ENABLE_AGENT_SESSIONS=0` keeps every
-agent in the foreground.
+After the last turn, `zoder` waits up to ten minutes for background agents,
+workflows, and commands, then stops them. `QODERCLI_PRINT_BG_WAIT_CEILING_MS`
+changes that limit, and `0` waits indefinitely. For long-running workflows in
+`-p` mode, set `QODERCLI_PRINT_BG_WAIT_CEILING_MS` higher (or `0`); every
+completed workflow agent is flushed to `journal.jsonl` immediately so a stopped
+run can still be resumed with `resumeFromRunId`. `QODER_ENABLE_AGENT_SESSIONS=0`
+keeps every agent in the foreground.
 
 At most 20 agents run at once (`QODER_CLI_MAX_CONCURRENT_SUBAGENTS`), and agents
 cannot start other agents unless `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` is greater

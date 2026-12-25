@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Kind = c.TaskKind;
 pub const Status = enum { running, completed, failed, killed };
-pub const StopReason = enum { task_stop, sdk_stop, wait_ceiling, owner_exit, shutdown, time_limit, monitor_timeout, monitor_overload };
+pub const StopReason = enum { task_stop, sdk_stop, user_stop, wait_ceiling, owner_exit, shutdown, time_limit, monitor_timeout, monitor_overload };
 
 /// How long a finished command can still be looked up. Agents stay, because a
 /// message can wake them at any time.
@@ -57,6 +57,7 @@ pub const Task = struct {
     /// Wall clock, when a shell task is stopped by itself.
     deadline_ms: ?i64 = null,
     agent: ?AgentPart = null,
+    workflow: ?WorkflowPart = null,
     stop_reason: ?StopReason = null,
     exit_code: ?i32 = null,
     /// Explains an exit code that is not a failure.
@@ -109,6 +110,15 @@ pub const AgentPart = struct {
     home: ?[]const u8 = null,
 };
 
+pub const WorkflowPart = struct {
+    run_id: []const u8,
+    workflow_name: []const u8,
+    /// Pre-formatted `<task-notification>` XML built by `workflow/notification.zig`.
+    notification_xml: ?[]const u8 = null,
+    /// Error message when status == .failed (for `summary` in SDK frames).
+    error_text: ?[]const u8 = null,
+};
+
 /// `tokens` is input plus output; cached tokens are part of the input.
 pub const AgentUsage = struct { tokens: u64, tool_uses: u32, duration_ms: u64 };
 
@@ -129,6 +139,9 @@ pub const Outcome = struct {
     worktree_path: ?[]const u8 = null,
     worktree_branch: ?[]const u8 = null,
     note: ?[]const u8 = null,
+    // Of workflows.
+    workflow_xml: ?[]const u8 = null,
+    workflow_error: ?[]const u8 = null,
 };
 
 rt: *c.Runtime,
@@ -247,6 +260,12 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
             g.tools = own;
         }
     }
+    if (x.workflow) |*w| {
+        w.run_id = try a.dupe(u8, w.run_id);
+        w.workflow_name = try a.dupe(u8, w.workflow_name);
+        w.notification_xml = try dupeOptional(a, w.notification_xml);
+        w.error_text = try dupeOptional(a, w.error_text);
+    }
     x.scope.retain();
     for (t.list.items) |old| if (std.mem.eql(u8, old.task.key, x.key)) {
         x.run = @max(x.run, old.task.run + 1);
@@ -257,7 +276,7 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     };
     t.list.appendAssumeCapacity(e);
     t.evict();
-    if (x.silent) return x;
+    if (x.silent or x.kind == .local_workflow) return x;
     if (x.kind == .local_bash) {
         t.emitList(x.scope);
         // As in QC, subagent shells/monitors do not emit `task_started`.
@@ -339,6 +358,37 @@ pub fn recipient(t: *Tasks, to: []const u8) Recipient {
 pub fn agentById(t: *const Tasks, agent_id: []const u8) ?*Task {
     for (t.list.items) |e| if (!e.superseded) if (e.task.agent) |g| if (std.mem.eql(u8, g.agent_id, agent_id)) return &e.task;
     return null;
+}
+
+/// A currently running workflow with `run_id`, if any.
+pub fn findRunningWorkflowByRunId(t: *const Tasks, run_id: []const u8) ?*Task {
+    for (t.list.items) |e| if (!e.superseded and e.task.kind == .local_workflow and e.task.status == .running) {
+        if (e.task.workflow) |w| if (std.mem.eql(u8, w.run_id, run_id)) return &e.task;
+    };
+    return null;
+}
+
+/// Removes finished workflow entries for `run_id` before resuming it (matching QC).
+pub fn removeFinishedWorkflowByRunId(t: *Tasks, run_id: []const u8) void {
+    var i: usize = 0;
+    while (i < t.list.items.len) {
+        const e = t.list.items[i];
+        if (e.task.kind == .local_workflow and e.task.status != .running and e.settled) {
+            if (e.task.workflow) |w| if (std.mem.eql(u8, w.run_id, run_id)) {
+                t.free(e);
+                _ = t.list.orderedRemove(i);
+                continue;
+            };
+        }
+        i += 1;
+    }
+}
+
+/// Stops all running workflow tasks (e.g. on interrupt).
+pub fn stopWorkflows(t: *Tasks, reason: StopReason) void {
+    for (t.list.items) |e| {
+        if (e.task.kind == .local_workflow and e.task.status == .running) t.end(e, reason);
+    }
 }
 
 /// Whether a run, or a command that its agent owns, has not ended yet.
@@ -455,6 +505,14 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
         g.note = dupeOptional(a, outcome.note) catch null;
         if (x.status == .killed) {
             t.told(e);
+            return true;
+        }
+    }
+    if (x.workflow) |*w| {
+        w.notification_xml = dupeOptional(a, outcome.workflow_xml) catch null;
+        w.error_text = dupeOptional(a, outcome.workflow_error) catch null;
+        if (x.status == .killed) {
+            t.toldWorkflow(e);
             return true;
         }
     }
@@ -623,6 +681,13 @@ fn end(t: *Tasks, e: *Entry, reason: StopReason) void {
     const x = &e.task;
     x.stop_reason = x.stop_reason orelse reason;
     const parked = x.status != .running;
+    if (x.kind == .local_workflow) {
+        x.status = .killed;
+        x.ended_ms = std.Io.Clock.real.now(t.rt.io).toMilliseconds();
+        t.toldWorkflow(e);
+        if (!parked) x.stop_fn(x.stop_ctx, t.rt, reason);
+        return;
+    }
     if (!parked) x.stop_fn(x.stop_ctx, t.rt, reason);
     if (x.agent == null) return;
     // What it was told while it worked has no reader any more.
@@ -634,6 +699,20 @@ fn end(t: *Tasks, e: *Entry, reason: StopReason) void {
     if (!parked) return;
     if (t.parked_stop) |f| f.func(f.ptr, x);
     e.dropScope();
+}
+
+fn toldWorkflow(t: *Tasks, e: *Entry) void {
+    const x = &e.task;
+    x.notified = true;
+    if (!t.claimStopped(x.key, x.run) or x.silent) return;
+    if (x.stop_reason == .task_stop or x.stop_reason == .sdk_stop) {
+        t.emitUpdated(x);
+        t.emitNotification(x);
+        t.emitList(x.scope);
+        return;
+    }
+    // Wait ceiling / shutdown / user_stop: emit task_notification only (QC backgroundWindDown.ts).
+    t.emitNotification(x);
 }
 
 /// The session stopped it, nobody asked for that.
@@ -688,6 +767,7 @@ fn emit(t: *Tasks, scope: *c.Scope, fields: anytype) void {
 
 /// The order differs, as in QC.
 fn emitEnd(t: *Tasks, x: *const Task) void {
+    if (x.kind == .local_workflow) return t.emitNotification(x);
     if (!x.backgrounded or resumed(x)) return t.emitNotification(x);
     if (x.kind == .local_agent) t.emitList(x.scope);
     t.emitUpdated(x);
@@ -732,26 +812,44 @@ fn emitNotification(t: *Tasks, x: *const Task) void {
     // These have shorter texts.
     const plain = if (x.kind == .local_agent)
         x.status == .killed or !x.backgrounded
+    else if (x.kind == .local_workflow)
+        x.status == .killed
     else if (x.is_monitor)
         x.status == .killed and !x.output_limit_exceeded and x.stop_reason != null
     else
         x.status == .killed and (x.stop_reason == .owner_exit or x.stop_reason == .task_stop or x.stop_reason == .sdk_stop);
     const limit = if (x.agent) |g| g.max_turns else null;
     const text = if (!plain) summary(a, x) else if (limit) |n| std.fmt.allocPrint(a, "{s}: " ++ limit_text, .{ x.description, n }) else x.description;
+    const forced_no_ctx = (x.agent != null or x.kind == .local_workflow) and forced(x);
     t.emit(x.scope, .{
         .type = "system",
         .subtype = "task_notification",
         .task_id = x.public_id,
-        .tool_use_id = if (x.agent != null and forced(x)) null else x.tool_use_id,
+        .tool_use_id = if (forced_no_ctx) null else x.tool_use_id,
         // The SDK calls it "stopped".
         .status = @as([]const u8, if (x.status == .killed) "stopped" else @tagName(x.status)),
-        .output_file = if (x.backgrounded and !(x.agent != null and forced(x))) x.output_path else "",
+        .output_file = if (x.backgrounded and !forced_no_ctx) x.output_path else "",
         .summary = text catch return,
     });
 }
 
 fn summary(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
     if (x.agent) |g| return agentSummary(a, x, g);
+    if (x.kind == .local_workflow) {
+        const what = if (x.description.len > 0) x.description else "Dynamic workflow";
+        return switch (x.status) {
+            .running => "",
+            .completed => std.fmt.allocPrint(a, "Dynamic workflow \"{s}\" completed", .{what}),
+            .failed => blk: {
+                const err_txt = if (x.workflow) |w| w.error_text else null;
+                break :blk std.fmt.allocPrint(a, "Dynamic workflow \"{s}\" failed: {s}", .{
+                    what,
+                    if (err_txt != null and err_txt.?.len > 0) err_txt.? else "Unknown error",
+                });
+            },
+            .killed => std.fmt.allocPrint(a, "Dynamic workflow \"{s}\" was stopped", .{what}),
+        };
+    }
     const what = x.description;
     if (x.output_limit_exceeded) return std.fmt.allocPrint(a, "Background command \"{s}\" was stopped: output file exceeded 5 GB", .{what});
     if (x.is_monitor) return monitorSummary(a, x);
@@ -821,6 +919,7 @@ fn tag(a: Allocator, out: *std.ArrayList(u8), comptime name: []const u8, text: [
 
 /// What the model reads about a finished task, at most `Inbox.max_item_bytes`.
 fn notification(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
+    if (x.workflow) |w| if (w.notification_xml) |custom| return a.dupe(u8, custom);
     var head: std.ArrayList(u8) = .empty;
     if (x.notify_owner_on_stop and x.status == .killed and x.agent == null) {
         try head.appendSlice(a, "<task-notification>\n<task-id>");
@@ -1319,6 +1418,62 @@ test "tasks: main stopping a subagent background bash notifies the subagent" {
     _ = try t.stop("bsub0002", "a1", .task_stop);
     try testing.expect(t.settle("bsub0002", 1, .{ .status = .killed }));
     try testing.expect(!w.inbox.has("a1", .notices));
+
+    try w.deinit();
+}
+
+test "tasks: local_workflow lifecycle, frames, stop, and custom notification" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+
+    _ = try t.register(.{
+        .key = "wf-111111111111",
+        .public_id = "wf-111111111111",
+        .kind = .local_workflow,
+        .owner_agent_id = null,
+        .tool_use_id = "c1",
+        .description = "audit",
+        .output_path = "/tmp/out.json",
+        .started_ms = 0,
+        .workflow = .{ .run_id = "wf_111111111111", .workflow_name = "audit" },
+        .stop_ctx = &w,
+        .stop_fn = World.stopFn,
+        .scope = w.scope,
+    });
+    try testing.expect(t.findRunningWorkflowByRunId("wf_111111111111") != null);
+    try w.expectFrames("");
+
+    const xml_body = "<task-notification>\n<task-id>wf-111111111111</task-id>\n<status>completed</status>\n</task-notification>";
+    try testing.expect(t.settle("wf-111111111111", 1, .{ .status = .completed, .workflow_xml = xml_body }));
+    try testing.expect(t.findRunningWorkflowByRunId("wf_111111111111") == null);
+    try testing.expectEqual(@as(usize, 1), w.got.items.len);
+    try testing.expectEqual(c.TaskKind.local_workflow, w.got.items[0].origin.task_notification);
+    try testing.expectEqualStrings(xml_body, w.got.items[0].text);
+    try w.expectFrames("task_notification:completed ");
+
+    // Stopping a running workflow via TaskStop emits task_updated, task_notification, background_tasks_changed.
+    t.removeFinishedWorkflowByRunId("wf_111111111111");
+    _ = try t.register(.{
+        .key = "wf-222222222222",
+        .public_id = "wf-222222222222",
+        .kind = .local_workflow,
+        .owner_agent_id = null,
+        .tool_use_id = "c2",
+        .description = "audit 2",
+        .output_path = "/tmp/out2.json",
+        .started_ms = 0,
+        .workflow = .{ .run_id = "wf_111111111111", .workflow_name = "audit" },
+        .stop_ctx = &w,
+        .stop_fn = World.stopFn,
+        .scope = w.scope,
+    });
+    try w.expectFrames("");
+    _ = try t.stop("wf-222222222222", null, .task_stop);
+    try testing.expectEqual(@as(usize, 1), w.stopped);
+    try w.expectFrames("task_updated:killed task_notification:stopped background_tasks_changed [0] ");
+    try testing.expect(!t.settle("wf-222222222222", 1, .{ .status = .killed }));
+    try testing.expectEqual(@as(usize, 1), w.got.items.len);
 
     try w.deinit();
 }

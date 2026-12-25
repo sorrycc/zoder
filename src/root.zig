@@ -216,6 +216,13 @@ pub const workflow_engine = @import("workflow/engine.zig");
 pub const workflow_types = @import("workflow/types.zig");
 pub const workflow_parser = @import("workflow/parser.zig");
 pub const workflow_runtime = @import("workflow/runtime.zig");
+pub const workflow_storage = @import("workflow/storage.zig");
+pub const workflow_journal = @import("workflow/journal.zig");
+pub const workflow_args = @import("workflow/args.zig");
+pub const workflow_notification = @import("workflow/notification.zig");
+pub const workflow_structured_output = @import("workflow/structured_output.zig");
+pub const workflow_agent_adapter = @import("workflow/agent_adapter.zig");
+pub const workflow_tool = @import("workflow/tool.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

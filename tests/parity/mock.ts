@@ -40,6 +40,18 @@ function expandReply(body: string, reqText: string): string {
     const file = lastMatch(reqText, /(?:<output-file>|Output is being written to: )([^<"\\\n]+?\.output)/g);
     if (file) out = out.replaceAll('<last_output_file>', () => file);
   }
+  if (out.includes('<last_wf_task_id>')) {
+    const id = lastMatch(reqText, /(?:<task-id>|Task ID: )(wf-[0-9a-f-]{12})\b/g);
+    if (id) out = out.replaceAll('<last_wf_task_id>', () => id);
+  }
+  if (out.includes('<last_wf_run_id>')) {
+    const id = lastMatch(reqText, /Run ID: (wf_[0-9a-f-]{12})\b/g);
+    if (id) out = out.replaceAll('<last_wf_run_id>', () => id);
+  }
+  if (out.includes('<last_wf_script_path>')) {
+    const file = lastMatch(reqText, /Script file: ([^\n"\\]+?\.js)/g);
+    if (file) out = out.replaceAll('<last_wf_script_path>', () => file);
+  }
   return out;
 }
 

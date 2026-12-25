@@ -1098,7 +1098,18 @@ fn onScriptExecFailed(run: *WorkflowRun, exec: *ScriptExec, detail: Engine.Error
         }
         return;
     }
-    run.finishError(detail.name, detail.message, detail.code, null);
+    // Match QC `vm.runInContext` error formatting: script-thrown Errors come
+    // from the VM realm (`!(err instanceof Error)`), so QC's `String(error)`
+    // formats them as `"<Name>: <message>"`.
+    const has_prefix = detail.name.len > 0 and
+        detail.message.len >= detail.name.len + 2 and
+        std.mem.startsWith(u8, detail.message, detail.name) and
+        std.mem.eql(u8, detail.message[detail.name.len .. detail.name.len + 2], ": ");
+    const formatted_msg = if (detail.code == null and detail.line != null and detail.name.len > 0 and !has_prefix)
+        std.fmt.allocPrint(run.arena.allocator(), "{s}: {s}", .{ detail.name, detail.message }) catch detail.message
+    else
+        detail.message;
+    run.finishError(detail.name, formatted_msg, detail.code, null);
 }
 
 // ---- host callbacks ---------------------------------------------------------

@@ -939,6 +939,66 @@ fn matchBashContent(a: Allocator, pattern: []const u8, value: []const u8) Alloca
     return rules.matchContent(try nfc.normalize(a, pattern), try nfc.normalize(a, value), .{});
 }
 
+/// Checks a Bash command against an agent's `bashCommandClamp` rules (`Bash(<content>)`),
+/// matching QC `permissions/agent-tool-constraints.ts`. Returns an error message when
+/// denied, or null when every top-level command segment matches at least one clamp rule.
+pub fn checkBashClamp(a: Allocator, command: []const u8, profile: c.ShellProfile, clamp: []const []const u8) Allocator.Error!?[]const u8 {
+    if (clamp.len == 0) return null;
+    const eff = try analyzeEffective(a, command, profile);
+    const unverifiable = eff.raw.incomplete != null or
+        eff.analysis.incomplete != null or
+        eff.function_shadow or
+        eff.analysis.base.hidden() or
+        eff.analysis.base.background or
+        eff.analysis.base.segments.len == 0;
+    if (unverifiable) {
+        return "Permission to use Bash has been denied by this agent's bashCommandClamp: the command cannot be verified.";
+    }
+    for (eff.analysis.base.segments) |seg| {
+        const cmd_idx = seg.command orelse {
+            return "Permission to use Bash has been denied by this agent's bashCommandClamp: the command cannot be verified.";
+        };
+        const cmd = eff.analysis.base.commands[cmd_idx];
+        for (cmd.assigns) |w| {
+            const eq = std.mem.findScalar(u8, w.raw, '=') orelse {
+                return "Permission to use Bash has been denied by this agent's bashCommandClamp: the command cannot be verified.";
+            };
+            const name = std.mem.trimEnd(u8, w.raw[0..eq], "+");
+            if (!w.literal() or !analyze.oneOf(&safe_variables, name)) {
+                return try std.fmt.allocPrint(
+                    a,
+                    "Permission to use Bash has been denied by this agent's bashCommandClamp: command '{s}' matches none of the clamped forms.",
+                    .{seg.text},
+                );
+            }
+        }
+        if (cmd.words.len == 0 or !cmd.words[0].literal()) {
+            return "Permission to use Bash has been denied by this agent's bashCommandClamp: the command cannot be verified.";
+        }
+        const stripped = safeWrappers(cmd.words);
+        var matched = false;
+        for (clamp) |rule| {
+            if (!std.mem.startsWith(u8, rule, "Bash(") or !std.mem.endsWith(u8, rule, ")")) continue;
+            const content = rule["Bash(".len .. rule.len - 1];
+            if (try matchBashContent(a, content, seg.text) or
+                try matchBashContent(a, content, from(cmd, 0)) or
+                try matchBashContent(a, content, from(cmd, stripped)))
+            {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            return try std.fmt.allocPrint(
+                a,
+                "Permission to use Bash has been denied by this agent's bashCommandClamp: command '{s}' matches none of the clamped forms.",
+                .{seg.text},
+            );
+        }
+    }
+    return null;
+}
+
 /// Assignments that cannot change which program runs or what it does.
 const safe_variables = [_][]const u8{ "NODE_ENV", "CI", "DEBUG", "VERBOSE", "LANG", "LC_ALL", "TZ", "TERM", "FORCE_COLOR", "NO_COLOR", "NPM_CONFIG_YES" };
 

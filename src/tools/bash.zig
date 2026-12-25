@@ -373,7 +373,7 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
     const a = arena.allocator();
     const command = try a.dupe(u8, json.str(call.input, "command"));
     const description = util.trimSpace(json.str(call.input, "description"));
-    const background = json.boolean(call.input, "run_in_background");
+    const background = json.boolean(call.input, "run_in_background") and !call.scope.disable_shell_auto_background;
     const x = try analyze.analyze(a, command);
     const id = Tasks.newShellId(rt.io);
     const dir = try b.host.data.tasks(a, call.scope.session_id);
@@ -395,7 +395,7 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
         .cwd_file = try std.fmt.allocPrint(a, "{s}/{s}.cwd", .{ dir, id }),
         .timeout_ms = if (background and asked == 0) t.bg_default_ms else asked,
         .background = background,
-        .detachable = !background,
+        .detachable = !background and !call.scope.disable_shell_auto_background,
         .leaves_children = x.incomplete != null or x.base.background,
         .exit_one = expectedExitOne(x),
         .bg_exit_one = expectedBackgroundExitOne(x),

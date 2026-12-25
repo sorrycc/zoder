@@ -115,6 +115,12 @@ pub const Scope = struct {
     /// Definitions of agents whose own MCP servers this one can use, from the
     /// outermost on; known to `agent/subagent.zig`. In `arena`.
     lineage: []const *const anyopaque = &.{},
+    /// Per-scope tools (such as a workflow agent's `StructuredOutput`) not registered globally.
+    extra_tools: []const Tool = &.{},
+    /// Execution-local tool restrictions enforced at the permission boundary.
+    tool_constraints: ToolConstraints = .{},
+    /// Suppresses `Bash` backgrounding and timeout auto-backgrounding (workflow agents).
+    disable_shell_auto_background: bool = false,
 
     pub fn retain(s: *Scope) void {
         s.refs += 1;
@@ -360,6 +366,12 @@ pub const PermissionTarget = struct {
     no_suggestions: bool = false,
 };
 
+/// Execution-local narrowing for a subagent scope (QC `AgentToolConstraints`).
+pub const ToolConstraints = struct {
+    disallowed_tools: []const []const u8 = &.{},
+    bash_command_clamp: []const []const u8 = &.{},
+};
+
 pub const SchemaPathSegment = union(enum) {
     key: []const u8,
     index: usize,
@@ -492,6 +504,8 @@ pub const ToolResult = struct {
     /// A hook wants no more model requests: ends the Turn after this batch, but
     /// as a success.
     hook_stop: bool = false,
+    /// A tool (such as `StructuredOutput`) ends the Turn after this batch as a success.
+    ends_turn: bool = false,
 };
 
 /// Main thread, exactly once. null means "continue" from `preflight`.
@@ -634,7 +648,7 @@ pub const Asker = struct {
 
 // ---- messages between agents ------------------------------------------------
 
-pub const TaskKind = enum { local_bash, local_agent };
+pub const TaskKind = enum { local_bash, local_agent, local_workflow };
 
 pub const Item = struct {
     /// null: the main conversation.

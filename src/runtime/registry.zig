@@ -125,6 +125,8 @@ pub fn Registry(comptime Tool: type) type {
 pub const ViewFilter = struct {
     /// Private tools granted to this agent; not limited by the parent.
     add: []const []const u8 = &.{},
+    /// Per-scope extra tool names not in the shared Registry (e.g. `StructuredOutput`).
+    extra: []const []const u8 = &.{},
     allow: ?[]const []const u8 = null,
     deny: []const []const u8 = &.{},
     deny_agent_types: []const []const u8 = &.{},
@@ -175,6 +177,9 @@ pub const ToolView = struct {
             if (!t.private) return error.NotPrivate;
             if (!listed(f.deny, name) and !listed(names.items, name)) try names.append(arena, t.spec.name);
         }
+        for (f.extra) |name| {
+            if (!listed(f.deny, name) and !listed(names.items, name)) try names.append(arena, name);
+        }
         std.mem.sort([]const u8, names.items, {}, lessThan);
         const v = try arena.create(ToolView);
         v.* = .{
@@ -206,10 +211,24 @@ pub const ToolView = struct {
 
     /// The declarations sent to the model; deferred tools are left out.
     pub fn specs(v: *const ToolView, registry: anytype, arena: Allocator) error{OutOfMemory}![]const types.ToolSpec {
+        const Empty: []const struct { spec: types.ToolSpec, deferred: bool = false } = &.{};
+        return v.specsWithExtra(registry, Empty, arena);
+    }
+
+    /// Like `specs`, also resolving per-scope `extra_tools` not stored in `registry`.
+    pub fn specsWithExtra(v: *const ToolView, registry: anytype, extra_tools: anytype, arena: Allocator) error{OutOfMemory}![]const types.ToolSpec {
         var declared_names: std.ArrayList([]const u8) = .empty;
         for (v.names) |name| {
-            const t = registry.find(name) orelse continue;
-            if (!t.deferred) try declared_names.append(arena, name);
+            if (registry.find(name)) |t| {
+                if (!t.deferred) try declared_names.append(arena, name);
+                continue;
+            }
+            for (extra_tools) |*et| {
+                if (std.mem.eql(u8, et.spec.name, name)) {
+                    if (!et.deferred) try declared_names.append(arena, name);
+                    break;
+                }
+            }
         }
         const declared_view: ToolView = .{
             .names = declared_names.items,
@@ -219,14 +238,28 @@ pub const ToolView = struct {
         };
         var out: std.ArrayList(types.ToolSpec) = .empty;
         for (declared_names.items) |name| {
-            const t = registry.find(name) orelse continue;
-            var spec = t.spec;
-            if (@hasField(@TypeOf(t.*), "vtable")) {
-                if (t.vtable.describe) |desc| {
-                    spec.description = try desc(t.ptr, arena, &declared_view);
+            if (registry.find(name)) |t| {
+                var spec = t.spec;
+                if (@hasField(@TypeOf(t.*), "vtable")) {
+                    if (t.vtable.describe) |desc| {
+                        spec.description = try desc(t.ptr, arena, &declared_view);
+                    }
+                }
+                try out.append(arena, spec);
+                continue;
+            }
+            for (extra_tools) |*et| {
+                if (std.mem.eql(u8, et.spec.name, name)) {
+                    var spec = et.spec;
+                    if (@hasField(@TypeOf(et.*), "vtable")) {
+                        if (et.vtable.describe) |desc| {
+                            spec.description = try desc(et.ptr, arena, &declared_view);
+                        }
+                    }
+                    try out.append(arena, spec);
+                    break;
                 }
             }
-            try out.append(arena, spec);
         }
         return out.items;
     }

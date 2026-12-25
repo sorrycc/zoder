@@ -349,11 +349,13 @@ async function tools() {
     sentTools({ ...leanEnv, QODER_AGENT_TEAMS: '1' }),
     sentTools(leanEnv, ['--tools', 'Bash,WebFetch,Agent']),
   ]);
-  const [leanSubGlob, leanSubGrep, leanYoloNone, leanYoloDefault] = await Promise.all([
+  const [leanSubGlob, leanSubGrep, leanYoloNone, leanYoloDefault, workflowOnly] = await Promise.all([
     sentTools(leanEnv, ['--tools', 'Bash,Glob']),
     sentTools(leanEnv, ['--tools', 'Bash,Grep']),
     sentTools(leanEnv, ['--yolo', '--tools', 'Bash']),
     sentTools(leanEnv, ['--yolo']),
+    // Without Skill available, QC sends the full authoring reference in Workflow's description.
+    sentTools({}, ['--tools', 'Workflow']),
   ]);
 
   // Import QC's EnterPlanMode helper to cross-check all 16 bitmask combinations.
@@ -370,6 +372,10 @@ async function tools() {
   Object.assign(monitorPrint, monitorTool(monitorPrint));
   const taskStop = findTool(sent, 'TaskStop', 'default');
   Object.assign(taskStop, taskStopTool(taskStop));
+  // Use the full authoring reference until part D adds the workflow-authoring skill.
+  const workflowFull = findTool(workflowOnly, 'Workflow', 'workflowOnly');
+  const workflowSent = findTool(sent, 'Workflow', 'default');
+  Object.assign(workflowSent, workflowFull);
   const monitorStream = findTool(streamSent, 'Monitor', 'stream');
   sent.push(monitorTool(monitorStream, 'Monitor stream'));
   sent.push(sendMessage(findTool(teamSent, 'SendMessage', 'team')));
@@ -661,6 +667,7 @@ async function tools() {
     'UpdateGoal',
     'WebFetch',
     'WebFetch lean',
+    'Workflow',
     'Write',
     'Write lean',
   ];

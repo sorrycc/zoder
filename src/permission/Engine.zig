@@ -29,6 +29,7 @@ pub const plan_blocked_text = "Plan mode is unavailable while the \"Don't ask\" 
 pub const plan_write_deny_text = "Plan mode is active: modifying project files is not allowed. Only the session plan file may be edited.";
 pub const plan_mcp_deny_text = "Plan mode is active: non-read-only MCP tools are not allowed.";
 pub const plan_agent_deny_text = "Plan mode is active: the Agent tool is not allowed in plan mode.";
+pub const plan_workflow_deny_text = "Plan mode is active: the Workflow tool is not allowed in plan mode.";
 
 rt: *c.Runtime,
 /// Owns the rule texts; only grows.
@@ -584,6 +585,8 @@ const Check = struct {
     cancel: *const c.Cancel,
     again: bool,
     cwd: []const u8,
+    /// When `target.tool == "mcp_call"`, the requested `toolName` for constraint matching.
+    mcp_call_target: ?[]const u8 = null,
     cont: c.DecisionCont,
     decision: c.Decision = undefined,
 };
@@ -601,6 +604,10 @@ pub fn recheck(e: *Engine, call: *c.ToolCall, target: c.PermissionTarget, cont: 
 
 fn start(e: *Engine, call: *c.ToolCall, target: c.PermissionTarget, hook: c.HookVerdict, overlay: ?*const c.QueryOverlay, again: bool, cont: c.DecisionCont) void {
     const x = call.arena.create(Check) catch @panic("out of memory"); // the call would wait forever
+    const mcp_target: ?[]const u8 = if (std.mem.eql(u8, target.tool, "mcp_call")) blk: {
+        const tn = json.str(call.input, "toolName");
+        break :blk if (tn.len > 0) tn else null;
+    } else null;
     x.* = .{
         .e = e,
         .s = e.snapshot.retain(),
@@ -612,6 +619,7 @@ fn start(e: *Engine, call: *c.ToolCall, target: c.PermissionTarget, hook: c.Hook
         .cancel = call.cancel,
         .again = again,
         .cwd = call.scope.cwd,
+        .mcp_call_target = mcp_target,
         .cont = cont,
     };
     call.scope.retain();
@@ -636,6 +644,7 @@ fn finished(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
 
 fn decide(a: Allocator, x: *Check) Allocator.Error!c.Decision {
     if (x.target.refusal) |why| return .{ .deny = .{ .kind = .other, .message = why } };
+    if (try checkScopeConstraints(a, x)) |denied| return denied;
     // Overlay rules act like session rules, for this call only.
     var view = x.s.*;
     if (x.overlay.len > 0) {
@@ -659,12 +668,63 @@ fn decide(a: Allocator, x: *Check) Allocator.Error!c.Decision {
     return combine(a, s, tool, x.hook, x.mode, own);
 }
 
+/// Enforces execution-local agent tool constraints (`disallowedTools` and
+/// `bashCommandClamp`) on both initial check and post-approval recheck,
+/// matching QC `permissions/agent-tool-constraints.ts`.
+fn checkScopeConstraints(a: Allocator, x: *Check) Allocator.Error!?c.Decision {
+    const tc = x.scope.tool_constraints;
+    if (tc.disallowed_tools.len == 0 and tc.bash_command_clamp.len == 0) return null;
+    const tool = x.target.tool;
+    const target_name = x.mcp_call_target orelse tool;
+    for (tc.disallowed_tools) |rule| {
+        if (constraintDenyMatches(rule, tool) or constraintDenyMatches(rule, target_name)) {
+            return .{ .deny = .{
+                .kind = .other,
+                .message = try std.fmt.allocPrint(a, "Permission to use {s} has been denied by this agent's disallowedTools.", .{tool}),
+            } };
+        }
+    }
+    if (tc.bash_command_clamp.len > 0) {
+        if (std.mem.eql(u8, c.Registry.canonicalName(tool), "PowerShell")) {
+            return .{ .deny = .{
+                .kind = .other,
+                .message = "Permission to use PowerShell has been denied by this agent's bashCommandClamp: Bash command restrictions cannot authorize a different interpreter.",
+            } };
+        }
+        if (x.target.kind == .shell and std.mem.eql(u8, c.Registry.canonicalName(tool), "Bash")) {
+            const profile: c.ShellProfile = if (x.e.shell_profile) |sp|
+                try sp.resolve(sp.ptr, a, x.target.kind.shell.cwd)
+            else
+                .{};
+            if (try bash.checkBashClamp(a, x.target.kind.shell.command, profile, tc.bash_command_clamp)) |msg| {
+                return .{ .deny = .{ .kind = .other, .message = msg } };
+            }
+        }
+    }
+    return null;
+}
+
+fn constraintDenyMatches(rule: []const u8, name: []const u8) bool {
+    const open = std.mem.findScalar(u8, rule, '(');
+    const rule_tool = if (open != null and std.mem.endsWith(u8, rule, ")")) rule[0..open.?] else rule;
+    const denied = c.Registry.canonicalName(rule_tool);
+    if (std.mem.eql(u8, denied, c.Registry.canonicalName(name))) return true;
+    if (!std.mem.startsWith(u8, name, "mcp__") or !std.mem.startsWith(u8, denied, "mcp__")) return false;
+    if (std.mem.eql(u8, denied, "mcp__*") or std.mem.eql(u8, denied, "mcp__*__*")) return true;
+    const rest = denied["mcp__".len..];
+    const server = if (std.mem.endsWith(u8, rest, "__*")) rest[0 .. rest.len - "__*".len] else if (std.mem.find(u8, rest, "__") == null) rest else return false;
+    if (server.len == 0) return false;
+    const name_rest = name["mcp__".len..];
+    return std.mem.startsWith(u8, name_rest, server) and std.mem.startsWith(u8, name_rest[server.len..], "__");
+}
+
 /// What the kind of tool says, before tool-level rules and the mode.
 fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.Decision {
     const io = x.e.rt.io;
     const w = try s.workspace(a, x.scope.workspace);
     if (x.mode == .plan) {
         if (std.mem.eql(u8, x.target.tool, "Agent")) return .{ .deny = .{ .kind = .mode, .message = plan_agent_deny_text } };
+        if (std.mem.eql(u8, x.target.tool, "Workflow")) return .{ .deny = .{ .kind = .mode, .message = plan_workflow_deny_text } };
         if (std.mem.startsWith(u8, x.target.tool, "mcp__") and !x.target.read_only) return .{ .deny = .{ .kind = .mode, .message = plan_mcp_deny_text } };
     }
     switch (x.target.kind) {
@@ -690,8 +750,14 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
             if (content) |text| {
                 for ([_]c.RuleBehavior{ .deny, .ask, .allow }) |b| for (s.list(b)) |r| {
                     const pattern = r.content orelse continue;
-                    // Types of agents are written in any case, without patterns.
-                    const fits = if (std.mem.eql(u8, x.target.tool, "Agent")) std.ascii.eqlIgnoreCase(pattern, text) else rules.matchContent(pattern, text, .{});
+                    // Types of agents are written in any case, without patterns;
+                    // Workflow rules match content literally (QC workflow-checker.ts).
+                    const fits = if (std.mem.eql(u8, x.target.tool, "Agent"))
+                        std.ascii.eqlIgnoreCase(pattern, text)
+                    else if (std.mem.eql(u8, x.target.tool, "Workflow"))
+                        std.mem.eql(u8, pattern, text)
+                    else
+                        rules.matchContent(pattern, text, .{});
                     if (!rules.toolMatches(r.tool, x.target.tool) or !fits) continue;
                     const message = try std.fmt.allocPrint(a, "{s} is covered by a {s} rule: {s}", .{ x.target.tool, r.source.wireName(), r.text });
                     return switch (b) {
@@ -703,8 +769,12 @@ fn toolDecision(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.D
             }
             if (x.target.default == .allow) return .{ .allow = .{} };
             const suggestions: []const c.PermissionUpdate = if (x.target.no_suggestions) &.{} else blk: {
+                const rule_text = if (std.mem.eql(u8, x.target.tool, "Workflow"))
+                    (if (content) |ct| try std.fmt.allocPrint(a, "Workflow({s})", .{ct}) else break :blk &.{})
+                else
+                    x.target.tool;
                 const list = try a.alloc(c.PermissionUpdate, 1);
-                list[0] = .{ .add_rules = .{ .rules = try a.dupe([]const u8, &.{x.target.tool}), .behavior = .allow, .destination = .local } };
+                list[0] = .{ .add_rules = .{ .rules = try a.dupe([]const u8, &.{rule_text}), .behavior = .allow, .destination = .local } };
                 break :blk list;
             };
             const message = x.target.ask_message orelse try std.fmt.allocPrint(a, "Allow {s}?", .{x.target.tool});
@@ -723,6 +793,7 @@ fn stillDenied(a: Allocator, x: *Check, s: *const Snapshot) Allocator.Error!c.De
     const w = try s.workspace(a, x.scope.workspace);
     if (x.mode == .plan) {
         if (std.mem.eql(u8, x.target.tool, "Agent")) return .{ .deny = .{ .kind = .mode, .message = plan_agent_deny_text } };
+        if (std.mem.eql(u8, x.target.tool, "Workflow")) return .{ .deny = .{ .kind = .mode, .message = plan_workflow_deny_text } };
         if (std.mem.startsWith(u8, x.target.tool, "mcp__") and !x.target.read_only) return .{ .deny = .{ .kind = .mode, .message = plan_mcp_deny_text } };
     }
     const reason: ?c.Reason = switch (x.target.kind) {

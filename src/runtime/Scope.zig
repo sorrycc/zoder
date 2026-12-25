@@ -30,6 +30,14 @@ pub const Options = struct {
     /// null: what the parent uses now. Copied.
     inherited: ?*const c.Selection = null,
     lineage: []const *const anyopaque = &.{},
+    /// Per-scope tools not registered in the shared Registry.
+    extra_tools: []const c.Tool = &.{},
+    /// Execution-local narrowing enforced by the permission engine.
+    tool_constraints: c.ToolConstraints = .{},
+    /// Suppresses Bash `run_in_background` and foreground-timeout auto-backgrounding.
+    disable_shell_auto_background: bool = false,
+    /// Optional explicit parent cancel token (overrides default parent/root wiring).
+    external_cancel: ?*const c.Cancel = null,
 };
 
 pub const default_max_turns = 1000;
@@ -53,7 +61,7 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
         const roots = try dupeList(a, cwd, opts.add_dirs);
         break :blk .{ .root = cwd, .project_root = cwd, .write_roots = roots, .read_roots = roots };
     };
-    const token_parent = if (opts.parent != null and !opts.background) &opts.parent.?.cancel else &rt.root_cancel;
+    const token_parent = opts.external_cancel orelse if (opts.parent != null and !opts.background) &opts.parent.?.cancel else &rt.root_cancel;
     s.* = .{
         .rt = rt,
         .arena = undefined,
@@ -69,6 +77,12 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
         .effort = try dupeOptional(a, opts.effort),
         .temperature = opts.temperature,
         .lineage = try a.dupe(*const anyopaque, opts.lineage),
+        .extra_tools = try a.dupe(c.Tool, opts.extra_tools),
+        .tool_constraints = .{
+            .disallowed_tools = try dupeList(a, null, opts.tool_constraints.disallowed_tools),
+            .bash_command_clamp = try dupeList(a, null, opts.tool_constraints.bash_command_clamp),
+        },
+        .disable_shell_auto_background = opts.disable_shell_auto_background,
         .inherited = if (opts.inherited) |x| try x.clone(a) else if (opts.parent) |p| (if (p.selection) |x| try x.clone(a) else if (p.inherited) |x| try x.clone(a) else null) else null,
         .max_turns = opts.max_turns,
         .cwd = cwd,

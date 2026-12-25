@@ -50,6 +50,10 @@ pub const Options = struct {
     /// Keys of servers of the session that it names or shares. Their tools
     /// come on top of the listed ones.
     servers: []const []const u8 = &.{},
+    /// Extra per-scope tool names (not in the shared Registry) to include.
+    extra_names: []const []const u8 = &.{},
+    /// Additional execution-local disallowed tool patterns (e.g. workflow agent constraints).
+    extra_disallowed: []const []const u8 = &.{},
 };
 
 pub const Built = union(enum) {
@@ -92,7 +96,7 @@ pub fn build(a: Allocator, options: Options) error{ OutOfMemory, NotPrivate }!Bu
         if (refuses(&o, name)) try deny.append(a, name) else hidden = hidden or isHidden(&o, name);
     }
     if (hidden) try allow.appendSlice(a, &mcp_entries);
-    const view = try o.parent.derive(o.registry, a, .{ .add = o.private, .allow = allow.items, .deny = deny.items, .deny_agent_types = types.items });
+    const view = try o.parent.derive(o.registry, a, .{ .add = o.private, .extra = o.extra_names, .allow = allow.items, .deny = deny.items, .deny_agent_types = types.items });
     if (builtin.refusal(d, view)) |text| return .{ .bad = text };
     if (view.names.len == 0) return .{ .bad = try std.fmt.allocPrint(a, "Agent type '{s}' is unavailable because its resolved tool set is empty.", .{d.name}) };
     return .{ .ok = .{ .view = view, .ignored = ignored.items } };
@@ -188,6 +192,11 @@ fn takenAway(o: *const Options, name: []const u8) bool {
             var it = std.mem.splitScalar(u8, list, ',');
             while (it.next()) |t| if (std.mem.eql(u8, util.trimSpace(t), "*")) return true;
         };
+    }
+    for (o.extra_disallowed) |entry| {
+        const open = std.mem.findScalar(u8, entry, '(');
+        const tool_only = if (open != null and std.mem.endsWith(u8, entry, ")")) entry[0..open.?] else entry;
+        if (std.mem.eql(u8, tool_only, "*") or matches(o, tool_only, name)) return true;
     }
     return false;
 }

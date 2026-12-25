@@ -167,6 +167,20 @@ pub const Agents = struct {
     /// From what the parent has now. `private` are tools of its own servers,
     /// `named` the keys of servers of the session that it asked for.
     pub fn toolsFor(s: *Agents, a: Allocator, d: *const Definition, parent: *const c.Scope, background: bool, private: []const []const u8, named: []const []const u8) Allocator.Error!toolset.Built {
+        return s.toolsForWithExtras(a, d, parent, background, private, named, &.{}, &.{});
+    }
+
+    pub fn toolsForWithExtras(
+        s: *Agents,
+        a: Allocator,
+        d: *const Definition,
+        parent: *const c.Scope,
+        background: bool,
+        private: []const []const u8,
+        named: []const []const u8,
+        extra_names: []const []const u8,
+        extra_disallowed: []const []const u8,
+    ) Allocator.Error!toolset.Built {
         var allowed_private: std.ArrayList([]const u8) = .empty;
         for (private) |name| {
             const lookup = if (s.tools.find(name)) |t| (if (mcp_tools.bound(t)) |x| x.qualified else name) else name;
@@ -175,6 +189,8 @@ pub const Agents = struct {
         return toolset.build(a, .{
             .private = allowed_private.items,
             .servers = named,
+            .extra_names = extra_names,
+            .extra_disallowed = extra_disallowed,
             .definition = d,
             .parent = parent.tools,
             .registry = s.tools,
@@ -412,15 +428,45 @@ fn modelText(a: Allocator, o: *const Outcome) Allocator.Error![]const u8 {
 
 // ---- launch -----------------------------------------------------------------
 
+pub const QueryEvent = union(enum) {
+    activity,
+    assistant_tool_uses: []const []const u8,
+    user_tool_results: []const []const u8,
+};
+
+pub const ProgressCont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, tool_name: []const u8, summary: ?[]const u8, tool_uses: u32) void,
+};
+
+pub const QueryEventCont = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, event: QueryEvent) void,
+};
+
+/// Live cancellation handle returned for unregistered (e.g. workflow) subagents.
+pub const CancelHandle = struct {
+    ctx: ?*anyopaque = null,
+    interrupt_fn: ?*const fn (*anyopaque) void = null,
+
+    pub fn interrupt(self: CancelHandle) void {
+        if (self.ctx) |ctx| if (self.interrupt_fn) |f| f(ctx);
+    }
+};
+
 pub const LaunchOptions = struct {
     parent: *c.Scope,
-    /// Lives as long as the registry.
+    /// Lives as long as the registry, unless `clone_definition` is true.
     definition: *const Definition,
+    /// Clone `definition` strings into the child arena (for ephemeral workflow definitions).
+    clone_definition: bool = false,
     prompt: []const u8,
     description: []const u8,
     tool_use_id: ?[]const u8,
     /// "" for the model of the parent.
     model_key: []const u8 = "",
+    /// Optional per-call reasoning effort override (wins over `definition.effort`).
+    effort: ?[]const u8 = null,
     slot: ?Tasks.Slot = null,
     /// It gets a worktree of its own, or fails.
     worktree: bool = false,
@@ -435,6 +481,22 @@ pub const LaunchOptions = struct {
     earlier: ?*Earlier = null,
     /// null for the directory of the parent.
     cwd: ?[]const u8 = null,
+    /// Per-scope additional tools not registered globally (e.g. `StructuredOutput`).
+    extra_tools: []const c.Tool = &.{},
+    /// Execution-local tool restrictions enforced at toolset and permission layers.
+    tool_constraints: c.ToolConstraints = .{},
+    /// Explicit parent cancel token (e.g. workflow attempt cancel).
+    external_cancel: ?*const c.Cancel = null,
+    /// False for workflow agents: no `local_agent` task registration or main-session notification.
+    register_task: bool = true,
+    /// True for workflow agents: prevents Bash `run_in_background` and auto-backgrounding.
+    disable_shell_auto_background: bool = false,
+    /// Optional live tool progress callback.
+    on_progress: ?ProgressCont = null,
+    /// Optional query event callback (for workflow stall tracking).
+    on_query_event: ?QueryEventCont = null,
+    /// If non-null, receives a live handle that can interrupt the child immediately.
+    handle_out: ?*CancelHandle = null,
 };
 
 /// The agent runs a skill for the one that called it: nothing is announced, it
@@ -546,10 +608,25 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         .started_ms = util.monoMs(s.rt.io),
         .created_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds(),
         .svc = s.svc.*,
-        .cancel = .{ .parent = if (o.background) &s.rt.root_cancel else &o.parent.cancel },
+        .cancel = .{ .parent = o.external_cancel orelse if (o.background) &s.rt.root_cancel else &o.parent.cancel },
         .wants_home = o.worktree,
         .fork = o.fork,
+        .effort_override = if (o.effort) |e| try a.dupe(u8, e) else null,
+        .extra_tools = try a.dupe(c.Tool, o.extra_tools),
+        .tool_constraints = .{
+            .disallowed_tools = try dupeAll(a, o.tool_constraints.disallowed_tools),
+            .bash_command_clamp = try dupeAll(a, o.tool_constraints.bash_command_clamp),
+        },
+        .register_task = o.register_task,
+        .disable_shell_auto_background = o.disable_shell_auto_background,
+        .on_progress = o.on_progress,
+        .on_query_event = o.on_query_event,
     };
+    if (o.clone_definition) {
+        const own = try cloneDefinition(a, o.definition);
+        x.d = own;
+        x.registered = own;
+    }
     if (o.parent.selection orelse if (o.parent.inherited) |*i| i else null) |i| x.inherited = try i.clone(a);
     if (o.fork) |f| {
         x.task_id = x.agent_id;
@@ -570,40 +647,42 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
     }
     x.key = try std.fmt.allocPrint(a, "a-{s}", .{x.agent_id});
     x.svc.output = .{ .ptr = x, .emit = Child.emit };
-    const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try s.toolsFor(a, o.definition, o.parent, o.background, &.{}, &.{})) {
-        .ok => |b| b.view.names,
-        .bad => null, // `begin` tells
-    };
-    x.task = try s.tasks.register(.{
-        .key = x.key,
-        .public_id = &x.task_id,
-        .kind = .local_agent,
-        .owner_agent_id = o.parent.agent_id,
-        .tool_use_id = x.tool_use_id,
-        .description = x.description,
-        .output_path = x.output_path,
-        .backgrounded = o.background,
-        .silent = o.fork != null,
-        .started_ms = x.created_ms,
-        .agent = .{
-            .agent_id = &x.agent_id,
-            .resumed = x.resumed,
-            .tools = tools,
-            .name = if (o.earlier) |e| e.name else o.definition.name,
-            .agent_type = o.definition.name,
-            .model_key = if (x.model_key.len > 0) x.model_key else o.parent.modelKey(),
-            .prompt = x.prompt,
-            .cwd = x.cwd,
-            // Also when it ends before `livesHere`: a later run must not
-            // go on anywhere else.
-            .home = if (o.home) |h| h.w.rec.path else null,
-        },
-        .stop_ctx = x,
-        .stop_fn = Child.stop,
-        .scope = o.parent,
-    });
-    // From here on `end` cleans up.
-    x.run = x.task.run;
+    if (o.register_task) {
+        const tools: ?[]const []const u8 = if (o.earlier == null) null else switch (try s.toolsFor(a, o.definition, o.parent, o.background, &.{}, &.{})) {
+            .ok => |b| b.view.names,
+            .bad => null, // `begin` tells
+        };
+        x.task = try s.tasks.register(.{
+            .key = x.key,
+            .public_id = &x.task_id,
+            .kind = .local_agent,
+            .owner_agent_id = o.parent.agent_id,
+            .tool_use_id = x.tool_use_id,
+            .description = x.description,
+            .output_path = x.output_path,
+            .backgrounded = o.background,
+            .silent = o.fork != null,
+            .started_ms = x.created_ms,
+            .agent = .{
+                .agent_id = &x.agent_id,
+                .resumed = x.resumed,
+                .tools = tools,
+                .name = if (o.earlier) |e| e.name else o.definition.name,
+                .agent_type = o.definition.name,
+                .model_key = if (x.model_key.len > 0) x.model_key else o.parent.modelKey(),
+                .prompt = x.prompt,
+                .cwd = x.cwd,
+                // Also when it ends before `livesHere`: a later run must not
+                // go on anywhere else.
+                .home = if (o.home) |h| h.w.rec.path else null,
+            },
+            .stop_ctx = x,
+            .stop_fn = Child.stop,
+            .scope = o.parent,
+        });
+        // From here on `end` cleans up.
+        x.run = x.task.?.run;
+    }
     if (o.earlier) |e| {
         x.entries = e.entries;
         x.recovery = e.recovery;
@@ -612,8 +691,38 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
     x.slot = o.slot;
     x.home = o.home;
     x.arena = arena;
+    if (o.handle_out) |h| {
+        h.* = .{ .ctx = x, .interrupt_fn = Child.interruptFromHandle };
+    }
     o.parent.retain();
     x.begin() catch x.failStart("Out of memory");
+}
+
+fn cloneDefinition(a: Allocator, d: *const Definition) Allocator.Error!*const Definition {
+    const own = try a.create(Definition);
+    own.* = .{
+        .name = try a.dupe(u8, d.name),
+        .description = try a.dupe(u8, d.description),
+        .prompt = try a.dupe(u8, d.prompt),
+        .tools = if (d.tools) |list| try dupeAll(a, list) else null,
+        .disallowed_tools = try dupeAll(a, d.disallowed_tools),
+        .model = if (d.model) |m| try a.dupe(u8, m) else null,
+        .effort = d.effort,
+        .permission_mode = if (d.permission_mode) |pm| try a.dupe(u8, pm) else null,
+        .max_turns = d.max_turns,
+        .timeout_minutes = d.timeout_minutes,
+        .temperature = d.temperature,
+        .skills = try dupeAll(a, d.skills),
+        .mcp_servers = try json.clone(a, d.mcp_servers),
+        .hooks = try json.clone(a, d.hooks),
+        .background = d.background,
+        .worktree = d.worktree,
+        .memory = d.memory,
+        .bare = d.bare,
+        .source = d.source,
+        .location = try a.dupe(u8, d.location),
+    };
+    return own;
 }
 
 /// `Bash(git *)` gives the agent Bash. What it may do there is in the rights.
@@ -670,8 +779,8 @@ const Child = struct {
     task_id: [17]u8,
     key: []const u8 = "",
     run: u64 = 0,
-    /// Valid until it settled.
-    task: *Tasks.Task = undefined,
+    /// Valid until it settled; null when `register_task == false`.
+    task: ?*Tasks.Task = null,
     output_path: []const u8 = "",
     transcript_path: []const u8 = "",
     started_ms: i64,
@@ -683,6 +792,13 @@ const Child = struct {
     /// What the parent used for the call; it may be somewhere else soon.
     inherited: ?c.Selection = null,
     fork: ?Fork,
+    effort_override: ?[]const u8 = null,
+    extra_tools: []const c.Tool = &.{},
+    tool_constraints: c.ToolConstraints = .{},
+    register_task: bool = true,
+    disable_shell_auto_background: bool = false,
+    on_progress: ?ProgressCont = null,
+    on_query_event: ?QueryEventCont = null,
     wants_home: bool,
     /// While it has it. `tree` is what remains to be said about it.
     home: ?*Home = null,
@@ -741,11 +857,16 @@ const Child = struct {
         cast(ptr).interrupt();
     }
 
+    fn interruptFromHandle(ptr: *anyopaque) void {
+        cast(ptr).interrupt();
+    }
+
     /// Also takes back what it asked the host: nobody else would end that wait.
     fn interrupt(x: *Child) void {
         x.cancel.set();
         // Their continuations run soon then.
         if (x.acquiring > 0) x.releaseServers();
+        x.s.tasks.stopOwnedShells(&x.agent_id);
         const scope = x.scope orelse return;
         scope.cancel.set();
         if (x.s.executor.asker) |asker| asker.withdrawScope(asker.ptr, scope);
@@ -764,8 +885,8 @@ const Child = struct {
                 break :blk m.mode;
             },
         };
-        if (x.fork == null) try x.save(.running, null, .{ .ctx = x, .func = saved });
-        if (!x.resumed) try x.saveMeta();
+        if (x.register_task and x.fork == null) try x.save(.running, null, .{ .ctx = x, .func = saved });
+        if (x.register_task and !x.resumed) try x.saveMeta();
         if (d.timeout_minutes) |n| x.timer = try s.rt.after(@as(u64, n) * 60_000, .{ .ctx = x, .func = expired });
         // Whoever waits for the start should not wait for git as well.
         if (x.started != null) return s.rt.spawn(.{ .ctx = x, .func = linked }, linkFirst, x);
@@ -819,8 +940,8 @@ const Child = struct {
         const w = &x.home.?.w;
         x.cwd = try a.dupe(u8, w.cwd);
         x.tree = .{ .path = try a.dupe(u8, w.rec.path), .branch = try a.dupe(u8, w.branch()) };
-        try x.s.tasks.moveIn(x.task, w.rec.path, w.cwd);
-        if (!x.resumed) try x.saveMeta();
+        if (x.task) |t| try x.s.tasks.moveIn(t, w.rec.path, w.cwd);
+        if (x.register_task and !x.resumed) try x.saveMeta();
         if (x.cancel.requested()) return x.canceled();
         try x.connect();
     }
@@ -914,6 +1035,9 @@ const Child = struct {
             .bad => |why| return x.failStart(why),
             .ok => |b| b,
         };
+        if (x.tool_constraints.bash_command_clamp.len > 0 and !tools.view.contains("Bash")) {
+            return x.failStart("agent() opts.bashCommandClamp cannot bind: the resolved tool pool has no Bash. Drop the clamp or the Bash deny. Spawn refused.");
+        }
         for (tools.ignored) |entry| s.warnOnce("Agent type '{s}': \"{s}\" in disallowedTools has no effect. Only whole tools and Agent(<type>) can be taken away.", .{ d.name, entry });
         var workspace: ?c.Workspace = null;
         if (x.home) |home| {
@@ -930,7 +1054,7 @@ const Child = struct {
         x.scope = try Scope.create(s.rt, .{
             .session_id = x.parent.session_id,
             .model_key = x.model_key,
-            .effort = (if (x.fork) |f| f.effort else null) orelse if (d.effort) |e| @tagName(e) else null,
+            .effort = x.effort_override orelse (if (x.fork) |f| f.effort else null) orelse if (d.effort) |e| @tagName(e) else null,
             .temperature = d.temperature,
             .max_turns = d.max_turns,
             .cwd = x.cwd,
@@ -944,7 +1068,34 @@ const Child = struct {
             .workspace = workspace,
             .inherited = if (x.inherited) |*i| i else null,
             .lineage = lineage.items,
+            .extra_tools = x.extra_tools,
+            .tool_constraints = x.tool_constraints,
+            .disable_shell_auto_background = x.disable_shell_auto_background,
+            .external_cancel = if (!x.register_task) &x.cancel else null,
         });
+        if (!x.register_task and x.tool_use_id != null) {
+            // Matching QC `run-agent.ts` (`registerTask: false`, `emitSdkSideEvents: true`):
+            // emit `system/task_started` with the effective tool list (sorted).
+            var tool_names: std.ArrayList([]const u8) = .empty;
+            try tool_names.appendSlice(a, tools.view.names);
+            std.mem.sort([]const u8, tool_names.items, {}, struct {
+                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.order(u8, lhs, rhs) == .lt;
+                }
+            }.lessThan);
+            const ev = json.object(a, .{
+                .type = "system",
+                .subtype = "task_started",
+                .task_id = &x.task_id,
+                .tool_use_id = x.tool_use_id,
+                .description = x.description,
+                .task_type = "local_agent",
+                .subagent_type = x.d.name,
+                .prompt = x.prompt,
+                .tools = tool_names.items,
+            }) catch null;
+            if (ev) |v| s.svc.output.emit(s.svc.output.ptr, x.parent, .{ .system = v });
+        }
         if (x.home) |home| try home.follow(x.scope.?);
         if (x.background) x.keepTools();
         x.shared_has_instructions = s.has_instructions;
@@ -975,7 +1126,7 @@ const Child = struct {
         const path = x.ready.output_path orelse return;
         if (std.mem.eql(u8, path, x.output_path)) return;
         x.output_path = path;
-        x.s.tasks.redirect(x.task, path);
+        if (x.task) |t| x.s.tasks.redirect(t, path);
     }
 
     fn tellStarted(x: *Child) void {
@@ -990,7 +1141,9 @@ const Child = struct {
         const got: McpManager.Acquired = if (x.has_servers) try s.mcp.acquired(&x.agent_id, a) else .{};
         // Some of its servers can be the same as those of the session.
         const named = try std.mem.concat(a, []const u8, &.{ x.named_servers, got.session_servers });
-        const built = try s.toolsFor(a, x.d, x.parent, x.background, got.tool_names, named);
+        const extra_names = try a.alloc([]const u8, x.extra_tools.len);
+        for (extra_names, x.extra_tools) |*dst, et| dst.* = et.spec.name;
+        const built = try s.toolsForWithExtras(a, x.d, x.parent, x.background, got.tool_names, named, extra_names, x.tool_constraints.disallowed_tools);
         x.generation = s.tools.generation();
         x.parent_tools = x.parent.tools;
         return built;
@@ -1138,7 +1291,8 @@ const Child = struct {
             error.InvalidId => unreachable, // made by `newAgentId`
         };
         x.side.?.onTrouble(.{ .ctx = x, .func = trouble });
-        const system = try prompt.agentSystem(a, s.registry.texts.prompt(x.d, scope.tools, s.tools));
+        const system_text = if (!x.register_task) x.d.prompt else s.registry.texts.prompt(x.d, scope.tools, s.tools);
+        const system = try prompt.agentSystem(a, system_text);
         x.compactor = .{
             .rt = s.rt,
             .svc = &x.svc,
@@ -1189,7 +1343,9 @@ const Child = struct {
         const s = x.s;
         const scope = x.scope.?;
         const messages = try x.arena.allocator().dupe(c.PendingInput, &.{.{ .message = .{ .role = .user, .blocks = blocks } }});
-        x.svc.output.emit(x, scope, .{ .user = .{ .block = task, .uuid = ids.newUuid(s.rt.io), .timestamp_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds() } });
+        if (x.register_task) {
+            x.svc.output.emit(x, scope, .{ .user = .{ .block = task, .uuid = ids.newUuid(s.rt.io), .timestamp_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds() } });
+        }
         Turn.start(s.rt, &x.svc, scope, x.side.?.log(), .{
             .user = messages,
             .system = system,
@@ -1292,15 +1448,40 @@ const Child = struct {
         switch (f) {
             .assistant => |m| {
                 const block = m.message.blocks[m.block_index];
+                if (x.on_query_event) |cb| {
+                    if (block == .tool_use) {
+                        const ids_slice = [_][]const u8{block.tool_use.id};
+                        cb.func(cb.ctx, .{ .assistant_tool_uses = &ids_slice });
+                    } else {
+                        cb.func(cb.ctx, .activity);
+                    }
+                }
                 if (block != .tool_use) {
-                    if (s.forward_text) out.emit(out.ptr, scope, f);
+                    if (x.register_task and s.forward_text) out.emit(out.ptr, scope, f);
                     return;
                 }
-                out.emit(out.ptr, scope, f);
+                if (x.register_task) out.emit(out.ptr, scope, f);
                 x.progress(block.tool_use.name, block.tool_use.input);
             },
-            .synthetic => if (s.forward_text) out.emit(out.ptr, scope, f),
-            .user, .stream_event => out.emit(out.ptr, scope, f),
+            .synthetic => {
+                if (x.on_query_event) |cb| cb.func(cb.ctx, .activity);
+                if (x.register_task and s.forward_text) out.emit(out.ptr, scope, f);
+            },
+            .user => |u| {
+                if (x.on_query_event) |cb| {
+                    if (u.block == .tool_result) {
+                        const ids_slice = [_][]const u8{u.block.tool_result.tool_use_id};
+                        cb.func(cb.ctx, .{ .user_tool_results = &ids_slice });
+                    } else {
+                        cb.func(cb.ctx, .activity);
+                    }
+                }
+                if (x.register_task) out.emit(out.ptr, scope, f);
+            },
+            .stream_event => {
+                if (x.on_query_event) |cb| cb.func(cb.ctx, .activity);
+                if (x.register_task) out.emit(out.ptr, scope, f);
+            },
             // Retries and compactions stay between the agent and its model.
             .api_retry, .system => {},
             .init, .user_replay, .result, .raw => unreachable, // of the session only
@@ -1312,7 +1493,21 @@ const Child = struct {
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer arena.deinit();
         const what = if (s.tools.find(name)) |t| activity.describe(arena.allocator(), .{ .home = s.home, .skills = s.skills }, x.scope.?, t, input) catch null else null;
-        s.tasks.progress(x.task, name, what);
+        if (x.task) |t| {
+            s.tasks.progress(t, name, what);
+        } else if (!x.register_task and x.tool_use_id != null) {
+            const ev = json.object(arena.allocator(), .{
+                .type = "system",
+                .subtype = "task_progress",
+                .task_id = &x.task_id,
+                .tool_use_id = x.tool_use_id,
+                .description = what orelse x.description,
+                .last_tool_name = name,
+                .subagent_type = x.d.name,
+            }) catch null;
+            if (ev) |v| s.svc.output.emit(s.svc.output.ptr, x.parent, .{ .system = v });
+        }
+        if (x.on_progress) |cb| cb.func(cb.ctx, name, what, if (x.scope) |sc| sc.tool_uses else 0);
     }
 
     // ---- the end ------------------------------------------------------------
@@ -1337,7 +1532,9 @@ const Child = struct {
     /// By its task id, or together with what it belongs to. An interrupted
     /// parent does not concern an agent in the background.
     fn stopped(x: *const Child) bool {
-        return x.task.stop_reason != null or if (x.background) x.s.rt.root_cancel.requested() else x.parent.cancel.requested();
+        if (x.task) |t| if (t.stop_reason != null) return true;
+        if (!x.register_task) return x.cancel.requested();
+        return if (x.background) x.s.rt.root_cancel.requested() else x.parent.cancel.requested();
     }
 
     fn turnDone(ctx: *anyopaque, _: *Runtime, r: *const c.TurnResult) void {
@@ -1345,9 +1542,9 @@ const Child = struct {
         const s = x.s;
         const a = x.arena.allocator();
         if (r.note.len > 0) s.warn.func(s.warn.ptr, r.note);
-        // As in QC, no result counts what agents in the background and skills
-        // of their own use.
-        if (s.used) |u| if (x.fork == null and !inBackground(x.scope.?)) u.func(u.ptr, &r.usage);
+        // As in QC, no result counts what agents in the background, workflow
+        // agents, and skills of their own use.
+        if (s.used) |u| if (x.register_task and x.fork == null and !inBackground(x.scope.?)) u.func(u.ptr, &r.usage);
         switch (r.outcome) {
             .aborted => return x.canceled(),
             .end_turn, .max_turns => {
@@ -1459,7 +1656,7 @@ const Child = struct {
 
     fn record(x: *Child) void {
         // It has no record, but what `saveMeta` was given still needs `x`.
-        if (x.fork != null) return x.s.recorder.barrier(.{ .ctx = x, .func = over }) catch x.finish();
+        if (!x.register_task or x.fork != null) return x.s.recorder.barrier(.{ .ctx = x, .func = over }) catch x.finish();
         const killed = if (x.background) x.stopped() else x.terminate == .aborted;
         const text = std.fmt.allocPrint(x.arena.allocator(), "Agent \"{s}\" {s}", .{
             if (util.trimSpace(x.description).len > 0) x.description else x.d.name,
@@ -1506,26 +1703,28 @@ const Child = struct {
         // A refused question that stops only the agent is a failure of its own.
         const killed = x.terminate == .aborted and x.stopped();
         // Stopped after the record of its end was written.
-        if (x.background and x.fork == null and x.task.status == .killed) x.save(.cancelled, null, .{}) catch {};
+        if (x.register_task and x.background and x.fork == null) if (x.task) |t| if (t.status == .killed) x.save(.cancelled, null, .{}) catch {};
         const messages = s.tasks.inbox.takeKind(&x.agent_id, .messages, x.arena.allocator()) catch &.{};
         const waiting = x.parking and !x.stopped() and s.tasks.waitsForShell(&x.agent_id);
         if (!waiting) s.tasks.inbox.purge(&x.agent_id);
-        const mine = !killed and x.task.status == .running and !s.tasks.closing;
+        const mine = x.register_task and !killed and (if (x.task) |t| t.status == .running else false) and !s.tasks.closing;
         const full: ?[]const u8 = if (x.background and (o.terminate == .goal or o.terminate == .max_turns)) modelText(x.arena.allocator(), &o) catch null else null;
-        _ = s.tasks.settle(x.key, x.run, .{
-            .waiting_for_shell = waiting,
-            .status = if (killed) .killed else switch (x.terminate) {
-                .goal, .max_turns => .completed,
-                else => .failed,
-            },
-            // As in a tool result, only the error counts then.
-            .result = full orelse if (x.background) x.error_text else x.final_text orelse x.error_text,
-            .max_turns = if (x.terminate == .max_turns) x.d.max_turns else null,
-            .usage = .{ .tokens = o.tokens, .tool_uses = o.tool_uses, .duration_ms = o.duration_ms },
-            .worktree_path = if (o.worktree) |w| w.path else null,
-            .worktree_branch = if (o.worktree) |w| w.branch else null,
-            .note = o.note,
-        });
+        if (x.register_task) {
+            _ = s.tasks.settle(x.key, x.run, .{
+                .waiting_for_shell = waiting,
+                .status = if (killed) .killed else switch (x.terminate) {
+                    .goal, .max_turns => .completed,
+                    else => .failed,
+                },
+                // As in a tool result, only the error counts then.
+                .result = full orelse if (x.background) x.error_text else x.final_text orelse x.error_text,
+                .max_turns = if (x.terminate == .max_turns) x.d.max_turns else null,
+                .usage = .{ .tokens = o.tokens, .tool_uses = o.tool_uses, .duration_ms = o.duration_ms },
+                .worktree_path = if (o.worktree) |w| w.path else null,
+                .worktree_branch = if (o.worktree) |w| w.branch else null,
+                .note = o.note,
+            });
+        }
         if (x.slot) |*slot| slot.release();
         x.releaseServers();
         s.hooks.clearScoped(&x.agent_id);

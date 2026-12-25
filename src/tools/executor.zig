@@ -172,7 +172,7 @@ const BatchRun = struct {
 
     fn concurrent(run: *BatchRun, i: usize) bool {
         const x = &run.calls[i];
-        x.tool = run.findTool(x.call.name) orelse return true; // fails immediately
+        x.tool = run.findTool(x.call.scope, x.call.name) orelse return true; // fails immediately
         if (x.problem() != null) return true; // so does this
         return x.tool.?.vtable.traits(x.tool.?.ptr, x.call).concurrency_safe;
     }
@@ -185,9 +185,16 @@ const BatchRun = struct {
         return tool.vtable.traits(tool.ptr, x.call).unlimited;
     }
 
-    fn findTool(run: *BatchRun, name: []const u8) ?*const c.Tool {
+    fn findTool(run: *BatchRun, scope: *const c.Scope, name: []const u8) ?*const c.Tool {
         const canonical = c.Registry.canonicalName(name);
         if (!run.batch.view.contains(canonical)) return null;
+        for (scope.extra_tools) |et| {
+            if (std.mem.eql(u8, et.spec.name, canonical)) {
+                const own = run.batch.arena.create(c.Tool) catch return null;
+                own.* = et;
+                return own;
+            }
+        }
         // A copy: MCP servers come and go while calls run.
         const own = run.batch.arena.create(c.Tool) catch return null;
         own.* = (run.e.registry.find(canonical) orelse return null).*;
@@ -244,7 +251,7 @@ const CallRun = struct {
         const call = x.call;
         if (call.cancel.requested() or x.run.stopped) return x.fail(canceled_text);
         if (x.repeated()) return x.stopTurn();
-        x.tool = x.run.findTool(call.name) orelse return x.notFound();
+        x.tool = x.run.findTool(call.scope, call.name) orelse return x.notFound();
         if (x.problem()) |p| return x.failProblem(p);
         const h = x.run.e.hooks;
         h.fire(h.ptr, call.scope, .PreToolUse, x.hookInput(.{}), .{ .ctx = x, .func = afterPreHook });
@@ -957,6 +964,7 @@ const CallRun = struct {
         };
         var final = result;
         final.hook_stop = x.hook_stop;
+        if (final.ends_turn) x.run.stopped = true;
         if (x.approval) |ap| final.approval = ap;
         if (x.reminders.items.len > 0 and !x.call.cancel.requested()) final.followup = x.withReminders(result.followup) catch result.followup;
         x.run.batch.results[x.index] = final;

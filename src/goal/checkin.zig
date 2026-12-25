@@ -33,7 +33,7 @@ pub fn collectWaitingTasks(a: Allocator, tasks: *const Tasks) Allocator.Error![]
         if (e.superseded) continue;
         const x = &e.task;
         if (x.status != .running or x.silent) continue;
-        if (x.kind != .local_bash and x.kind != .local_agent) continue;
+        if (x.kind != .local_bash and x.kind != .local_agent and x.kind != .local_workflow) continue;
         try out.append(a, .{
             .public_id = x.public_id,
             .kind = x.kind,
@@ -472,8 +472,28 @@ test "goal checkin: collectWaitingTasks includes foreground running tasks and ex
     });
     _ = tasks.settle("b-done", 1, .{ .status = .completed, .exit_code = 0 });
 
+    // Running workflow -> waiting (matches QC getGoalWaitingTasks).
+    _ = try tasks.register(.{
+        .key = "wf-112233445566",
+        .public_id = "wf-112233445566",
+        .kind = .local_workflow,
+        .owner_agent_id = null,
+        .tool_use_id = "t5",
+        .description = "running workflow",
+        .output_path = "",
+        .backgrounded = true,
+        .silent = false,
+        .started_ms = 500,
+        .workflow = .{ .run_id = "wf_112233445566", .workflow_name = "flow" },
+        .stop_ctx = &dummy,
+        .stop_fn = Noop.stop,
+        .scope = scope,
+    });
+
     const waiting = try collectWaitingTasks(a, &tasks);
-    try testing.expectEqual(@as(usize, 2), waiting.len);
+    try testing.expectEqual(@as(usize, 3), waiting.len);
     try testing.expectEqualStrings("b1", waiting[0].public_id);
     try testing.expectEqualStrings("afg", waiting[1].public_id);
+    try testing.expectEqualStrings("wf-112233445566", waiting[2].public_id);
+    try testing.expectEqual(Tasks.Kind.local_workflow, waiting[2].kind);
 }

@@ -1374,3 +1374,134 @@ test "monitor permissions: tool-scoped rules, read-only, file denies, plan mode 
         try testing.expectEqualStrings("deny", seen.got);
     }
 }
+
+test "permission engine: Workflow rules, plan mode, disallowedTools, and bashCommandClamp" {
+    const testing = std.testing;
+    var t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp: SystemTmp = try .init();
+    defer tmp.deinit();
+    const root = try a.dupe(u8, tmp.path());
+    const ws = try std.fs.path.join(a, &.{ root, "P" });
+    try tmp.dir.createDirPath(testing.io, "P");
+
+    const cfg = try json.parse(a, "{}");
+    const layers: std.EnumArray(settings_mod.Layer, json.Value) = .initFill(json.emptyObject());
+
+    // Plan mode denies Workflow even with an allow rule.
+    {
+        const engine = try Engine.init(t.rt, .{
+            .settings = .{ .merged = cfg, .layers = layers, .expanded = layers, .warnings = &.{} },
+            .home = root,
+            .data = .{ .root = root, .project = root },
+            .config_dir_name = ".qoder",
+            .allowed = &.{"Workflow"},
+            .mode = .plan,
+        });
+        defer engine.deinit();
+        const view: c.ToolView = .{};
+        const scope = try Scope.create(t.rt, .{ .session_id = "s", .cwd = ws, .tools = &view });
+        defer scope.release();
+        var call: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Workflow", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen: World.Seen = .{ .a = a };
+        engine.check(&call, .{ .tool = "Workflow", .kind = .none, .default = .ask, .fillable = false, .no_suggestions = true }, .none, null, .{ .ctx = &seen, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen.done);
+        try testing.expectEqualStrings("deny", seen.got);
+    }
+
+    // Bare `Workflow` allow rule does NOT fill workflow.no_rule.ask (QC workflow-checker.ts).
+    {
+        const engine = try Engine.init(t.rt, .{
+            .settings = .{ .merged = cfg, .layers = layers, .expanded = layers, .warnings = &.{} },
+            .home = root,
+            .data = .{ .root = root, .project = root },
+            .config_dir_name = ".qoder",
+            .allowed = &.{"Workflow"},
+            .mode = .default,
+        });
+        defer engine.deinit();
+        const view: c.ToolView = .{};
+        const scope = try Scope.create(t.rt, .{ .session_id = "s", .cwd = ws, .tools = &view });
+        defer scope.release();
+        var call: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Workflow", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen: World.Seen = .{ .a = a };
+        engine.check(&call, .{ .tool = "Workflow", .kind = .none, .default = .ask, .fillable = false, .no_suggestions = true }, .none, null, .{ .ctx = &seen, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen.done);
+        try testing.expectEqualStrings("ask", seen.got);
+    }
+
+    // Per-scope disallowedTools and bashCommandClamp override even bypassPermissions.
+    {
+        const engine = try Engine.init(t.rt, .{
+            .settings = .{ .merged = cfg, .layers = layers, .expanded = layers, .warnings = &.{} },
+            .home = root,
+            .data = .{ .root = root, .project = root },
+            .config_dir_name = ".qoder",
+            .mode = .bypass_permissions,
+        });
+        defer engine.deinit();
+        const view: c.ToolView = .{};
+        const scope = try Scope.create(t.rt, .{
+            .session_id = "s",
+            .cwd = ws,
+            .tools = &view,
+            .tool_constraints = .{
+                .disallowed_tools = &.{ "Write", "mcp__db__*" },
+                .bash_command_clamp = &.{"Bash(git status*)"},
+            },
+        });
+        defer scope.release();
+
+        // Write denied by disallowedTools.
+        var call1: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Write", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen1: World.Seen = .{ .a = a };
+        engine.check(&call1, .{ .tool = "Write", .kind = .{ .write_path = ws } }, .none, null, .{ .ctx = &seen1, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen1.done);
+        try testing.expectEqualStrings("deny", seen1.got);
+
+        // mcp_call targeting mcp__db__query denied by disallowedTools.
+        var call2: c.ToolCall = .{ .scope = scope, .id = "2", .name = "mcp_call", .input = try json.parse(a, "{\"toolName\":\"mcp__db__query\"}"), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen2: World.Seen = .{ .a = a };
+        engine.check(&call2, .{ .tool = "mcp_call", .kind = .none, .default = .allow }, .none, null, .{ .ctx = &seen2, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen2.done);
+        try testing.expectEqualStrings("deny", seen2.got);
+
+        // Matching Bash command allowed.
+        var call3: c.ToolCall = .{ .scope = scope, .id = "3", .name = "Bash", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen3: World.Seen = .{ .a = a };
+        engine.check(&call3, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "git status --short", .cwd = ws } } }, .none, null, .{ .ctx = &seen3, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen3.done);
+        try testing.expectEqualStrings("allow", seen3.got);
+
+        // Unmatched Bash command denied by clamp.
+        var call4: c.ToolCall = .{ .scope = scope, .id = "4", .name = "Bash", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen4: World.Seen = .{ .a = a };
+        engine.check(&call4, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "rm -rf /tmp/x", .cwd = ws } } }, .none, null, .{ .ctx = &seen4, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen4.done);
+        try testing.expectEqualStrings("deny", seen4.got);
+
+        // Compound command where second segment doesn't match denied by clamp.
+        var call5: c.ToolCall = .{ .scope = scope, .id = "5", .name = "Bash", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen5: World.Seen = .{ .a = a };
+        engine.check(&call5, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "git status && echo oops", .cwd = ws } } }, .none, null, .{ .ctx = &seen5, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen5.done);
+        try testing.expectEqualStrings("deny", seen5.got);
+
+        // Unsafe env assignment prefix cannot bypass bashCommandClamp (security).
+        var call6: c.ToolCall = .{ .scope = scope, .id = "6", .name = "Bash", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen6: World.Seen = .{ .a = a };
+        engine.check(&call6, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "LD_PRELOAD=/tmp/evil.so git status", .cwd = ws } } }, .none, null, .{ .ctx = &seen6, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen6.done);
+        try testing.expectEqualStrings("deny", seen6.got);
+
+        // Safe env assignment prefix still allowed under bashCommandClamp.
+        var call7: c.ToolCall = .{ .scope = scope, .id = "7", .name = "Bash", .input = json.emptyObject(), .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen7: World.Seen = .{ .a = a };
+        engine.check(&call7, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "CI=1 git status", .cwd = ws } } }, .none, null, .{ .ctx = &seen7, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen7.done);
+        try testing.expectEqualStrings("allow", seen7.got);
+    }
+}

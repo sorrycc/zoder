@@ -967,3 +967,87 @@ test "subagent: tools.exclude removes tools, Agent(type), and private MCP tools"
     try holds(got[1].text, "runner-done");
     try w.deinit();
 }
+
+test "stress: workflow with many agents stopped mid-run" {
+    if (!testing.environ.containsUnemptyConstant(stress_env)) return error.SkipZigTest;
+    const workflow_tool = @import("../workflow/tool.zig");
+    var w: World = undefined;
+    const wf_script =
+        \\export const meta = { name: 'stress-stop', description: 'many agents stopped mid-run' };
+        \\const items = Array.from({ length: 24 }, (_, i) => i);
+        \\return await parallel(items.map((i) => () => agent('slow-wf-' + i, { label: 'w' + i })));
+    ;
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+    const wf_input = try json.stringify(sa, try json.object(sa, .{ .script = wf_script }));
+    const launch_reply = try std.fmt.allocPrint(
+        sa,
+        "{{\"method\":\"generateContentStream\",\"response\":[{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"Workflow\",\"args\":{s}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}}}]}}\n{s}",
+        .{ wf_input, say("launched") },
+    );
+
+    try w.init(launch_reply);
+    var wf_host: workflow_tool.Host = .{
+        .rt = w.t.rt,
+        .agents = &w.agents,
+        .tasks = &w.tasks,
+        .env = w.t.env,
+        .config_dir_name = ".qoder",
+        .warn = .{ .ptr = &w, .func = World.warn },
+    };
+    errdefer wf_host.deinit();
+    const a = w.arena.allocator();
+    try w.tools.setOwned(.builtin, &.{
+        try w.agents.tool(a),
+        try wf_host.tool(a),
+        try w.bash.tool(a),
+    });
+    w.scope.tools = try c.ToolView.mainView(a, &w.tools, .{});
+
+    // Each workflow agent runs a sleep shell command, keeping them active until stopped.
+    for (0..24) |i| {
+        const key = try std.fmt.allocPrint(a, "slow-wf-{d}", .{i});
+        const cmd = try std.fmt.allocPrint(a, "sleep 30 # {s}", .{w.tmp.path()});
+        const args_json = try json.stringify(a, try json.object(a, .{ .command = cmd }));
+        const route_reply = try std.fmt.allocPrint(
+            a,
+            "{{\"method\":\"generateContentStream\",\"response\":[{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"Bash\",\"args\":{s}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}}}]}}\n{s}",
+            .{ args_json, say("never") },
+        );
+        try w.fake.route(a, key, route_reply);
+    }
+
+    const files_before = openFiles();
+    // Run the turn that launches the workflow.
+    const msgs = try a.dupe(c.PendingInput, &.{.{ .message = .{ .role = .user, .blocks = &.{.{ .text = .{ .text = "start" } }} } }});
+    try Turn.start(w.t.rt, &w.svc, w.scope, w.log.log(), .{
+        .user = msgs,
+        .on_done = .{ .ctx = &w, .func = World.turnDone },
+    });
+    w.t.rt.pumpUntil(&w.done);
+
+    // Wait briefly so several workflow agents start executing while others queue in the semaphore.
+    const wait_until = util.monoMs(testing.io) + 250;
+    while (util.monoMs(testing.io) < wait_until) {
+        const id = try w.t.rt.after(20, .{});
+        w.t.rt.pumpOnce();
+        w.t.rt.cancelTimer(id);
+    }
+    try testing.expect(w.tasks.running() > 0);
+    // Workflow agents must not take Agent tool slots.
+    try testing.expectEqual(@as(u32, 0), w.tasks.slots);
+
+    // Stop all workflows mid-run and wait for everything to settle.
+    w.tasks.stopWorkflows(.task_stop);
+    try w.settle();
+    try testing.expectEqual(@as(usize, 0), w.tasks.running());
+    try testing.expectEqual(@as(usize, 0), wf_host.active.items.len);
+    // Verify no leaked child processes remain.
+    const found = try std.process.run(a, testing.io, .{ .argv = &.{ "/usr/bin/pgrep", "-f", w.tmp.path() } });
+    try testing.expectEqualStrings("", found.stdout);
+    // Verify file descriptors did not grow unboundedly.
+    try testing.expect(openFiles() <= files_before + 4);
+    wf_host.deinit();
+    try w.deinit();
+}

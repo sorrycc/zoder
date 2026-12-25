@@ -16,7 +16,7 @@ const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 
 /** Lazy MCP meta-tools whose definitions are compared whenever zoder sends them. */
 const MCP_META_TOOLS = new Set(['mcp_list', 'mcp_get', 'mcp_call']);
 /** Tools that both sides have; the list of agents names those one must not use. */
-const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CreateGoal', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'GetGoal', 'Glob', 'Grep', 'Monitor', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'UpdateGoal', 'WebFetch', 'Write']);
+const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CreateGoal', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'GetGoal', 'Glob', 'Grep', 'Monitor', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'UpdateGoal', 'WebFetch', 'Workflow', 'Write']);
 
 export interface Paths {
   cwd: string;
@@ -53,6 +53,9 @@ const OWN_FILES: [RegExp, string][] = [
   [/\[Running scheduled task \([^)]+\)\]/g, '[Running scheduled task (<ts>)]'],
   // Goal IDs and wall-clock timestamps / seconds vary per run.
   [/\b\d{13}-[0-9a-f]{6}\b/g, '<goal-id>'],
+  // Workflow run IDs and task IDs vary per run.
+  [/\bwf_[0-9a-f-]{12}\b/g, '<wf-run>'],
+  [/\bwf-[0-9a-f-]{12}\b/g, '<wf-task>'],
   [/"current_time":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z"/g, '"current_time":"<time>"'],
   [/current time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, 'current time: <time>'],
   [/"time_used_seconds":\d+/g, '"time_used_seconds":0'],

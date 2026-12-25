@@ -591,9 +591,11 @@ const App = struct {
         agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
         agents.messages = agents.sessions and q.send_message.enabled(app.env);
         agents.lean = q.ToolHost.isLeanPrompt(app.env);
+        var workflow_host: q.workflow_tool.Host = undefined;
         var background: q.background = undefined;
         var builtin: std.ArrayList(q.contracts.Tool) = .empty;
         if (agents.messages) try builtin.append(a, try q.send_message.tool(a, &background));
+        if (q.workflow_tool.isEnabled(app.env)) try builtin.append(a, try workflow_host.tool(a));
         try builtin.appendSlice(a, &.{
             try agents.tool(a),
             try skill_tool.tool(a),
@@ -853,6 +855,18 @@ const App = struct {
             .warn = .{ .ptr = app, .func = warnText },
         };
         defer if (!app.leave_now) agents.deinit();
+        workflow_host = .{
+            .rt = rt,
+            .agents = &agents,
+            .tasks = &tasks,
+            .env = app.env,
+            .config_dir_name = plan.paths.dir_name,
+            .transcript_path = if (args.no_session_persistence) null else try plan.data.transcript(a, choice.id),
+            .warn = .{ .ptr = app, .func = warnText },
+            .test_stall_ms = if (test_tools) (std.fmt.parseInt(u64, q.util.getenv(app.env, "ZODER_TEST_WORKFLOW_STALL_MS"), 10) catch null) else null,
+            .spec_base = workflow_host.spec_base,
+        };
+        defer if (!app.leave_now) workflow_host.deinit();
         skill_tool.fork = q.fork.runner(&agents);
         background.init(&agents, scope);
         defer if (!app.leave_now) background.deinit();
