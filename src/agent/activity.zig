@@ -25,7 +25,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
     var in = try json.clone(a, given);
     if (try schema.validate(a, tool.spec.input_schema, &in) != null) return null;
     if (tool.vtable.hook_context != null) return if (std.mem.startsWith(u8, tool.spec.name, "mcp__")) try json.stringifyOpts(a, in, .{ .sort_keys = false }) else null;
-    const Known = enum { Read, Write, Edit, NotebookEdit, Bash, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch };
+    const Known = enum { Read, Write, Edit, NotebookEdit, Bash, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch, CronCreate, CronDelete, CronList, ScheduleWakeup };
     const root = scope.workspace.root;
     switch (std.meta.stringToEnum(Known, tool.spec.name) orelse return null) {
         .Read, .Write => return try shorten(a, try relative(a, root, try absolute(a, o, scope, json.str(in, "file_path")))),
@@ -73,6 +73,19 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
         .WebFetch => {
             if (try url_mod.parse(a, json.str(in, "url"))) |p| return try std.fmt.allocPrint(a, "Fetching content from {s}", .{p.host});
             return "Fetching content from URL";
+        },
+        .CronCreate => return try std.fmt.allocPrint(a, "Scheduling cron job: \"{s}\" — {s}", .{ json.str(in, "cron"), json.str(in, "prompt") }),
+        .CronDelete => return try std.fmt.allocPrint(a, "Cancelling cron job: {s}", .{json.str(in, "id")}),
+        .CronList => return "Listing all scheduled cron jobs",
+        .ScheduleWakeup => {
+            if (json.boolean(in, "stop")) return "Stopping the loop";
+            const delay = json.get(in, "delaySeconds") orelse .null;
+            const secs = switch (delay) {
+                .integer => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
+                .float => |f| try std.fmt.allocPrint(a, "{d}", .{f}),
+                else => "undefined",
+            };
+            return try std.fmt.allocPrint(a, "Scheduling wakeup in {s}s: {s}", .{ secs, json.str(in, "reason") });
         },
     }
 }

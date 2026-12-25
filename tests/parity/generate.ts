@@ -94,7 +94,7 @@ async function tools() {
     const found = interactive.find((t) => t.name === planTool);
     if (found) sent.push(found);
   }
-  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'Edit', 'EnterPlanMode', 'ExitPlanMode', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
+  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'ExitPlanMode', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

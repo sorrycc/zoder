@@ -262,6 +262,7 @@ pub const ControlSession = struct {
         switch (e) {
             .end => {
                 s.input_ended = true;
+                if (s.session.o.cron) |cm| cm.stop();
                 s.closeChannel(.channel_closed);
             },
             .broken => |text| {
@@ -287,6 +288,7 @@ pub const ControlSession = struct {
     /// Ends the session: cancels the Turn and takes no more input.
     fn stop(s: *ControlSession) void {
         s.phase = .closing;
+        if (s.session.o.cron) |cm| cm.stop();
         s.closeChannel(.session_end);
         if (s.running) s.session.scope.cancel.set();
     }

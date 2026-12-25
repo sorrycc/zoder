@@ -235,6 +235,9 @@ pub fn deniedAgents(e: *const Engine, a: Allocator) Allocator.Error!DeniedAgents
 const exclude_class_aliases: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "AgentTool", "Agent" },
     .{ "ShellTool", "Bash" },
+    .{ "CronCreateTool", "CronCreate" },
+    .{ "CronDeleteTool", "CronDelete" },
+    .{ "CronListTool", "CronList" },
     .{ "EditTool", "Edit" },
     .{ "EnterPlanModeTool", "EnterPlanMode" },
     .{ "ExitPlanModeTool", "ExitPlanMode" },
@@ -242,6 +245,7 @@ const exclude_class_aliases: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "GrepTool", "Grep" },
     .{ "NotebookEditTool", "NotebookEdit" },
     .{ "ReadFileTool", "Read" },
+    .{ "ScheduleWakeupTool", "ScheduleWakeup" },
     .{ "SendMessageTool", "SendMessage" },
     .{ "ActivateSkillTool", "Skill" },
     .{ "TaskCreateTool", "TaskCreate" },

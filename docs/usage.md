@@ -23,8 +23,16 @@ unimplemented features fail with a message.
 
 Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
 `Bash`, `WebFetch`, `Skill`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`,
-`TaskStop`, `Agent`, and (with an SDK or `--permission-prompt-tool`)
-`EnterPlanMode` and `ExitPlanMode`.
+`TaskStop`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`,
+and (with an SDK or `--permission-prompt-tool`) `EnterPlanMode` and
+`ExitPlanMode`.
+
+`CronCreate`, `CronDelete`, `CronList`, and `ScheduleWakeup` run session-only
+timers in long-lived `--input-format stream-json` and Agent SDK sessions,
+starting a turn when idle and waiting while a turn is running. In plain `-p`
+mode (which exits when the turn finishes), `CronCreate` and `ScheduleWakeup`
+(other than `stop: true`) return an error instead of promising a timer that
+cannot fire. `durable: true` and `maxCredits` are refused with an error.
 
 ## Plan mode
 

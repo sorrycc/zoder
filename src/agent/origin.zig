@@ -43,7 +43,7 @@ const peer_footer_mid_turn = " After completing your current task, decide whethe
 
 pub fn wrap(a: Allocator, text: []const u8, origin: c.Item.Origin, o: Options) Allocator.Error![]const u8 {
     return switch (origin) {
-        .task_notification, .hook => std.mem.concat(a, u8, &.{ reminder_open, if (o.with_user) with_user_banner else alone_banner, try escapeClosing(a, text), reminder_close }),
+        .task_notification, .hook, .cron => std.mem.concat(a, u8, &.{ reminder_open, if (o.with_user) with_user_banner else alone_banner, try escapeClosing(a, text), reminder_close }),
         .coordinator => std.mem.concat(a, u8, &.{ coordinator_header, text, coordinator_footer }),
         .peer => std.mem.concat(a, u8, &.{ if (o.mid_turn) peer_header_mid_turn else peer_header, text, peer_notice, if (o.mid_turn) peer_footer_mid_turn else "" }),
     };

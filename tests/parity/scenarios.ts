@@ -3269,4 +3269,215 @@ PY`;
     exit: 0,
     requests: 2,
   },
+  // ---- CronCreate / CronDelete / CronList / ScheduleWakeup
+  {
+    name: 'cron-stream-basic',
+    args: streamIn,
+    stdin: user('schedule things'),
+    replies: [
+      use(['CronList', {}]),
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'check status' }]),
+      use(['CronCreate', { cron: '30 14 28 2 *', prompt: 'one time', recurring: false }]),
+      use(['CronCreate', { cron: '0 9 * * 1-5', prompt: 'daily standup', recurring: true, permanent: true }]),
+      use(['CronCreate', { cron: '0 9 1,15 * *', prompt: 'biweekly', expiresDays: 30, maxTurns: 3 }]),
+      use(['CronList', {}]),
+      use(['CronDelete', { id: 'missing1' }]),
+      use(['ScheduleWakeup', { delaySeconds: 10, reason: 'short poll', prompt: 'check again', maxTurns: 2 }]),
+      use(['ScheduleWakeup', { delaySeconds: 7200, reason: 'long poll', prompt: 'check later' }]),
+      use(['ScheduleWakeup', { delaySeconds: 120, reason: 'normal poll', prompt: 'check soon' }]),
+      use(['ScheduleWakeup', { stop: true }]),
+      use(['ScheduleWakeup', { stop: true }]),
+      say('done'),
+    ],
+    exit: 0,
+    requests: 13,
+  },
+  {
+    name: 'cron-validation-errors',
+    args: streamIn,
+    stdin: user('bad args'),
+    replies: [
+      use(['CronCreate', { cron: '', prompt: 'x' }]),
+      use(['CronCreate', { cron: '* * * * *', prompt: '   ' }]),
+      use(['CronCreate', { cron: 'not-a-cron', prompt: 'x' }]),
+      use(['CronCreate', { cron: '0 0 30 2 *', prompt: 'feb 30' }]),
+      use(['CronCreate', { cron: '* * * * *', prompt: 'x', permanent: true }]),
+      use(['CronCreate', { cron: '* * * * *', prompt: 'x', recurring: false, expiresDays: 5 }]),
+      use(['CronCreate', { cron: '* * * * *', prompt: 'x', expiresDays: 0 }]),
+      use(['CronCreate', { cron: '* * * * *', prompt: 'x', maxTurns: 0 }]),
+      use(['CronDelete', { id: '   ' }]),
+      use(['ScheduleWakeup', { reason: 'r', prompt: 'p' }]),
+      use(['ScheduleWakeup', { delaySeconds: 60, reason: '', prompt: 'p' }]),
+      use(['ScheduleWakeup', { delaySeconds: 60, reason: 'r', prompt: '  ' }]),
+      say('all rejected'),
+    ],
+    exit: 0,
+    requests: 13,
+  },
+  {
+    name: 'cron-plain-print-refused',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'try scheduling in plain -p'],
+    replies: [
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'ping' }]),
+      use(['ScheduleWakeup', { delaySeconds: 60, reason: 'wait', prompt: 'ping' }]),
+      use(['CronList', {}]),
+      use(['ScheduleWakeup', { stop: true }]),
+      say('noted'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const results = zig.stdout
+        .filter((f: any) => f.type === 'user')
+        .flatMap((f: any) => f.message?.content ?? []);
+      if (results.length !== 4) return [`expected 4 tool results, got ${results.length}`];
+      if (!results[0].is_error || !String(results[0].content).includes('plain -p mode')) {
+        errs.push(`expected plain -p error for CronCreate, got ${JSON.stringify(results[0])}`);
+      }
+      if (!results[1].is_error || !String(results[1].content).includes('plain -p mode')) {
+        errs.push(`expected plain -p error for ScheduleWakeup, got ${JSON.stringify(results[1])}`);
+      }
+      if (results[2].is_error || results[2].content !== 'No scheduled jobs.') {
+        errs.push(`expected empty CronList, got ${JSON.stringify(results[2])}`);
+      }
+      if (results[3].is_error || !String(results[3].content).includes('no pending wakeup')) {
+        errs.push(`expected stop ok, got ${JSON.stringify(results[3])}`);
+      }
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'cron-durable-and-max-credits-refused',
+    differs: ['stdout', 'request'],
+    args: streamIn,
+    stdin: user('try unsupported limits'),
+    replies: [
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'persist', durable: true }]),
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'capped', maxCredits: 10 }]),
+      use(['ScheduleWakeup', { delaySeconds: 60, reason: 'wait', prompt: 'capped', maxCredits: 5 }]),
+      use(['CronList', {}]),
+      say('done'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const results = zig.stdout
+        .filter((f: any) => f.type === 'user')
+        .flatMap((f: any) => f.message?.content ?? []);
+      if (results.length !== 4) return [`expected 4 tool results, got ${results.length}`];
+      if (!results[0].is_error || !String(results[0].content).includes('durable: true is not supported')) {
+        errs.push(`expected durable error, got ${JSON.stringify(results[0])}`);
+      }
+      if (!results[1].is_error || !String(results[1].content).includes('maxCredits is not supported')) {
+        errs.push(`expected CronCreate maxCredits error, got ${JSON.stringify(results[1])}`);
+      }
+      if (!results[2].is_error || !String(results[2].content).includes('maxCredits is not supported')) {
+        errs.push(`expected ScheduleWakeup maxCredits error, got ${JSON.stringify(results[2])}`);
+      }
+      if (results[3].is_error || results[3].content !== 'No scheduled jobs.') {
+        errs.push(`expected empty CronList, got ${JSON.stringify(results[3])}`);
+      }
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'cron-permissions-and-exclude',
+    args: [...streamIn, '--disallowed-tools', 'CronList'],
+    stdin: user('check rules'),
+    settings: {
+      permissions: { deny: ['CronCreate'], ask: ['CronDelete'] },
+      tools: { exclude: ['ScheduleWakeupTool'] },
+    },
+    replies: [
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'x' }]),
+      use(['CronDelete', { id: 'abc12345' }]),
+      use(['CronList', {}]),
+      use(['ScheduleWakeup', { delaySeconds: 60, reason: 'r', prompt: 'p' }]),
+      say('done'),
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'cron-tools-flag-excluded',
+    args: ['-p', 'hi', '--tools', 'Read'],
+    omitted: [' - Prefer dedicated tools over Bash', ' - Use TaskCreate, TaskGet, TaskUpdate, and TaskList', ' - Use the Agent tool', ' - For broad codebase exploration', ' - When the user types `/<skill-name>`'],
+    replies: [hello],
+    zigCheck: (zig) => {
+      const tools = zig.requests[0]?.body?.shared_tools ?? [];
+      return JSON.stringify(tools) === JSON.stringify(['Read']) ? [] : [`expected only Read, got ${JSON.stringify(tools)}`];
+    },
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'cron-hooks',
+    args: [...streamIn, '--include-hook-events'],
+    stdin: user('hooked'),
+    unordered: true,
+    differs: ['stderr'],
+    settings: hooks({
+      PreToolUse: [sh('python3 -c "import sys,json; d=json.load(sys.stdin); print(json.dumps({\'hookSpecificOutput\':{\'hookEventName\':\'PreToolUse\',\'permissionDecision\':\'deny\',\'permissionDecisionReason\':\'cron blocked\'}})) if d.get(\'tool_name\')==\'CronCreate\' else print(\'{}\')"')],
+      PostToolUse: [sh('python3 -c "import sys,json; d=json.load(sys.stdin); print(\'saw:\' + d.get(\'tool_name\', \'\'))"')],
+    }),
+    replies: [
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'blocked' }]),
+      use(['ScheduleWakeup', { stop: true }]),
+      say('done'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'cron-subagents',
+    unordered: true,
+    args: streamIn,
+    stdin: user('delegate'),
+    replies: [
+      use(
+        agent('explore-check', { subagent_type: 'Explore' }),
+        agent('plan-check', { subagent_type: 'Plan' }),
+        agent('gp-fg-check', { subagent_type: 'general-purpose' }),
+        later('gp-bg-check', { subagent_type: 'general-purpose' }),
+      ),
+      say('waiting'),
+      say('all done'),
+    ],
+    agents: {
+      'explore-check': [say('explored')],
+      'plan-check': [say('planned')],
+      'gp-fg-check': [say('fg done')],
+      'gp-bg-check': [say('bg done')],
+    },
+    exit: 0,
+  },
+  {
+    name: 'cron-plan-mode',
+    differs: ['stdout', 'request'],
+    args: [...streamIn, '--permission-mode', 'plan'],
+    stdin: user('plan and schedule'),
+    replies: [
+      use(['CronCreate', { cron: '*/5 * * * *', prompt: 'check plan' }]),
+      use(['CronList', {}]),
+      use(['ScheduleWakeup', { delaySeconds: 60, reason: 'wait', prompt: 'recheck' }]),
+      use(['ScheduleWakeup', { stop: true }]),
+      say('planned'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const init = zig.stdout.find((f: any) => f.type === 'system' && f.subtype === 'init');
+      if (!init || init.permissionMode !== 'plan') errs.push(`expected init permissionMode=plan, got ${JSON.stringify(init?.permissionMode)}`);
+      const results = zig.stdout.filter((f: any) => f.type === 'user').flatMap((f: any) => f.message?.content ?? []);
+      if (results.length !== 4) return [`expected 4 tool results, got ${results.length}`];
+      for (const [i, r] of results.entries()) {
+        if (r.is_error) errs.push(`expected cron tool #${i} allowed in plan mode, got error: ${JSON.stringify(r)}`);
+      }
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
 ];

@@ -522,6 +522,9 @@ const App = struct {
         defer if (!app.leave_now) hooks.deinit();
         var task_tools: q.task_list.TaskTools = undefined;
         if (task_store_inst) |ts| task_tools = .{ .store = ts, .hooks = hooks.hooks() };
+        var cron_manager = q.cron_manager.Manager.init(rt, plan.cwd, plan.paths.dir_name, lines);
+        defer if (!app.leave_now) cron_manager.deinit();
+        var cron_tools: q.cron_tool.CronTools = .{ .manager = &cron_manager };
         var plan_state = try q.plan.PlanState.init(app.gpa, try plan.data.plansDir(a), q.plan.Phase4Variant.fromEnv(app.env));
         defer if (!app.leave_now) plan_state.deinit();
         try plan_state.restoreFromEntries(a, app.io, loaded.entries, choice.source != null);
@@ -544,6 +547,10 @@ const App = struct {
             try agents.tool(a),
             try skill_tool.tool(a),
             try bash.tool(a),
+            try cron_tools.createTool(a),
+            try cron_tools.deleteTool(a),
+            try cron_tools.listTool(a),
+            try cron_tools.wakeupTool(a),
             try q.edit_tool.tool(a, &host),
             try q.glob_tool.tool(a, &host),
             try q.grep_tool.tool(a, &host),
@@ -824,6 +831,7 @@ const App = struct {
             .store = &store,
             .tasks = &tasks,
             .task_store = task_store_inst,
+            .cron = &cron_manager,
             .resumed = loaded.entries.len > 0,
             .introduced = for (loaded.entries) |e| {
                 if (q.instructions.describesEnvironment(e.message)) break true;

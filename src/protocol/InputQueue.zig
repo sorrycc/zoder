@@ -126,7 +126,7 @@ pub fn mainInput(q: *InputQueue) c.MainInput {
 fn pushItem(ptr: *anyopaque, item: c.Item) error{ OutOfMemory, Full }!void {
     const q: *InputQueue = @ptrCast(@alignCast(ptr));
     const blocks = [_]types.Block{.{ .text = .{ .text = item.text } }};
-    switch (try q.push(.{ .blocks = &blocks, .origin = item.origin })) {
+    switch (try q.push(.{ .blocks = &blocks, .origin = item.origin, .priority = if (item.origin == .cron) .later else .next })) {
         .accepted => {},
         .duplicate => unreachable, // it has no id
         .full => return error.Full,

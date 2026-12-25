@@ -46,6 +46,7 @@ const mcp_names = @import("../mcp/names.zig");
 const mcp_prompts = @import("../mcp/prompts.zig");
 const mcp_tools = @import("../mcp/tools.zig");
 const ToolHost = @import("../tools/Host.zig");
+const CronManager = @import("../tools/cron/manager.zig").Manager;
 const task_store_mod = @import("../tools/task_store.zig");
 const task_list = @import("../tools/task_list.zig");
 const Catalog = @import("../skills/Catalog.zig");
@@ -95,6 +96,7 @@ pub const Options = struct {
     store: *Store,
     tasks: *Tasks,
     task_store: ?*const task_store_mod.TaskStore = null,
+    cron: ?*CronManager = null,
     resumed: bool = false,
     /// The conversation so far says where it takes place.
     introduced: bool = false,
@@ -185,6 +187,7 @@ pub const Session = struct {
     /// User-supplied or inherited custom session title, re-emitted at tail.
     custom_title: ?[]const u8 = null,
     turn_done: bool = false,
+    turn_running: bool = false,
     failed: bool = false,
     /// Nothing that happens later can succeed, such as a wrong key.
     hopeless: bool = false,
@@ -252,6 +255,10 @@ pub const Session = struct {
         s.compactor.retell = .{ .ptr = s, .func = retell };
         if (o.plan != null) o.engine.on_mode_change = .{ .ptr = s, .func = onModeChange };
         o.tasks.main_input = s.queue.mainInput();
+        if (o.cron) |cm| {
+            cm.is_busy = .{ .ptr = s, .func = cronBusy };
+            cm.deliver = .{ .ptr = s, .func = cronDeliver };
+        }
         o.agents.used = .{ .ptr = s, .func = agentUsed };
         s.showAgents(o.args.include_partial_messages, o.args.forward_subagent_text);
         o.store.onBroken(s, onBroken);
@@ -259,6 +266,11 @@ pub const Session = struct {
     }
 
     pub fn deinit(s: *Session) void {
+        if (s.o.cron) |cm| {
+            cm.stop();
+            cm.is_busy = null;
+            cm.deliver = null;
+        }
         s.o.engine.on_mode_change = null;
         s.o.tasks.main_input = null;
         s.o.agents.used = null;
@@ -295,6 +307,7 @@ pub const Session = struct {
             signals.install(s.rt);
             try d.run(d.ptr);
         } else if (s.o.args.input_format == .@"stream-json") try s.runLines() else try s.runText();
+        if (s.o.cron) |cm| cm.stop();
         try s.windDown();
         s.o.hooks.endBackground();
         try s.flushStore();
@@ -1240,7 +1253,23 @@ pub const Session = struct {
         main.push(main.ptr, .{ .target_agent_id = null, .text = text, .origin = .hook }) catch {};
     }
 
+    fn cronBusy(ptr: *anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        return s.turn_running or s.scope.busy;
+    }
+
+    fn cronDeliver(ptr: *anyopaque, text: []const u8) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        const main = s.o.tasks.main_input orelse return;
+        main.push(main.ptr, .{ .target_agent_id = null, .text = text, .origin = .cron }) catch {};
+    }
+
     fn runTurn(s: *Session, messages: []const c.PendingInput, overlay: ?c.QueryOverlay) error{OutOfMemory}!void {
+        s.turn_running = true;
+        defer {
+            s.turn_running = false;
+            if (!s.rt.root_cancel.requested() and !s.hopeless) if (s.o.cron) |cm| cm.poke();
+        }
         s.turn_done = false;
         Turn.start(s.rt, s.svc, s.scope, s.o.store.log(), .{
             .user = messages,
@@ -1508,7 +1537,7 @@ pub const Session = struct {
 
 fn kindOf(o: c.Item.Origin) c.InputKind {
     return switch (o) {
-        .task_notification, .hook => .@"task-notification",
+        .task_notification, .hook, .cron => .@"task-notification",
         .peer => |p| .{ .peer = p },
         .coordinator => unreachable, // the main conversation does not write to itself
     };
@@ -1529,6 +1558,7 @@ const LineSource = struct {
 
     fn onLine(r: *input.LineReader, x: input.LineReader.Received) void {
         const source: *LineSource = @fieldParentPtr("r", r);
+        if (x != .line) if (source.s.o.cron) |cm| cm.stop();
         source.s.current = x;
     }
 };

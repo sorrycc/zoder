@@ -604,6 +604,8 @@ pub const Item = struct {
         task_notification: TaskKind,
         /// A background hook wants the model to go on.
         hook,
+        /// A scheduled cron task or wakeup fired.
+        cron,
         /// The main conversation wrote to an agent.
         coordinator,
         /// Another agent wrote.

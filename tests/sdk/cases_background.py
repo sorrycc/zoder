@@ -159,6 +159,89 @@ def test_an_agent_goes_on_with_its_task_id(model):
             pass
 
 
+def test_cron_fires_when_idle_and_waits_while_busy(model):
+    env = {"ZODER_TEST_TOOLS": "1", "ZODER_TEST_CRON_FIRE_MS": "150"}
+    main = [
+        tools(("CronCreate", {"cron": "*/5 * * * *", "prompt": "check build", "maxTurns": 2})),
+        text("scheduled"),
+        text("fire-1"),
+        text("user-turn-done", delay=0.45),
+        text("fire-2"),
+        text("stopped-notice"),
+    ]
+    with Run(model, main, env=env) as s:
+        r0 = s.result()
+        equal((r0["result"], r0["is_error"]), ("scheduled", False))
+        # First cron fire starts a turn once idle.
+        r1 = s.result()
+        equal((r1["result"], r1["origin"]), ("fire-1", {"kind": "task-notification"}))
+        # Start a slow user turn; the 2nd fire becomes due during it and must wait until idle.
+        s.user("busy work")
+        r2 = s.result()
+        equal((r2["result"], r2.get("origin")), ("user-turn-done", None))
+        r3 = s.result()
+        equal((r3["result"], r3["origin"]), ("fire-2", {"kind": "task-notification"}))
+        # 3rd due tick hits maxTurns=2 and emits a budget-exhausted notice.
+        r4 = s.result()
+        equal((r4["result"], r4["origin"]), ("stopped-notice", {"kind": "task-notification"}))
+        req_msgs = s.requests()[-1]["body"]["messages"]
+        check(any("stopped: it used 2 of 2 turns" in str(m) for m in req_msgs), "missing maxTurns stop notice")
+
+
+def test_schedule_wakeup_sticky_max_turns_and_cron_delete(model):
+    import re
+    env = {"ZODER_TEST_TOOLS": "1", "ZODER_TEST_WAKEUP_MS": "120", "ZODER_TEST_CRON_FIRE_MS": "250"}
+    step = {"n": 0}
+
+    def script(body, number):
+        step["n"] += 1
+        n = step["n"]
+        if n == 1:
+            return tools(
+                ("CronCreate", {"cron": "*/5 * * * *", "prompt": "will cancel"}),
+                ("ScheduleWakeup", {"delaySeconds": 10, "reason": "poll", "prompt": "tick-one", "maxTurns": 2}),
+            )
+        if n == 2:
+            joined = str(body["messages"])
+            m = re.search(r"Scheduled recurring job ([0-9a-f]{8})", joined)
+            check(m is not None, "missing cron id in tool result")
+            return tools(("CronDelete", {"id": m.group(1)}))
+        if n == 3:
+            return tools(("CronList", {}))
+        if n == 4:
+            return text("armed")
+        if n == 5:
+            return tools(("ScheduleWakeup", {"delaySeconds": 9999, "reason": "poll2", "prompt": "tick-two"}))
+        if n == 6:
+            return text("wake-1")
+        if n == 7:
+            return tools(("ScheduleWakeup", {"delaySeconds": 120, "reason": "poll3", "prompt": "tick-three"}))
+        if n == 8:
+            return text("wake-2")
+        return text("loop-ended")
+
+    with Session(model, script, args=STDIO, env=env) as s:
+        s.init()
+        s.user("go")
+        r0 = s.result()
+        equal((r0["result"], r0["is_error"]), ("armed", False))
+        tool_results = [f for f in s.frames if f["type"] == "user" and any(b.get("type") == "tool_result" for b in f["message"]["content"])]
+        check(any("clamped to 60s" in str(f) for f in tool_results), "missing 60s clamp note")
+        check(any("Cancelled job " in str(f) for f in tool_results), "missing CronDelete confirmation")
+        check(any("No scheduled jobs." in str(f) for f in tool_results), "expected empty CronList after delete")
+        # Wakeup 1 fires and re-arms without maxTurns (sticky cap holds).
+        r1 = s.result()
+        equal((r1["result"], r1["origin"]), ("wake-1", {"kind": "task-notification"}))
+        # Wakeup 2 fires and re-arms again; 3rd firing hits sticky maxTurns=2.
+        r2 = s.result()
+        equal((r2["result"], r2["origin"]), ("wake-2", {"kind": "task-notification"}))
+        r3 = s.result()
+        equal((r3["result"], r3["origin"]), ("loop-ended", {"kind": "task-notification"}))
+        req_msgs = s.requests()[-1]["body"]["messages"]
+        check(any("Loop stopped: it used 2 of 2 turns" in str(m) for m in req_msgs), "missing wakeup maxTurns stop notice")
+        check(not any("will cancel" in str(m) and "[Running scheduled task" in str(m) for m in req_msgs), "deleted cron job still fired")
+
+
 def test_a_message_starts_a_new_task(model):
     main = [tools(later("look")), text("waiting"), tools(("SendMessage", {"to": "general-purpose", "summary": "more", "message": "go on"})), text("sent"), text("heard")]
     with Run(model, main, env=TEAMS, look=[text("found"), text("again")]) as s:

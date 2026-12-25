@@ -14,7 +14,7 @@ const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
 const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
 /** Tools that both sides have; the list of agents names those one must not use. */
-const SHARED_TOOLS = new Set(['Agent', 'Bash', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write']);
+const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write']);
 
 export interface Paths {
   cwd: string;
@@ -44,6 +44,12 @@ const OWN_FILES: [RegExp, string][] = [
   [/\n - Additional working directories: [^\n]*\/\.qoder\/worktrees\/[^\n]*/g, ''],
   [/(?:\n\n)?<system-reminder>\n# Environment update\n- Additional working directories added: [^\n]*\/\.qoder\/worktrees\/[^\n]*\n<\/system-reminder>\n?/g, ''],
   [/(?:\n\n| )(?:Note: the worktree starts from [^\n<]*|Do not add \.qoder\/worktrees\/ to Git\.)/g, ''],
+  // Random cron IDs and local clock values in scheduling tool results.
+  [/(Scheduled (?:recurring job|one-shot task) )[0-9a-f]{8}\b/g, '$1<cron-id>'],
+  [/(Cancelled job )[0-9a-f]{8}\b/g, '$1<cron-id>'],
+  [/(^|\n)[0-9a-f]{8}( — )/g, '$1<cron-id>$2'],
+  [/(Next wakeup scheduled for )\d{2}:\d{2}:\d{2}\b/g, '$1<hms>'],
+  [/\[Running scheduled task \([^)]+\)\]/g, '[Running scheduled task (<ts>)]'],
 ];
 /** Ids of background commands. */
 const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)| \(|$)/g;
