@@ -725,7 +725,7 @@
    "properties": {
     "task_id": {
      "type": "string",
-     "description": "The ID of the background task to stop. Agent-team teammates and named background agents are also accepted by agent ID or name."
+     "description": "The ID of the background task to stop."
     }
    },
    "required": [

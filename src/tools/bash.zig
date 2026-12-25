@@ -16,10 +16,14 @@ const paths = @import("../permission/paths.zig");
 const analyze = @import("../permission/shell/analyze.zig");
 const readonly = @import("../permission/shell/readonly.zig");
 const danger = @import("../permission/shell/danger.zig");
+const shell_check = @import("../permission/shell/check.zig");
 const Host = @import("Host.zig");
 const model_errors = @import("model_errors.zig");
 const spill = @import("spill.zig");
 const Process = @import("shell/process.zig");
+pub const ShellSnapshot = @import("shell/snapshot.zig");
+const file_reads = @import("shell/file_reads.zig");
+const stall = @import("shell/stall.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -71,13 +75,6 @@ pub fn resolveTimeouts(env: *const std.process.Environ.Map, single_shot_print: b
     };
 }
 
-const LoginPathCache = struct {
-    shell_env: []const u8,
-    home_env: []const u8,
-    path_env: ?[]const u8,
-    captured: []const u8,
-};
-
 pub const Bash = struct {
     host: *Host,
     tasks: *Tasks,
@@ -87,18 +84,48 @@ pub const Bash = struct {
     single_shot_print: bool = true,
     /// Terminate a command whose output file exceeds this size.
     max_output_bytes: u64 = Process.default_max_output_bytes,
+    /// Maximum bytes kept on disk when spilling oversized output (default 64 MiB).
+    max_saved_bytes: u64 = saved_bytes,
+    /// Background stall watchdog intervals (overridable under `ZODER_TEST_TOOLS=1`).
+    stall_check_interval_ms: u64 = stall.default_check_interval_ms,
+    stall_threshold_ms: u64 = stall.default_threshold_ms,
     /// What hooks want each command to have in its environment, as a script.
     session_env: ?struct { ctx: *anyopaque, script: *const fn (*anyopaque, session_id: []const u8) ?[]const u8 } = null,
-    /// Session-lived arena set by `tool()`, used to cache the login-shell PATH.
-    tool_arena: ?Allocator = null,
-    login_cache: ?LoginPathCache = null,
+    /// Shared login-shell snapshot cache (PATH, aliases, functions, options).
+    snapshot: ShellSnapshot = .{},
+
+    pub fn applyTestOverrides(b: *Bash, env: *const std.process.Environ.Map, test_tools: bool) void {
+        if (!test_tools) return;
+        if (envPositiveIntMs(env, "ZODER_TEST_BASH_STALL_CHECK_MS")) |v| b.stall_check_interval_ms = v;
+        if (envPositiveIntMs(env, "ZODER_TEST_BASH_STALL_THRESHOLD_MS")) |v| b.stall_threshold_ms = v;
+    }
+
+    pub fn deinit(b: *Bash) void {
+        b.snapshot.deinit(b.host.rt.io);
+    }
+
+    pub fn resolveSnapshot(b: *Bash, a: Allocator, cwd: []const u8) Allocator.Error!ShellSnapshot.Resolved {
+        return b.snapshot.resolve(b.host.rt.gpa, a, b.host.rt.io, b.host.rt.env, b.env, b.host.data.root, cwd);
+    }
+
+    pub fn shellProfileProvider(b: *Bash) @import("../permission/Engine.zig").ShellProfileProvider {
+        return .{
+            .ptr = b,
+            .resolve = resolveShellProfile,
+        };
+    }
+
+    fn resolveShellProfile(ptr: *anyopaque, a: Allocator, cwd: []const u8) Allocator.Error!c.ShellProfile {
+        const b: *Bash = @ptrCast(@alignCast(ptr));
+        const res = try b.resolveSnapshot(a, cwd);
+        return res.profile;
+    }
 
     pub fn timeouts(b: *const Bash) Timeouts {
         return resolveTimeouts(b.host.rt.env, b.single_shot_print);
     }
 
     pub fn tool(b: *Bash, arena: Allocator) Allocator.Error!c.Tool {
-        b.tool_arena = arena;
         var s = try Host.spec(arena, "Bash");
         const t = b.timeouts();
         const default_fg_changed = t.fg_default_ms != default_timeout_ms or t.fg_max_ms != max_timeout_ms;
@@ -137,9 +164,11 @@ const vtable: c.Tool.VTable = .{
     .run = run,
 };
 
-fn traits(_: *anyopaque, call: *const c.ToolCall) c.Traits {
-    const x = analyze.analyze(call.arena, json.str(call.input, "command")) catch return .{ .read_only = false, .concurrency_safe = false };
-    const safe = (readonly.check(call.arena, x) catch null) != null and !json.boolean(call.input, "run_in_background");
+fn traits(ptr: *anyopaque, call: *const c.ToolCall) c.Traits {
+    const b: *Bash = @ptrCast(@alignCast(ptr));
+    const profile = b.snapshot.cachedProfile(b.host.rt.io, call.arena) catch c.ShellProfile{};
+    const eff = shell_check.analyzeEffective(call.arena, json.str(call.input, "command"), profile) catch return .{ .read_only = false, .concurrency_safe = false };
+    const safe = (readonly.check(call.arena, eff.analysis) catch null) != null and !json.boolean(call.input, "run_in_background");
     return .{ .read_only = safe, .concurrency_safe = safe };
 }
 
@@ -257,20 +286,26 @@ const Run = struct {
     detachable: bool,
     /// Can leave processes behind, as after `cmd &`.
     leaves_children: bool,
-    /// Explains exit code 1.
+    /// Explains exit code 1 for foreground commands.
     exit_one: []const u8,
+    /// Explains exit code 1 for background commands (excluding `&&` chains).
+    bg_exit_one: []const u8,
+    /// True when the command invokes `cd`, `chdir`, `pushd`, or `popd`.
+    changes_dir: bool = false,
     shell: []const u8 = "",
     login_path: ?[]const u8 = null,
-    from_cache: bool = false,
-    cache_shell_env: []const u8 = "",
-    cache_home_env: []const u8 = "",
-    cache_path_env: ?[]const u8 = null,
+    snapshot_path: ?[]const u8 = null,
     process: ?*Process = null,
+    watchdog: ?*stall.Watchdog = null,
     task: bool = false,
     started: bool = false,
     text: []const u8 = "",
 
     fn destroy(r: *Run) void {
+        if (r.watchdog) |w| {
+            w.cancel();
+            r.watchdog = null;
+        }
         if (r.process) |p| p.destroy();
         r.scope.release();
         const gpa = r.rt.gpa;
@@ -324,25 +359,9 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
         .detachable = !background,
         .leaves_children = x.incomplete != null or x.base.background,
         .exit_one = expectedExitOne(x),
+        .bg_exit_one = expectedBackgroundExitOne(x),
+        .changes_dir = hasBackgroundDirectoryChange(x, command),
     };
-    const shell_env = util.getenv(rt.env, "SHELL");
-    const home_env = util.getenv(rt.env, "HOME");
-    const path_env = rt.env.get("PATH");
-    if (b.login_cache) |lc| {
-        const same_path = if (lc.path_env) |lp|
-            (if (path_env) |p| std.mem.eql(u8, lp, p) else false)
-        else
-            path_env == null;
-        if (std.mem.eql(u8, lc.shell_env, shell_env) and std.mem.eql(u8, lc.home_env, home_env) and same_path) {
-            r.login_path = try a.dupe(u8, lc.captured);
-            r.from_cache = true;
-        }
-    }
-    if (!r.from_cache) {
-        r.cache_shell_env = try a.dupe(u8, shell_env);
-        r.cache_home_env = try a.dupe(u8, home_env);
-        if (path_env) |p| r.cache_path_env = try a.dupe(u8, p);
-    }
     // After the last allocation above, which a copy would not know about, and
     // before `prepare` starts, which allocates here on another thread.
     r.arena = arena;
@@ -354,8 +373,27 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
 fn expectedExitOne(x: analyze.Analysis) []const u8 {
     if (x.incomplete != null or x.base.commands.len == 0) return "";
     const last = &x.base.commands[x.base.commands.len - 1];
+    return exitOneForSimple(x, last);
+}
+
+/// Like `expectedExitOne`, for background commands (QC `interpretBackgroundBashExitOne`):
+/// refuses `&&` chains (where an earlier command may have exited 1 without running
+/// the final command) and compound control-flow statements.
+fn expectedBackgroundExitOne(x: analyze.Analysis) []const u8 {
+    if (x.incomplete != null or x.base.segments.len == 0) return "";
+    const segs = x.base.segments;
+    const last_seg = segs[segs.len - 1];
+    const cmd_idx = last_seg.command orelse return "";
+    // Walk back across any pipeline (`a | b | grep x`) to find what preceded it.
+    var head = segs.len - 1;
+    while (head > 0 and segs[head].sep == .pipe) head -= 1;
+    if (segs[head].sep == .and_if) return "";
+    return exitOneForSimple(x, &x.base.commands[cmd_idx]);
+}
+
+fn exitOneForSimple(x: analyze.Analysis, target: *const analyze.Simple) []const u8 {
     const e = for (x.execs) |e| {
-        if (e.command.text.ptr == last.text.ptr and e.command.text.len == last.text.len) break e;
+        if (e.command.text.ptr == target.text.ptr and e.command.text.len == target.text.len) break e;
     } else return "";
     var name = e.name;
     if (std.mem.eql(u8, name, "git")) {
@@ -370,6 +408,45 @@ fn expectedExitOne(x: analyze.Analysis) []const u8 {
     return "";
 }
 
+/// Matches QC `hasBackgroundDirectoryChange`: checks whether a top-level
+/// command (or the first executable command inside a compound statement)
+/// invokes `cd`, `chdir`, `pushd`, or `popd`.
+fn hasBackgroundDirectoryChange(x: analyze.Analysis, command: []const u8) bool {
+    if (command.len > 10_000 or x.incomplete != null) return false;
+    for (x.base.segments) |seg| {
+        if (seg.command) |idx| {
+            if (simpleChangesDir(x.base.commands[idx])) return true;
+        } else {
+            const seg_start = @intFromPtr(seg.text.ptr);
+            const seg_end = seg_start + seg.text.len;
+            for (x.base.commands) |cmd| {
+                const cs = @intFromPtr(cmd.text.ptr);
+                if (cs >= seg_start and cs < seg_end) {
+                    if (simpleChangesDir(cmd)) return true;
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn simpleChangesDir(cmd: analyze.Simple) bool {
+    if (cmd.words.len == 0) return false;
+    var i = analyze.head(cmd.words) orelse return false;
+    while (i < cmd.words.len and cmd.words[i].literal()) {
+        const w = cmd.words[i].value;
+        if (std.mem.eql(u8, w, "command") or std.mem.eql(u8, w, "builtin") or std.mem.eql(u8, w, "noglob")) {
+            i += 1;
+            while (i < cmd.words.len and cmd.words[i].literal() and (std.mem.eql(u8, cmd.words[i].value, "-p") or std.mem.eql(u8, cmd.words[i].value, "--"))) i += 1;
+            continue;
+        }
+        break;
+    }
+    if (i >= cmd.words.len or !cmd.words[i].literal()) return false;
+    return analyze.oneOf(&.{ "cd", "chdir", "pushd", "popd" }, cmd.words[i].value);
+}
+
 // ---- start ------------------------------------------------------------------
 
 /// Worker: what the start needs from the file system.
@@ -382,113 +459,16 @@ fn prepare(_: Allocator, r: *Run) c.Runtime.Result {
         r.recovered = r.cwd;
         r.cwd = r.scope.workspace.root;
     }
-    r.shell = findShell(a, io, r.rt.env) catch return .{ .ok = false };
-    if (r.login_path == null and !isHiddenKey(r.b.env.hidden, "PATH")) {
-        r.login_path = captureLoginPath(a, io, r.shell, r.rt.env, r.b.env, r.b.host.data.root, r.cwd) catch null;
-    }
+    const resolved = r.b.resolveSnapshot(a, r.cwd) catch return .{ .ok = false };
+    r.shell = resolved.shell;
+    r.login_path = resolved.login_path;
+    r.snapshot_path = resolved.snapshot_path;
     return .{};
-}
-
-const login_probe_timeout_ms = 5_000;
-
-/// Captures `$PATH` after login shell initialization (`shell -c -l "source '<script>'"`),
-/// matching QC `ShellSnapshot.ts` (`24e89b7b9e`). Keeping argv single-line avoids
-/// corrupting `/proc/$$/cmdline` on Linux.
-fn captureLoginPath(
-    a: Allocator,
-    io: Io,
-    shell: []const u8,
-    base_env: *const std.process.Environ.Map,
-    env_opts: env_mod.Options,
-    data_root: []const u8,
-    cwd: []const u8,
-) Allocator.Error!?[]const u8 {
-    const name = util.basename(shell);
-    const is_zsh = std.mem.eql(u8, name, "zsh");
-    const is_bash = std.mem.eql(u8, name, "bash");
-    if (!is_zsh and !is_bash) return null;
-
-    var probe_opts = env_opts;
-    probe_opts.extra = &.{};
-    probe_opts.clean_git = false;
-    var probe_env = try env_mod.filter(a, base_env, probe_opts);
-    try probe_env.put("SHELL", shell);
-    try probe_env.put("GIT_EDITOR", "true");
-
-    const snap_dir = try std.fs.path.join(a, &.{ data_root, "shell-snapshots" });
-    Io.Dir.cwd().createDirPath(io, snap_dir) catch return null;
-    const tag = ids.newUuid(io);
-    const script_path = try std.fmt.allocPrint(a, "{s}/path-{s}.script", .{ snap_dir, &tag });
-    const out_path = try std.fmt.allocPrint(a, "{s}/path-{s}.out", .{ snap_dir, &tag });
-    defer Io.Dir.cwd().deleteFile(io, script_path) catch {};
-    defer Io.Dir.cwd().deleteFile(io, out_path) catch {};
-
-    var script_buf: std.ArrayList(u8) = .empty;
-    const home = probe_env.get("HOME") orelse "";
-    if (home.len > 0) {
-        const rc = try std.fs.path.join(a, &.{ home, if (is_zsh) ".zshrc" else ".bashrc" });
-        if (util.exists(io, rc)) {
-            try script_buf.print(a, "source {s} < /dev/null >/dev/null 2>&1\n", .{try quoted(a, rc)});
-        }
-    }
-    try script_buf.print(a, "builtin printf '%s' \"$PATH\" >| {s}\n", .{try quoted(a, out_path)});
-
-    {
-        const sf = Io.Dir.cwd().createFile(io, script_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return null;
-        defer sf.close(io);
-        sf.writeStreamingAll(io, script_buf.items) catch return null;
-    }
-
-    const spawn_cmd = try std.fmt.allocPrint(a, "source {s}", .{try quoted(a, script_path)});
-    var ch = child.start(a, .{
-        .argv = &.{ shell, "-c", "-l", spawn_cmd },
-        .env = &probe_env,
-        .cwd = cwd,
-    }) catch return null;
-    defer ch.closeAll();
-    child.closeFd(&ch.stdin);
-
-    const start_ms = util.monoMs(io);
-    var timed_out = false;
-    var sink: [4096]u8 = undefined;
-    while (true) {
-        if (child.leaderGone(ch.pid)) break;
-        if (util.monoMs(io) - start_ms >= login_probe_timeout_ms) {
-            timed_out = true;
-            break;
-        }
-        _ = child.wait(&ch, false, 25);
-        for ([_]*child.Fd{ &ch.stdout, &ch.stderr }) |fd| {
-            if (fd.* < 0) continue;
-            switch (child.read(fd.*, &sink)) {
-                .bytes, .again => {},
-                .closed => child.closeFd(fd),
-            }
-        }
-        if (ch.stdout < 0 and ch.stderr < 0) std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
-    }
-    if (timed_out) {
-        child.killGroup(io, ch.pid, 0);
-        _ = child.reap(ch.pid);
-        return null;
-    }
-    const status = child.reap(ch.pid);
-    if (status.signal != null or status.code != 0) return null;
-    return util.readFile(a, io, out_path, 1 << 20);
 }
 
 /// `SHELL` when it is bash or zsh, else the first of them in the usual places.
 pub fn findShell(a: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]const u8 {
-    const own = util.getenv(env, "SHELL");
-    const name = util.basename(own);
-    const supported = own.len > 0 and own[0] == '/' and (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "zsh"));
-    if (supported) if (Io.Dir.cwd().access(io, own, .{ .execute = true })) |_| return own else |_| {};
-    const names: [2][]const u8 = if (supported and name[0] == 'b') .{ "bash", "zsh" } else .{ "zsh", "bash" };
-    for (names) |n| for ([_][]const u8{ "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin" }) |dir| {
-        const file = try std.fs.path.join(a, &.{ dir, n });
-        if (Io.Dir.cwd().access(io, file, .{ .execute = true })) |_| return file else |_| {}
-    };
-    return "/bin/sh";
+    return ShellSnapshot.findShell(a, io, env);
 }
 
 fn quoted(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
@@ -498,14 +478,21 @@ fn quoted(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
 /// The whole script. The command appears once, in single quotes.
 fn script(r: *Run, launch_env: *const LaunchEnv) Allocator.Error![]const u8 {
     // Nothing follows a background command.
-    return scriptFor(r.b, r.arena.allocator(), r.scope, r.shell, launch_env.host_path, launch_env.path, r.command, r.output, if (r.background) null else r.cwd_file);
+    return scriptForWithSnapshot(r.b, r.arena.allocator(), r.scope, r.shell, launch_env.host_path, launch_env.path, r.snapshot_path, r.command, r.output, if (r.background) null else r.cwd_file);
 }
 
 /// For `shell -c`. `cwd_file` gets the directory where the command ended.
 /// When `output` is non-null, truncates it first to drop startup output.
 pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, host_path: []const u8, effective_path: []const u8, command: []const u8, output: ?[]const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
+    return scriptForWithSnapshot(b, a, scope, shell, host_path, effective_path, null, command, output, cwd_file);
+}
+
+pub fn scriptForWithSnapshot(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, host_path: []const u8, effective_path: []const u8, snapshot_path: ?[]const u8, command: []const u8, output: ?[]const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
     const prefix = shell_prefix.resolve(scope.rt.env);
     var inner: std.ArrayList(u8) = .empty;
+    if (snapshot_path) |snap| {
+        try appendPart(a, &inner, try std.fmt.allocPrint(a, "{{ source {s} 2>/dev/null || true; }}", .{try quoted(a, snap)}));
+    }
     // Without a prefix, restore PATH explicitly: `zsh -c` still sources
     // `.zshenv`, and an unset PATH would otherwise fall back to the shell's
     // compiled-in default. With a prefix, the outer shell already exports
@@ -529,7 +516,7 @@ pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []c
     } else {
         const name = util.basename(shell);
         if (std.mem.startsWith(u8, name, "zsh")) {
-            try appendPart(a, &inner, "{ setopt NO_EXTENDED_GLOB 2>/dev/null || true; }");
+            try appendPart(a, &inner, "{ setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_KSH_GLOB NO_GLOB_SUBST 2>/dev/null || true; }");
         } else if (std.mem.startsWith(u8, name, "bash")) {
             try appendPart(a, &inner, "{ shopt -u extglob 2>/dev/null || true; }");
         }
@@ -588,13 +575,8 @@ fn hasExtraKey(extra: []const [2][]const u8, key: []const u8) bool {
     return false;
 }
 
-fn isHiddenKey(hidden: []const []const u8, key: []const u8) bool {
-    for (hidden) |k| if (std.mem.eql(u8, k, key)) return true;
-    return false;
-}
-
-fn launchEnvWithLoginPath(b: *const Bash, a: Allocator, scope: *const c.Scope, raw_login_path: ?[]const u8) Allocator.Error!LaunchEnv {
-    const login_path = if (isHiddenKey(b.env.hidden, "PATH")) null else raw_login_path;
+pub fn launchEnvWithLoginPath(b: *const Bash, a: Allocator, scope: *const c.Scope, raw_login_path: ?[]const u8) Allocator.Error!LaunchEnv {
+    const login_path = if (ShellSnapshot.isHiddenKey(b.env.hidden, "PATH")) null else raw_login_path;
     var env = try childEnv(b, a, scope);
     const has_settings_path = hasExtraKey(b.env.extra, "PATH");
     const effective_path = if (!has_settings_path)
@@ -623,15 +605,6 @@ fn launchEnvWithLoginPath(b: *const Bash, a: Allocator, scope: *const c.Scope, r
 fn prepared(ctx: ?*anyopaque, rt: *c.Runtime, res: c.Runtime.Result) void {
     const r: *Run = @ptrCast(@alignCast(ctx.?));
     const a = r.call.?.arena;
-    if (!r.from_cache) if (r.login_path) |lp| if (r.b.tool_arena) |ta| {
-        const s_env = ta.dupe(u8, r.cache_shell_env) catch null;
-        const h_env = ta.dupe(u8, r.cache_home_env) catch null;
-        const p_env: ?[]const u8 = if (r.cache_path_env) |p| ta.dupe(u8, p) catch null else null;
-        const cap = ta.dupe(u8, lp) catch null;
-        if (s_env != null and h_env != null and cap != null and (r.cache_path_env == null or p_env != null)) {
-            r.b.login_cache = .{ .shell_env = s_env.?, .home_env = h_env.?, .path_env = p_env, .captured = cap.? };
-        }
-    };
     if (r.call.?.cancel.requested()) return giveUp(r, .{ .content = .{ .string = "Command was cancelled by user before it could start." }, .is_error = true });
     if (r.background and r.b.tasks.runningShells() >= max_background) return giveUp(r, Host.failure(a, "Too many background commands are running. Stop one with TaskStop first.", false));
     if (!res.ok) return giveUp(r, Host.failure(a, "Out of memory", false));
@@ -674,8 +647,9 @@ fn onStarted(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
     const id: []const u8 = a.dupe(u8, &r.id) catch "";
     const output_file = a.dupe(u8, r.output) catch "";
     const command = a.dupe(u8, r.command) catch "";
+    const cwd_note = bgCwdNote(r, a) catch "";
     r.answer(.{
-        .content = .{ .string = std.fmt.allocPrint(a, "Command running in background with ID: {s}. Output is being written to: {s}.{s} To check interim output, use Read on that file path.", .{ id, output_file, whenDone(r) }) catch "" },
+        .content = .{ .string = std.fmt.allocPrint(a, "Command running in background with ID: {s}. Output is being written to: {s}.{s} To check interim output, use Read on that file path.{s}", .{ id, output_file, whenDone(r), cwd_note }) catch "" },
         .structured = json.object(a, .{
             .kind = "backgrounded",
             .taskId = id,
@@ -695,6 +669,11 @@ fn whenDone(r: *const Run) []const u8 {
         " If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that — so do not end your turn to wait for it; if you need its result, wait for it before giving your final response."
     else
         " You will be notified when it completes.";
+}
+
+fn bgCwdNote(r: *const Run, a: Allocator) Allocator.Error![]const u8 {
+    if (!r.changes_dir) return "";
+    return std.fmt.allocPrint(a, "\nSession cwd remains {s}; directory changes made by the backgrounded command do not apply to subsequent commands.", .{r.cwd});
 }
 
 /// Makes a task of the running command.
@@ -717,10 +696,24 @@ fn detach(r: *Run) Allocator.Error!void {
         .scope = r.scope,
     });
     r.task = true;
+    r.watchdog = stall.Watchdog.start(r.rt, .{
+        .tasks = r.b.tasks,
+        .task_id = &r.id,
+        .tool_use_id = r.tool_use_id,
+        .owner_agent_id = r.scope.agent_id,
+        .output_path = r.output,
+        .description = r.description,
+        .check_interval_ms = r.b.stall_check_interval_ms,
+        .threshold_ms = r.b.stall_threshold_ms,
+    }) catch null;
 }
 
 fn stopTask(ctx: *anyopaque, _: *c.Runtime, _: Tasks.StopReason) void {
     const r: *Run = @ptrCast(@alignCast(ctx));
+    if (r.watchdog) |w| {
+        w.cancel();
+        r.watchdog = null;
+    }
     if (r.process) |p| p.stop(.stopped);
 }
 
@@ -765,8 +758,9 @@ fn afterTail(ctx: ?*anyopaque, _: *c.Runtime, res: c.Runtime.Result) void {
     else
         std.fmt.allocPrint(a, "{d}s", .{(r.timeout_ms + 500) / 1000}) catch "";
     const line = std.fmt.allocPrint(a, "Command did not complete within its {s} timeout and was moved to the background (ID: {s}).", .{ timeout_text, id }) catch "";
+    const cwd_note = bgCwdNote(r, a) catch "";
     r.answer(.{
-        .content = .{ .string = std.fmt.allocPrint(a, "{s}{s}{s} Output is being written to: {s}.{s} If it is still running after {s} in the background, it will be stopped and you will be notified. It is running now: do not start a second copy while it runs. If it is no longer needed, stop it with TaskStop.{s} To check interim output, use Read on that file path.", .{
+        .content = .{ .string = std.fmt.allocPrint(a, "{s}{s}{s} Output is being written to: {s}.{s} If it is still running after {s} in the background, it will be stopped and you will be notified. It is running now: do not start a second copy while it runs. If it is no longer needed, stop it with TaskStop.{s} To check interim output, use Read on that file path.{s}", .{
             res.text,
             if (res.text.len > 0) "\n" else "",
             line,
@@ -774,6 +768,7 @@ fn afterTail(ctx: ?*anyopaque, _: *c.Runtime, res: c.Runtime.Result) void {
             whenDone(r),
             duration(a, r.b.timeouts().bg_default_ms) catch "",
             if (res.text.len > 0) "" else " No output had been read from it when it was moved. A program that buffers its output, or a pipe into one such as tail, can keep the output file empty until the command finishes.",
+            cwd_note,
         }) catch "" },
         .structured = json.object(a, .{
             .kind = "backgrounded",
@@ -818,18 +813,22 @@ fn onExit(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
 }
 
 fn finishTask(r: *Run) void {
+    if (r.watchdog) |w| {
+        w.cancel();
+        r.watchdog = null;
+    }
     const e = r.process.?.exit;
     // A command that moved to the background still wrote it; nobody reads it.
     if (!r.background) Io.Dir.cwd().deleteFile(r.rt.io, r.cwd_file) catch {};
     appendExitMarker(r.rt.io, r.output, e);
-    const expected = e.code == 1 and e.signal == null and r.exit_one.len > 0;
+    const expected = e.code == 1 and e.signal == null and r.bg_exit_one.len > 0;
     if (e.why == .timeout) if (r.b.tasks.find(&r.id)) |t| {
         t.stop_reason = .time_limit;
     };
     _ = r.b.tasks.settle(&r.id, 1, .{
         .status = if (e.why != .none or e.signal != null) .killed else if (e.failed != null) .failed else if (e.code == 0 or expected) .completed else .failed,
         .exit_code = e.code,
-        .exit_note = if (expected) r.exit_one else "",
+        .exit_note = if (expected) r.bg_exit_one else "",
     });
     r.destroy();
 }
@@ -876,6 +875,8 @@ const Collected = struct {
     saved: ?struct { path: []const u8, size: u64, kept: u64, preview: []const u8, tail: []const u8 } = null,
     /// Real path of the directory the command ended in.
     cwd: ?[]const u8 = null,
+    /// Plain file reads confirmed from finished output, recorded on the main thread.
+    recorded_reads: []const file_reads.RecordedFile = &.{},
 };
 
 /// Blank lines in front and all space at the end carry no information.
@@ -904,11 +905,15 @@ fn collectAll(r: *Run, a: Allocator) Allocator.Error!Collected {
         out.cwd = std.mem.trimEnd(u8, text, "\n");
         cwd.deleteFile(io, r.cwd_file) catch {};
     } else |_| {}
-    const size = if (cwd.statFile(io, r.output, .{})) |st| st.size else |_| return out;
+    const size = if (cwd.statFile(io, r.output, .{})) |st| st.size else |_| {
+        try recordReads(r, a, &out);
+        return out;
+    };
     if (size <= inline_bytes) {
         const raw = cwd.readFileAlloc(io, r.output, a, .limited(inline_bytes + 1)) catch "";
         out.text = trimOutput(try std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf8(raw)}));
         cwd.deleteFile(io, r.output) catch {};
+        try recordReads(r, a, &out);
         return out;
     }
     const head = try part(a, io, r.output, 0, inline_bytes);
@@ -922,10 +927,11 @@ fn collectAll(r: *Run, a: Allocator) Allocator.Error!Collected {
         path = saved;
     } else |_| {}
     var kept = size;
-    if (size > saved_bytes) if (cwd.openFile(io, path, .{ .mode = .read_write })) |f| {
+    const max_saved = r.b.max_saved_bytes;
+    if (size > max_saved) if (cwd.openFile(io, path, .{ .mode = .read_write })) |f| {
         defer f.close(io);
-        if (f.setLength(io, saved_bytes)) |_| {
-            kept = saved_bytes;
+        if (f.setLength(io, max_saved)) |_| {
+            kept = max_saved;
         } else |_| {}
     } else |_| {};
     out.saved = .{
@@ -935,7 +941,15 @@ fn collectAll(r: *Run, a: Allocator) Allocator.Error!Collected {
         .preview = try std.fmt.allocPrint(a, "{s}" ++ omitted_mark ++ "{s}", .{ util.truncateUtf16(head, preview_chars), spill.lastUtf16(tail, preview_chars) }),
         .tail = tail,
     };
+    try recordReads(r, a, &out);
     return out;
+}
+
+fn recordReads(r: *Run, a: Allocator, out: *Collected) Allocator.Error!void {
+    const p = r.process orelse return;
+    const e = p.exit;
+    if (e.failed != null or e.why != .none or e.signal != null) return;
+    out.recorded_reads = try file_reads.collect(a, r.rt.io, r.b.host, r.command, r.cwd, e.code, out.saved != null, out.text);
 }
 
 fn part(a: Allocator, io: Io, path: []const u8, from: u64, len: usize) Allocator.Error![]const u8 {
@@ -966,7 +980,17 @@ fn describe(r: *Run, a: Allocator, out: *const Collected) Allocator.Error!c.Tool
         .preview = s.preview,
         .tailPreview = s.tail,
     }) else null;
-    const shown = if (out.saved) |s| try std.fmt.allocPrint(a, "Output too large ({s}). Full output saved to:\n{s}\n\nPreview (head and tail, up to 2000 characters):\n{s}", .{ try spill.fileSize(a, @intCast(s.size)), s.path, s.preview }) else out.text;
+    const shown = if (out.saved) |s| blk: {
+        const preview = if (s.preview.len > 0) s.preview else "(Command produced no text preview)";
+        const header = if (s.kept < s.size)
+            try std.fmt.allocPrint(a, "Output exceeded the {s} persist limit; only the first {s} were saved to:", .{
+                try spill.fileSize(a, @intCast(r.b.max_saved_bytes)),
+                try spill.fileSize(a, @intCast(s.kept)),
+            })
+        else
+            try std.fmt.allocPrint(a, "Output too large ({s}). Full output saved to:", .{try spill.fileSize(a, @intCast(s.size))});
+        break :blk try std.fmt.allocPrint(a, "{s}\n{s}\n\nPreview (head and tail, up to 2000 characters):\n{s}", .{ header, s.path, preview });
+    } else out.text;
 
     if (e.why != .none) {
         const reason = switch (e.why) {
@@ -993,6 +1017,11 @@ fn describe(r: *Run, a: Allocator, out: *const Collected) Allocator.Error!c.Tool
 
     const expected = e.code == 1 and e.signal == null and r.exit_one.len > 0;
     const bad = e.code != 0 and !expected;
+    for (out.recorded_reads) |rec| {
+        if (r.scope.read_state.get(rec.path) == null) {
+            r.scope.read_state.put(rec.path, rec.state) catch {};
+        }
+    }
     var text: std.ArrayList(u8) = .empty;
     if (r.recovered) |old| try text.print(a, "Shell cwd was recovered from {s} to {s}.", .{ old, r.cwd });
     if (bad) try addLine(a, &text, try std.fmt.allocPrint(a, "Exit code {d}", .{e.code}));
@@ -1200,6 +1229,7 @@ test "bash: background output file endings and notification ordering" {
         }
 
         fn deinit(h: *@This()) void {
+            h.bash.deinit();
             h.tasks.deinit();
             h.scope.release();
             h.inbox.deinit();
@@ -1405,6 +1435,7 @@ test "bash: shell prefix wraps commands, preserves cd/bg/exit/timeout, and fails
         .config_dir_name = ".qoder",
     };
     var bash: Bash = .{ .host = &host, .tasks = &tasks };
+    defer bash.deinit();
     const bash_tool = try bash.tool(a);
     const stop_tool = try task_stop.tool(a, &tasks);
 
@@ -1593,6 +1624,7 @@ test "bash: preserves process PATH across zsh/bash, fg/bg, special entries, and 
         .config_dir_name = ".qoder",
     };
     var bash: Bash = .{ .host = &host, .tasks = &tasks };
+    defer bash.deinit();
     const bash_tool = try bash.tool(a);
 
     const runCmd = struct {
@@ -1762,6 +1794,7 @@ test "bash: PATH works with QODER_ENV_FILE, settings env.PATH, and shell prefix"
         .tasks = &tasks,
         .session_env = .{ .ctx = &session_env, .script = getScript },
     };
+    defer bash.deinit();
     const bash_tool = try bash.tool(a);
 
     const runCmd = struct {
@@ -1890,4 +1923,159 @@ test "bash: timeout environment variables and sleep blocking rules" {
     try std.testing.expect((try blockedSleep(a, "sleep 30 && echo hi", false)) != null);
     try std.testing.expect((try blockedSleep(a, "sleep 5 && echo hi", false)) == null);
     try std.testing.expect((try blockedSleep(a, "echo hi && sleep 30", false)) == null);
+}
+
+test "bash: background exit-1 rules, cd detection, truncated save wording, stall watchdog, and file reads" {
+    const Inbox = @import("../runtime/inbox.zig");
+    const Scope = @import("../runtime/Scope.zig");
+    const task_stop = @import("task_stop.zig");
+    const io = std.testing.io;
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Background exit-1 rejects `&&` chains and control flow, keeps plain/pipeline/or/seq.
+    for ([_][2][]const u8{
+        .{ "false && grep x f", "" },
+        .{ "a && b && grep x f", "" },
+        .{ "false && cat f | grep x", "" },
+        .{ "if true; then grep x f; fi", "" },
+        .{ "grep x f", "No matches found" },
+        .{ "echo a; grep x f", "No matches found" },
+        .{ "false || grep x f", "No matches found" },
+        .{ "cat f | rg x", "No matches found" },
+        .{ "git -C d diff --exit-code", "Files differ" },
+    }) |row| {
+        try std.testing.expectEqualStrings(row[1], expectedBackgroundExitOne(try analyze.analyze(a, row[0])));
+    }
+
+    // 2. Background directory-change detection.
+    for ([_][]const u8{ "cd /tmp && sleep 1", "echo hi && pushd /tmp", "(cd /tmp && echo a)", "command cd /tmp" }) |cmd| {
+        try std.testing.expect(hasBackgroundDirectoryChange(try analyze.analyze(a, cmd), cmd));
+    }
+    for ([_][]const u8{ "echo cd", "sleep 1", "(echo a && cd /tmp)" }) |cmd| {
+        try std.testing.expect(!hasBackgroundDirectoryChange(try analyze.analyze(a, cmd), cmd));
+    }
+
+    // 3. End-to-end: truncated save wording, cd note, file reads, stall watchdog, and profile snapshot.
+    var env = try c.Runtime.Testing.init();
+    defer env.deinit();
+    try env.env.put("PATH", "/usr/bin:/bin");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try env.env.put("HOME", root);
+    try env.env.put("SHELL", "/bin/zsh");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zshrc", .data = "alias greet_snap='echo SNAP_OK'\nsnap_fn() { echo FN_OK; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "alpha\nbeta\ngamma\n" });
+
+    var inbox: Inbox = .init(std.testing.allocator);
+    defer inbox.deinit();
+    const State = struct {
+        a: Allocator,
+        done: bool = false,
+        res: c.ToolResult = .{ .content = .{ .string = "" } },
+        notices: std.ArrayList([]const u8) = .empty,
+        fn ignoreFrame(_: *anyopaque, _: *const c.Scope, _: c.Frame) void {}
+        fn onNotify(ctx: *anyopaque, item: c.Item) error{ OutOfMemory, Full }!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            try st.notices.append(st.a, try st.a.dupe(u8, item.text));
+        }
+        fn onRes(ctx: *anyopaque, _: *c.Runtime, res: ?*const c.ToolResult) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (res) |r| st.res = r.*;
+            st.done = true;
+        }
+    };
+    var st: State = .{ .a = a };
+    const view: c.ToolView = .{};
+    const scope = try Scope.create(env.rt, .{ .session_id = "s-bg", .cwd = root, .tools = &view });
+    defer scope.release();
+    var tasks: Tasks = .{
+        .rt = env.rt,
+        .output = .{ .ptr = &st, .emit = State.ignoreFrame },
+        .inbox = &inbox,
+        .main_input = .{ .ptr = &st, .push = State.onNotify },
+    };
+    defer tasks.deinit();
+    var host: Host = .{
+        .rt = env.rt,
+        .data = .{ .root = root, .project = try std.fmt.allocPrint(a, "{s}/projects/p", .{root}) },
+        .home = root,
+        .config_dir_name = ".qoder",
+    };
+    var bash: Bash = .{
+        .host = &host,
+        .tasks = &tasks,
+        .max_saved_bytes = 35_000,
+        .stall_check_interval_ms = 20,
+        .stall_threshold_ms = 60,
+    };
+    defer bash.deinit();
+    const bash_tool = try bash.tool(a);
+    const stop_tool = try task_stop.tool(a, &tasks);
+
+    const runCall = struct {
+        fn go(rt: *c.Runtime, s: *State, sc: *c.Scope, t: c.Tool, alloc: Allocator, input: json.Value) c.ToolResult {
+            var cancel: c.Cancel = .{};
+            var tc: c.ToolCall = .{ .id = "c-t", .name = t.spec.name, .input = input, .message_uuid = @splat('0'), .scope = sc, .arena = alloc, .cancel = &cancel };
+            s.done = false;
+            t.vtable.run(t.ptr, &tc, .{ .ctx = s, .func = State.onRes });
+            rt.pumpUntil(&s.done);
+            return s.res;
+        }
+    }.go;
+
+    // 3a. Profile alias and function execute through snapshot.
+    if (Io.Dir.cwd().access(io, "/bin/zsh", .{ .execute = true })) |_| {
+        const al_res = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "greet_snap && snap_fn" }));
+        try std.testing.expect(!al_res.is_error);
+        try std.testing.expectEqualStrings("SNAP_OK\nFN_OK", al_res.content.string);
+    } else |_| {}
+
+    // 3b. Plain `cat` records file into `scope.read_state`; piped `cat | cat` does not.
+    const note_path = try host.absoluteNormalized(a, root, "note.txt");
+    try std.testing.expect(scope.read_state.get(note_path) == null);
+    _ = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "cat note.txt | cat" }));
+    try std.testing.expect(scope.read_state.get(note_path) == null);
+    const cat_res = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "cat note.txt" }));
+    try std.testing.expect(!cat_res.is_error);
+    const rs = scope.read_state.get(note_path).?;
+    try std.testing.expect(rs.full and !rs.not_in_context);
+
+    // 3c. Truncated >max_saved_bytes says "Output exceeded the ... persist limit", not "Full output saved to".
+    const big_res = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3 -c \"print('x' * 40000)\"" }));
+    try std.testing.expect(!big_res.is_error);
+    try std.testing.expect(std.mem.find(u8, big_res.content.string, "Output exceeded the ") != null);
+    try std.testing.expect(std.mem.find(u8, big_res.content.string, "Full output saved to:") == null);
+    try std.testing.expect(json.boolean(json.get(big_res.structured.?, "persistedOutput").?, "truncated"));
+
+    // 3d. Background `cd` appends the session cwd note; non-`cd` does not.
+    const bg_cd = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "cd /tmp && sleep 0.05", .run_in_background = true }));
+    try std.testing.expect(std.mem.find(u8, bg_cd.content.string, "Session cwd remains ") != null);
+    while (tasks.running() > 0) env.rt.pumpOnce();
+
+    // 3e. Background `false && grep x note.txt` reports failed, not completed.
+    const before_n = st.notices.items.len;
+    _ = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "false && grep nope note.txt", .run_in_background = true, .description = "and-grep" }));
+    while (tasks.running() > 0) env.rt.pumpOnce();
+    try std.testing.expect(st.notices.items.len > before_n);
+    const fail_notice = st.notices.items[st.notices.items.len - 1];
+    try std.testing.expect(std.mem.find(u8, fail_notice, "<status>failed</status>") != null);
+    try std.testing.expect(std.mem.find(u8, fail_notice, "No matches found") == null);
+
+    // 3f. Background command waiting at an interactive prompt triggers one-shot statusless stall ping.
+    const before_stall = st.notices.items.len;
+    const stall_bg = runCall(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "printf 'Continue? (y/n) '; sleep 5", .run_in_background = true, .description = "interactive" }));
+    const stall_id = json.str(stall_bg.structured.?, "taskId");
+    const deadline = util.monoMs(io) + 2000;
+    while (st.notices.items.len == before_stall and util.monoMs(io) < deadline) env.rt.pumpOnce();
+    try std.testing.expect(st.notices.items.len > before_stall);
+    const stall_msg = st.notices.items[before_stall];
+    try std.testing.expect(std.mem.find(u8, stall_msg, "<status>") == null);
+    try std.testing.expect(std.mem.find(u8, stall_msg, "appears to be waiting for interactive input") != null);
+    try std.testing.expect(std.mem.find(u8, stall_msg, "Continue? (y/n)") != null);
+    _ = runCall(env.rt, &st, scope, stop_tool, a, try json.object(a, .{ .task_id = stall_id }));
+    while (tasks.running() > 0) env.rt.pumpOnce();
 }

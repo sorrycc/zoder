@@ -63,6 +63,13 @@ exclude_warnings: []const []const u8 = &.{},
 changes: u64 = 0,
 /// Slows down `recheck`, so that tests can act before it ends.
 test_recheck_ms: u64 = 0,
+/// Worker-safe provider for user shell profile aliases and functions.
+shell_profile: ?ShellProfileProvider = null,
+
+pub const ShellProfileProvider = struct {
+    ptr: *anyopaque,
+    resolve: *const fn (*anyopaque, Allocator, cwd: []const u8) Allocator.Error!c.ShellProfile,
+};
 
 const Lists = std.EnumArray(c.RuleBehavior, []const []const u8);
 
@@ -754,6 +761,10 @@ fn internalDirs(a: Allocator, e: *const Engine, scope: *const c.Scope) Allocator
 }
 
 fn bashInput(a: Allocator, x: *Check, s: *const Snapshot, command: []const u8, cwd: []const u8) Allocator.Error!bash.Input {
+    const profile: c.ShellProfile = if (x.e.shell_profile) |sp|
+        try sp.resolve(sp.ptr, a, cwd)
+    else
+        .{};
     return .{
         .tool = x.target.tool,
         .command = command,
@@ -764,6 +775,7 @@ fn bashInput(a: Allocator, x: *Check, s: *const Snapshot, command: []const u8, c
         .io = x.e.rt.io,
         .env = x.e.rt.env,
         .cancel = x.cancel,
+        .profile = profile,
     };
 }
 

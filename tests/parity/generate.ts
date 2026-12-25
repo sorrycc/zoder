@@ -163,6 +163,23 @@ function monitorTool(t: any, name = t.name): any {
   };
 }
 
+/** Without teammates or named background agents, which do not exist here. */
+function taskStopTool(t: any): any {
+  return {
+    ...t,
+    parameters: {
+      ...t.parameters,
+      properties: {
+        ...t.parameters.properties,
+        task_id: {
+          ...t.parameters.properties.task_id,
+          description: 'The ID of the background task to stop.',
+        },
+      },
+    },
+  };
+}
+
 /** Without teammates, their protocol, and other sessions. Agents have no names here. */
 function sendMessage(t: any): any {
   const { to, summary } = t.parameters.properties;
@@ -218,6 +235,8 @@ async function tools() {
   // Monitor has a 10m cap in single-shot -p and a 30m cap in stream-json / SDK sessions.
   const monitorPrint = sent.find((t) => t.name === 'Monitor');
   if (monitorPrint) Object.assign(monitorPrint, monitorTool(monitorPrint));
+  const taskStop = sent.find((t) => t.name === 'TaskStop');
+  if (taskStop) Object.assign(taskStop, taskStopTool(taskStop));
   const streamLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }) + '\n';
   const streamSent = await sentTools({}, ['-p', '--input-format', 'stream-json', '-o', 'stream-json'], streamLine);
   const monitorStream = streamSent.find((t) => t.name === 'Monitor');

@@ -313,6 +313,15 @@ pub const CompactionState = struct {
 
 // ---- tools ------------------------------------------------------------------
 
+pub const ShellProfile = struct {
+    pub const Alias = struct {
+        name: []const u8,
+        value: []const u8,
+    };
+    aliases: []const Alias = &.{},
+    functions: []const []const u8 = &.{},
+};
+
 pub const Traits = struct {
     read_only: bool,
     concurrency_safe: bool,

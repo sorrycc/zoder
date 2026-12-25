@@ -155,6 +155,7 @@ const World = struct {
         try testing.expect(w.registry.agents.count() == 0 and w.mcp.agents.count() == 0 and w.mcp.holds == 0);
         w.background.close();
         w.background.deinit();
+        w.bash.deinit();
         w.tasks.deinit(); // agents that ended keep their parent
         try testing.expectEqual(1, w.scope.refs);
         w.log.deinit();

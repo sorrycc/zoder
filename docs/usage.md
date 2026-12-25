@@ -50,6 +50,15 @@ task-notification events (with batching, rate limiting, and a hard timeout cap
 of 10 minutes in single-shot `-p` or 30 minutes in `stream-json`/SDK sessions).
 WebSocket (`ws`) monitor sources are not supported.
 
+`Bash` and `Monitor` share a single login-shell profile snapshot (`PATH`,
+regular aliases, functions, and safe shell options from `~/.zshrc` or
+`~/.bashrc`, captured once with a 5-second timeout and non-login fallback if
+the profile fails or hangs). At most 64 background `Bash` and `Monitor`
+commands may run at once: starting another fails until one is stopped with
+`TaskStop`, and a foreground `Bash` command that hits its timeout is terminated
+instead of moving to the background when all 64 slots are full. PTY mode is
+not supported.
+
 ## Plan mode
 
 With `--permission-mode plan` (or `general.defaultPermissionMode: "plan"`),

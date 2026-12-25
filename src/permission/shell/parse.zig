@@ -78,9 +78,13 @@ pub const Simple = struct {
 
 /// A part of the whole command between `&&`, `||`, `;`, `|`, `&` and newlines.
 pub const Segment = struct {
+    pub const Sep = enum { none, seq, and_if, or_if, pipe, bg };
+
     text: []const u8,
     /// Index of its only command, or null for anything more complicated.
     command: ?usize,
+    /// Separator that preceded this top-level segment.
+    sep: Sep = .none,
 };
 
 pub const Result = struct {
@@ -326,6 +330,7 @@ const Parser = struct {
         const top = stop == .eof and p.depth == 0;
         var piped = false;
         var conditional = false;
+        var prev_sep: Segment.Sep = .none;
         var count: usize = 0;
         while (true) {
             if (stop == .close_open and p.open.items.len == 0) break;
@@ -340,6 +345,7 @@ const Parser = struct {
                 try p.newline();
                 piped = false;
                 conditional = false;
+                if (count > 0) prev_sep = .seq;
                 continue;
             }
             if (ch == ')') {
@@ -354,6 +360,7 @@ const Parser = struct {
                 p.i += 1;
                 piped = false;
                 conditional = false;
+                prev_sep = .seq;
                 continue;
             }
             if (stop == .case_item and p.open.items.len == 0 and std.mem.eql(u8, p.keyword(), "esac")) break;
@@ -361,10 +368,12 @@ const Parser = struct {
                 if (p.peek(1) == '&') {
                     p.i += 2;
                     conditional = true;
+                    prev_sep = .and_if;
                 } else {
                     p.o.background = true;
                     p.i += 1;
                     conditional = false;
+                    prev_sep = .bg;
                     // zsh: `&!` and `&|` detach the command.
                     if (p.peek(0) == '!' or p.peek(0) == '|') return p.fail("detached commands are not supported");
                 }
@@ -376,6 +385,7 @@ const Parser = struct {
                 p.i += if (or_else or p.peek(1) == '&') 2 else 1;
                 piped = !or_else;
                 conditional = true;
+                prev_sep = if (or_else) .or_if else .pipe;
                 continue;
             }
             const first = p.o.commands.items.len;
@@ -402,6 +412,7 @@ const Parser = struct {
             if (top) try p.o.segments.append(p.o.a, .{
                 .text = std.mem.trim(u8, p.s[start..p.i], " \t\n"),
                 .command = if (plain and p.o.commands.items.len == first + 1) first else null,
+                .sep = prev_sep,
             });
         }
         if (p.open.items.len > 0) return p.fail("a control structure is not finished");

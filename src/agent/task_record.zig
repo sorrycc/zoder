@@ -130,6 +130,55 @@ pub fn read(a: Allocator, io: Io, data: DataPaths, session_id: []const u8, task_
     return r;
 }
 
+/// Finds a persisted subagent record by `task_id` or unique `agent_id` for a
+/// task not present in memory, reconciling any stale `running` status to
+/// `interrupted` on disk (best-effort), matching QC `resolvePersistedNonRunningTask`.
+pub fn findPersisted(a: Allocator, io: Io, data: DataPaths, session_id: []const u8, id: []const u8) Allocator.Error!?Record {
+    if (id.len == 0) return null;
+    if (store.validAgentId(id)) {
+        const path = try recordPath(a, data, session_id, id);
+        if (try readFile(a, io, path)) |v| {
+            if (decode(v)) |raw| if (std.mem.eql(u8, raw.task_id, id)) {
+                return try reconcileOnDisk(a, io, path, raw);
+            };
+        }
+    }
+    const dir_path = try data.subagents(a, session_id);
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var matched_record: ?Record = null;
+    var matched_path: ?[]const u8 = null;
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .unknown) continue;
+        if (!std.mem.startsWith(u8, entry.name, "task-") or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+        const full = try std.fs.path.join(a, &.{ dir_path, entry.name });
+        const v = try readFile(a, io, full) orelse continue;
+        const rec = decode(v) orelse continue;
+        if (!std.mem.eql(u8, rec.task_id, id) and !std.mem.eql(u8, rec.agent_id, id)) continue;
+        if (matched_record != null) return null; // ambiguous
+        matched_record = rec;
+        matched_path = full;
+    }
+    const rec = matched_record orelse return null;
+    return try reconcileOnDisk(a, io, matched_path.?, rec);
+}
+
+fn reconcileOnDisk(a: Allocator, io: Io, path: []const u8, raw: Record) Allocator.Error!Record {
+    var r = raw;
+    if (r.status == .running) {
+        r.status = .interrupted;
+        r.summary = r.summary orelse try std.fmt.allocPrint(a, "Agent task \"{s}\" stopped before it could finish.", .{r.description});
+        r.result = r.result orelse gone_result;
+        const now = Io.Clock.real.now(io).toMilliseconds();
+        r.updated_ms = now;
+        r.completed_ms = r.completed_ms orelse now;
+        const encoded = try r.encode(a);
+        replace(a, io, path, encoded) catch {};
+    }
+    return r;
+}
+
 pub fn readMeta(a: Allocator, io: Io, data: DataPaths, session_id: []const u8, agent_id: []const u8) Allocator.Error!?Meta {
     if (!store.validAgentId(agent_id)) return null;
     return decodeMeta(try readFile(a, io, try metaPath(a, data, session_id, agent_id)) orelse return null);

@@ -150,6 +150,10 @@ test "tools: every definition is complete" {
         try std.testing.expect(s.description.len > 50 and json.get(s.input_schema, "properties") != null);
         // These features do not exist here.
         for ([_][]const u8{ "agent-team", "**ws source**", "AskUserQuestion" }) |word| try std.testing.expect(std.mem.find(u8, s.description, word) == null);
+        if (std.mem.eql(u8, name, "TaskStop")) {
+            const task_id_desc = json.str(json.get(json.get(s.input_schema, "properties").?, "task_id").?, "description");
+            try std.testing.expect(std.ascii.findIgnoreCase(task_id_desc, "teammate") == null);
+        }
     }
     const cron_props = json.get((try spec(a, "CronCreate")).input_schema, "properties").?;
     try std.testing.expect(json.get(cron_props, "durable") == null);

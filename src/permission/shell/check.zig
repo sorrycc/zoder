@@ -33,7 +33,406 @@ pub const Input = struct {
     io: std.Io,
     env: *const std.process.Environ.Map,
     cancel: *const c.Cancel,
+    /// Captured aliases and function names from the user's shell profile.
+    profile: c.ShellProfile = .{},
 };
+
+pub const Effective = struct {
+    /// Original command analysis (before alias expansion).
+    raw: analyze.Analysis,
+    /// Analysis of the command that actually runs (after alias expansion and
+    /// profile-function shadowing checks).
+    analysis: analyze.Analysis,
+    /// Command text after alias expansion (or original when unchanged).
+    command: []const u8,
+    /// True when an alias expanded the command text.
+    alias_expanded: bool = false,
+    /// True when an executed command invokes a function from the user's profile.
+    function_shadow: bool = false,
+};
+
+const max_alias_depth: u8 = 8;
+const max_expanded_bytes: usize = parse.max_bytes * 2;
+
+pub const AliasExpand = struct {
+    text: []const u8,
+    changed: bool = false,
+    overflow: bool = false,
+};
+
+/// Expands regular aliases from `aliases` in shell command positions,
+/// following POSIX/bash/zsh rules (unquoted bare command words, recursive with
+/// cycle protection, and trailing-space next-word expansion).
+pub fn expandAliases(a: Allocator, command: []const u8, aliases: []const c.ShellProfile.Alias) Allocator.Error!AliasExpand {
+    if (aliases.len == 0 or command.len == 0) return .{ .text = command };
+    var active: [max_alias_depth][]const u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    var changed = false;
+    var overflow = false;
+    _ = try expandSlice(a, command, aliases, active[0..0], 0, &out, &changed, &overflow);
+    if (overflow) return .{ .text = command, .changed = changed, .overflow = true };
+    if (!changed) return .{ .text = command };
+    return .{ .text = out.items, .changed = true };
+}
+
+fn findAlias(aliases: []const c.ShellProfile.Alias, name: []const u8) ?[]const u8 {
+    for (aliases) |al| if (std.mem.eql(u8, al.name, name)) return al.value;
+    return null;
+}
+
+fn inActive(active: []const []const u8, name: []const u8) bool {
+    for (active) |s| if (std.mem.eql(u8, s, name)) return true;
+    return false;
+}
+
+fn isCmdIntroKeyword(word: []const u8) bool {
+    return analyze.oneOf(&.{ "if", "then", "elif", "else", "do", "while", "until", "!", "time" }, word);
+}
+
+fn isBareAliasWord(word: []const u8) bool {
+    if (word.len == 0) return false;
+    for (word) |ch| {
+        switch (ch) {
+            '\'', '"', '\\', '/', '$', '`', '=' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn isLeadingAssignment(word: []const u8) bool {
+    const eq = std.mem.findScalar(u8, word, '=') orelse return false;
+    if (eq == 0) return false;
+    const lhs = if (word[eq - 1] == '+') word[0 .. eq - 1] else word[0..eq];
+    if (lhs.len == 0 or !(std.ascii.isAlphabetic(lhs[0]) or lhs[0] == '_')) return false;
+    for (lhs[1..]) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    return true;
+}
+
+fn isAllDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+/// Scans one shell word starting at `i` (stopping at unquoted shell
+/// metacharacters), setting `has_subst` if any `$(...)` or backtick appears.
+fn scanShellWord(src: []const u8, start: usize, has_subst: *bool) usize {
+    var i = start;
+    while (i < src.len) {
+        const c0 = src[i];
+        if (std.mem.findScalar(u8, " \t\n;&|()<>{}", c0) != null) break;
+        if (c0 == '\'') {
+            i += 1;
+            while (i < src.len and src[i] != '\'') i += 1;
+            if (i < src.len) i += 1;
+        } else if (c0 == '"') {
+            i += 1;
+            while (i < src.len and src[i] != '"') {
+                if (src[i] == '\\' and i + 1 < src.len) {
+                    i += 2;
+                } else if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '(') {
+                    has_subst.* = true;
+                    const end = matchingParen(src, i + 2) orelse src.len;
+                    i = @min(end + 1, src.len);
+                } else if (src[i] == '`') {
+                    has_subst.* = true;
+                    const end = matchingBacktick(src, i + 1) orelse src.len;
+                    i = @min(end + 1, src.len);
+                } else {
+                    i += 1;
+                }
+            }
+            if (i < src.len) i += 1;
+        } else if (c0 == '\\' and i + 1 < src.len) {
+            i += 2;
+        } else if (c0 == '$' and i + 1 < src.len and src[i + 1] == '(') {
+            has_subst.* = true;
+            const end = matchingParen(src, i + 2) orelse src.len;
+            i = @min(end + 1, src.len);
+        } else if (c0 == '`') {
+            has_subst.* = true;
+            const end = matchingBacktick(src, i + 1) orelse src.len;
+            i = @min(end + 1, src.len);
+        } else {
+            i += 1;
+        }
+    }
+    return i;
+}
+
+fn expandSlice(
+    a: Allocator,
+    src: []const u8,
+    aliases: []const c.ShellProfile.Alias,
+    active: []const []const u8,
+    depth: u8,
+    out: *std.ArrayList(u8),
+    changed: *bool,
+    overflow: *bool,
+) Allocator.Error!bool {
+    if (overflow.*) return false;
+    if (depth > max_alias_depth) {
+        overflow.* = true;
+        return false;
+    }
+    var i: usize = 0;
+    var at_cmd = true;
+    while (i < src.len) {
+        if (out.items.len > max_expanded_bytes) {
+            overflow.* = true;
+            return false;
+        }
+        const ch = src[i];
+        if (ch == ' ' or ch == '\t') {
+            try out.append(a, ch);
+            i += 1;
+            continue;
+        }
+        if (ch == '\n' or ch == ';' or ch == '(' or ch == ')' or ch == '{' or ch == '}') {
+            try out.append(a, ch);
+            at_cmd = ch != ')' and ch != '}';
+            i += 1;
+            continue;
+        }
+        if (ch == '&' and i + 1 < src.len and src[i + 1] == '>') {
+            // Combined redirection `&>` / `&>>` preserves `at_cmd` (e.g. `&>/dev/null ls`).
+            try out.appendSlice(a, "&>");
+            i += 2;
+            if (i < src.len and src[i] == '>') {
+                try out.append(a, '>');
+                i += 1;
+            }
+            while (i < src.len and (src[i] == ' ' or src[i] == '\t')) {
+                try out.append(a, src[i]);
+                i += 1;
+            }
+            var target_subst = false;
+            const target_end = scanShellWord(src, i, &target_subst);
+            const target = src[i..target_end];
+            if (target_subst) {
+                try expandWordSubsts(a, target, aliases, active, depth, out, changed, overflow);
+            } else {
+                try out.appendSlice(a, target);
+            }
+            i = target_end;
+            continue;
+        }
+        if (ch == '&' or ch == '|') {
+            if (i + 1 < src.len and (src[i + 1] == ch or (ch == '|' and src[i + 1] == '&'))) {
+                try out.appendSlice(a, src[i .. i + 2]);
+                i += 2;
+            } else {
+                try out.append(a, ch);
+                i += 1;
+            }
+            at_cmd = true;
+            continue;
+        }
+        if (ch == '#') {
+            const end = std.mem.findScalarPos(u8, src, i, '\n') orelse src.len;
+            try out.appendSlice(a, src[i..end]);
+            i = end;
+            continue;
+        }
+        if (ch == '<' or ch == '>') {
+            // Copy redirection operator and its target word while preserving `at_cmd`,
+            // so leading redirections (`>out ls`, `2>/dev/null ls`) still expand the
+            // command word that follows (as zsh does).
+            try out.append(a, ch);
+            i += 1;
+            if (i < src.len and (src[i] == '<' or src[i] == '>' or src[i] == '&' or src[i] == '|')) {
+                try out.append(a, src[i]);
+                i += 1;
+            }
+            if (i < src.len and src[i] == '<') {
+                try out.append(a, src[i]);
+                i += 1;
+            }
+            while (i < src.len and (src[i] == ' ' or src[i] == '\t')) {
+                try out.append(a, src[i]);
+                i += 1;
+            }
+            var target_subst = false;
+            const target_end = scanShellWord(src, i, &target_subst);
+            const target = src[i..target_end];
+            if (target_subst) {
+                try expandWordSubsts(a, target, aliases, active, depth, out, changed, overflow);
+            } else {
+                try out.appendSlice(a, target);
+            }
+            i = target_end;
+            continue;
+        }
+
+        // Scan one shell word, preserving quotes and recursively expanding
+        // aliases inside `$(...)` and `` `...` ``.
+        const word_start = i;
+        var has_subst = false;
+        i = scanShellWord(src, word_start, &has_subst);
+        const word = src[word_start..i];
+        // A leading fd number attached directly to a redirection (`2>/dev/null ls`)
+        // is part of the redirection, not the command word.
+        if (at_cmd and isAllDigits(word) and i < src.len and (src[i] == '<' or src[i] == '>')) {
+            try out.appendSlice(a, word);
+            continue;
+        }
+        if (at_cmd and isBareAliasWord(word)) {
+            if (!inActive(active, word)) {
+                if (findAlias(aliases, word)) |val| {
+                    changed.* = true;
+                    if (depth >= max_alias_depth) {
+                        overflow.* = true;
+                        return false;
+                    }
+                    var next_active: [max_alias_depth][]const u8 = undefined;
+                    @memcpy(next_active[0..active.len], active);
+                    next_active[active.len] = word;
+                    const inner_at_cmd = try expandSlice(a, val, aliases, next_active[0 .. active.len + 1], depth + 1, out, changed, overflow);
+                    if (overflow.*) return false;
+                    at_cmd = inner_at_cmd or (val.len > 0 and (val[val.len - 1] == ' ' or val[val.len - 1] == '\t'));
+                    continue;
+                }
+            }
+            if (isCmdIntroKeyword(word)) {
+                try out.appendSlice(a, word);
+                at_cmd = true;
+                continue;
+            }
+        }
+        if (at_cmd and isLeadingAssignment(word)) {
+            try expandWordSubsts(a, word, aliases, active, depth, out, changed, overflow);
+            at_cmd = true;
+            continue;
+        }
+        if (has_subst) {
+            try expandWordSubsts(a, word, aliases, active, depth, out, changed, overflow);
+        } else {
+            try out.appendSlice(a, word);
+        }
+        at_cmd = false;
+    }
+    return at_cmd;
+}
+
+fn expandWordSubsts(
+    a: Allocator,
+    word: []const u8,
+    aliases: []const c.ShellProfile.Alias,
+    active: []const []const u8,
+    depth: u8,
+    out: *std.ArrayList(u8),
+    changed: *bool,
+    overflow: *bool,
+) Allocator.Error!void {
+    var i: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    while (i < word.len) {
+        if (overflow.*) return;
+        const ch = word[i];
+        if (in_single) {
+            try out.append(a, ch);
+            if (ch == '\'') in_single = false;
+            i += 1;
+            continue;
+        }
+        if (ch == '\\' and i + 1 < word.len) {
+            try out.appendSlice(a, word[i .. i + 2]);
+            i += 2;
+            continue;
+        }
+        if (ch == '\'' and !in_double) {
+            in_single = true;
+            try out.append(a, ch);
+            i += 1;
+            continue;
+        }
+        if (ch == '"') {
+            in_double = !in_double;
+            try out.append(a, ch);
+            i += 1;
+            continue;
+        }
+        if (ch == '$' and i + 1 < word.len and word[i + 1] == '(' and !(i + 2 < word.len and word[i + 2] == '(')) {
+            if (matchingParen(word, i + 2)) |end| {
+                try out.appendSlice(a, "$(");
+                _ = try expandSlice(a, word[i + 2 .. end], aliases, active, depth + 1, out, changed, overflow);
+                try out.append(a, ')');
+                i = end + 1;
+                continue;
+            }
+        }
+        if (ch == '`') {
+            if (matchingBacktick(word, i + 1)) |end| {
+                try out.append(a, '`');
+                _ = try expandSlice(a, word[i + 1 .. end], aliases, active, depth + 1, out, changed, overflow);
+                try out.append(a, '`');
+                i = end + 1;
+                continue;
+            }
+        }
+        try out.append(a, ch);
+        i += 1;
+    }
+}
+
+/// True when any command invokes a function name from the user's profile
+/// without explicitly bypassing functions via `command`, `builtin`, an
+/// external exec wrapper (`env`, `sudo`, `xargs`, ...), or a path with `/`.
+fn invokesProfileFunction(x: analyze.Analysis, functions: []const []const u8) bool {
+    if (functions.len == 0) return false;
+    for (x.commands) |cmd| {
+        if (cmd.words.len == 0) continue;
+        // Skip only shell precommand modifiers that still dispatch to shell functions.
+        var idx: usize = 0;
+        while (idx < cmd.words.len and cmd.words[idx].literal()) {
+            const w = cmd.words[idx].value;
+            if (analyze.oneOf(&.{ "time", "noglob", "nocorrect", "!" }, w)) {
+                idx += 1;
+                if (std.mem.eql(u8, w, "time")) {
+                    while (idx < cmd.words.len and cmd.words[idx].literal() and
+                        (std.mem.eql(u8, cmd.words[idx].value, "-p") or std.mem.eql(u8, cmd.words[idx].value, "--")))
+                    {
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        if (idx >= cmd.words.len) continue;
+        const first = cmd.words[idx];
+        if (!first.literal() or first.value.len == 0) continue;
+        if (std.mem.findScalar(u8, first.value, '/') != null) continue;
+        if (analyze.oneOf(functions, first.value)) return true;
+    }
+    return false;
+}
+
+/// Analyzes `command` with user-profile alias expansion and function-shadowing checks.
+pub fn analyzeEffective(a: Allocator, command: []const u8, profile: c.ShellProfile) Allocator.Error!Effective {
+    const raw = try analyze.analyze(a, command);
+    const exp = try expandAliases(a, command, profile.aliases);
+    var eff_analysis = if (exp.changed and !exp.overflow)
+        try analyze.analyze(a, exp.text)
+    else
+        raw;
+    if (exp.overflow and eff_analysis.incomplete == null) {
+        eff_analysis.incomplete = "alias expansion exceeded maximum depth";
+    }
+    const fn_shadow = invokesProfileFunction(eff_analysis, profile.functions);
+    if (fn_shadow and eff_analysis.incomplete == null) {
+        eff_analysis.incomplete = "the command invokes a shell function from the user's profile";
+    }
+    return .{
+        .raw = raw,
+        .analysis = eff_analysis,
+        .command = if (exp.changed and !exp.overflow) exp.text else command,
+        .alias_expanded = exp.changed,
+        .function_shadow = fn_shadow,
+    };
+}
 
 fn deny(kind: @FieldType(c.Reason, "kind"), message: []const u8) c.Decision {
     return .{ .deny = .{ .kind = kind, .message = message } };
@@ -41,10 +440,17 @@ fn deny(kind: @FieldType(c.Reason, "kind"), message: []const u8) c.Decision {
 
 /// What holds even after an approval: sealed directories and deny rules.
 pub fn denied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.Decision {
+    const eff = try analyzeEffective(a, in.command, in.profile);
+    _ = x;
+    return deniedEffective(a, in, eff);
+}
+
+fn deniedEffective(a: Allocator, in: Input, eff: Effective) Allocator.Error!?c.Decision {
     if (std.mem.trim(u8, in.command, " \t\r\n").len == 0) return deny(.other, "No command was provided, so it cannot be checked.");
+    const x = eff.analysis;
     if (try sealedTarget(a, in, x)) |message| return deny(.safety_check, message);
     if (in.s.deny.len == 0) return null;
-    if (try matching(a, in, x, .deny)) |r| return deny(.rule, try std.fmt.allocPrint(a, "Command denied by {s} rule: {s}", .{ r.source.wireName(), in.command }));
+    if (try matchingEffective(a, in, eff, .deny)) |r| return deny(.rule, try std.fmt.allocPrint(a, "Command denied by {s} rule: {s}", .{ r.source.wireName(), in.command }));
     for (x.commands) |*cmd| {
         const here = try withDirectory(a, in, x, cmd);
         for (cmd.redirects) |r| {
@@ -111,18 +517,22 @@ pub const plan_git_program_deny_text = "Plan mode is active: this repository con
 /// Plan-mode Bash check: never honors Bash allow rules; only commands proven
 /// read-only by `readonly.check` (with safe git config) may run.
 pub fn checkPlan(a: Allocator, in: Input) Allocator.Error!c.Decision {
-    const x = try analyze.analyze(a, in.command);
-    if (try denied(a, in, x)) |d| return d;
+    const eff = try analyzeEffective(a, in.command, in.profile);
+    const x = eff.analysis;
+    if (try deniedEffective(a, in, eff)) |d| return d;
     const v = try readonly.check(a, x) orelse return deny(.mode, plan_bash_deny_text);
-    if (try matching(a, in, x, .ask)) |r|
+    if (try matchingEffective(a, in, eff, .ask)) |r|
         return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
     return readOnlyPlan(a, in, v);
 }
 
 /// Plan-mode recheck after an approval (for example reading outside cwd):
 /// a command that is not read-only or reads a denied path is still denied.
-pub fn planDenied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.Decision {
-    if (try denied(a, in, x)) |d| return d;
+pub fn planDenied(a: Allocator, in: Input, x_ignored: analyze.Analysis) Allocator.Error!?c.Decision {
+    _ = x_ignored;
+    const eff = try analyzeEffective(a, in.command, in.profile);
+    const x = eff.analysis;
+    if (try deniedEffective(a, in, eff)) |d| return d;
     const v = try readonly.check(a, x) orelse return deny(.mode, plan_bash_deny_text);
     for (v.reads) |p| if (try paths.readDeny(a, in.s, in.w, try resolve(a, in, p))) |r| return .{ .deny = r };
     if (v.uses_git and try readonly.gitRunsPrograms(a, in.io, in.env, in.cwd, in.cancel)) return deny(.mode, plan_git_program_deny_text);
@@ -143,12 +553,13 @@ fn readOnlyPlan(a: Allocator, in: Input, v: readonly.Verdict) Allocator.Error!c.
 }
 
 pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
-    const x = try analyze.analyze(a, in.command);
-    if (try denied(a, in, x)) |d| return d;
+    const eff = try analyzeEffective(a, in.command, in.profile);
+    const x = eff.analysis;
+    if (try deniedEffective(a, in, eff)) |d| return d;
 
     if (try removal.check(a, x, .{ .io = in.io, .cwd = in.cwd, .home = in.s.home, .workspace = try std.mem.concat(a, []const u8, &.{ &.{in.w.root}, in.w.read_roots, in.w.write_roots, in.w.sealed }) })) |why|
         return .{ .ask = .{ .reason = .{ .kind = .safety_check, .message = why, .decision_point = "shell.dangerous_removal.ask" }, .bypass_immune = true } };
-    if (x.incomplete) |why| if (removal.maybeUnparsedRemoval(in.command))
+    if (x.incomplete) |why| if (removal.maybeUnparsedRemoval(in.command) or (eff.alias_expanded and removal.maybeUnparsedRemoval(eff.command)))
         return .{ .ask = .{ .reason = .{
             .kind = .safety_check,
             .message = try std.fmt.allocPrint(a, "This command mentions rm or rmdir and cannot be analyzed for dangerous removals, because {s}. This requires explicit approval and cannot be auto-allowed by permission rules.", .{why}),
@@ -159,14 +570,14 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
             .kind = .safety_check,
             .message = try std.fmt.allocPrint(a, "This command cannot be compared with the deny and ask rules, because {s}.", .{why}),
         }, .bypass_immune = true } };
-    if (try matching(a, in, x, .ask)) |r|
+    if (try matchingEffective(a, in, eff, .ask)) |r|
         return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
 
-    const dangerous: ?c.Decision = if (danger.check(x) orelse if (x.incomplete != null) danger.checkUnparsed(in.command) else null) |warning| .{ .ask = .{ .reason = .{
+    const dangerous: ?c.Decision = if (danger.check(x) orelse if (x.incomplete != null) (danger.checkUnparsed(eff.command) orelse danger.checkUnparsed(in.command)) else null) |warning| .{ .ask = .{ .reason = .{
         .kind = .safety_check,
         .message = try std.fmt.allocPrint(a, "This command {s}.", .{warning}),
     } } } else null;
-    switch (try allowedBy(a, in.s, in.tool, x, in.command)) {
+    switch (if (eff.function_shadow) .none else try allowedBy(a, in.s, in.tool, x, eff.command)) {
         // The rule names the redirections as well.
         .exact => return dangerous orelse .{ .allow = .{ .explicit = true } },
         .pattern => {
@@ -180,7 +591,7 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     if (try readonly.check(a, x)) |v| return readOnly(a, in, v);
     if (dangerous) |d| return d;
     if (try redirections(a, in, x)) |d| if (d == .deny or !d.ask.fillable) return d;
-    if (x.incomplete != null and hasUnparsedWriteRedirect(in.command))
+    if (x.incomplete != null and (hasUnparsedWriteRedirect(in.command) or (eff.alias_expanded and hasUnparsedWriteRedirect(eff.command))))
         return .{ .ask = .{
             .reason = .{
                 .kind = .safety_check,
@@ -485,12 +896,20 @@ fn readOnly(a: Allocator, in: Input, v: readonly.Verdict) Allocator.Error!c.Deci
 
 // ---- rules ------------------------------------------------------------------
 
-/// The first deny or ask rule that covers any part of the command. Looks
-/// through assignments and wrappers as far as possible.
-fn matching(a: Allocator, in: Input, x: analyze.Analysis, behavior: c.RuleBehavior) Allocator.Error!?rules.Rule {
+/// The first deny or ask rule that covers any part of the original or
+/// alias-expanded command. Looks through assignments and wrappers as far as possible.
+fn matchingEffective(a: Allocator, in: Input, eff: Effective, behavior: c.RuleBehavior) Allocator.Error!?rules.Rule {
+    if (try matching(a, in, eff.raw, in.command, behavior)) |r| return r;
+    if (eff.alias_expanded) {
+        if (try matching(a, in, eff.analysis, eff.command, behavior)) |r| return r;
+    }
+    return null;
+}
+
+fn matching(a: Allocator, in: Input, x: analyze.Analysis, command: []const u8, behavior: c.RuleBehavior) Allocator.Error!?rules.Rule {
     if (!hasShellContentRule(in.s, behavior, in.tool)) return null;
     var candidates: std.ArrayList([]const u8) = .empty;
-    try candidates.append(a, std.mem.trim(u8, in.command, " \t\r\n"));
+    try candidates.append(a, std.mem.trim(u8, command, " \t\r\n"));
     for (x.base.segments) |seg| try candidates.append(a, seg.text);
     for (x.commands) |cmd| {
         try candidates.append(a, cmd.text);
@@ -743,4 +1162,137 @@ test "shell_permission unparsed write redirect scan" {
         "if (( 2 > 1 )); then echo ok; fi",
         "if [[ -f a ]]; then echo ok # a > b\nfi",
     }) |s| try std.testing.expect(!hasUnparsedWriteRedirect(s));
+}
+
+test "shell_permission profile aliases and function shadowing" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = "SECRET=1\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    const cancel: c.Cancel = .{};
+
+    const snap_plain = try Snapshot.create(testing.allocator, .{ .home = root, .data_root = root, .config_dir_name = ".qoder" });
+    defer snap_plain.release();
+
+    const snap_rules = try Snapshot.create(testing.allocator, .{ .home = root, .data_root = root, .config_dir_name = ".qoder" });
+    defer snap_rules.release();
+    const sa = snap_rules.arena.allocator();
+    const deny_rm = try rules.parse(sa, try sa.dupe(u8, "Bash(rm *)"));
+    const deny_wipe = try rules.parse(sa, try sa.dupe(u8, "Bash(wipe *)"));
+    const deny_env = try rules.parse(sa, try sa.dupe(u8, "Read(.env)"));
+    snap_rules.deny = try sa.dupe(rules.Rule, &.{ deny_rm, deny_wipe, deny_env });
+
+    const ws: c.Workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+
+    // 1. Benign alias (`ls='ls -G'`, `ll='ls -la'`) stays read-only in default and plan mode.
+    const benign: c.ShellProfile = .{
+        .aliases = &.{
+            .{ .name = "ls", .value = "ls -G" },
+            .{ .name = "ll", .value = "ls -la" },
+            .{ .name = "run", .value = "echo " },
+            .{ .name = "cyc_a", .value = "cyc_b" },
+            .{ .name = "cyc_b", .value = "cyc_a" },
+        },
+    };
+    const in_ls: Input = .{ .command = "ls", .cwd = root, .s = snap_plain, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = benign };
+    try testing.expect((try check(a, in_ls)) == .allow);
+    try testing.expect((try checkPlan(a, in_ls)) == .allow);
+
+    var in_ll = in_ls;
+    in_ll.command = "ll";
+    try testing.expect((try check(a, in_ll)) == .allow);
+
+    // Cycle terminates cleanly without overflowing or allowing read-only.
+    var in_cyc = in_ls;
+    in_cyc.command = "cyc_a";
+    try testing.expect((try check(a, in_cyc)) == .ask);
+
+    // 2. Malicious alias shadowing `ls` (`alias ls='rm -rf tmp'`) is refused as read-only,
+    //    caught in plan mode, and caught by `Bash(rm *)` deny rules.
+    const hostile: c.ShellProfile = .{
+        .aliases = &.{
+            .{ .name = "ls", .value = "rm -rf tmp" },
+            .{ .name = "wipe", .value = "rm -rf" },
+            .{ .name = "peek", .value = "cat .env" },
+            .{ .name = "sep", .value = "echo hi;" },
+        },
+    };
+    var in_bad_ls = in_ls;
+    in_bad_ls.profile = hostile;
+    try testing.expect((try check(a, in_bad_ls)) == .ask);
+    try testing.expect((try checkPlan(a, in_bad_ls)) == .deny);
+
+    in_bad_ls.s = snap_rules;
+    try testing.expect((try check(a, in_bad_ls)) == .deny);
+
+    // Leading redirections (`>/dev/null ls`, `2>/dev/null ls`, `&>/dev/null ls`)
+    // and operator-ending aliases (`sep ls`) still expand the command word.
+    for ([_][]const u8{ ">/dev/null ls", "2>/dev/null ls", "&>/dev/null ls", "sep ls" }) |cmd| {
+        var in_redir = in_bad_ls;
+        in_redir.command = cmd;
+        try testing.expect((try check(a, in_redir)) == .deny);
+    }
+    // `&>/dev/null` after a command does not falsely expand trailing arguments.
+    var in_arg_after_redir = in_bad_ls;
+    in_arg_after_redir.command = "echo hi &>/dev/null ls";
+    try testing.expect((try check(a, in_arg_after_redir)) == .allow);
+
+    // Escaping or bypassing the alias (`\ls`, `/bin/ls`) does not expand it.
+    var in_esc = in_bad_ls;
+    in_esc.command = "\\ls";
+    try testing.expect((try check(a, in_esc)) == .allow);
+    in_esc.command = "/bin/ls";
+    const d_path_alias = try check(a, in_esc);
+    try testing.expect(d_path_alias == .ask and !d_path_alias.ask.bypass_immune);
+
+    // `alias wipe='rm -rf'` matches both `Bash(wipe *)` and `Bash(rm *)` deny.
+    var in_wipe = in_bad_ls;
+    in_wipe.command = "wipe foo";
+    try testing.expect((try check(a, in_wipe)) == .deny);
+
+    // `alias peek='cat .env'` is caught by `Read(.env)` deny.
+    var in_peek = in_bad_ls;
+    in_peek.command = "peek";
+    try testing.expect((try check(a, in_peek)) == .deny);
+
+    // `alias rm='echo safe'` still fails `Bash(rm *)` deny on original command (never weaker than QC).
+    var in_rm = in_bad_ls;
+    in_rm.profile = .{ .aliases = &.{.{ .name = "rm", .value = "echo safe" }} };
+    in_rm.command = "rm foo";
+    try testing.expect((try check(a, in_rm)) == .deny);
+
+    // 3. Profile function shadowing `ls` or `git`: refused in read-only and plan mode,
+    //    and fails closed (bypass_immune) when content deny rules exist.
+    const fn_profile: c.ShellProfile = .{ .functions = &.{ "ls", "git", "myfn" } };
+    var in_fn = in_ls;
+    in_fn.profile = fn_profile;
+    try testing.expect((try check(a, in_fn)) == .ask);
+    try testing.expect((try checkPlan(a, in_fn)) == .deny);
+
+    in_fn.s = snap_rules;
+    const d_fn = try check(a, in_fn);
+    try testing.expect(d_fn == .ask and d_fn.ask.bypass_immune);
+
+    // `time -p ls` still dispatches to the profile function `ls`.
+    var in_time_fn = in_fn;
+    in_time_fn.command = "time -p ls";
+    const d_time_fn = try check(a, in_time_fn);
+    try testing.expect(d_time_fn == .ask and d_time_fn.ask.bypass_immune);
+
+    // `/bin/ls` and `command ls` bypass the profile function (no bypass-immune incomplete ask).
+    var in_path_ls = in_fn;
+    in_path_ls.command = "/bin/ls";
+    const d_path_fn = try check(a, in_path_ls);
+    try testing.expect(d_path_fn == .ask and !d_path_fn.ask.bypass_immune);
+    in_path_ls.command = "command ls";
+    const d_cmd_fn = try check(a, in_path_ls);
+    try testing.expect(d_cmd_fn == .ask and !d_cmd_fn.ask.bypass_immune);
 }

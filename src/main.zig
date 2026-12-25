@@ -495,6 +495,12 @@ const App = struct {
         const goal_path: ?[]const u8 = if (args.no_session_persistence) null else try plan.data.goalFile(a, choice.id);
         const goal_mgr = try q.goal_manager.Manager.init(app.gpa, rt, choice.id, goal_path);
         goal_mgr.applyTestOverrides(app.env);
+        // Runs after `while (rt.inflight > 0)` below so no worker can still use
+        // `bash.snapshot`; on `leave_now` only deletes the snapshot file non-blockingly.
+        var bash_to_clean: ?*q.bash_tool.Bash = null;
+        defer if (bash_to_clean) |bp| {
+            if (!app.leave_now) bp.deinit() else bp.snapshot.cleanupFile(app.io);
+        };
         // Runs before `rt.deinit`: jobs must end while their client and cache exist.
         defer if (!app.leave_now) {
             rt.root_cancel.set();
@@ -518,6 +524,8 @@ const App = struct {
             .env = try app.childEnv(plan),
             .single_shot_print = args.input_format == .text,
         };
+        bash_to_clean = &bash;
+        bash.applyTestOverrides(app.env, test_tools);
         var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
         const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk, lines));
         defer if (!app.leave_now) skills.destroy();
@@ -603,7 +611,7 @@ const App = struct {
             try monitor.tool(a),
             try q.notebook_edit_tool.tool(a, &host),
             try q.read_tool.tool(a, &host),
-            try q.task_stop.tool(a, &tasks),
+            try q.task_stop.toolWithData(a, &tasks, if (args.no_session_persistence) null else plan.data),
             try web_fetch.tool(a),
             try q.write_tool.tool(a, &host),
         });
@@ -640,6 +648,7 @@ const App = struct {
         defer if (!app.leave_now) engine.deinit();
         plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state, .goal = goal_mgr, .warn = .{ .ptr = app, .func = warnText } };
         host.engine = engine;
+        engine.shell_profile = bash.shellProfileProvider();
         skill_body.engine = engine;
         if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "ZODER_TEST_RECHECK_MS"), 10) catch 0;
         const names = try a.alloc([]const u8, builtin.items.len);

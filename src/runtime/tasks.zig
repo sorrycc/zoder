@@ -69,6 +69,9 @@ pub const Task = struct {
     final_event: ?[]const u8 = null,
     /// True when the command was stopped for exceeding the output file size cap.
     output_limit_exceeded: bool = false,
+    /// True when the main conversation stopped a subagent's background Bash,
+    /// so the subagent must still be notified when it settles.
+    notify_owner_on_stop: bool = false,
     /// Idempotent. The end arrives later through `settle`.
     stop_ctx: *anyopaque,
     stop_fn: *const fn (*anyopaque, *c.Runtime, StopReason) void,
@@ -456,9 +459,10 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
         }
     }
     if (!x.silent) t.emitEnd(x);
-    // Whoever stopped it knows already, and a tool call has its own result.
+    // Whoever stopped it knows already, and a tool call has its own result,
+    // except when the main conversation stops a subagent's background command.
     const known = if (x.stop_reason) |r| r != .time_limit else false;
-    if (known or t.closing or !x.backgrounded) x.notified = true;
+    if ((known and !x.notify_owner_on_stop) or t.closing or !x.backgrounded) x.notified = true;
     if (undelivered(x)) t.deliver(x);
     t.releaseOwner(x);
     return true;
@@ -537,6 +541,23 @@ pub fn emitMonitorEvent(t: *Tasks, owner_agent_id: ?[]const u8, task_id: []const
     return false;
 }
 
+/// Enqueues a statusless stall-detection ping for a background Bash command.
+pub fn emitBashStallNotification(t: *Tasks, owner_agent_id: ?[]const u8, text: []const u8) bool {
+    if (t.closing) return false;
+    if (owner_agent_id) |id| if (t.agentById(id)) |owner| if (owner.status != .running and !owner.agent.?.waiting_for_shell) return false;
+    const item: c.Item = .{ .target_agent_id = owner_agent_id, .text = text, .origin = .{ .task_notification = .local_bash } };
+    if (owner_agent_id != null) {
+        if (text.len > Inbox.max_item_bytes) return false;
+        t.inbox.push(item) catch return false;
+        if (t.changed) |cont| t.rt.complete(cont, .{});
+        return true;
+    } else if (t.main_input) |m| {
+        m.push(m.ptr, item) catch return false;
+        return true;
+    }
+    return false;
+}
+
 pub fn buildMonitorEventNotificationXml(a: Allocator, task_id: []const u8, description: []const u8, event: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "<task-notification>\n<task-id>");
@@ -578,6 +599,9 @@ pub fn stop(t: *Tasks, id: []const u8, caller: ?[]const u8, reason: StopReason) 
     if (caller) |agent| if (x.owner_agent_id == null or !std.mem.eql(u8, x.owner_agent_id.?, agent)) return error.NotOwner;
     const parked = if (x.agent) |g| g.waiting_for_shell else false;
     if (x.status != .running and !parked) return error.NotRunning;
+    if (caller == null and x.kind == .local_bash and !x.is_monitor and x.owner_agent_id != null and (reason == .task_stop or reason == .sdk_stop)) {
+        x.notify_owner_on_stop = true;
+    }
     t.end(@fieldParentPtr("task", x), reason);
     return x;
 }
@@ -798,6 +822,20 @@ fn tag(a: Allocator, out: *std.ArrayList(u8), comptime name: []const u8, text: [
 /// What the model reads about a finished task, at most `Inbox.max_item_bytes`.
 fn notification(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
     var head: std.ArrayList(u8) = .empty;
+    if (x.notify_owner_on_stop and x.status == .killed and x.agent == null) {
+        try head.appendSlice(a, "<task-notification>\n<task-id>");
+        try xml(a, &head, x.public_id);
+        try head.appendSlice(a, "</task-id>");
+        if (x.tool_use_id) |id| if (id.len > 0) {
+            try head.appendSlice(a, "\n<tool-use-id>");
+            try xml(a, &head, id);
+            try head.appendSlice(a, "</tool-use-id>");
+        };
+        try head.appendSlice(a, "\n<status>stopped</status>\n<summary>Task \"");
+        try xml(a, &head, util.cutUtf8(x.description, max_summary_part));
+        try head.appendSlice(a, "\" was stopped by main session</summary>\n</task-notification>");
+        return head.items;
+    }
     try head.print(a, "<task-notification>\n<task-id>{s}</task-id>", .{x.public_id});
     if (x.agent) |g| try tag(a, &head, "agent-id", g.agent_id);
     if (x.tool_use_id) |id| try head.print(a, "\n<tool-use-id>{s}</tool-use-id>", .{id});
@@ -1079,12 +1117,12 @@ test "tasks: stopping an agent" {
     _ = t.settle("b2", 1, .{ .status = .killed });
     try testing.expect(!w.inbox.hasFor("a2"));
 
-    // Without its command nothing wakes the agent, and the end of the session
-    // does not stop what has finished.
+    // When the agent stops its own command, nothing wakes it, and the end of
+    // the session does not stop what has finished.
     _ = try t.register(w.agent("a3", "t3", "Explore"));
     _ = try t.register(w.shell("b3", "a3"));
     _ = t.settle("a-a3", 1, .{ .status = .completed, .waiting_for_shell = true });
-    _ = try t.stop("b3", null, .task_stop);
+    _ = try t.stop("b3", "a3", .task_stop);
     try testing.expect(t.find("a3").?.agent.?.waiting_for_shell);
     _ = t.settle("b3", 1, .{ .status = .killed });
     try testing.expect(!t.find("a3").?.agent.?.waiting_for_shell);
@@ -1249,5 +1287,38 @@ test "tasks: monitor events, terminal summaries, stop suppression and lastDeadli
     try testing.expectError(error.NotFound, t.stop("bmon0003", null, .task_stop));
 
     _ = t.settle("bbsh0001", 1, .{ .status = .completed, .exit_code = 0 });
+    try w.deinit();
+}
+
+test "tasks: main stopping a subagent background bash notifies the subagent" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+
+    // Register a subagent that parks waiting for its background command.
+    _ = try t.register(w.agent("a1", "t1", "worker"));
+    _ = try t.register(w.shell("bsub0001", "a1"));
+    _ = t.settle("a-a1", 1, .{ .status = .completed, .waiting_for_shell = true });
+    try testing.expect(t.agentById("a1").?.agent.?.waiting_for_shell);
+
+    // Main session stops the subagent's background command -> subagent gets notified.
+    _ = try t.stop("bsub0001", null, .task_stop);
+    try testing.expect(t.settle("bsub0001", 1, .{ .status = .killed }));
+    try testing.expect(w.inbox.has("a1", .notices));
+    // Parked agent remains waiting until its inbox notice is drained.
+    try testing.expect(t.agentById("a1").?.agent.?.waiting_for_shell);
+    const items = try w.inbox.take("a1", w.arena.allocator());
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqualStrings(
+        "<task-notification>\n<task-id>bsub0001</task-id>\n<tool-use-id>c1</tool-use-id>\n<status>stopped</status>\n<summary>Task \"a &amp; \"b\"\" was stopped by main session</summary>\n</task-notification>",
+        items[0].text,
+    );
+
+    // Subagent stopping its own command stays silent.
+    _ = try t.register(w.shell("bsub0002", "a1"));
+    _ = try t.stop("bsub0002", "a1", .task_stop);
+    try testing.expect(t.settle("bsub0002", 1, .{ .status = .killed }));
+    try testing.expect(!w.inbox.has("a1", .notices));
+
     try w.deinit();
 }

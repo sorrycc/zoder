@@ -28,7 +28,7 @@ const stopping_agent_message =
 const interrupted_message =
     "This call was interrupted before the monitor started; nothing is running.";
 const ws_unsupported_message =
-    "WebSocket monitor source (ws) is not supported by headless qodercli; use command instead.";
+    "WebSocket monitor source (ws) is not supported by zoder; use command instead.";
 
 const validation_schema_json =
     \\{"type":"object","properties":{"description":{"type":"string"},"timeout_ms":{"type":"number"},"command":{"type":"string"},"ws":{"type":"object"}},"required":["description"],"additionalProperties":true}
@@ -318,6 +318,8 @@ const Run = struct {
     output: []const u8,
     timeout_ms: u64,
     shell: []const u8 = "",
+    login_path: ?[]const u8 = null,
+    snapshot_path: ?[]const u8 = null,
     process: ?*MonitorProcess = null,
     pipeline: Pipeline = undefined,
     pipeline_ready: bool = false,
@@ -416,7 +418,10 @@ fn prepare(_: Allocator, r: *Run) c.Runtime.Result {
     const cwd = Io.Dir.cwd();
     const there = if (cwd.statFile(io, r.cwd, .{})) |st| st.kind == .directory else |_| false;
     if (!there) r.cwd = r.scope.workspace.root;
-    r.shell = @import("bash.zig").findShell(a, io, r.rt.env) catch return .{ .ok = false };
+    const resolved = r.m.bash.resolveSnapshot(a, r.cwd) catch return .{ .ok = false };
+    r.shell = resolved.shell;
+    r.login_path = resolved.login_path;
+    r.snapshot_path = resolved.snapshot_path;
     return .{};
 }
 
@@ -452,14 +457,15 @@ fn launch(r: *Run) Allocator.Error!void {
     }, r.m.pipeline_cfg);
     r.pipeline_ready = true;
 
-    const launch_env = try @import("bash.zig").launchEnv(r.m.bash, a, r.scope);
-    const full_script = try @import("bash.zig").scriptFor(
+    const launch_env = try @import("bash.zig").launchEnvWithLoginPath(r.m.bash, a, r.scope, r.login_path);
+    const full_script = try @import("bash.zig").scriptForWithSnapshot(
         r.m.bash,
         a,
         r.scope,
         r.shell,
         launch_env.host_path,
         launch_env.path,
+        r.snapshot_path,
         r.command,
         null,
         null,
@@ -842,6 +848,7 @@ test "monitor: end-to-end event delivery, timeout with stderr note, and TaskStop
         .config_dir_name = ".qoder",
     };
     var bash_inst: Bash = .{ .host = &host, .tasks = &tasks };
+    defer bash_inst.deinit();
     var mon: Monitor = .{
         .bash = &bash_inst,
         .single_shot_print = true,
@@ -925,4 +932,8 @@ test "monitor: end-to-end event delivery, timeout with stderr note, and TaskStop
     const clamped = Monitor.initFromEnv(&bash_inst, true, &test_env, true);
     try testing.expectEqual(@as(i64, std.math.maxInt(i64) / 4), clamped.pipeline_cfg.token_refill_ms);
     try testing.expectEqual(@as(i64, std.math.maxInt(i64) / 4), clamped.pipeline_cfg.overload_stop_ms);
+
+    // 5. `ws` refusal error names zoder, not headless qodercli.
+    try testing.expect(std.mem.find(u8, ws_unsupported_message, "zoder") != null);
+    try testing.expect(std.mem.find(u8, ws_unsupported_message, "qodercli") == null);
 }

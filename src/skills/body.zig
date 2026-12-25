@@ -542,6 +542,7 @@ test "skills body: embedded shell commands honor shell prefix and fail closed" {
         .engine = engine,
     };
     var bash_inst: bash.Bash = .{ .host = &tool_host, .tasks = &tasks };
+    defer bash_inst.deinit();
     const host: Host = .{
         .rt = env.rt,
         .engine = engine,

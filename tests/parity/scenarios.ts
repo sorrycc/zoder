@@ -4804,4 +4804,164 @@ PY`;
     ],
     exit: 0,
   },
+  // ---- shell & background tools parity (Bash, Monitor, TaskStop)
+  {
+    name: 'bash-profile-snapshot',
+    args: ['-p', 'hi', '--yolo'],
+    env: { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
+    files: {
+      '.hidden': 'secret-dot\n',
+      '~/.zshrc': [
+        "alias hi_al='echo ALIAS_OK'",
+        'hi_fn() { echo FN_OK; }',
+        'setopt GLOB_DOTS',
+        '',
+      ].join('\n'),
+    },
+    replies: [
+      use(['Bash', { command: 'hi_al && hi_fn' }]),
+      use(['Bash', { command: 'echo .hidden' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'bash-profile-shadow-permissions',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi'],
+    env: { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
+    files: {
+      'keep.txt': 'keep\n',
+      '~/.zshrc': [
+        "alias ok_ls='ls keep.txt'",
+        "alias ls='rm -rf keep.txt'",
+        'git() { echo SHADOW_GIT; }',
+        '',
+      ].join('\n'),
+    },
+    replies: [
+      use(['Bash', { command: 'ok_ls' }]),
+      use(['Bash', { command: 'ls' }]),
+      use(['Bash', { command: 'git status' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 4,
+    check(r) {
+      const raw = r.rawStdout;
+      const errs: string[] = [];
+      if (!raw.includes('keep.txt')) errs.push('expected benign ok_ls alias to succeed');
+      if (raw.includes('SHADOW_GIT')) errs.push('expected shadowed git function to be refused in default mode');
+      const denials = (raw.match(/"is_error":true/g) ?? []).length;
+      if (denials < 2) errs.push(`expected at least 2 permission refusals for shadowed ls and git, got ${denials}`);
+      return errs;
+    },
+  },
+  {
+    name: 'bash-shell-file-reads',
+    args: ['-p', 'hi', '--yolo'],
+    files: {
+      'a.txt': 'alpha\nbeta\n',
+      'b.txt': 'one\ntwo\n',
+      'c.txt': 'l1\nl2\nl3\n',
+    },
+    replies: [
+      use(['Bash', { command: 'cat a.txt' }]),
+      use(['Write', { file_path: '<ws>/a.txt', content: 'alpha-updated\n' }]),
+      use(['Bash', { command: 'cat b.txt | cat' }]),
+      use(['Write', { file_path: '<ws>/b.txt', content: 'should-fail\n' }]),
+      use(['Bash', { command: "sed -n '2,3p' c.txt" }]),
+      use(['Write', { file_path: '<ws>/c.txt', content: 'c-updated\n' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 7,
+  },
+  {
+    name: 'bash-bg-and-grep-exit-one',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    files: { 'a.txt': 'hello\n' },
+    replies: [
+      use(['Bash', { command: 'sleep 0.5; false && grep nope a.txt', run_in_background: true, description: 'AndGrep' }]),
+      hello,
+      use(['Bash', { command: 'sleep 0.5; grep nope a.txt', run_in_background: true, description: 'PlainGrep' }]),
+      hello,
+      say('done'),
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'bash-bg-cd-note',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    files: { 'sub/f.txt': 'ok\n' },
+    replies: [
+      use(['Bash', { command: 'cd sub && sleep 0.2 && echo done', run_in_background: true, description: 'CdBg' }]),
+      hello,
+      say('done'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'monitor-profile-snapshot',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    env: { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
+    files: {
+      '~/.zshrc': "alias mon_ping='echo MON_ALIAS_OK'\n",
+    },
+    replies: [
+      use(['Monitor', { command: 'mon_ping', description: 'MonAlias', timeout_ms: 5000 }]),
+      hello,
+      say('seen'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'task-stop-subagent-bg-bash',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(later('worker')),
+      hello,
+      use(['TaskStop', { task_id: '<last_task_id>' }]),
+      say('stopped-child-bg'),
+      say('all-done'),
+    ],
+    agents: {
+      worker: [
+        use(['Bash', { command: 'sleep 9; echo never', run_in_background: true, description: 'SubBg' }]),
+        say('started ID: <last_task_id>'),
+        say('handled-stop'),
+      ],
+    },
+    exit: 0,
+    requests: 8,
+  },
+  {
+    name: 'task-stop-persisted-interrupted',
+    unordered: true,
+    args: ['-p', 'first', '--yolo', '--session-id', sessionId],
+    replies: [
+      use(later('done')),
+      hello,
+      say('run1-done'),
+      use([
+        'Bash',
+        {
+          command: `python3 -c "import glob,json,os; dirs=glob.glob(os.path.expanduser('~/.qoder/projects/*/${sessionId}/subagents')); assert dirs; open(os.path.join(dirs[0],'task-a1111111111111111.json'),'w').write(json.dumps({'taskId':'a1111111111111111','sessionId':'${sessionId}','agentId':'a2222222222222222','agentType':'Explore','description':'stale','status':'running','createdAt':1000,'updatedAt':1000}))"`,
+        },
+      ]),
+      use(['TaskStop', { task_id: 'a1111111111111111' }]),
+      use(['TaskStop', { task_id: 'a<b>&c' }]),
+      say('run2-done'),
+    ],
+    agents: { done: [say('quick')] },
+    then: [['-p', 'second', '--yolo', '--resume', sessionId]],
+    exit: 0,
+  },
 ];
