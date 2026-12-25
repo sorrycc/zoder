@@ -4156,6 +4156,161 @@ PY`;
     exit: 0,
     requests: 2,
   },
+  {
+    name: 'enter-exit-worktree-behind-origin',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm c1 && ' +
+      'git clone -q --bare . ../origin.git && git remote add origin ../origin.git && git fetch -q origin && ' +
+      'git clone -q ../origin.git ../peer && ' +
+      '(cd ../peer && git config user.name t && git config user.email t@e && printf "ahead\\n" > ahead.txt && git add ahead.txt && git commit -qm c2 && git push -q origin main) && ' +
+      'git fetch -q origin',
+    replies: [
+      use(['EnterWorktree', { name: 'behind-wt' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['EnterWorktree', { name: 'behind-wt' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('clean remove behind origin failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'enter-exit-worktree-failed-remove-retry',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'lock-wt' }]),
+      use(['Bash', { command: 'git worktree lock .' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['Bash', { command: 'pwd -P' }]),
+      use(['Bash', { command: 'git worktree unlock .' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('The session remains in the worktree so it can be inspected or retried.')) errs.push('failed remove did not stay in worktree');
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('retry after unlock did not remove worktree');
+      return errs;
+    },
+    exit: 0,
+    requests: 7,
+  },
+  {
+    name: 'enter-worktree-leftover-branch',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init && ' +
+      'git branch worktree-at-base HEAD && ' +
+      'git checkout -qb worktree-diverged && printf "div\\n" > div.txt && git add div.txt && git commit -qm div && git checkout -q main',
+    replies: [
+      use(['EnterWorktree', { name: 'diverged' }]),
+      use(['EnterWorktree', { name: 'at-base' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Refusing to reset existing worktree branch')) errs.push('diverged leftover branch was not refused');
+      if (!msgs.includes('Created worktree at')) errs.push('leftover branch at base was not reused');
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('reused worktree remove failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'enter-worktree-takeover-by-name',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init && ' +
+      'git worktree add -q -b worktree-stale-wt .qoder/worktrees/stale-wt && ' +
+      'git rev-parse HEAD > .git/worktrees/stale-wt/QODER_BASE && ' +
+      'printf \'{"version":1,"ownerSessionId":"other-ended-session","ownerPid":0}\\n\' > .git/worktrees/stale-wt/qoder-worktree.json',
+    replies: [
+      use(['EnterWorktree', { path: '.qoder/worktrees/stale-wt' }]),
+      use(['EnterWorktree', { name: 'stale-wt' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('is owned by another active Qoder session')) errs.push('path attach did not refuse deactivated other-session owner');
+      if (!msgs.includes('(resumed existing worktree)')) errs.push('takeover by name did not resume worktree');
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('taken-over worktree remove failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'enter-worktree-path-rules',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'mkdir -p nested && (cd nested && git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "n\\n" > n.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init && ' +
+      'git worktree add -q -b n1 .qoder/worktrees/n1 && ' +
+      'git worktree add -q -b n2 .qoder/worktrees/n2 && ' +
+      'git worktree add -q -b ext ../nested-ext)',
+    replies: [
+      use(['EnterWorktree', { path: 'nested/.qoder/worktrees/n1' }]),
+      use(['EnterWorktree', { path: '../../../../nested-ext' }]),
+      use(['EnterWorktree', { path: '../n2' }]),
+      use(['ExitWorktree', { action: 'keep' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Entered worktree at')) errs.push('nested repo attach failed');
+      if (!msgs.includes('is not a Qoder-managed worktree of the current repository')) errs.push('mid-worktree switch to non-managed worktree was not refused');
+      if (!msgs.includes('Exited worktree. Your work is preserved')) errs.push('exit keep failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'enter-exit-worktree-switched-branch',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init && ' +
+      'git branch user-keep HEAD',
+    replies: [
+      use(['EnterWorktree', { name: 'sw-wt' }]),
+      use(['Bash', { command: 'git checkout -q user-keep' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['Bash', { command: 'git branch --list user-keep worktree-sw-wt' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('remove after branch switch failed');
+      if (!msgs.includes('user-keep')) errs.push('pre-existing user-keep branch was deleted');
+      if (msgs.includes('worktree-sw-wt\\n')) errs.push('session-created branch worktree-sw-wt was left behind');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
   // ---- goal tools -----------------------------------------------------------
   {
     name: 'goal-lifecycle',

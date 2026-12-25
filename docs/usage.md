@@ -254,24 +254,31 @@ saved next to the session transcript, in `subagents/`.
 
 In a Git repository (or when `WorktreeCreate`/`WorktreeRemove` hooks are
 configured), the model can call `EnterWorktree` to create a linked worktree in
-`.qoder/worktrees/<name>` (on branch `worktree-<name>`) or attach to an existing
-registered linked worktree via `path`. Switching updates the active working
-directory, workspace roots (replacing the original directory while keeping
-`--add-dir` roots), hooks `cwd`, transcript `cwd`/`gitBranch`, MCP roots (with
-`notifications/roots/list_changed`), and new subagents. Deny rules and
-protected-path checks anchored to the original project continue to apply inside
-the worktree, and `AGENTS.md`/`.qoder/rules` stay resolved against the original
-project.
+`.qoder/worktrees/<name>` (on branch `worktree-<name>`, reusing a leftover
+branch only when it points at the exact base commit, or taking over an existing
+named worktree whose owner session has ended) or attach to an existing
+registered linked worktree via `path` (including a nested repository under the
+starting directory on first entry; switching while already in a worktree is
+limited to managed worktrees under `.qoder/worktrees`). Switching updates the
+active working directory, workspace roots (replacing the original directory
+while keeping `--add-dir` roots), hooks `cwd`, transcript `cwd`/`gitBranch`,
+MCP roots (with `notifications/roots/list_changed`), and new subagents. Deny
+rules and protected-path checks anchored to the original project continue to
+apply inside the worktree, and `AGENTS.md`/`.qoder/rules` stay resolved against
+the original project.
 
 `ExitWorktree` restores the original working directory with `action: "keep"`
-(leaving the worktree and branch on disk) or `action: "remove"` (deleting both
-only when owned by this session; refuses if uncommitted files, unpushed/detached
-commits, or unverified state would be lost unless `discard_changes: true`).
+(releasing ownership and leaving the worktree and branch on disk) or
+`action: "remove"` (deleting the checkout and only the branch created for the
+worktree when owned by this session; refuses if uncommitted files,
+unpushed/detached commits, or unverified state would be lost unless
+`discard_changes: true`, keeps the session in the worktree on removal failure so
+it can be retried, and never deletes a branch the session did not create).
 Sessions that end while inside a worktree keep it on disk, deactivate live PID
 ownership, and resume back into it with `--resume` or `--continue` (from either
 the main checkout or inside the worktree, shared bidirectionally with
-`qodercli`). The `--worktree` startup CLI flag is not supported yet and fails
-with a message.
+`qodercli`, including settling interrupted exits marked `pendingExit`). The
+`--worktree` startup CLI flag is not supported yet and fails with a message.
 
 #### Subagent worktrees
 

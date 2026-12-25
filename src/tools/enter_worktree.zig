@@ -136,19 +136,21 @@ fn formatOk(a: Allocator, r: anytype) Allocator.Error!c.ToolResult {
     return .{
         .content = .{ .string = msg.items },
         .structured = structured,
-        .followup = try envUpdateNote(a, r.before_cwd, s.worktree_cwd, !r.was_in_worktree),
+        .followup = try envUpdateNote(a, r.before_cwd, s.worktree_cwd, !r.was_in_worktree, r.before_is_git, r.after_is_git),
     };
 }
 
 const worktree_notice = "This is a git worktree — an isolated copy of the repository. Run all commands from this directory. Do NOT `cd` to the original repository root.";
 
-fn envUpdateNote(a: Allocator, before_cwd: []const u8, after_cwd: []const u8, entered_worktree: bool) Allocator.Error![]const c.Message {
+fn envUpdateNote(a: Allocator, before_cwd: []const u8, after_cwd: []const u8, entered_worktree: bool, before_is_git: bool, after_is_git: bool) Allocator.Error![]const c.Message {
     const moved = !std.mem.eql(u8, before_cwd, after_cwd);
-    if (!moved and !entered_worktree) return &.{};
+    const git_changed = before_is_git != after_is_git;
+    if (!moved and !entered_worktree and !git_changed) return &.{};
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "<system-reminder>\n# Environment update");
     if (moved) try out.print(a, "\n- Primary working directory: {s} (was {s})", .{ after_cwd, before_cwd });
     if (entered_worktree) try out.print(a, "\n- {s}", .{worktree_notice});
+    if (git_changed) try out.print(a, "\n- Is a git repository: {} (was {})", .{ after_is_git, before_is_git });
     try out.appendSlice(a, "\n</system-reminder>");
     const blocks = try a.dupe(c.Block, &.{.{ .text = .{ .text = out.items } }});
     return a.dupe(c.Message, &.{.{ .role = .user, .blocks = blocks }});

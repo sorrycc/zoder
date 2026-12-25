@@ -604,6 +604,129 @@ def test_hooks_for_worktrees_are_explained(model):
         check(not os.path.exists(r.path + "/ran"), "it ran")
 
 
+def enter_wt(**kw):
+    return ("EnterWorktree", kw)
+
+
+def exit_wt(**kw):
+    return ("ExitWorktree", kw)
+
+
+def test_main_worktree_behind_origin_and_dirty_checks(model):
+    with Repo() as r:
+        origin = os.path.join(r.base, "origin.git")
+        peer = os.path.join(r.base, "peer")
+        git(r.path, "clone", "-q", "--bare", ".", origin)
+        git(r.path, "remote", "add", "origin", origin)
+        git(r.path, "fetch", "-q", "origin")
+        git(r.path, "clone", "-q", origin, peer)
+        with open(os.path.join(peer, "ahead.txt"), "w") as f:
+            f.write("ahead\n")
+        git(peer, "add", "ahead.txt")
+        git(peer, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "ahead")
+        git(peer, "push", "-q", "origin", "HEAD")
+        git(r.path, "fetch", "-q", "origin")
+
+        script = [
+            tools(enter_wt(name="feat-clean")),
+            tools(exit_wt(action="remove")),
+            tools(enter_wt(name="feat-clean")),
+            tools(bash("echo c > c.txt && git add c.txt && git -c user.name=t -c user.email=t@e commit -qm wt && echo u > u.txt")),
+            tools(exit_wt(action="remove")),
+            tools(exit_wt(action="remove", discard_changes=True)),
+            text("done"),
+        ]
+        with r.session(model, routes(script)) as s:
+            go(s).result(30)
+            res = results(s, False)
+            check("Created worktree at" in res[0], res[0])
+            check("Exited and removed worktree at" in res[1], res[1])
+            check("Created worktree at" in res[2], res[2])
+            check("1 uncommitted file(s) and 1 unpushed commit(s)" in res[4], res[4])
+            check("Exited and removed worktree at" in res[5], res[5])
+        equal(r.trees(), [])
+        equal(git(r.path, "branch", "--list", "worktree-feat-clean").strip(), "")
+
+
+def test_main_worktree_failed_remove_stays_and_retries(model):
+    with Repo() as r:
+        script = [
+            tools(enter_wt(name="lock-wt")),
+            tools(bash("git worktree lock .")),
+            tools(exit_wt(action="remove")),
+            tools(bash("pwd -P")),
+            tools(bash("git worktree unlock .")),
+            tools(exit_wt(action="remove")),
+            text("done"),
+        ]
+        with r.session(model, routes(script)) as s:
+            go(s).result(30)
+            res = results(s, False)
+            check("The session remains in the worktree so it can be inspected or retried." in res[2], res[2])
+            check("lock-wt" in res[3], res[3])
+            check("Exited and removed worktree at" in res[5], res[5])
+        equal(r.trees(), [])
+        equal(git(r.path, "branch", "--list", "worktree-lock-wt").strip(), "")
+
+
+def test_main_worktree_resume_qc_pending_exit(model):
+    with Repo() as r:
+        with r.session(model, routes([tools(enter_wt(name="pend-wt")), text("in-wt")])) as s:
+            go(s).result(30)
+            sid = next(f for f in s.frames if f.get("subtype") == "init")["session_id"]
+        wt_path = os.path.join(r.path, ".qoder/worktrees/pend-wt")
+        check(os.path.isdir(wt_path), "worktree exists")
+        # Append a QC-format worktree-state with pendingExit inside worktreeSession.
+        transcripts = glob.glob(os.path.join(r.data, "projects", "*", sid + ".jsonl"))
+        equal(len(transcripts), 1, "transcript file")
+        with open(transcripts[0], "a") as f:
+            f.write(json.dumps({
+                "type": "worktree-state",
+                "sessionId": sid,
+                "worktreeSession": {
+                    "originalCwd": r.path,
+                    "worktreePath": wt_path,
+                    "worktreeCwd": wt_path,
+                    "worktreeName": "pend-wt",
+                    "worktreeBranch": "worktree-pend-wt",
+                    "sessionId": sid,
+                    "lifecycle": "owner",
+                    "pendingExit": True,
+                },
+                "timestamp": "2026-01-01T00:00:00.000Z",
+            }) + "\n")
+        # Resume from inside the worktree: must NOT stay in worktree; returns to original repo and releases owner.
+        with r.session(model, routes([tools(bash("pwd -P")), text("resumed")]), args=["--yolo", "--resume", sid], cwd=wt_path) as s:
+            go(s, "continue").result(30)
+            res = results(s, False)
+            equal(res[0].strip(), r.path)
+        owner_file = os.path.join(r.path, ".git/worktrees/pend-wt/qoder-worktree.json")
+        check(not os.path.exists(owner_file), "owner metadata released on pendingExit settle")
+
+
+def test_main_worktree_takeover_and_switched_branch(model):
+    with Repo() as r:
+        git(r.path, "branch", "user-keep")
+        # Session 1 enters and exits process without ExitWorktree -> ownerPid: 0.
+        with r.session(model, routes([tools(enter_wt(name="take-sw")), text("s1-done")])) as s:
+            go(s).result(30)
+        # Session 2 takes over by name, switches to user-keep, and removes: user-keep must survive!
+        script2 = [
+            tools(enter_wt(name="take-sw")),
+            tools(bash("git checkout -q user-keep")),
+            tools(exit_wt(action="remove")),
+            text("s2-done"),
+        ]
+        with r.session(model, routes(script2)) as s:
+            go(s).result(30)
+            res = results(s, False)
+            check("resumed existing worktree" in res[0] and "attached" not in res[0], res[0])
+            check("Exited and removed worktree at" in res[2], res[2])
+        equal(r.trees(), [])
+        equal(git(r.path, "branch", "--list", "worktree-take-sw").strip(), "")
+        equal(git(r.path, "branch", "--list", "user-keep").strip(), "user-keep")
+
+
 def main():
     wanted = sys.argv[1:]
     cases = [(n[5:], f) for n, f in globals().items() if n.startswith("test_") and (not wanted or n in wanted or n[5:] in wanted)]

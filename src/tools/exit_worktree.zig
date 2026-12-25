@@ -83,7 +83,7 @@ fn formatKept(a: Allocator, r: anytype) Allocator.Error!c.ToolResult {
     return .{
         .content = .{ .string = msg.items },
         .structured = structured,
-        .followup = try exitEnvNote(a, r.before_cwd, r.original_cwd),
+        .followup = try exitEnvNote(a, r.before_cwd, r.original_cwd, r.before_is_git, r.after_is_git),
     };
 }
 
@@ -99,7 +99,7 @@ fn formatRemoved(a: Allocator, r: anytype) Allocator.Error!c.ToolResult {
     return .{
         .content = .{ .string = msg },
         .structured = structured,
-        .followup = try exitEnvNote(a, r.before_cwd, r.original_cwd),
+        .followup = try exitEnvNote(a, r.before_cwd, r.original_cwd, r.before_is_git, r.after_is_git),
     };
 }
 
@@ -109,6 +109,10 @@ fn formatPartial(a: Allocator, r: anytype) Allocator.Error!c.ToolResult {
         try msg.print(a, "Exited worktree. Your work is preserved at {s}", .{r.worktree_path});
         if (r.branch) |b| if (b.len > 0) try msg.print(a, " on branch {s}", .{b});
         try msg.appendSlice(a, ". Cleanup incomplete; the checkout may require attention.");
+        if (r.message.len > 0) try msg.print(a, " {s}", .{r.message});
+        try msg.print(a, " Session is now back in {s}.", .{r.original_cwd});
+    } else if (r.checkout_removed) {
+        try msg.print(a, "Exited and removed worktree at {s}, but cleanup is incomplete.", .{r.worktree_path});
         if (r.message.len > 0) try msg.print(a, " {s}", .{r.message});
         try msg.print(a, " Session is now back in {s}.", .{r.original_cwd});
     } else {
@@ -127,17 +131,21 @@ fn formatPartial(a: Allocator, r: anytype) Allocator.Error!c.ToolResult {
     return .{
         .content = .{ .string = msg.items },
         .structured = structured,
-        .followup = try exitEnvNote(a, r.before_cwd, r.original_cwd),
+        .followup = try exitEnvNote(a, r.before_cwd, r.original_cwd, r.before_is_git, r.after_is_git),
     };
 }
 
-fn exitEnvNote(a: Allocator, before_cwd: []const u8, after_cwd: []const u8) Allocator.Error![]const c.Message {
+fn exitEnvNote(a: Allocator, before_cwd: []const u8, after_cwd: []const u8, before_is_git: bool, after_is_git: bool) Allocator.Error![]const c.Message {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "<system-reminder>\n# Environment update");
     if (!std.mem.eql(u8, before_cwd, after_cwd)) {
         try out.print(a, "\n- Primary working directory: {s} (was {s})", .{ after_cwd, before_cwd });
     }
-    try out.appendSlice(a, "\n- The primary working directory is no longer a git worktree.\n</system-reminder>");
+    try out.appendSlice(a, "\n- The primary working directory is no longer a git worktree.");
+    if (before_is_git != after_is_git) {
+        try out.print(a, "\n- Is a git repository: {} (was {})", .{ after_is_git, before_is_git });
+    }
+    try out.appendSlice(a, "\n</system-reminder>");
     const blocks = try a.dupe(c.Block, &.{.{ .text = .{ .text = out.items } }});
     return a.dupe(c.Message, &.{.{ .role = .user, .blocks = blocks }});
 }

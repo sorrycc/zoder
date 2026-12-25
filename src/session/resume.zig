@@ -56,8 +56,11 @@ pub const Loaded = struct {
     recovery: c.RequestRecovery = .{},
     /// Last active `worktree-state` entry, or null if not in a worktree.
     worktree_session: ?WorktreeState = null,
-    /// True if the last `worktree-state` cleared a disappeared worktree with `pendingExit: true`.
+    /// True if the last `worktree-state` had `pendingExit: true` (inside or beside `worktreeSession`).
     worktree_pending_exit: bool = false,
+    /// Worktree state from an interrupted exit (`worktreeSession: { ..., pendingExit: true }`)
+    /// so resume can settle ownership and return to `original_cwd` without re-entering the worktree.
+    worktree_pending_exit_state: ?WorktreeState = null,
     /// For whoever adds to the file.
     names: []const transcript.Name = &.{},
 };
@@ -126,13 +129,22 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         }
         if (std.mem.eql(u8, kind, "worktree-state")) {
             const ws_val = json.get(v, "worktreeSession") orelse .null;
+            const outer_pending = json.boolean(v, "pendingExit");
             if (ws_val == .null) {
                 out.worktree_session = null;
-                out.worktree_pending_exit = json.boolean(v, "pendingExit");
+                out.worktree_pending_exit = outer_pending;
+                out.worktree_pending_exit_state = null;
             } else if (ws_val == .object) {
-                if (parseWorktreeState(ws_val, json.str(v, "sessionId"))) |st| {
+                const is_pending = outer_pending or json.boolean(ws_val, "pendingExit");
+                const parsed = parseWorktreeState(ws_val, json.str(v, "sessionId"));
+                if (is_pending) {
+                    out.worktree_session = null;
+                    out.worktree_pending_exit = true;
+                    out.worktree_pending_exit_state = parsed;
+                } else if (parsed) |st| {
                     out.worktree_session = st;
                     out.worktree_pending_exit = false;
+                    out.worktree_pending_exit_state = null;
                 }
             }
             continue;
@@ -968,6 +980,37 @@ test "resume: worktree-state entries parse enter, exit, and pendingExit" {
     const l2 = try parse(a, exited);
     try std.testing.expect(l2.worktree_session == null);
     try std.testing.expect(l2.worktree_pending_exit);
+    try std.testing.expect(l2.worktree_pending_exit_state == null);
+
+    // QC writes pendingExit inside worktreeSession when an exit is in flight.
+    const qc_pending = entered ++ "{\"type\":\"worktree-state\",\"sessionId\":\"s1\",\"worktreeSession\":{\"originalCwd\":\"/repo\",\"worktreePath\":\"/repo/.qoder/worktrees/f\",\"worktreeCwd\":\"/repo/.qoder/worktrees/f\",\"worktreeName\":\"f\",\"worktreeBranch\":\"worktree-f\",\"sessionId\":\"s1\",\"lifecycle\":\"owner\",\"pendingExit\":true},\"timestamp\":\"2026-01-01T00:02:00.000Z\"}\n";
+    const l3 = try parse(a, qc_pending);
+    try std.testing.expect(l3.worktree_session == null);
+    try std.testing.expect(l3.worktree_pending_exit);
+    try std.testing.expect(l3.worktree_pending_exit_state != null);
+    try std.testing.expectEqualStrings("/repo", l3.worktree_pending_exit_state.?.original_cwd);
+    try std.testing.expectEqualStrings("/repo/.qoder/worktrees/f", l3.worktree_pending_exit_state.?.worktree_path);
+
+    // Outer pendingExit beside an object worktreeSession is also accepted.
+    const outer_pending = entered ++ "{\"type\":\"worktree-state\",\"sessionId\":\"s1\",\"pendingExit\":true,\"worktreeSession\":{\"originalCwd\":\"/repo\",\"worktreePath\":\"/repo/.qoder/worktrees/f\",\"worktreeCwd\":\"/repo/.qoder/worktrees/f\",\"worktreeName\":\"f\",\"sessionId\":\"s1\",\"lifecycle\":\"owner\"},\"timestamp\":\"2026-01-01T00:02:30.000Z\"}\n";
+    const l4 = try parse(a, outer_pending);
+    try std.testing.expect(l4.worktree_session == null);
+    try std.testing.expect(l4.worktree_pending_exit);
+    try std.testing.expect(l4.worktree_pending_exit_state != null);
+
+    // Malformed worktreeSession with pendingExit: true still clears earlier active session.
+    const malformed_pending = entered ++ "{\"type\":\"worktree-state\",\"sessionId\":\"s1\",\"worktreeSession\":{\"pendingExit\":true},\"timestamp\":\"2026-01-01T00:02:45.000Z\"}\n";
+    const l4b = try parse(a, malformed_pending);
+    try std.testing.expect(l4b.worktree_session == null);
+    try std.testing.expect(l4b.worktree_pending_exit);
+    try std.testing.expect(l4b.worktree_pending_exit_state == null);
+
+    // Final null entry clears pendingExit.
+    const settled = qc_pending ++ "{\"type\":\"worktree-state\",\"sessionId\":\"s1\",\"worktreeSession\":null,\"timestamp\":\"2026-01-01T00:03:00.000Z\"}\n";
+    const l5 = try parse(a, settled);
+    try std.testing.expect(l5.worktree_session == null);
+    try std.testing.expect(!l5.worktree_pending_exit);
+    try std.testing.expect(l5.worktree_pending_exit_state == null);
 }
 
 test "resume: decodes forkedFrom and QC plan attachments without re-sending them" {

@@ -568,8 +568,8 @@ const App = struct {
         var plan_tools: q.plan_mode_tool.PlanTools = .{ .rt = rt, .engine = undefined, .plan = &plan_state, .goal = goal_mgr, .warn = .{ .ptr = app, .func = warnText } };
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
         const wt_settings: q.worktree.Settings = try .from(a, plan.settings.get(&.{"worktree"}) orelse .null);
-        const session_original_cwd: []const u8 = if (choice.source == null and loaded.worktree_session != null)
-            loaded.worktree_session.?.original_cwd
+        const session_original_cwd: []const u8 = if (choice.source == null)
+            if (loaded.worktree_session) |wt| wt.original_cwd else if (loaded.worktree_pending_exit_state) |wt| wt.original_cwd else plan.cwd
         else
             plan.cwd;
         var worktree_session = try q.worktree_session.WorktreeSession.init(app.gpa, .{
@@ -781,9 +781,13 @@ const App = struct {
         mcp.on_scope = .{ .ptr = &sign_in, .func = q.oauth_flow.SignIn.missingRights };
         try mcp.configure(servers);
         worktree_session.bind(scope, &store, mcp, &hooks);
-        if (choice.source == null) if (loaded.worktree_session) |wt_state| {
-            try worktree_session.restoreOnResume(wt_state);
-        };
+        if (choice.source == null) {
+            if (loaded.worktree_session) |wt_state| {
+                try worktree_session.restoreOnResume(wt_state);
+            } else if (loaded.worktree_pending_exit_state) |pending_state| {
+                try worktree_session.settlePendingExit(pending_state);
+            }
+        }
 
         const definitions = try app.loadAgents(plan, catalog);
         defer if (!app.leave_now) definitions.destroy();

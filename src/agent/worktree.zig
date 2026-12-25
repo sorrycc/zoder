@@ -42,6 +42,7 @@ const forget_ms = 30 * day_ms;
 
 const marker_name = "qoder-worktree.json";
 const base_name = "QODER_BASE";
+const branch_file_name = "QODER_BRANCH";
 
 /// Cleaning up goes on after the agent was canceled.
 const never: Cancel = .{};
@@ -1251,12 +1252,19 @@ pub const OwnerState = struct {
     original_cwd: ?[]const u8 = null,
 };
 
-pub fn isPidAlive(pid: i64) bool {
+/// Returns true only when `pid` is provably dead (POSIX `kill(pid, 0)` returns `ESRCH`).
+/// Any other error (`EPERM`, invalid/out-of-range PID, etc.) fails closed as not provably dead.
+pub fn isPidProvablyDead(pid: i64) bool {
     if (pid <= 0) return false;
     const p: std.c.pid_t = std.math.cast(std.c.pid_t, pid) orelse return false;
     const r = std.c.kill(p, @fromBackingInt(@intCast(0)));
-    if (r == 0) return true;
-    return std.c.errno(r) == .PERM;
+    if (r == 0) return false;
+    return std.c.errno(r) == .SRCH;
+}
+
+pub fn isPidAlive(pid: i64) bool {
+    if (pid <= 0) return false;
+    return !isPidProvablyDead(pid);
 }
 
 fn mainLockFile(a: Allocator, h: Host, worktree_path: []const u8, cancel: *const Cancel) error{ OutOfMemory, Busy, Canceled, Failed }!Io.File {
@@ -1279,28 +1287,66 @@ fn mainLockFile(a: Allocator, h: Host, worktree_path: []const u8, cancel: *const
     }
 }
 
-fn readOwnerFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!?OwnerState {
-    const text = util.readFile(a, io, path, 64 << 10) orelse return null;
-    const v = json.parseOrNull(a, text) orelse return null;
-    if (json.int(v, "version") != 1) return null;
+const OwnerFileRead = union(enum) {
+    present: OwnerState,
+    missing,
+    unavailable,
+};
+
+fn readOwnerFileDetailed(a: Allocator, io: Io, path: []const u8) Allocator.Error!OwnerFileRead {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 10)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .missing,
+        else => return .unavailable,
+    };
+    const v = json.parseOrNull(a, text) orelse return .unavailable;
+    if (json.int(v, "version") != 1) return .unavailable;
     const id = json.str(v, "ownerSessionId");
-    if (id.len == 0) return null;
+    if (id.len == 0) return .unavailable;
     var pid: ?i64 = null;
     if (json.get(v, "ownerPid")) |pv| {
-        if (pv != .integer or pv.integer < 0) return null;
+        if (pv != .integer or pv.integer < 0) return .unavailable;
         pid = pv.integer;
     }
     var claim_id: ?[]const u8 = null;
     if (json.get(v, "ownerClaimId")) |cv| {
-        if (cv != .string or cv.string.len == 0 or pid == null) return null;
+        if (cv != .string or cv.string.len == 0 or pid == null) return .unavailable;
         claim_id = cv.string;
     }
     const orig = json.str(v, "originalCwd");
-    return .{
+    return .{ .present = .{
         .owner_session_id = id,
         .owner_pid = pid,
         .owner_claim_id = claim_id,
         .original_cwd = if (orig.len > 0 and orig[0] == '/') orig else null,
+    } };
+}
+
+fn readOwnerFile(a: Allocator, io: Io, path: []const u8) Allocator.Error!?OwnerState {
+    return switch (try readOwnerFileDetailed(a, io, path)) {
+        .present => |st| st,
+        .missing, .unavailable => null,
+    };
+}
+
+/// Entry ownership decision for `EnterWorktree({ name })`, following QC
+/// `getWorktreeEntryOwnership` (`services/worktree-owner-state.ts`).
+const EntryOwnership = enum { claim, attached, unavailable };
+
+fn entryOwnership(a: Allocator, io: Io, owner_file: []const u8, session_id: []const u8) Allocator.Error!EntryOwnership {
+    return switch (try readOwnerFileDetailed(a, io, owner_file)) {
+        .unavailable => .unavailable,
+        .missing => .claim,
+        .present => |st| blk: {
+            if (st.owner_pid == null) {
+                // Legacy record without PID: only the original session may reclaim.
+                break :blk if (std.mem.eql(u8, st.owner_session_id, session_id)) .claim else .attached;
+            }
+            const pid = st.owner_pid.?;
+            if (pid == 0) break :blk .claim;
+            if (pid == platform.pid() and std.mem.eql(u8, st.owner_session_id, session_id)) break :blk .claim;
+            break :blk if (isPidProvablyDead(pid)) .claim else .attached;
+        },
     };
 }
 
@@ -1323,38 +1369,127 @@ fn ownerFilePath(a: Allocator, h: Host, worktree_path: []const u8, hook_based: b
     return try join(a, canon, "." ++ marker_name);
 }
 
+fn readMainBase(a: Allocator, io: Io, private_dir: []const u8) Allocator.Error!?[]const u8 {
+    const raw = util.readFile(a, io, try join(a, private_dir, base_name), 128) orelse return null;
+    const trimmed = util.trimSpace(raw);
+    return if (isCommit(trimmed)) trimmed else null;
+}
+
+fn readManagedBranch(a: Allocator, io: Io, private_dir: []const u8, expected_branch: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (util.readFile(a, io, try join(a, private_dir, branch_file_name), 512)) |raw| {
+        const trimmed = util.trimSpace(raw);
+        if (trimmed.len > 0 and std.mem.startsWith(u8, trimmed, "worktree-")) return trimmed;
+        return null;
+    }
+    // Compatibility with QC-created or older zoder worktrees that wrote QODER_BASE
+    // without QODER_BRANCH: only the managed `worktree-<flat>` name is eligible.
+    if (try readMainBase(a, io, private_dir) != null) {
+        if (expected_branch) |exp| {
+            if (exp.len > 0 and std.mem.startsWith(u8, exp, "worktree-")) return exp;
+        }
+    }
+    return null;
+}
+
+/// Reads the recorded base commit (`QODER_BASE`) for a linked worktree, or null when missing/invalid.
+pub fn readWorktreeBase(a: Allocator, h: Host, worktree_path: []const u8) Allocator.Error!?[]const u8 {
+    const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    return readMainBase(a, h.io, ck.private);
+}
+
+/// Resolves the managed branch created for `worktree_path`, never returning an arbitrary switched-to HEAD branch.
+pub fn readWorktreeManagedBranch(a: Allocator, h: Host, worktree_path: []const u8, worktree_name: []const u8) Allocator.Error!?[]const u8 {
+    const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    const expected: ?[]const u8 = if (worktree_name.len > 0) blk: {
+        const flat = try flattenSlug(a, worktree_name);
+        break :blk try std.fmt.allocPrint(a, "worktree-{s}", .{flat});
+    } else null;
+    return readManagedBranch(a, h.io, ck.private, expected);
+}
+
 pub const ClaimResult = enum { owned, owned_by_another, unavailable };
 
-/// Claims (or reclaims on resume) ownership of a main-session worktree.
+/// Claims ownership of a newly created worktree (such as a hook-based worktree),
+/// or reclaims when still owned by `session_id`.
 pub fn claimMainOwner(a: Allocator, h: Host, worktree_path: []const u8, session_id: []const u8, hook_based: bool, original_cwd: ?[]const u8) Allocator.Error!ClaimResult {
     const lock = mainLockFile(a, h, worktree_path, &never) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
     defer lock.close(h.io);
     const owner_file = try ownerFilePath(a, h, worktree_path, hook_based) orelse return .unavailable;
     const self_pid = platform.pid();
-    if (try readOwnerFile(a, h.io, owner_file)) |existing| {
-        if (!std.mem.eql(u8, existing.owner_session_id, session_id)) return .owned_by_another;
-        if (existing.owner_pid) |p| {
-            if (p > 0 and p != self_pid and isPidAlive(p)) return .owned_by_another;
-        }
-        const next: OwnerState = .{
-            .owner_session_id = session_id,
-            .owner_pid = self_pid,
-            .original_cwd = existing.original_cwd orelse original_cwd,
-        };
-        replace(a, h.io, owner_file, try formatOwnerState(a, next)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
-        return .owned;
+    switch (try readOwnerFileDetailed(a, h.io, owner_file)) {
+        .unavailable => return .unavailable,
+        .present => |existing| {
+            if (!std.mem.eql(u8, existing.owner_session_id, session_id)) return .owned_by_another;
+            if (existing.owner_pid) |p| {
+                if (p > 0 and p != self_pid and isPidAlive(p)) return .owned_by_another;
+            }
+            const next: OwnerState = .{
+                .owner_session_id = session_id,
+                .owner_pid = self_pid,
+                .original_cwd = existing.original_cwd orelse original_cwd,
+            };
+            replace(a, h.io, owner_file, try formatOwnerState(a, next)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
+            return .owned;
+        },
+        .missing => {
+            const next: OwnerState = .{
+                .owner_session_id = session_id,
+                .owner_pid = self_pid,
+                .original_cwd = original_cwd,
+            };
+            writeNew(h.io, owner_file, try formatOwnerState(a, next)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
+            return .owned;
+        },
     }
-    if (occupied(h.io, owner_file)) return .unavailable;
-    const next: OwnerState = .{
-        .owner_session_id = session_id,
-        .owner_pid = self_pid,
-        .original_cwd = original_cwd,
-    };
-    writeNew(h.io, owner_file, try formatOwnerState(a, next)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
-    return .owned;
 }
 
-/// Deactivates live PID ownership (`ownerPid: 0`) when keeping a worktree or exiting the process.
+/// Reclaims ownership on `--resume` ONLY when `qoder-worktree.json` still exists
+/// and names `session_id`. A missing owner file (e.g., another session took over
+/// and released via `ExitWorktree(keep)`) fails closed as `.unavailable` so resume
+/// falls back to `attached` mode, matching QC `restore`.
+pub fn reclaimMainOwner(a: Allocator, h: Host, worktree_path: []const u8, session_id: []const u8, hook_based: bool, original_cwd: ?[]const u8) Allocator.Error!ClaimResult {
+    const lock = mainLockFile(a, h, worktree_path, &never) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
+    defer lock.close(h.io);
+    const owner_file = try ownerFilePath(a, h, worktree_path, hook_based) orelse return .unavailable;
+    const self_pid = platform.pid();
+    switch (try readOwnerFileDetailed(a, h.io, owner_file)) {
+        .unavailable, .missing => return .unavailable,
+        .present => |existing| {
+            if (!std.mem.eql(u8, existing.owner_session_id, session_id)) return .owned_by_another;
+            if (existing.owner_pid) |p| {
+                if (p > 0 and p != self_pid and isPidAlive(p)) return .owned_by_another;
+            }
+            const next: OwnerState = .{
+                .owner_session_id = session_id,
+                .owner_pid = self_pid,
+                .original_cwd = existing.original_cwd orelse original_cwd,
+            };
+            replace(a, h.io, owner_file, try formatOwnerState(a, next)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unavailable;
+            return .owned;
+        },
+    }
+}
+
+/// Restores `qoder-worktree.json` after a failed takeover/resume enter attempt
+/// (deleting it if none existed before, or writing `previous` back) only when
+/// the file currently belongs to this process and `session_id`.
+pub fn rollbackMainOwner(a: Allocator, h: Host, worktree_path: []const u8, session_id: []const u8, previous: ?OwnerState) void {
+    const lock = mainLockFile(a, h, worktree_path, &never) catch return;
+    defer lock.close(h.io);
+    const owner_file = (ownerFilePath(a, h, worktree_path, false) catch return) orelse return;
+    const current = (readOwnerFile(a, h.io, owner_file) catch return) orelse return;
+    if (!std.mem.eql(u8, current.owner_session_id, session_id)) return;
+    if (current.owner_pid != platform.pid()) return;
+    if (previous) |prev| {
+        const text = formatOwnerState(a, prev) catch return;
+        replace(a, h.io, owner_file, text) catch {};
+    } else {
+        Io.Dir.cwd().deleteFile(h.io, owner_file) catch {};
+    }
+}
+
+/// Deactivates live PID ownership (`ownerPid: 0`) on process shutdown so the
+/// session can resume later while allowing explicit takeover by name.
 pub fn deactivateMainOwner(a: Allocator, h: Host, worktree_path: []const u8, session_id: []const u8, hook_based: bool) void {
     const lock = mainLockFile(a, h, worktree_path, &never) catch return;
     defer lock.close(h.io);
@@ -1373,6 +1508,21 @@ pub fn deactivateMainOwner(a: Allocator, h: Host, worktree_path: []const u8, ses
     replace(a, h.io, owner_file, text) catch {};
 }
 
+/// Releases ownership by deleting `qoder-worktree.json` when explicitly leaving
+/// (`ExitWorktree(keep)`), switching to another worktree, or settling `pendingExit`.
+/// Matches QC `releaseWorktreeOwnership` (`services/worktree-owner-state.ts`).
+pub fn releaseMainOwner(a: Allocator, h: Host, worktree_path: []const u8, session_id: []const u8, hook_based: bool) void {
+    const lock = mainLockFile(a, h, worktree_path, &never) catch return;
+    defer lock.close(h.io);
+    const owner_file = (ownerFilePath(a, h, worktree_path, hook_based) catch return) orelse return;
+    const existing = (readOwnerFile(a, h.io, owner_file) catch return) orelse return;
+    if (!std.mem.eql(u8, existing.owner_session_id, session_id)) return;
+    if (existing.owner_pid) |p| {
+        if (p > 0 and p != platform.pid() and isPidAlive(p)) return;
+    }
+    Io.Dir.cwd().deleteFile(h.io, owner_file) catch {};
+}
+
 /// True when `worktree_path` is a valid linked Git worktree root.
 pub fn isLinkedWorktree(a: Allocator, h: Host, worktree_path: []const u8) Allocator.Error!bool {
     const ck = checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
@@ -1382,7 +1532,10 @@ pub fn isLinkedWorktree(a: Allocator, h: Host, worktree_path: []const u8) Alloca
 /// Checks whether `session_id` currently owns `worktree_path`. Fail-closed.
 pub fn verifyMainOwner(a: Allocator, h: Host, worktree_path: []const u8, session_id: []const u8, hook_based: bool) Allocator.Error!ClaimResult {
     const owner_file = try ownerFilePath(a, h, worktree_path, hook_based) orelse return .unavailable;
-    const existing = try readOwnerFile(a, h.io, owner_file) orelse return .unavailable;
+    const existing = switch (try readOwnerFileDetailed(a, h.io, owner_file)) {
+        .present => |st| st,
+        .missing, .unavailable => return .unavailable,
+    };
     if (!std.mem.eql(u8, existing.owner_session_id, session_id)) return .owned_by_another;
     if (existing.owner_pid) |p| {
         if (p > 0 and p != platform.pid() and isPidAlive(p)) return .owned_by_another;
@@ -1404,6 +1557,14 @@ pub const MainWorktreeInfo = struct {
     worktree_cwd: []const u8,
     original_cwd: []const u8,
     worktree_branch: ?[]const u8 = null,
+    /// Managed branch created for this worktree; only this branch may be deleted on ExitWorktree(remove).
+    created_branch: ?[]const u8 = null,
+    /// True when creation reused a pre-existing branch already pointing at `original_head_commit`.
+    branch_existed: bool = false,
+    /// Previous owner metadata before an existing worktree was reclaimed/taken over (for rollback on persist failure).
+    previous_owner: ?OwnerState = null,
+    /// True when an existing worktree's owner file was written by this call.
+    reclaimed_owner: bool = false,
     original_branch: ?[]const u8 = null,
     original_head_commit: ?[]const u8 = null,
     lifecycle: Lifecycle = .owner,
@@ -1413,7 +1574,43 @@ pub const MainWorktreeInfo = struct {
     warnings: []const []const u8 = &.{},
 };
 
-/// Creates (or resumes same-session) a main-session git worktree.
+fn addMainTree(a: Allocator, h: Host, g: Git, rec: *Record, sparse: []const []const u8, branch_existed: bool, diag: *[]const u8) CreateError!void {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(a, &.{ "-c", "core.logAllRefUpdates=true", "worktree", "add", "--no-track" });
+    if (rec.sparse) try args.append(a, "--no-checkout");
+    try args.appendSlice(a, &.{ if (branch_existed) "-B" else "-b", rec.branch, rec.path, rec.base });
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const o = g.run(args.items, add_ms) catch |e| return gitError(a, e, diag);
+        if (o.code == 0) break;
+        if (tries == max_lock_retries or !isLocked(o.stderr)) return gitFailed(a, o.stderr, diag);
+        _ = try discardMain(a, h, rec, branch_existed);
+        try g.cancel.sleep(h.io, lock_step_ms);
+    }
+    const inside: Git = .{ .a = a, .h = h, .dir = rec.path, .cancel = g.cancel };
+    if (!rec.sparse) {
+        const on = inside.read(&.{ "config", "--type=bool", "core.sparseCheckout" }) catch |e| return gitError(a, e, diag);
+        rec.sparse = on != null and std.mem.eql(u8, on.?, "true");
+        return;
+    }
+    const set = try std.mem.concat(a, []const u8, &.{ &.{ "sparse-checkout", "set", "--cone", "--" }, sparse });
+    for ([_][]const []const u8{ set, &.{"checkout"} }) |cmd| {
+        const o = inside.run(cmd, add_ms) catch |e| return gitError(a, e, diag);
+        if (o.code != 0) return gitFailed(a, o.stderr, diag);
+    }
+}
+
+/// Removes a half-created main worktree on failure; never deletes a pre-existing branch.
+fn discardMain(a: Allocator, h: Host, rec: *const Record, branch_existed: bool) Allocator.Error!bool {
+    const g: Git = .{ .a = a, .h = h, .dir = try rec.home(a, h.io) };
+    _ = g.run(&.{ "worktree", "remove", "--force", "--force", rec.path }, add_ms) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    Io.Dir.cwd().deleteDir(h.io, rec.path) catch {};
+    if (occupied(h.io, rec.path)) return false;
+    if (branch_existed) return true;
+    return dropBranch(g, rec);
+}
+
+/// Creates (or resumes/takes over) a main-session git worktree.
 pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Cancel, diag: *[]const u8) CreateError!MainWorktreeInfo {
     const io = h.io;
     diag.* = "Failed to create worktree.";
@@ -1453,7 +1650,7 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
     const g_src: Git = .{ .a = a, .h = h, .dir = repo.source_root, .cancel = cancel };
     const orig_branch = g_src.read(&.{ "symbolic-ref", "--short", "HEAD" }) catch null;
 
-    // Resume an already-existing worktree at the same path if owned by this session.
+    // Resume or take over an already-existing worktree at `.qoder/worktrees/<flat>`.
     if (occupied(io, wt_path)) {
         const ck = (checkoutAt(a, h, wt_path) catch |e| return gitError(a, e, diag)) orelse {
             diag.* = try std.fmt.allocPrint(a, "Worktree path {s} already exists and is not a Git worktree.", .{wt_path});
@@ -1464,41 +1661,57 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
             return error.AlreadyExists;
         }
         const owner_file = try join(a, ck.private, marker_name);
-        const existing = try readOwnerFile(a, io, owner_file);
-        var lifecycle: Lifecycle = .attached;
-        if (existing) |st| {
-            if (!std.mem.eql(u8, st.owner_session_id, o.session_id)) {
-                if (st.owner_pid != null and st.owner_pid.? > 0 and isPidAlive(st.owner_pid.?)) {
-                    diag.* = try std.fmt.allocPrint(a, "Worktree at {s} is currently owned by another active session.", .{ck.root});
-                    return error.Busy;
-                }
-                diag.* = try std.fmt.allocPrint(a, "Worktree at {s} is owned by another session. Pass path to enter it in attached mode, or choose a different name.", .{ck.root});
-                return error.AlreadyExists;
-            }
-            if (st.owner_pid != null and st.owner_pid.? > 0 and st.owner_pid.? != platform.pid() and isPidAlive(st.owner_pid.?)) {
-                diag.* = try std.fmt.allocPrint(a, "Worktree at {s} is currently in use by another process.", .{ck.root});
-                return error.Busy;
-            }
-            const next: OwnerState = .{ .owner_session_id = o.session_id, .owner_pid = platform.pid(), .original_cwd = st.original_cwd orelse o.original_cwd };
-            replace(a, io, owner_file, try formatOwnerState(a, next)) catch |e| return cannotWrite(a, owner_file, e, diag);
-            lifecycle = .owner;
-        } else {
-            diag.* = try std.fmt.allocPrint(a, "Worktree at {s} already exists and has no verifiable owner. Pass path to enter it in attached mode, or choose a different name.", .{ck.root});
-            return error.AlreadyExists;
-        }
+        const owner_before = try readOwnerFileDetailed(a, io, owner_file);
+        const ownership = try entryOwnership(a, io, owner_file, o.session_id);
+        // Validate worktree subdirectory BEFORE mutating owner metadata so a failed
+        // entry never leaves the worktree pinned to this process's live PID.
         const wt_cwd = try resolveWorktreeSubdir(a, io, ck.root, repo.subdir, diag);
+        var lifecycle: Lifecycle = .attached;
+        var prev_owner: ?OwnerState = null;
+        var reclaimed = false;
+        switch (ownership) {
+            .unavailable => {
+                diag.* = "Cannot verify worktree ownership; existing checkout left unchanged.";
+                return error.GitFailed;
+            },
+            .attached => {
+                // Owner may still be alive or lacks a PID to prove exit: attach only, never take over.
+                lifecycle = .attached;
+            },
+            .claim => {
+                const same_sess_orig: ?[]const u8 = switch (owner_before) {
+                    .present => |st| blk: {
+                        prev_owner = st;
+                        break :blk if (std.mem.eql(u8, st.owner_session_id, o.session_id)) st.original_cwd else null;
+                    },
+                    else => null,
+                };
+                const next: OwnerState = .{
+                    .owner_session_id = o.session_id,
+                    .owner_pid = platform.pid(),
+                    .original_cwd = same_sess_orig orelse o.original_cwd,
+                };
+                replace(a, io, owner_file, try formatOwnerState(a, next)) catch |e| return cannotWrite(a, owner_file, e, diag);
+                lifecycle = .owner;
+                reclaimed = true;
+            },
+        }
         const g_wt: Git = .{ .a = a, .h = h, .dir = ck.root, .cancel = cancel };
         const wt_branch = g_wt.read(&.{ "symbolic-ref", "--short", "HEAD" }) catch null;
-        const base_text = util.readFile(a, io, try join(a, ck.private, base_name), 128);
-        const base_sha = if (base_text) |t| util.trimSpace(t) else (g_wt.commit("HEAD") catch null);
+        // Never fabricate a baseline from HEAD when QODER_BASE is missing.
+        const base_sha = try readMainBase(a, io, ck.private);
+        const managed_branch = if (lifecycle == .owner) try readManagedBranch(a, io, ck.private, branch) else null;
         return .{
             .name = o.slug,
             .path = ck.root,
             .worktree_cwd = wt_cwd,
             .original_cwd = o.original_cwd,
             .worktree_branch = wt_branch,
+            .created_branch = managed_branch,
+            .previous_owner = prev_owner,
+            .reclaimed_owner = reclaimed,
             .original_branch = orig_branch,
-            .original_head_commit = if (base_sha) |b| (if (isCommit(b)) b else null) else null,
+            .original_head_commit = base_sha,
             .lifecycle = lifecycle,
             .created = false,
             .entered_existing = false,
@@ -1522,8 +1735,9 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
         diag.* = "Cannot create a worktree: the repository has no commits.";
         return error.NoCommits;
     }
-    if (try taken(g, &rec, flat, diag)) {
-        diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: {s} or branch {s} already exists.", .{ wt_path, branch });
+    const wt_reg_dir = try std.fs.path.join(a, &.{ rec.common_dir, "worktrees", flat });
+    if (occupied(io, wt_reg_dir)) {
+        diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: registration for {s} already exists.", .{wt_path});
         return error.AlreadyExists;
     }
 
@@ -1531,8 +1745,9 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
     var warnings: std.ArrayList([]const u8) = .empty;
     const wanted = try sparsePaths(a, o.settings.sparse_paths, diag);
     var touched = false;
+    var branch_existed = false;
     errdefer if (touched) {
-        _ = discard(a, h, &rec) catch {};
+        _ = discardMain(a, h, &rec, branch_existed) catch {};
     };
     {
         const rlock = try repoLock(a, io, index, create_lock_ms, cancel, diag);
@@ -1544,19 +1759,30 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
             rec.sparse = on != null and std.mem.eql(u8, on.?, "true");
             if (!rec.sparse) try warnings.append(a, "worktree.sparsePaths needs extensions.worktreeConfig in the Git configuration of the repository; checking out all files.");
         }
-        if (try taken(g, &rec, flat, diag)) {
-            diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: {s} or branch {s} already exists.", .{ wt_path, branch });
+        if (occupied(io, rec.path) or occupied(io, wt_reg_dir)) {
+            diag.* = try std.fmt.allocPrint(a, "Failed to create worktree: {s} already exists.", .{wt_path});
             return error.AlreadyExists;
         }
+        const ref = try refOf(a, &rec);
+        branch_existed = g.hasRef(ref) catch |e| return gitError(a, e, diag);
+        if (branch_existed) {
+            // Reusing a leftover branch is safe only when it points at the exact base commit.
+            const existing_sha = g.commit(ref) catch |e| return gitError(a, e, diag);
+            if (existing_sha == null or !std.mem.eql(u8, existing_sha.?, rec.base)) {
+                diag.* = try std.fmt.allocPrint(a, "Refusing to reset existing worktree branch \"{s}\" from {s} to {s}; remove or rename the branch after preserving its commits.", .{ branch, existing_sha orelse "unknown", rec.base });
+                return error.AlreadyExists;
+            }
+        }
         touched = true;
-        try addTree(a, h, g, &rec, wanted, diag);
+        try addMainTree(a, h, g, &rec, wanted, branch_existed, diag);
         const ck = (checkoutAt(a, h, rec.path) catch |e| return gitError(a, e, diag)) orelse {
             diag.* = "Failed to create worktree: git does not recognize it.";
             return error.GitFailed;
         };
         const base_line = try std.mem.concat(a, u8, &.{ rec.base, "\n" });
+        const branch_line = try std.mem.concat(a, u8, &.{ branch, "\n" });
         const owner_json = try formatOwnerState(a, .{ .owner_session_id = o.session_id, .owner_pid = platform.pid(), .original_cwd = o.original_cwd });
-        for ([_][2][]const u8{ .{ base_name, base_line }, .{ marker_name, owner_json } }) |x| {
+        for ([_][2][]const u8{ .{ base_name, base_line }, .{ branch_file_name, branch_line }, .{ marker_name, owner_json } }) |x| {
             const p = try join(a, ck.private, x[0]);
             writeNew(io, p, x[1]) catch |e| return cannotWrite(a, p, e, diag);
         }
@@ -1572,6 +1798,8 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
         .worktree_cwd = wt_cwd,
         .original_cwd = o.original_cwd,
         .worktree_branch = branch,
+        .created_branch = branch,
+        .branch_existed = branch_existed,
         .original_branch = orig_branch,
         .original_head_commit = rec.base,
         .lifecycle = .owner,
@@ -1630,7 +1858,55 @@ pub const MainAttachOptions = struct {
     active_worktree_path: ?[]const u8 = null,
 };
 
+const RegisteredEntry = struct {
+    path: []const u8,
+    locked: bool = false,
+    prunable: bool = false,
+};
+
+fn listRegisteredEntries(a: Allocator, h: Host, dir: []const u8, cancel: *const Cancel) Allocator.Error![]const RegisteredEntry {
+    const g: Git = .{ .a = a, .h = h, .dir = dir, .cancel = cancel };
+    const o = g.run(&.{ "worktree", "list", "--porcelain" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else &.{};
+    if (o.code != 0) return &.{};
+    var out: std.ArrayList(RegisteredEntry) = .empty;
+    var cur: ?RegisteredEntry = null;
+    var lines = std.mem.splitScalar(u8, o.stdout, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (trimmed.len == 0) {
+            if (cur) |e| try out.append(a, e);
+            cur = null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "worktree ")) {
+            if (cur) |e| try out.append(a, e);
+            const raw = trimmed["worktree ".len..];
+            const real = if (raw.len > 0) (try realPath(a, h.io, raw) orelse raw) else raw;
+            cur = .{ .path = real };
+        } else if (cur) |*e| {
+            if (std.mem.eql(u8, trimmed, "locked") or std.mem.startsWith(u8, trimmed, "locked ")) {
+                e.locked = true;
+            } else if (std.mem.eql(u8, trimmed, "prunable") or std.mem.startsWith(u8, trimmed, "prunable ")) {
+                e.prunable = true;
+            }
+        }
+    }
+    if (cur) |e| try out.append(a, e);
+    return out.items;
+}
+
+fn findRegisteredEntry(a: Allocator, h: Host, repo_dir: []const u8, wt_root: []const u8, cancel: *const Cancel) Allocator.Error!?RegisteredEntry {
+    for (try listRegisteredEntries(a, h, repo_dir, cancel)) |e| {
+        if (paths.same(e.path, wt_root)) return e;
+    }
+    return null;
+}
+
 /// Validates and attaches to an existing registered linked Git worktree.
+/// Rules match QC `resolveExistingWorktreeForSession` (`services/worktreeService.ts`):
+/// - First entry accepts registered linked worktrees of the current repo or a repo nested under `original_cwd`.
+/// - Switching while already in a worktree is restricted to managed worktrees under `<repo>/<config_dir>/worktrees`.
+/// - Refuses prunable, locked, other-session-owned, or unreadable-owner worktrees.
 pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Cancel, diag: *[]const u8) CreateError!MainWorktreeInfo {
     const io = h.io;
     diag.* = "Failed to enter worktree.";
@@ -1643,13 +1919,24 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         diag.* = try std.fmt.allocPrint(a, "Worktree path is not a directory: {s}", .{o.target_path});
         return error.GitFailed;
     }
-    const repo = findRepo(a, h, o.original_cwd, cancel, diag) catch |e| {
-        if (e == error.NotARepository) diag.* = "Cannot enter a worktree: the current project is not inside a Git repository.";
-        return e;
+    const curr_real = try realPath(a, io, o.current_cwd) orelse o.current_cwd;
+    if (paths.same(target_real, curr_real)) {
+        diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} is the current working directory.", .{o.target_path});
+        return error.GitFailed;
+    }
+
+    var orig_ignored: []const u8 = "";
+    const orig_repo: ?Repo = findRepo(a, h, o.original_cwd, cancel, &orig_ignored) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => |x| return x,
+        else => null,
     };
 
     const g_target: Git = .{ .a = a, .h = h, .dir = target_real, .cancel = cancel };
     const text = (g_target.read(&.{ "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" }) catch |e| return gitError(a, e, diag)) orelse {
+        if (orig_repo == null) {
+            diag.* = "Cannot enter a worktree: the current project is not inside a Git repository.";
+            return error.NotARepository;
+        }
         diag.* = try std.fmt.allocPrint(a, "Path \"{s}\" is not a registered Git worktree.", .{o.target_path});
         return error.GitFailed;
     };
@@ -1666,45 +1953,89 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         };
     }
     const wt_root, const common_dir, const private_dir = real_parts;
-    if (!paths.same(common_dir, repo.common_dir)) {
-        diag.* = try std.fmt.allocPrint(a, "Worktree at {s} belongs to a different Git repository.", .{wt_root});
-        return error.GitFailed;
-    }
     if (paths.same(common_dir, private_dir)) {
         diag.* = try std.fmt.allocPrint(a, "Cannot enter the main checkout as a worktree: {s}. Use ExitWorktree to return to the main checkout.", .{wt_root});
         return error.GitFailed;
     }
+    var target_ignored: []const u8 = "";
+    const target_repo = findRepo(a, h, wt_root, cancel, &target_ignored) catch |e| switch (e) {
+        error.OutOfMemory, error.Canceled => |x| return x,
+        else => {
+            diag.* = try std.fmt.allocPrint(a, "Path \"{s}\" is not a registered Git worktree.", .{o.target_path});
+            return error.GitFailed;
+        },
+    };
+    const orig_real = try realPath(a, io, o.original_cwd) orelse o.original_cwd;
+    var same_as_orig = false;
     if (o.active_worktree_path) |active| {
         if (paths.same(active, wt_root)) {
             diag.* = try std.fmt.allocPrint(a, "Already in worktree at {s}.", .{wt_root});
             return error.AlreadyExists;
         }
+        var curr_ignored: []const u8 = "";
+        const curr_repo: ?Repo = findRepo(a, h, curr_real, cancel, &curr_ignored) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => |x| return x,
+            else => null,
+        };
+        const same_curr = curr_repo != null and paths.same(curr_repo.?.common_dir, common_dir);
+        const managed_root = try std.fs.path.join(a, &.{ target_repo.main_root, h.config_dir_name, "worktrees" });
+        const managed_real = try realPath(a, io, managed_root) orelse managed_root;
+        const in_managed = paths.below(target_repo.main_root, managed_real) != null and paths.below(managed_real, wt_root) != null;
+        if (!same_curr or !in_managed) {
+            diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} is not a Qoder-managed worktree of the current repository.", .{o.target_path});
+            return error.GitFailed;
+        }
+        same_as_orig = orig_repo != null and paths.same(orig_repo.?.common_dir, common_dir);
+    } else {
+        same_as_orig = orig_repo != null and paths.same(orig_repo.?.common_dir, common_dir);
+        const nested_repo = paths.below(orig_real, target_repo.main_root) != null;
+        if (!same_as_orig and !nested_repo) {
+            diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} belongs to a repository outside {s}.", .{ o.target_path, orig_real });
+            return error.GitFailed;
+        }
     }
-    if (occupied(io, try join(a, private_dir, "locked"))) {
+
+    // Verify it is registered in `git worktree list`, not prunable, and not locked.
+    const repo_home = if (util.exists(io, try join(a, target_repo.main_root, ".git"))) target_repo.main_root else common_dir;
+    const reg = try findRegisteredEntry(a, h, repo_home, wt_root, cancel) orelse {
+        diag.* = try std.fmt.allocPrint(a, "Path \"{s}\" is not a registered Git worktree.", .{o.target_path});
+        return error.GitFailed;
+    };
+    if (reg.prunable) {
+        diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} is marked prunable by git.", .{o.target_path});
+        return error.GitFailed;
+    }
+    if (reg.locked or occupied(io, try join(a, private_dir, "locked"))) {
         diag.* = try std.fmt.allocPrint(a, "Cannot enter locked worktree at {s}.", .{wt_root});
         return error.Busy;
     }
-    // Verify it is registered in `git worktree list` (using common_dir for bare-repo worktrees).
-    const repo_home = if (util.exists(io, try join(a, repo.main_root, ".git"))) repo.main_root else repo.common_dir;
-    const registered = try isRegisteredWorktree(a, h, repo_home, wt_root, cancel);
-    if (!registered) {
-        diag.* = try std.fmt.allocPrint(a, "Path \"{s}\" is not a registered Git worktree.", .{o.target_path});
-        return error.GitFailed;
+
+    // Fail closed on corrupt owner metadata; refuse if owned by another session (matching QC).
+    switch (try readOwnerFileDetailed(a, io, try join(a, private_dir, marker_name))) {
+        .unavailable => {
+            diag.* = "Cannot verify worktree ownership; runtime state was left unchanged.";
+            return error.GitFailed;
+        },
+        .present => |st| {
+            if (!std.mem.eql(u8, st.owner_session_id, o.session_id)) {
+                diag.* = try std.fmt.allocPrint(a, "Cannot enter worktree: {s} is owned by another active Qoder session.", .{o.target_path});
+                return error.Busy;
+            }
+        },
+        .missing => {},
     }
-    // Check live ownership by another session.
-    if (try readOwnerFile(a, io, try join(a, private_dir, marker_name))) |st| {
-        if (!std.mem.eql(u8, st.owner_session_id, o.session_id) and st.owner_pid != null and st.owner_pid.? > 0 and isPidAlive(st.owner_pid.?)) {
-            diag.* = try std.fmt.allocPrint(a, "Worktree at {s} is currently in use by another active session.", .{wt_root});
-            return error.Busy;
-        }
-    }
+
     const wt_cwd = if (!paths.same(target_real, wt_root) and paths.below(wt_root, target_real) != null)
         target_real
+    else if (same_as_orig and orig_repo != null)
+        try resolveWorktreeSubdir(a, io, wt_root, orig_repo.?.subdir, diag)
     else
-        try resolveWorktreeSubdir(a, io, wt_root, repo.subdir, diag);
+        wt_root;
 
-    const g_src: Git = .{ .a = a, .h = h, .dir = repo.source_root, .cancel = cancel };
-    const orig_branch = g_src.read(&.{ "symbolic-ref", "--short", "HEAD" }) catch null;
+    const orig_branch = if (orig_repo) |r|
+        ((Git{ .a = a, .h = h, .dir = r.source_root, .cancel = cancel }).read(&.{ "symbolic-ref", "--short", "HEAD" }) catch null)
+    else
+        null;
     const wt_branch = g_target.read(&.{ "symbolic-ref", "--short", "HEAD" }) catch null;
     const head_commit = g_target.commit("HEAD") catch null;
     return .{
@@ -1713,6 +2044,7 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
         .worktree_cwd = wt_cwd,
         .original_cwd = o.original_cwd,
         .worktree_branch = wt_branch,
+        .created_branch = null,
         .original_branch = orig_branch,
         .original_head_commit = head_commit,
         .lifecycle = .attached,
@@ -1722,28 +2054,19 @@ pub fn attachMain(a: Allocator, h: Host, o: MainAttachOptions, cancel: *const Ca
 }
 
 fn isRegisteredWorktree(a: Allocator, h: Host, repo_dir: []const u8, wt_root: []const u8, cancel: *const Cancel) Allocator.Error!bool {
-    const list = try listWorktreeRoots(a, h, repo_dir, cancel);
-    for (list) |p| if (paths.same(p, wt_root)) return true;
-    return false;
+    return (try findRegisteredEntry(a, h, repo_dir, wt_root, cancel)) != null;
 }
 
 /// Lists canonical paths of the main checkout and all registered linked worktrees.
 pub fn listWorktreeRoots(a: Allocator, h: Host, dir: []const u8, cancel: *const Cancel) Allocator.Error![]const []const u8 {
-    const g: Git = .{ .a = a, .h = h, .dir = dir, .cancel = cancel };
-    const o = g.run(&.{ "worktree", "list", "--porcelain" }, command_ms) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else &.{};
-    if (o.code != 0) return &.{};
+    const entries = try listRegisteredEntries(a, h, dir, cancel);
     var out: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, o.stdout, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trimEnd(u8, line, "\r");
-        if (!std.mem.startsWith(u8, trimmed, "worktree ")) continue;
-        const raw = trimmed["worktree ".len..];
-        if (raw.len == 0) continue;
-        const real = try realPath(a, h.io, raw) orelse raw;
+    for (entries) |e| {
+        if (e.path.len == 0) continue;
         const dup = for (out.items) |x| {
-            if (paths.same(x, real)) break true;
+            if (paths.same(x, e.path)) break true;
         } else false;
-        if (!dup) try out.append(a, real);
+        if (!dup) try out.append(a, e.path);
     }
     return out.items;
 }
@@ -1772,8 +2095,9 @@ fn isOwnMainSymlink(a: Allocator, io: Io, wt_root: []const u8, main_root: []cons
 }
 
 /// Inspects a main-session git worktree for uncommitted files and commits that
-/// would be lost on removal. Fail-closed: returns null counts when verification fails.
-pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_opt: ?[]const u8, symlink_dirs: []const []const u8) Allocator.Error!MainInspection {
+/// would be lost on removal. Fail-closed: returns null counts when verification fails
+/// or when no recorded base commit is known.
+pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_opt: ?[]const u8, created_branch: ?[]const u8, symlink_dirs: []const []const u8) Allocator.Error!MainInspection {
     const io = h.io;
     const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{}) orelse return .{};
     const g: Git = .{ .a = a, .h = h, .dir = ck.root };
@@ -1821,21 +2145,30 @@ pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_op
         if (std.mem.startsWith(u8, x[2..], "160000 ") and occupied(io, try join(a, path, ".git"))) changed_files += 1;
     }
 
-    // 2. Commits unique to this worktree / ahead of base SHA.
-    var base_sha: ?[]const u8 = if (base_sha_opt) |b| (if (isCommit(b)) b else null) else null;
-    if (base_sha == null) {
-        if (util.readFile(a, io, try join(a, ck.private, base_name), 128)) |raw| {
-            const trimmed = util.trimSpace(raw);
-            if (isCommit(trimmed)) base_sha = trimmed;
-        }
-    }
+    // 2. Commits unique to this worktree / ahead of recorded base SHA.
+    // Prefer on-disk QODER_BASE; fail closed if no recorded base exists.
+    const base_sha: []const u8 = (try readMainBase(a, io, ck.private)) orelse blk: {
+        if (base_sha_opt) |b| if (isCommit(b)) break :blk b;
+        return .{};
+    };
     const sym_head = g.read(&.{ "symbolic-ref", "-q", "HEAD" }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{};
     var commits: usize = 0;
-    if (base_sha) |base| {
-        const range = try std.fmt.allocPrint(a, "{s}..HEAD", .{base});
+    {
+        const range = try std.fmt.allocPrint(a, "{s}..HEAD", .{base_sha});
         const cnt_str = (g.read(&.{ "rev-list", "--count", range }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{}) orelse return .{};
         const cnt = std.fmt.parseInt(usize, util.trimSpace(cnt_str), 10) catch return .{};
         commits = @max(commits, cnt);
+    }
+    // If someone switched away from the session's created branch, still count commits on it.
+    if (try readManagedBranch(a, io, ck.private, created_branch)) |br| {
+        const br_ref = try std.mem.concat(a, u8, &.{ "refs/heads/", br });
+        const has_br = g.hasRef(br_ref) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{};
+        if (has_br) {
+            const br_range = try std.fmt.allocPrint(a, "{s}..{s}", .{ base_sha, br_ref });
+            const br_cnt_str = (g.read(&.{ "rev-list", "--count", br_range }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{}) orelse return .{};
+            const br_cnt = std.fmt.parseInt(usize, util.trimSpace(br_cnt_str), 10) catch return .{};
+            commits = @max(commits, br_cnt);
+        }
     }
     // Also count commits reachable from HEAD that no other ref has (catches detached commits & unmerged branches).
     const excl_arg = if (sym_head) |ref| try std.fmt.allocPrint(a, "--exclude={s}", .{ref}) else "--exclude=HEAD";
@@ -1851,7 +2184,7 @@ pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_op
             for (0..2) |_| {
                 const id = ids.next() orelse break;
                 if (!isCommit(id) or std.mem.allEqual(u8, id, '0')) continue;
-                if (base_sha) |b| if (std.mem.eql(u8, id, b)) continue;
+                if (std.mem.eql(u8, id, base_sha)) continue;
                 const unreach = g.read(&.{ "rev-list", "--count", id, "--not", excl_arg, "--all" }) catch null;
                 if (unreach) |u_s| {
                     if ((std.fmt.parseInt(usize, util.trimSpace(u_s), 10) catch 0) > 0) commits = @max(commits, 1);
@@ -1866,15 +2199,57 @@ pub fn inspectMain(a: Allocator, h: Host, worktree_path: []const u8, base_sha_op
 pub const MainRemoveResult = union(enum) {
     removed,
     not_owner,
-    partial: []const u8,
+    /// Removal failed while the worktree is still valid; caller stays in worktree and returns an error.
+    failed: []const u8,
+    /// Checkout was removed or invalidated; caller exits to original_cwd with partial status.
+    partial: struct {
+        message: []const u8,
+        checkout_removed: bool,
+        kept_branch: ?[]const u8 = null,
+    },
 };
 
-/// Removes an owned main-session git worktree and its branch.
-pub fn removeMain(a: Allocator, h: Host, worktree_path: []const u8, worktree_branch: ?[]const u8, original_cwd: []const u8, session_id: []const u8, force: bool, symlink_dirs: []const []const u8) Allocator.Error!MainRemoveResult {
+fn isStillValidWorktree(a: Allocator, h: Host, home_dir: []const u8, worktree_path: []const u8, expected_common_dir: []const u8) Allocator.Error!bool {
+    if (!occupied(h.io, worktree_path)) return false;
+    const ck = (checkoutAt(a, h, worktree_path) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false) orelse return false;
+    if (!paths.same(ck.common_dir, expected_common_dir)) return false;
+    return isRegisteredWorktree(a, h, home_dir, ck.root, &never);
+}
+
+/// Counts commits on `ref` beyond `base_sha`. Returns null if `base_sha` or `ref`
+/// cannot be verified as commits or if `git rev-list` fails.
+fn commitsBeyondBase(g: Git, base_sha: []const u8, ref: []const u8) Allocator.Error!?usize {
+    if (!isCommit(base_sha)) return null;
+    const base_ok = (g.commit(base_sha) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    const tip = (g.commit(ref) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    const range = try std.fmt.allocPrint(g.a, "{s}..{s}", .{ base_ok, tip });
+    const cnt_str = (g.read(&.{ "rev-list", "--count", range }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null) orelse return null;
+    return std.fmt.parseInt(usize, util.trimSpace(cnt_str), 10) catch null;
+}
+
+/// Removes an owned main-session git worktree and only the branch created for it.
+/// When `force == false`, uses `git branch -D` only after directly re-verifying that
+/// the created branch has zero commits beyond the recorded base; otherwise keeps it.
+/// When `git worktree remove` fails and the worktree is still valid, returns `.failed`
+/// so the session remains in the worktree and can retry.
+pub fn removeMain(
+    a: Allocator,
+    h: Host,
+    worktree_path: []const u8,
+    created_branch: ?[]const u8,
+    base_sha_opt: ?[]const u8,
+    original_cwd: []const u8,
+    session_id: []const u8,
+    force: bool,
+    symlink_dirs: []const []const u8,
+) Allocator.Error!MainRemoveResult {
     const io = h.io;
     const wt_lock = mainLockFile(a, h, worktree_path, &never) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => .{ .partial = "Could not acquire worktree lock." },
+        else => if (try isLinkedWorktree(a, h, worktree_path))
+            .{ .failed = "Could not acquire worktree lock." }
+        else
+            .{ .partial = .{ .message = "Could not acquire worktree lock.", .checkout_removed = !occupied(io, worktree_path) } },
     };
     defer wt_lock.close(io);
 
@@ -1882,16 +2257,34 @@ pub fn removeMain(a: Allocator, h: Host, worktree_path: []const u8, worktree_bra
         .owned => {},
         .owned_by_another, .unavailable => return .not_owner,
     }
-    var ignored: []const u8 = "";
-    const repo = findRepo(a, h, original_cwd, &never, &ignored) catch |e| switch (e) {
+    const ck = (checkoutAt(a, h, worktree_path) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .partial = "Could not resolve parent Git repository." },
+        else => null,
+    }) orelse return .{ .partial = .{
+        .message = "Worktree is no longer a valid Git worktree.",
+        .checkout_removed = !occupied(io, worktree_path),
+    } };
+
+    // Read base commit and created branch while the worktree private dir still exists.
+    const recorded_base: ?[]const u8 = (try readMainBase(a, io, ck.private)) orelse blk: {
+        if (base_sha_opt) |b| if (isCommit(b)) break :blk b;
+        break :blk null;
+    };
+    const branch_to_delete: ?[]const u8 = try readManagedBranch(a, io, ck.private, created_branch);
+
+    var ignored: []const u8 = "";
+    const repo = findRepo(a, h, ck.root, &never, &ignored) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => findRepo(a, h, original_cwd, &never, &ignored) catch |e2| switch (e2) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .failed = "Could not resolve parent Git repository." },
+        },
     };
     const index = try indexDir(a, h, repo.common_dir, repo.main_root);
     _ = Io.Dir.cwd().createDirPathStatus(io, index, .fromMode(0o700)) catch {};
     const rlock = repoLock(a, io, index, repo_lock_ms, &never, &ignored) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .partial = "Could not acquire repository lock." },
+        else => return .{ .failed = "Could not acquire repository lock." },
     };
     defer rlock.close(io);
 
@@ -1916,26 +2309,79 @@ pub fn removeMain(a: Allocator, h: Host, worktree_path: []const u8, worktree_bra
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             for (cut_links.items) |l| Io.Dir.cwd().symLink(io, try join(a, repo.main_root, l), try join(a, worktree_path, l), .{ .is_directory = true }) catch {};
-            return .{ .partial = "git worktree remove failed." };
+            // If git itself failed to start or timed out, a second git call would fail too;
+            // keep the session in the worktree whenever the checkout and its `.git` file are still present.
+            if (occupied(io, worktree_path) and occupied(io, try join(a, worktree_path, ".git"))) {
+                return .{ .failed = "git worktree remove failed." };
+            }
+            if (try isStillValidWorktree(a, h, home_dir, worktree_path, ck.common_dir)) {
+                return .{ .failed = "git worktree remove failed." };
+            }
+            return .{ .partial = .{ .message = "git worktree remove failed.", .checkout_removed = !occupied(io, worktree_path) } };
         },
     };
     if (rm_out.code != 0) {
         for (cut_links.items) |l| Io.Dir.cwd().symLink(io, try join(a, repo.main_root, l), try join(a, worktree_path, l), .{ .is_directory = true }) catch {};
         const err_msg = util.cutUtf8(util.trimSpace(rm_out.stderr), max_error_bytes);
-        return .{ .partial = if (err_msg.len > 0) err_msg else "git worktree remove failed." };
+        const msg = if (err_msg.len > 0)
+            try std.fmt.allocPrint(a, "git worktree remove failed: {s}", .{err_msg})
+        else
+            "git worktree remove failed.";
+        if (try isStillValidWorktree(a, h, home_dir, worktree_path, ck.common_dir)) {
+            return .{ .failed = msg };
+        }
+        return .{ .partial = .{ .message = msg, .checkout_removed = !occupied(io, worktree_path) } };
     }
-    if (worktree_branch) |br| if (br.len > 0) {
-        const br_flag: []const u8 = if (force) "-D" else "-d";
-        const br_out = g.run(&.{ "branch", br_flag, br }, command_ms) catch |e| switch (e) {
+
+    // Worktree checkout is gone. Only delete the branch created for this worktree.
+    if (branch_to_delete) |br| if (br.len > 0) {
+        const ref = try std.mem.concat(a, u8, &.{ "refs/heads/", br });
+        const exists = g.hasRef(ref) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .partial = "Worktree removed, but branch deletion failed." },
+            else => true,
+        };
+        if (!exists) return .removed;
+
+        if (!force) {
+            // Re-check directly before deleting: prove the branch has no commit beyond the recorded base.
+            const base = recorded_base orelse return .{ .partial = .{
+                .message = try std.fmt.allocPrint(a, "Branch {s} was kept because the worktree's recorded base commit could not be verified.", .{br}),
+                .checkout_removed = true,
+                .kept_branch = br,
+            } };
+            const ahead = try commitsBeyondBase(g, base, ref) orelse return .{ .partial = .{
+                .message = try std.fmt.allocPrint(a, "Branch {s} was kept because it could not be verified to have no commits beyond the recorded base.", .{br}),
+                .checkout_removed = true,
+                .kept_branch = br,
+            } };
+            if (ahead > 0) {
+                return .{ .partial = .{
+                    .message = try std.fmt.allocPrint(a, "Branch {s} was kept because it has {d} commit(s) beyond the recorded base.", .{ br, ahead }),
+                    .checkout_removed = true,
+                    .kept_branch = br,
+                } };
+            }
+        }
+
+        // Either force was authorized or the branch is proven to have 0 commits beyond base
+        // (including when local main is behind origin/main).
+        const br_out = g.run(&.{ "branch", "-D", br }, command_ms) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .partial = .{
+                .message = try std.fmt.allocPrint(a, "Branch {s} could not be deleted.", .{br}),
+                .checkout_removed = true,
+                .kept_branch = br,
+            } },
         };
         if (br_out.code != 0) {
-            // If branch was already gone, treat as success.
-            const still_there = g.hasRef(try std.mem.concat(a, u8, &.{ "refs/heads/", br })) catch true;
+            const still_there = g.hasRef(ref) catch true;
             if (still_there) {
                 const err_msg = util.cutUtf8(util.trimSpace(br_out.stderr), max_error_bytes);
-                return .{ .partial = if (err_msg.len > 0) err_msg else "Worktree removed, but branch deletion failed." };
+                return .{ .partial = .{
+                    .message = if (err_msg.len > 0) err_msg else try std.fmt.allocPrint(a, "Branch {s} could not be deleted.", .{br}),
+                    .checkout_removed = true,
+                    .kept_branch = br,
+                } };
             }
         }
     };
@@ -2095,30 +2541,39 @@ test "worktree: main-session slug, create, attach, inspect, ownership, remove" {
     try testing.expect(std.mem.endsWith(u8, created.worktree_cwd, "/team+feat-1/sub"));
 
     // Clean inspection reports 0 files, 0 commits.
-    const clean = try inspectMain(a, h, created.path, created.original_head_commit, &.{});
+    const clean = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{});
     try testing.expectEqual(@as(?usize, 0), clean.changed_files);
     try testing.expectEqual(@as(?usize, 0), clean.commits);
 
     // Uncommitted file + unpushed commit detected.
     try util.writeFile(io, try join(a, created.path, "dirty.txt"), "hi");
-    const dirty = try inspectMain(a, h, created.path, created.original_head_commit, &.{});
+    const dirty = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{});
     try testing.expectEqual(@as(?usize, 1), dirty.changed_files);
     const g_wt: Git = .{ .a = a, .h = h, .dir = created.path };
     for ([_][]const []const u8{ &.{ "add", "dirty.txt" }, &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "wt-commit" } }) |args| {
         try testing.expectEqual(0, (try g_wt.run(args, command_ms)).code);
     }
-    const committed = try inspectMain(a, h, created.path, created.original_head_commit, &.{});
+    const committed = try inspectMain(a, h, created.path, created.original_head_commit, created.created_branch, &.{});
     try testing.expectEqual(@as(?usize, 0), committed.changed_files);
     try testing.expectEqual(@as(?usize, 1), committed.commits);
 
     // Ownership: another session cannot claim or remove it.
     try testing.expectEqual(ClaimResult.owned_by_another, try verifyMainOwner(a, h, created.path, "sess-b", false));
-    try testing.expectEqual(MainRemoveResult.not_owner, try removeMain(a, h, created.path, created.worktree_branch, repo_sub, "sess-b", true, &.{}));
+    try testing.expectEqual(MainRemoveResult.not_owner, try removeMain(a, h, created.path, created.created_branch, created.original_head_commit, repo_sub, "sess-b", true, &.{}));
     try testing.expect(util.exists(io, created.path));
 
-    // Deactivate PID -> still owned by sess-a, not sess-b, and attachMain can enter it as attached.
+    // Deactivate PID (shutdown) -> still owned by sess-a; path attach by sess-b is refused (matching QC).
     deactivateMainOwner(a, h, created.path, "sess-a", false);
     try testing.expectEqual(ClaimResult.owned_by_another, try claimMainOwner(a, h, created.path, "sess-b", false, repo_sub));
+    try testing.expectError(error.Busy, attachMain(a, h, .{
+        .target_path = created.path,
+        .current_cwd = repo_sub,
+        .original_cwd = repo_sub,
+        .session_id = "sess-b",
+    }, &never, &diag));
+
+    // Release ownership (ExitWorktree keep) -> owner file removed, so sess-b can attach via path.
+    releaseMainOwner(a, h, created.path, "sess-a", false);
     const attached = try attachMain(a, h, .{
         .target_path = created.path,
         .current_cwd = repo_sub,
@@ -2135,8 +2590,179 @@ test "worktree: main-session slug, create, attach, inspect, ownership, remove" {
         .session_id = "sess-b",
     }, &never, &diag));
 
-    // Owner sess-a can force remove it.
+    // Owner sess-a cannot reclaim via reclaimMainOwner once released (prevents resume hijack),
+    // while claimMainOwner can claim unowned worktrees and force remove succeeds.
+    try testing.expectEqual(ClaimResult.unavailable, try reclaimMainOwner(a, h, created.path, "sess-a", false, repo_sub));
     try testing.expectEqual(ClaimResult.owned, try claimMainOwner(a, h, created.path, "sess-a", false, repo_sub));
-    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, created.path, created.worktree_branch, repo_sub, "sess-a", true, &.{}));
+    rollbackMainOwner(a, h, created.path, "sess-a", null);
+    try testing.expectEqual(ClaimResult.unavailable, try verifyMainOwner(a, h, created.path, "sess-a", false));
+    try testing.expectEqual(ClaimResult.owned, try claimMainOwner(a, h, created.path, "sess-a", false, repo_sub));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, created.path, created.created_branch, created.original_head_commit, repo_sub, "sess-a", true, &.{}));
     try testing.expect(!util.exists(io, created.path));
+}
+
+test "worktree: main-session behind origin, failed remove, takeover, path rules, leftover branch, switched branch" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp: @import("../test_util.zig").SystemTmp = try .init();
+    defer tmp.deinit();
+    var env = try testing.environ.createMap(a);
+    for ([_][2][]const u8{ .{ "GIT_CONFIG_GLOBAL", "/dev/null" }, .{ "GIT_CONFIG_NOSYSTEM", "1" } }) |x| try env.put(x[0], x[1]);
+
+    const h: Host = .{ .io = io, .env = &env, .data_root = try join(a, tmp.path(), "data"), .config_dir_name = ".qoder" };
+    const repo = try join(a, tmp.path(), "repo");
+    const origin = try join(a, tmp.path(), "origin.git");
+    const peer = try join(a, tmp.path(), "peer");
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/f", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.gitignore", .data = ".qoder/\n" });
+    const g: Git = .{ .a = a, .h = h, .dir = repo };
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "." },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "c1" },
+        &.{ "clone", "-q", "--bare", ".", origin },
+        &.{ "remote", "add", "origin", origin },
+        &.{ "fetch", "-q", "origin" },
+        &.{ "clone", "-q", origin, peer },
+    }) |args| try testing.expectEqual(0, (try g.run(args, command_ms)).code);
+
+    // Advance origin/main so local main is behind origin/main.
+    try tmp.dir.writeFile(io, .{ .sub_path = "peer/f2", .data = "2\n" });
+    const g_peer: Git = .{ .a = a, .h = h, .dir = peer };
+    for ([_][]const []const u8{
+        &.{ "add", "." },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "c2" },
+        &.{ "push", "-q", "origin", "main" },
+    }) |args| try testing.expectEqual(0, (try g_peer.run(args, command_ms)).code);
+    try testing.expectEqual(0, (try g.run(&.{ "fetch", "-q", "origin" }, command_ms)).code);
+
+    var diag: []const u8 = "";
+
+    // 1. Clean remove when local main is behind origin/main deletes branch and allows reuse.
+    const behind = try createMain(a, h, .{ .slug = "behind", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, behind.path, behind.created_branch, behind.original_head_commit, repo, "s1", false, &.{}));
+    try testing.expect(!util.exists(io, behind.path));
+    try testing.expect(!(try g.hasRef("refs/heads/worktree-behind")));
+    // Name can be reused immediately.
+    const behind2 = try createMain(a, h, .{ .slug = "behind", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    // 1b. If a commit lands on the branch right before removeMain(force=false) checks it, keep the branch and report checkout_removed=true.
+    const g_b2: Git = .{ .a = a, .h = h, .dir = behind2.path };
+    try util.writeFile(io, try join(a, behind2.path, "extra.txt"), "x\n");
+    for ([_][]const []const u8{
+        &.{ "add", "extra.txt" },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "extra" },
+    }) |args| try testing.expectEqual(0, (try g_b2.run(args, command_ms)).code);
+    // Call removeMain with force=false directly (simulating a commit racing past inspect):
+    // worktree is clean (no uncommitted files) so `git worktree remove` succeeds, then branch re-check refuses -D!
+    const kept_br = try removeMain(a, h, behind2.path, behind2.created_branch, behind2.original_head_commit, repo, "s1", false, &.{});
+    try testing.expect(kept_br == .partial);
+    try testing.expect(kept_br.partial.checkout_removed);
+    try testing.expectEqualStrings("worktree-behind", kept_br.partial.kept_branch.?);
+    try testing.expect(try g.hasRef("refs/heads/worktree-behind"));
+
+    // 6. Leftover branch pointing elsewhere is refused; pointing at exact base is reused.
+    try testing.expectError(error.AlreadyExists, createMain(a, h, .{ .slug = "behind", .session_id = "s1", .original_cwd = repo }, &never, &diag));
+    try testing.expect(std.mem.find(u8, diag, "Refusing to reset existing worktree branch") != null);
+    try testing.expectEqual(0, (try g.run(&.{ "branch", "-D", "worktree-behind" }, command_ms)).code);
+    try testing.expectEqual(0, (try g.run(&.{ "branch", "worktree-reuse", "origin/main" }, command_ms)).code);
+    const reused = try createMain(a, h, .{ .slug = "reuse", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    try testing.expect(reused.created and reused.branch_existed);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, reused.path, reused.created_branch, reused.original_head_commit, repo, "s1", false, &.{}));
+    try testing.expect(!(try g.hasRef("refs/heads/worktree-reuse")));
+
+    // 2. Failed git worktree remove while worktree is still valid returns .failed and preserves ownership for retry.
+    const lockable = try createMain(a, h, .{ .slug = "lockable", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    try testing.expectEqual(0, (try g.run(&.{ "worktree", "lock", lockable.path }, command_ms)).code);
+    const fail_rm = try removeMain(a, h, lockable.path, lockable.created_branch, lockable.original_head_commit, repo, "s1", false, &.{});
+    try testing.expect(fail_rm == .failed);
+    try testing.expectEqual(ClaimResult.owned, try verifyMainOwner(a, h, lockable.path, "s1", false));
+    try testing.expectEqual(0, (try g.run(&.{ "worktree", "unlock", lockable.path }, command_ms)).code);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, lockable.path, lockable.created_branch, lockable.original_head_commit, repo, "s1", false, &.{}));
+
+    // 4. Takeover by name: ended owner (ownerPid=0 or dead PID) -> owner; live owner or legacy (no PID) -> attached; corrupt -> error.
+    const take = try createMain(a, h, .{ .slug = "takeover", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    // Live owner (current process PID under s1) -> s2 enters as attached, never takes over.
+    const as_attached = try createMain(a, h, .{ .slug = "takeover", .session_id = "s2", .original_cwd = repo }, &never, &diag);
+    try testing.expect(as_attached.lifecycle == .attached and as_attached.created_branch == null);
+    try testing.expectEqual(ClaimResult.owned, try verifyMainOwner(a, h, take.path, "s1", false));
+    // Legacy record (no ownerPid) -> s2 enters as attached.
+    const take_ck = (try checkoutAt(a, h, take.path)).?;
+    const take_owner_file = try join(a, take_ck.private, marker_name);
+    try util.writeFile(io, take_owner_file, "{\n  \"version\": 1,\n  \"ownerSessionId\": \"s1\"\n}\n");
+    const legacy_att = try createMain(a, h, .{ .slug = "takeover", .session_id = "s2", .original_cwd = repo }, &never, &diag);
+    try testing.expect(legacy_att.lifecycle == .attached);
+    // Corrupt owner file -> fail closed.
+    try util.writeFile(io, take_owner_file, "{broken");
+    try testing.expectError(error.GitFailed, createMain(a, h, .{ .slug = "takeover", .session_id = "s2", .original_cwd = repo }, &never, &diag));
+    // Deactivated owner (ownerPid=0) -> s2 takes over as owner!
+    try util.writeFile(io, take_owner_file, try formatOwnerState(a, .{ .owner_session_id = "s1", .owner_pid = 0, .original_cwd = repo }));
+    const taken_over = try createMain(a, h, .{ .slug = "takeover", .session_id = "s2", .original_cwd = repo }, &never, &diag);
+    try testing.expect(taken_over.lifecycle == .owner);
+    try testing.expectEqualStrings("worktree-takeover", taken_over.created_branch.?);
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, taken_over.path, taken_over.created_branch, taken_over.original_head_commit, repo, "s2", false, &.{}));
+
+    // 7. Switched branch inside worktree: never delete a branch the session did not create.
+    try testing.expectEqual(0, (try g.run(&.{ "branch", "user-keep", "origin/main" }, command_ms)).code);
+    const sw = try createMain(a, h, .{ .slug = "switched", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    const g_sw: Git = .{ .a = a, .h = h, .dir = sw.path };
+    // Commit on worktree-switched, then switch to user-keep (at base): inspectMain must still see the commit!
+    try util.writeFile(io, try join(a, sw.path, "c.txt"), "c\n");
+    for ([_][]const []const u8{
+        &.{ "add", "c.txt" },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "on-wt-branch" },
+        &.{ "checkout", "-q", "user-keep" },
+    }) |args| try testing.expectEqual(0, (try g_sw.run(args, command_ms)).code);
+    const sw_insp = try inspectMain(a, h, sw.path, sw.original_head_commit, sw.created_branch, &.{});
+    try testing.expectEqual(@as(?usize, 1), sw_insp.commits);
+    // Even with force=true, only worktree-switched is deleted; user-keep MUST survive!
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, sw.path, sw.created_branch, sw.original_head_commit, repo, "s1", true, &.{}));
+    try testing.expect(!(try g.hasRef("refs/heads/worktree-switched")));
+    try testing.expect(try g.hasRef("refs/heads/user-keep"));
+
+    // 5. Path rules: nested repo on first entry, mid-worktree switch restricted to managed worktrees.
+    const nested = try join(a, tmp.path(), "workspace/nested-repo");
+    const nested_wt = try join(a, tmp.path(), "workspace/nested-repo/.qoder/worktrees/n1");
+    try tmp.dir.createDirPath(io, "workspace/nested-repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/nested-repo/a", .data = "a\n" });
+    const g_nested: Git = .{ .a = a, .h = h, .dir = nested };
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "." },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "init" },
+        &.{ "worktree", "add", "-q", "-b", "nested-b", nested_wt },
+    }) |args| try testing.expectEqual(0, (try g_nested.run(args, command_ms)).code);
+    const workspace_root = try join(a, tmp.path(), "workspace");
+    const attached_nested = try attachMain(a, h, .{
+        .target_path = nested_wt,
+        .current_cwd = workspace_root,
+        .original_cwd = workspace_root,
+        .session_id = "s1",
+    }, &never, &diag);
+    try testing.expect(attached_nested.entered_existing and paths.same(attached_nested.path, nested_wt));
+
+    // Mid-worktree switch: external sibling worktree outside .qoder/worktrees is refused, managed worktree is allowed.
+    const ext_wt = try join(a, tmp.path(), "ext-wt");
+    const mgd_wt = try join(a, repo, ".qoder/worktrees/mgd-2");
+    try testing.expectEqual(0, (try g.run(&.{ "worktree", "add", "-q", "-b", "ext-b", ext_wt }, command_ms)).code);
+    try testing.expectEqual(0, (try g.run(&.{ "worktree", "add", "-q", "-b", "mgd-b", mgd_wt }, command_ms)).code);
+    const active1 = try createMain(a, h, .{ .slug = "active1", .session_id = "s1", .original_cwd = repo }, &never, &diag);
+    try testing.expectError(error.GitFailed, attachMain(a, h, .{
+        .target_path = ext_wt,
+        .current_cwd = active1.path,
+        .original_cwd = repo,
+        .session_id = "s1",
+        .active_worktree_path = active1.path,
+    }, &never, &diag));
+    const sw_mgd = try attachMain(a, h, .{
+        .target_path = mgd_wt,
+        .current_cwd = active1.path,
+        .original_cwd = repo,
+        .session_id = "s1",
+        .active_worktree_path = active1.path,
+    }, &never, &diag);
+    try testing.expect(sw_mgd.entered_existing and paths.same(sw_mgd.path, mgd_wt));
+    try testing.expectEqual(MainRemoveResult.removed, try removeMain(a, h, active1.path, active1.created_branch, active1.original_head_commit, repo, "s1", true, &.{}));
 }

@@ -590,6 +590,147 @@ is "remove in a sparse repository" "$(remove "$tree")" removed
 git sparse-checkout disable
 }
 
+main_session() {
+
+# ---- main-session EnterWorktree / ExitWorktree ---------------------------------
+
+begin "main behind origin, leftover branch, failed remove, takeover, path, switched branch" main_sess
+git clone -q --bare . "$D/origin.git" 2>/dev/null
+git remote add origin "$D/origin.git"
+git fetch -q origin
+git clone -q "$D/origin.git" "$D/peer" 2>/dev/null
+(cd "$D/peer" && echo p >peer.txt && git add peer.txt && git commit -qm peer-ahead && git push -q origin main) 2>/dev/null
+git fetch -q origin
+
+# 1. Clean remove when local main is behind origin/main deletes branch and allows reuse.
+out=$("$PROBE" main-create "$W" behind s1)
+tree=$(get root)
+base=$(get base)
+is "starts at origin/main" "$base" "$(git rev-parse origin/main)"
+is "lifecycle owner" "$(get lifecycle)" owner
+out=$("$PROBE" main-remove "$tree" worktree-behind "$base" "$W" s1 0)
+is "clean remove behind origin" "$(get status)" removed
+no "checkout gone" test -e "$tree"
+no "branch gone" git show-ref --verify --quiet refs/heads/worktree-behind
+
+# Re-creating same slug immediately works; unpushed commit + untracked file detected;
+# direct removeMain(force=0) with an unverified commit keeps branch with checkout_removed=true.
+out=$("$PROBE" main-create "$W" behind s1)
+tree=$(get root)
+base=$(get base)
+echo untracked >"$tree/u.txt"
+out=$("$PROBE" main-inspect "$tree" "$base" worktree-behind)
+is "untracked file counted" "$(get files)" 1
+is "no commits yet" "$(get commits)" 0
+(cd "$tree" && echo c >c.txt && git add c.txt && git commit -qm unpushed) >/dev/null 2>&1
+out=$("$PROBE" main-inspect "$tree" "$base" worktree-behind)
+is "still 1 untracked" "$(get files)" 1
+is "1 unpushed commit" "$(get commits)" 1
+rm "$tree/u.txt"
+out=$("$PROBE" main-remove "$tree" worktree-behind "$base" "$W" s1 0)
+is "branch kept when commit unverified" "$(get status)" partial
+is "checkout removed" "$(get checkout_removed)" true
+is "kept branch named" "$(get kept_branch)" worktree-behind
+ok "branch still exists" git show-ref --verify --quiet refs/heads/worktree-behind
+
+# 6. Leftover branch pointing elsewhere refused; pointing at exact base reused.
+out=$("$PROBE" main-create "$W" behind s1)
+is "diverged leftover refused" "$(get error)" AlreadyExists
+ok "diverged message" grep -q "Refusing to reset existing worktree branch" <<<"$(get diag)"
+git branch -D worktree-behind >/dev/null 2>&1
+git branch -q --no-track worktree-reuse origin/main
+out=$("$PROBE" main-create "$W" reuse s1)
+is "reused branch at base" "$(get branch_existed)" true
+tree=$(get root)
+base=$(get base)
+out=$("$PROBE" main-remove "$tree" worktree-reuse "$base" "$W" s1 0)
+is "reused branch removed when clean" "$(get status)" removed
+no "reused branch gone" git show-ref --verify --quiet refs/heads/worktree-reuse
+
+# 2. Failed git worktree remove while still valid returns failed; retry after unlock succeeds.
+out=$("$PROBE" main-create "$W" locked-wt s1)
+tree=$(get root)
+base=$(get base)
+git worktree lock "$tree"
+out=$("$PROBE" main-remove "$tree" worktree-locked-wt "$base" "$W" s1 0)
+is "locked remove fails in place" "$(get status)" failed
+ok "checkout still exists" test -d "$tree"
+ok "owner kept" test -f ".git/worktrees/locked-wt/qoder-worktree.json"
+git worktree unlock "$tree"
+out=$("$PROBE" main-remove "$tree" worktree-locked-wt "$base" "$W" s1 0)
+is "retry after unlock removes" "$(get status)" removed
+
+# 4. Takeover by name: dead PID and ownerPid=0 -> owner; live PID and legacy -> attached; corrupt -> error.
+out=$("$PROBE" main-create "$W" take s1)
+tree=$(get root)
+base=$(get base)
+owner_file=".git/worktrees/take/qoder-worktree.json"
+# Live PID (this shell) owned by s1 -> s2 attaches, never takes over.
+printf '{"version":1,"ownerSessionId":"s1","ownerPid":%d}\n' "$$" >"$owner_file"
+out=$("$PROBE" main-create "$W" take s2)
+is "live owner -> attached" "$(get lifecycle)" attached
+ok "owner still s1" grep -q '"s1"' "$owner_file"
+# Legacy record without PID -> s2 attaches.
+printf '{"version":1,"ownerSessionId":"s1"}\n' >"$owner_file"
+out=$("$PROBE" main-create "$W" take s2)
+is "legacy owner -> attached" "$(get lifecycle)" attached
+# Corrupt owner -> fails closed.
+printf '{corrupt' >"$owner_file"
+out=$("$PROBE" main-create "$W" take s2)
+is "corrupt owner refused" "$(get error)" GitFailed
+# Provably dead PID -> s2 takes over as owner.
+(exit 0) &
+dead_pid=$!
+wait "$dead_pid"
+printf '{"version":1,"ownerSessionId":"s1","ownerPid":%d}\n' "$dead_pid" >"$owner_file"
+out=$("$PROBE" main-create "$W" take s2)
+is "dead pid -> takeover owner" "$(get lifecycle)" owner
+ok "owner now s2" grep -q '"s2"' "$owner_file"
+# Deactivated owner (ownerPid=0) -> s3 takes over as owner; path attach refused until released.
+"$PROBE" main-deactivate "$tree" s2
+out=$("$PROBE" main-attach "$tree" "$W" "$W" s3)
+is "path refused while deactivated owner present" "$(get error)" Busy
+out=$("$PROBE" main-create "$W" take s3)
+is "deactivated owner -> takeover owner" "$(get lifecycle)" owner
+"$PROBE" main-release "$tree" s3
+no "release removes owner file" test -e "$owner_file"
+out=$("$PROBE" main-attach "$tree" "$W" "$W" s4)
+is "path allowed after release" "$(get lifecycle)" attached
+out=$("$PROBE" main-create "$W" take s3)
+out=$("$PROBE" main-remove "$tree" worktree-take "$base" "$W" s3 0)
+is "taken-over worktree removed" "$(get status)" removed
+
+# 5. Path rules: nested repo on first entry; mid-worktree switch limited to .qoder/worktrees.
+mkdir -p "$D/ws/nested"
+(cd "$D/ws/nested" && git init -q . && echo n >n && git add n && git commit -qm init && git worktree add -q -b nested-b .qoder/worktrees/n1) 2>/dev/null
+out=$("$PROBE" main-attach "$D/ws/nested/.qoder/worktrees/n1" "$D/ws" "$D/ws" s1)
+is "nested repo attach allowed on first entry" "$(get root)" "$D/ws/nested/.qoder/worktrees/n1"
+git worktree add -q -b ext-b "$D/ext-wt" 2>/dev/null
+git worktree add -q -b mgd-b "$W/.qoder/worktrees/mgd-wt" 2>/dev/null
+out=$("$PROBE" main-create "$W" active-wt s1)
+active=$(get root)
+base=$(get base)
+out=$("$PROBE" main-attach "$D/ext-wt" "$active" "$W" s1 "$active")
+is "mid-worktree switch to non-managed refused" "$(get error)" GitFailed
+out=$("$PROBE" main-attach "$W/.qoder/worktrees/mgd-wt" "$active" "$W" s1 "$active")
+is "mid-worktree switch to managed allowed" "$(get root)" "$W/.qoder/worktrees/mgd-wt"
+out=$("$PROBE" main-remove "$active" worktree-active-wt "$base" "$W" s1 0)
+is "active-wt removed" "$(get status)" removed
+
+# 7. Switched branch inside worktree: never delete a branch the session did not create.
+git branch -q --no-track user-keep origin/main
+out=$("$PROBE" main-create "$W" sw-wt s1)
+tree=$(get root)
+base=$(get base)
+(cd "$tree" && echo s >s.txt && git add s.txt && git commit -qm on-wt && git checkout -q user-keep) >/dev/null 2>&1
+out=$("$PROBE" main-inspect "$tree" "$base" worktree-sw-wt)
+is "commit on created branch detected after switch" "$(get commits)" 1
+out=$("$PROBE" main-remove "$tree" worktree-sw-wt "$base" "$W" s1 1)
+is "force remove after switch succeeds" "$(get status)" removed
+no "created branch deleted" git show-ref --verify --quiet refs/heads/worktree-sw-wt
+ok "user branch preserved" git show-ref --verify --quiet refs/heads/user-keep
+}
+
 # ---- run ------------------------------------------------------------------------
 
 # Each group has repositories of its own.
@@ -597,11 +738,11 @@ group() {
   "$1"
   cd / && echo "$checks $failures" >"$root/count-$1"
 }
-for batch in "race changes trouble files" "plain submodules base" "directories interrupted sweep"; do
+for batch in "race changes trouble files" "plain submodules base main_session" "directories interrupted sweep"; do
   for g in $batch; do group "$g" & done
   wait
 done
-for g in race changes trouble files plain submodules base directories interrupted sweep; do
+for g in race changes trouble files plain submodules base main_session directories interrupted sweep; do
   read -r c f <"$root/count-$g" || { c=0 f=1; echo "FAIL [$version] $g did not finish"; }
   checks=$((checks + c))
   failures=$((failures + f))

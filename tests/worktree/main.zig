@@ -7,6 +7,12 @@
 //!   worktree-probe sweep  <cwd> <hours that passed>
 //!   worktree-probe many   <cwd> <count> <first digit of the ids>
 //!   worktree-probe race   <cwd> <rounds>
+//!   worktree-probe main-create <cwd> <slug> <session> [settings JSON]
+//!   worktree-probe main-attach <target> <current_cwd> <original_cwd> <session> [active_wt]
+//!   worktree-probe main-inspect <path> <base> [created_branch]
+//!   worktree-probe main-remove <path> <created_branch> <base> <original_cwd> <session> <force:0|1>
+//!   worktree-probe main-deactivate <path> <session>
+//!   worktree-probe main-release <path> <session>
 //!
 //! Prints `key=value` lines. Exit code 1 for a refusal, with `error=`.
 
@@ -89,6 +95,75 @@ const Probe = struct {
         }
         if (is(command, "many")) return p.many(args[0], try std.fmt.parseInt(usize, args[1], 10), args[2]);
         if (is(command, "race")) return p.race(args[0], try std.fmt.parseInt(usize, args[1], 10));
+        if (is(command, "main-create")) {
+            const settings: worktree.Settings = if (args.len > 3 and args[3].len > 0) try .from(p.a, try q.json.parse(p.a, args[3])) else .{};
+            const info = worktree.createMain(p.a, p.h, .{
+                .original_cwd = args[0],
+                .slug = args[1],
+                .session_id = args[2],
+                .settings = settings,
+            }, &never, &diag) catch |e| return p.refused(e, diag);
+            try p.out.print("root={s}\ncwd={s}\nbranch={s}\ncreated_branch={s}\nbase={s}\nlifecycle={t}\ncreated={}\nbranch_existed={}\n", .{
+                info.path,
+                info.worktree_cwd,
+                info.worktree_branch orelse "",
+                info.created_branch orelse "",
+                info.original_head_commit orelse "",
+                info.lifecycle,
+                info.created,
+                info.branch_existed,
+            });
+            return 0;
+        }
+        if (is(command, "main-attach")) {
+            const info = worktree.attachMain(p.a, p.h, .{
+                .target_path = args[0],
+                .current_cwd = args[1],
+                .original_cwd = args[2],
+                .session_id = args[3],
+                .active_worktree_path = if (args.len > 4 and args[4].len > 0) args[4] else null,
+            }, &never, &diag) catch |e| return p.refused(e, diag);
+            try p.out.print("root={s}\ncwd={s}\nbranch={s}\nlifecycle={t}\n", .{
+                info.path,
+                info.worktree_cwd,
+                info.worktree_branch orelse "",
+                info.lifecycle,
+            });
+            return 0;
+        }
+        if (is(command, "main-inspect")) {
+            const base_opt: ?[]const u8 = if (args.len > 1 and args[1].len > 0) args[1] else null;
+            const created_br: ?[]const u8 = if (args.len > 2 and args[2].len > 0) args[2] else null;
+            const insp = try worktree.inspectMain(p.a, p.h, args[0], base_opt, created_br, &.{});
+            if (insp.changed_files) |cf| try p.out.print("files={d}\n", .{cf}) else try p.out.writeAll("files=null\n");
+            if (insp.commits) |cm| try p.out.print("commits={d}\n", .{cm}) else try p.out.writeAll("commits=null\n");
+            return 0;
+        }
+        if (is(command, "main-remove")) {
+            const created_br: ?[]const u8 = if (args[1].len > 0) args[1] else null;
+            const base_opt: ?[]const u8 = if (args[2].len > 0) args[2] else null;
+            const force = std.mem.eql(u8, args[5], "1");
+            const rm = try worktree.removeMain(p.a, p.h, args[0], created_br, base_opt, args[3], args[4], force, &.{});
+            switch (rm) {
+                .removed => try p.out.writeAll("status=removed\n"),
+                .not_owner => try p.out.writeAll("status=not_owner\n"),
+                .failed => |msg| try p.out.print("status=failed\nmessage={s}\n", .{msg}),
+                .partial => |pr| try p.out.print("status=partial\ncheckout_removed={}\nkept_branch={s}\nmessage={s}\n", .{
+                    pr.checkout_removed,
+                    pr.kept_branch orelse "",
+                    pr.message,
+                }),
+            }
+            return 0;
+        }
+        if (is(command, "main-deactivate")) {
+            worktree.deactivateMainOwner(p.a, p.h, args[0], args[1], false);
+            return 0;
+        }
+        if (is(command, "main-release")) {
+            worktree.releaseMainOwner(p.a, p.h, args[0], args[1], false);
+            return 0;
+        }
         var w = worktree.reopen(p.a, p.h, .{ .path = args[0], .session_id = args[1] }, &never, &diag) catch |e| return p.refused(e, diag);
         defer worktree.close(p.a, p.h, &w);
         if (args.len > 2) w.writes = args[2..];
