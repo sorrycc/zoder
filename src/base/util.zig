@@ -119,6 +119,62 @@ pub fn trimSpace(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
+pub fn isJsSpace(cp: u21) bool {
+    return switch (cp) {
+        0x0009...0x000D,
+        0x0020,
+        0x00A0,
+        0x1680,
+        0x2000...0x200A,
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+        0xFEFF,
+        => true,
+        else => false,
+    };
+}
+
+/// Trims leading and trailing ECMAScript `String.prototype.trim()` whitespace
+/// (`WhiteSpace` + `LineTerminator`). Stops cleanly at invalid UTF-8 bytes.
+pub fn trimJsSpace(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[start]) catch break;
+        if (start + n > s.len) break;
+        const cp = std.unicode.utf8Decode(s[start..][0..n]) catch break;
+        if (!isJsSpace(cp)) break;
+        start += n;
+    }
+    var end: usize = s.len;
+    while (end > start) {
+        var prev = end - 1;
+        var steps: usize = 0;
+        while (prev > start and isContinuation(s[prev]) and steps < 3) : (steps += 1) prev -= 1;
+        const n = std.unicode.utf8ByteSequenceLength(s[prev]) catch break;
+        if (prev + n != end) break;
+        const cp = std.unicode.utf8Decode(s[prev..end]) catch break;
+        if (!isJsSpace(cp)) break;
+        end = prev;
+    }
+    return s[start..end];
+}
+
+test "util: trimJsSpace matches ECMAScript String.prototype.trim" {
+    try std.testing.expectEqualStrings("", trimJsSpace(""));
+    try std.testing.expectEqualStrings("src", trimJsSpace(" \t\r\n\x0b\x0csrc\x0b\x0c "));
+    try std.testing.expectEqualStrings("src", trimJsSpace("\u{00A0}\u{1680}\u{2000}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}src\u{3000}\u{00A0}"));
+    try std.testing.expectEqualStrings("", trimJsSpace("\u{00A0}\u{3000}\u{FEFF}"));
+    // Characters JS trim() does not remove.
+    try std.testing.expectEqualStrings("\u{200B}src\u{200B}", trimJsSpace("\u{200B}src\u{200B}"));
+    try std.testing.expectEqualStrings("\u{180E}src", trimJsSpace("\u{180E}src"));
+    try std.testing.expectEqualStrings("😀", trimJsSpace("\u{00A0}😀\u{3000}"));
+    // Invalid UTF-8 bytes are left intact without panicking.
+    try std.testing.expectEqualStrings("\xffsrc\x80", trimJsSpace("\u{00A0}\xffsrc\x80\u{3000}"));
+}
+
 /// Replaces every occurrence of `needle`.
 pub fn replaceAll(a: Allocator, s: []const u8, needle: []const u8, repl: []const u8) Allocator.Error![]const u8 {
     if (needle.len == 0 or std.mem.find(u8, s, needle) == null) return s;

@@ -9,6 +9,12 @@ const std = @import("std");
 const idna = @import("idna.zig");
 const Allocator = std.mem.Allocator;
 
+pub const ParseOptions = struct {
+    /// When true, accept WHATWG userinfo (`user:pass@`) and record whether
+    /// username or password is non-empty instead of rejecting `@` as invalid.
+    allow_credentials: bool = false,
+};
+
 pub const Parts = struct {
     /// Lowercase `"http"` or `"https"`.
     scheme: []const u8,
@@ -21,6 +27,10 @@ pub const Parts = struct {
     path: []const u8,
     /// Empty or starts with `'?'`, percent-encoded.
     query: []const u8,
+    /// True when parsed with `allow_credentials` and username or password was non-empty.
+    has_credentials: bool = false,
+    /// True when the preprocessed URL had a non-empty fragment after `#` (matches `url.hash.length > 0`).
+    has_fragment: bool = false,
 
     pub fn secure(p: Parts) bool {
         return std.mem.eql(u8, p.scheme, "https");
@@ -64,6 +74,12 @@ pub fn parse(a: Allocator, raw: []const u8) Allocator.Error!?Parts {
 /// Parses and normalizes an HTTP/HTTPS URL, distinguishing unsupported schemes
 /// from malformed URLs for model validation errors.
 pub fn parseDetailed(a: Allocator, raw: []const u8) Allocator.Error!ParseResult {
+    return parseDetailedWithOptions(a, raw, .{});
+}
+
+/// Like `parseDetailed`, with options for callers (such as settings validation)
+/// that need WHATWG userinfo acceptance while still inspecting credentials/fragments.
+pub fn parseDetailedWithOptions(a: Allocator, raw: []const u8, opts: ParseOptions) Allocator.Error!ParseResult {
     const cleaned = try preprocess(a, raw);
     if (cleaned.len == 0) return .invalid;
 
@@ -84,26 +100,39 @@ pub fn parseDetailed(a: Allocator, raw: []const u8) Allocator.Error!ParseResult 
     const end = std.mem.findAny(u8, rest, "/\\?#") orelse rest.len;
     const authority = rest[0..end];
     if (authority.len == 0) return .invalid;
-    // Reject embedded credentials (`user:pass@` or `@`) outright.
-    if (std.mem.findScalar(u8, authority, '@') != null) return .invalid;
 
-    const host, const port, const explicit_port = if (authority[0] == '[') blk: {
-        const close = std.mem.findScalar(u8, authority, ']') orelse return .invalid;
-        const after = authority[close + 1 ..];
+    var hostport = authority;
+    var has_credentials = false;
+    if (std.mem.findScalarLast(u8, authority, '@')) |at| {
+        if (!opts.allow_credentials) return .invalid;
+        const userinfo = authority[0..at];
+        if (std.mem.findScalar(u8, userinfo, ':')) |c| {
+            has_credentials = c > 0 or c + 1 < userinfo.len;
+        } else {
+            has_credentials = userinfo.len > 0;
+        }
+        hostport = authority[at + 1 ..];
+        if (hostport.len == 0) return .invalid;
+    }
+
+    const host, const port, const explicit_port = if (hostport[0] == '[') blk: {
+        const close = std.mem.findScalar(u8, hostport, ']') orelse return .invalid;
+        const after = hostport[close + 1 ..];
         const parsed_port = parseOptionalPort(after, tls) orelse return .invalid;
-        const canon = try parseHost(a, authority[0 .. close + 1]) orelse return .invalid;
+        const canon = try parseHost(a, hostport[0 .. close + 1]) orelse return .invalid;
         break :blk .{ canon, parsed_port.port, parsed_port.explicit };
     } else blk: {
-        const port_at = std.mem.findScalar(u8, authority, ':') orelse authority.len;
+        const port_at = std.mem.findScalar(u8, hostport, ':') orelse hostport.len;
         if (port_at == 0) return .invalid;
-        const after = authority[port_at..];
+        const after = hostport[port_at..];
         const parsed_port = parseOptionalPort(after, tls) orelse return .invalid;
-        const canon = try parseHost(a, authority[0..port_at]) orelse return .invalid;
+        const canon = try parseHost(a, hostport[0..port_at]) orelse return .invalid;
         break :blk .{ canon, parsed_port.port, parsed_port.explicit };
     };
 
     const tail = rest[end..];
     const hash = std.mem.findScalar(u8, tail, '#') orelse tail.len;
+    const has_fragment = hash < tail.len and hash + 1 < tail.len;
     const before_hash = tail[0..hash];
     const question = std.mem.findScalar(u8, before_hash, '?') orelse before_hash.len;
     const raw_path = before_hash[0..question];
@@ -122,6 +151,8 @@ pub fn parseDetailed(a: Allocator, raw: []const u8) Allocator.Error!ParseResult 
         .explicit_port = explicit_port,
         .path = norm_path,
         .query = norm_query,
+        .has_credentials = has_credentials,
+        .has_fragment = has_fragment,
     } };
 }
 
@@ -732,6 +763,15 @@ test "web_url: normalizes spaces, non-ASCII path/query, and IDNA hostnames" {
     try testing.expectEqualStrings("ftp", ftp.unsupported_scheme);
     try testing.expect((try parseDetailed(a, "ftp://")) == .invalid);
     try testing.expect((try parseDetailed(a, "ftp://ex ample.com/")) == .invalid);
+
+    // allow_credentials option distinguishes credentials/fragments without relaxing WebFetch defaults.
+    try testing.expect((try parseDetailed(a, "https://user:pass@example.com/")) == .invalid);
+    const with_creds = (try parseDetailedWithOptions(a, "https://user:pass@example.com/#frag", .{ .allow_credentials = true })).ok;
+    try testing.expect(with_creds.has_credentials and with_creds.has_fragment);
+    try testing.expectEqualStrings("example.com", with_creds.host);
+    const empty_creds = (try parseDetailedWithOptions(a, "https://:@example.com/#", .{ .allow_credentials = true })).ok;
+    try testing.expect(!empty_creds.has_credentials and !empty_creds.has_fragment);
+    try testing.expect((try parseDetailedWithOptions(a, "https://user:pass@a b/", .{ .allow_credentials = true })) == .invalid);
 
     const long_host = "https://" ++ @as([std.Io.net.HostName.max_len + 1]u8, @splat('a')) ++ ".com/";
     for ([_][]const u8{

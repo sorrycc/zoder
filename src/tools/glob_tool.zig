@@ -29,7 +29,7 @@ fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
 }
 
 fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
-    if (util.trimSpace(json.str(call.input, "pattern")).len == 0) return "The 'pattern' parameter cannot be empty.";
+    if (util.trimJsSpace(json.str(call.input, "pattern")).len == 0) return "The 'pattern' parameter cannot be empty.";
     for ([_][]const u8{ "pattern", "path" }) |key| if (std.mem.findScalar(u8, json.str(call.input, key), 0) != null)
         return std.fmt.allocPrint(call.arena, "{s} cannot contain null bytes.", .{key}) catch "A parameter contains null bytes.";
     return null;
@@ -38,12 +38,13 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
 /// The directory to search and the pattern below it. The fixed start of an
 /// absolute pattern becomes the directory.
 fn target(host: *const Host, a: Allocator, call: *const c.ToolCall) Allocator.Error!struct { root: []const u8, pattern: []const u8, is_absolute: bool } {
-    const path = util.trimSpace(json.str(call.input, "path"));
+    const path = util.trimJsSpace(json.str(call.input, "path"));
     const pattern = json.str(call.input, "pattern");
-    if (pattern[0] != '/') return .{ .root = try host.absoluteNormalized(a, call.scope.cwd, if (path.len > 0) path else "."), .pattern = pattern, .is_absolute = false };
+    if (pattern.len == 0 or pattern[0] != '/') return .{ .root = try host.absoluteNormalized(a, call.scope.cwd, if (path.len > 0) path else "."), .pattern = pattern, .is_absolute = false };
     const meta = std.mem.findAny(u8, pattern, "*?[{\\") orelse pattern.len;
     const slash = std.mem.findScalarLast(u8, pattern[0..meta], '/').?; // it starts with one
-    return .{ .root = if (slash == 0) "/" else try host.absoluteNormalized(a, call.scope.cwd, pattern[0..slash]), .pattern = pattern[slash + 1 ..], .is_absolute = true };
+    const base = if (slash == 0) "/" else util.trimJsSpace(pattern[0..slash]);
+    return .{ .root = if (base.len == 0) "/" else try host.absoluteNormalized(a, call.scope.cwd, base), .pattern = pattern[slash + 1 ..], .is_absolute = true };
 }
 
 /// Recover a duplicated directory prefix only if it isn't a real subdirectory.
@@ -373,5 +374,59 @@ test "glob: normalizeGlobPrefix and trimmed path" {
         const res = (try work(&st, a)).?;
         try std.testing.expect(!res.is_error);
         try std.testing.expectEqualStrings("src/tools/src/tools/nested.ts", res.content.string);
+    }
+
+    // 6. JS Unicode whitespace (NBSP, ideographic space, BOM, VT/FF) is trimmed identically in permissionTarget and work; ZWSP is not trimmed.
+    {
+        const expected_root = try std.fs.path.join(a, &.{ root, "src/tools" });
+        for ([_][]const u8{
+            "\u{00A0}src/tools\u{00A0}",
+            "\u{3000}src/tools\u{3000}",
+            "\u{FEFF}\x0b\x0c\u{202F}src/tools\u{2028}\u{2029}\u{205F}",
+        }) |padded| {
+            var call: c.ToolCall = .{
+                .scope = scope,
+                .id = "6",
+                .name = "Glob",
+                .input = try json.object(a, .{ .pattern = "a.ts", .path = padded }),
+                .message_uuid = undefined,
+                .arena = a,
+                .cancel = &scope.cancel,
+            };
+            try std.testing.expectEqualStrings(expected_root, permissionTarget(&host, &call).kind.read_path);
+            var st: State = .{ .host = &host, .call = &call, .access = .init(null, scope), .started_ms = 0 };
+            const res = (try work(&st, a)).?;
+            try std.testing.expect(!res.is_error);
+            try std.testing.expectEqualStrings("src/tools/a.ts", res.content.string);
+        }
+
+        // Unicode-whitespace-only path defaults to cwd; Unicode-whitespace-only pattern is rejected.
+        var uws_call: c.ToolCall = .{
+            .scope = scope,
+            .id = "6b",
+            .name = "Glob",
+            .input = try json.object(a, .{ .pattern = "src/tools/a.ts", .path = "\u{00A0}\u{3000}\u{2003}" }),
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &scope.cancel,
+        };
+        try std.testing.expectEqualStrings(root, permissionTarget(&host, &uws_call).kind.read_path);
+        var uws_st: State = .{ .host = &host, .call = &uws_call, .access = .init(null, scope), .started_ms = 0 };
+        const uws_res = (try work(&uws_st, a)).?;
+        try std.testing.expect(!uws_res.is_error);
+        try std.testing.expectEqualStrings("src/tools/a.ts", uws_res.content.string);
+
+        var empty_pat = uws_call;
+        empty_pat.input = try json.object(a, .{ .pattern = "\u{00A0}\u{3000}" });
+        try std.testing.expectEqualStrings("The 'pattern' parameter cannot be empty.", validate(&host, &empty_pat).?);
+
+        // Non-whitespace U+200B (ZWSP) is NOT trimmed by JS trim().
+        var zwsp_call = uws_call;
+        zwsp_call.input = try json.object(a, .{ .pattern = "a.ts", .path = "\u{200B}src/tools" });
+        const expected_zwsp = try std.fs.path.join(a, &.{ root, "\u{200B}src/tools" });
+        try std.testing.expectEqualStrings(expected_zwsp, permissionTarget(&host, &zwsp_call).kind.read_path);
+        var zwsp_st: State = .{ .host = &host, .call = &zwsp_call, .access = .init(null, scope), .started_ms = 0 };
+        const zwsp_res = (try work(&zwsp_st, a)).?;
+        try std.testing.expect(zwsp_res.is_error);
     }
 }

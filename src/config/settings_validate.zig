@@ -4,11 +4,12 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const web_url = @import("../base/web_url.zig");
 const Allocator = std.mem.Allocator;
 const Value = json.Value;
 
 const schema_text = @embedFile("settings_schema.json");
-const utf8_bom = "\u{FEFF}";
 const max_depth = 32;
 const max_displayed_errors = 5;
 
@@ -102,8 +103,7 @@ fn validateSettingsJson(
     file_path: []const u8,
     content: []const u8,
 ) Allocator.Error!?[]const u8 {
-    const body = if (std.mem.startsWith(u8, content, utf8_bom)) content[utf8_bom.len..] else content;
-    var parsed = json.parse(a, body) catch |e| switch (e) {
+    var parsed = json.parse(a, content) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try std.fmt.allocPrint(a, "Invalid JSON in settings file: {s}", .{@errorName(e)}),
     };
@@ -144,7 +144,7 @@ const Validator = struct {
             try self.check(target, val, path, depth + 1);
             if (std.mem.eql(u8, rv.string, "MCPServerConfig") and val == .object) {
                 if (val.object.get("qoder_url")) |qv| {
-                    if (validateQoderUrl(qv)) |msg| {
+                    if (try validateQoderUrl(self.a, qv)) |msg| {
                         try self.issues.append(self.a, .{
                             .path = try childPath(self.a, path, "qoder_url"),
                             .message = msg,
@@ -355,19 +355,20 @@ fn formatEnumValues(a: Allocator, items: []const Value) Allocator.Error![]const 
 
 /// Static validation for `mcpServers.<name>.qoder_url`, matching QC
 /// `packages/qoder/mcp/managedUrl.ts`.
-fn validateQoderUrl(val: Value) ?[]const u8 {
+fn validateQoderUrl(a: Allocator, val: Value) Allocator.Error!?[]const u8 {
     if (val != .string) return null; // type check already reported
     const s = val.string;
     // `${VAR}` placeholders are expanded at connect time.
     if (hasEnvTemplate(s)) return null;
-    const trimmed = std.mem.trim(u8, s, " \t\r\n");
-    if (trimmed.len == 0) return "qoder_url must be a non-empty URL";
-    const uri = std.Uri.parse(trimmed) catch return "qoder_url must be a valid URL";
-    const host_empty = if (uri.host) |h| h.isEmpty() else true;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or host_empty or uri.user != null or uri.password != null or uri.fragment != null) {
-        return "qoder_url must use HTTPS and must not contain credentials or a fragment";
-    }
-    return null;
+    if (util.trimJsSpace(s).len == 0) return "qoder_url must be a non-empty URL";
+    return switch (try web_url.parseDetailedWithOptions(a, s, .{ .allow_credentials = true })) {
+        .invalid => "qoder_url must be a valid URL",
+        .unsupported_scheme => "qoder_url must use HTTPS and must not contain credentials or a fragment",
+        .ok => |p| if (!p.secure() or p.host.len == 0 or p.has_credentials or p.has_fragment)
+            "qoder_url must use HTTPS and must not contain credentials or a fragment"
+        else
+            null,
+    };
 }
 
 fn hasEnvTemplate(s: []const u8) bool {
@@ -447,11 +448,54 @@ test "settings_validate: valid, invalid, legacy model, forbidden fields, qoder_u
     const bad_prov = (try validateContent(a, p, ".qoder", "{\"providers\":{\"p\":{\"image\":true}}}")).?;
     try testing.expect(std.mem.find(u8, bad_prov, "providers[provider].image has been removed") != null);
 
-    // qoder_url validation: https OK, ${VAR} OK, http or credentials rejected.
-    try testing.expect((try validateContent(a, p, ".qoder", "{\"mcpServers\":{\"s\":{\"qoder_url\":\"https://gw.example.com/mcp\"}}}")) == null);
-    try testing.expect((try validateContent(a, p, ".qoder", "{\"mcpServers\":{\"s\":{\"qoder_url\":\"${MY_URL}\"}}}")) == null);
-    const bad_qurl = (try validateContent(a, p, ".qoder", "{\"mcpServers\":{\"s\":{\"qoder_url\":\"http://gw.example.com\"}}}")).?;
-    try testing.expect(std.mem.find(u8, bad_qurl, "qoder_url must use HTTPS") != null);
+    // qoder_url validation: WHATWG URL parsing, ${VAR} templates, scheme/credentials/fragment checks.
+    for ([_][]const u8{
+        "https://gw.example.com/mcp",
+        "https:x.com",
+        "https:/x.com",
+        "  https://x.com/  ",
+        "https://@x.com/",
+        "https://:@x.com/",
+        "https://x.com/#",
+        "${MY_URL}",
+        "https://${HOST}/mcp",
+    }) |ok_url| {
+        const doc = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"s\":{{\"qoder_url\":\"{s}\"}}}}}}", .{ok_url});
+        try testing.expect((try validateContent(a, p, ".qoder", doc)) == null);
+    }
+    for ([_][]const u8{ "", "   ", "\u{00A0}\u{3000}" }) |empty_url| {
+        const doc = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"s\":{{\"qoder_url\":\"{s}\"}}}}}}", .{empty_url});
+        const err = (try validateContent(a, p, ".qoder", doc)).?;
+        try testing.expect(std.mem.find(u8, err, "qoder_url must be a non-empty URL") != null);
+    }
+    for ([_][]const u8{
+        "https://a b/",
+        "https://user:pass@a b/",
+        "ftp://",
+        "\u{00A0}https://x.com/\u{00A0}",
+        "${}",
+    }) |invalid_url| {
+        const doc = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"s\":{{\"qoder_url\":\"{s}\"}}}}}}", .{invalid_url});
+        const err = (try validateContent(a, p, ".qoder", doc)).?;
+        try testing.expect(std.mem.find(u8, err, "qoder_url must be a valid URL") != null);
+    }
+    for ([_][]const u8{
+        "http://gw.example.com",
+        "ftp://gw.example.com",
+        "mailto:a@b.com",
+        "https://user:pass@x.com/",
+        "https://user@x.com/",
+        "https://:pass@x.com/",
+        "https://x.com/#frag",
+    }) |policy_bad| {
+        const doc = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"s\":{{\"qoder_url\":\"{s}\"}}}}}}", .{policy_bad});
+        const err = (try validateContent(a, p, ".qoder", doc)).?;
+        try testing.expect(std.mem.find(u8, err, "qoder_url must use HTTPS and must not contain credentials or a fragment") != null);
+    }
+
+    // Content starting with a UTF-8 BOM is rejected as invalid JSON (matching QC JSON.parse).
+    const bom_err = (try validateContent(a, p, ".qoder", "\u{FEFF}{}")).?;
+    try testing.expect(std.mem.find(u8, bom_err, "Invalid JSON in settings file") != null);
 
     // Repair rule: new file invalid -> blocked; existing valid -> blocked; existing invalid -> allowed.
     try testing.expect((try validateWrite(a, p, p, ".qoder", null, "{\"permissions\":5}", null)) != null);
@@ -462,7 +506,10 @@ test "settings_validate: valid, invalid, legacy model, forbidden fields, qoder_u
     // Custom --config-dir / QODER_CONFIG_DIR root is validated even when basename != .qoder.
     try testing.expect((try validateWrite(a, "/tmp/custom-cfg/settings.json", "/tmp/custom-cfg/settings.json", ".qoder", "/tmp/custom-cfg", "{\"permissions\":5}", null)) != null);
     try testing.expect((try validateWrite(a, "/tmp/custom-cfg/other.json", "/tmp/custom-cfg/other.json", ".qoder", "/tmp/custom-cfg", "{\"permissions\":5}", null)) == null);
-    // Valid BOM-prefixed settings file stays protected from corruption and allows valid edits.
-    try testing.expect((try validateWrite(a, p, p, ".qoder", null, "{\"permissions\":5}", "\u{FEFF}{\"model\":{\"name\":\"m1\"}}")) != null);
+    // Writing BOM-prefixed content to a new or previously valid settings file is rejected;
+    // an already-BOM-prefixed file on disk is treated as already invalid (repair rule allows editing it).
+    try testing.expect((try validateWrite(a, p, p, ".qoder", null, "\u{FEFF}{\"model\":{\"name\":\"m1\"}}", null)) != null);
+    try testing.expect((try validateWrite(a, p, p, ".qoder", null, "\u{FEFF}{\"model\":{\"name\":\"m2\"}}", "{\"model\":{\"name\":\"m1\"}}")) != null);
     try testing.expect((try validateWrite(a, p, p, ".qoder", null, "\u{FEFF}{\"model\":{\"name\":\"m2\"}}", "\u{FEFF}{\"model\":{\"name\":\"m1\"}}")) == null);
+    try testing.expect((try validateWrite(a, p, p, ".qoder", null, "{\"permissions\":5}", "\u{FEFF}{\"model\":{\"name\":\"m1\"}}")) == null);
 }

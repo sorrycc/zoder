@@ -370,4 +370,12 @@ test "write: validates .qoder/settings*.json and allows repairing already-invali
     s = state(&host, &call);
     const repair = (try work(&s, a)).?;
     try std.testing.expect(!repair.is_error);
+
+    // Content starting with a UTF-8 BOM is rejected for new or previously valid settings files.
+    call.input = try json.object(a, .{ .file_path = settings_path, .content = "\u{FEFF}{\"model\":{\"name\":\"m2\"}}" });
+    s = state(&host, &call);
+    const bom_rej = (try work(&s, a)).?;
+    try std.testing.expect(bom_rej.is_error and !bom_rej.hard_failure);
+    try std.testing.expect(std.mem.find(u8, bom_rej.content.string, "Invalid JSON in settings file") != null);
+    try std.testing.expectEqualStrings("{\"model\":{\"name\":\"m1\"}}", try tmp.dir.readFileAlloc(io, ".qoder/settings.json", a, .limited(4096)));
 }

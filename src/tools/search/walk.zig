@@ -19,11 +19,22 @@ pub const default_timeout_seconds: u32 = 20;
 pub const max_timeout_seconds: u32 = 2_147_483;
 
 /// `QODER_CLI_GLOB_TIMEOUT_SECONDS` (positive integer seconds, default 20).
+/// Follows QC's `parseInt(val || '', 10) > 0` check: trims leading JS
+/// whitespace, accepts an optional `+` sign, reads leading ASCII decimal
+/// digits, and falls back to 20 when missing, non-positive, or non-numeric.
 pub fn timeoutSeconds(env: *const std.process.Environ.Map) u32 {
-    const raw = util.trimSpace(util.getenv(env, "QODER_CLI_GLOB_TIMEOUT_SECONDS"));
-    const n = std.fmt.parseInt(u32, raw, 10) catch return default_timeout_seconds;
-    if (n == 0) return default_timeout_seconds;
-    return @min(n, max_timeout_seconds);
+    var s = util.trimJsSpace(util.getenv(env, "QODER_CLI_GLOB_TIMEOUT_SECONDS"));
+    if (s.len == 0 or s[0] == '-') return default_timeout_seconds;
+    if (s[0] == '+') s = s[1..];
+    var i: usize = 0;
+    var n: u64 = 0;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        if (n < max_timeout_seconds) {
+            n = @min(n * 10 + (s[i] - '0'), max_timeout_seconds);
+        }
+    }
+    if (i == 0 or n == 0) return default_timeout_seconds;
+    return @intCast(n);
 }
 
 pub const Rule = glob.IgnoreFile.Rule;
@@ -443,14 +454,26 @@ test "search walk: QODER_CLI_GLOB_TIMEOUT_SECONDS parsing" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try std.testing.expectEqual(@as(u32, 20), timeoutSeconds(&env));
-    try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", " 45 ");
-    try std.testing.expectEqual(@as(u32, 45), timeoutSeconds(&env));
-    try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", "1");
-    try std.testing.expectEqual(@as(u32, 1), timeoutSeconds(&env));
-    for ([_][]const u8{ "", "   ", "0", "-5", "abc", "999999999999" }) |bad| {
+    const good = [_]struct { []const u8, u32 }{
+        .{ " 45 ", 45 },
+        .{ "1", 1 },
+        .{ "30s", 30 },
+        .{ " 30s ", 30 },
+        .{ "\u{00A0}30s", 30 },
+        .{ "\u{3000}+30.9", 30 },
+        .{ "+45", 45 },
+        .{ "12.9", 12 },
+        .{ "08", 8 },
+        .{ "99999999", max_timeout_seconds },
+        .{ "999999999999", max_timeout_seconds },
+        .{ "999999999999s", max_timeout_seconds },
+    };
+    for (good) |tc| {
+        try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", tc[0]);
+        try std.testing.expectEqual(tc[1], timeoutSeconds(&env));
+    }
+    for ([_][]const u8{ "", "   ", "\u{00A0}", "0", "+0", "-0", "-5", "-5s", "+", "-", "0x10", "abc" }) |bad| {
         try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", bad);
         try std.testing.expectEqual(@as(u32, 20), timeoutSeconds(&env));
     }
-    try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", "99999999");
-    try std.testing.expectEqual(max_timeout_seconds, timeoutSeconds(&env));
 }

@@ -57,13 +57,13 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
 }
 
 fn searchRoot(host: *const Host, a: Allocator, call: *const c.ToolCall) Allocator.Error![]const u8 {
-    const path = util.trimSpace(json.str(call.input, "path"));
+    const path = util.trimJsSpace(json.str(call.input, "path"));
     return host.absoluteNormalized(a, call.scope.cwd, if (path.len > 0) path else ".");
 }
 
 fn permissionTarget(ptr: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
     const host: *Host = @ptrCast(@alignCast(ptr));
-    const path = util.trimSpace(json.str(call.input, "path"));
+    const path = util.trimJsSpace(json.str(call.input, "path"));
     const fallback = if (path.len > 0) path else ".";
     const root = searchRoot(host, call.arena, call) catch fallback;
     return .{ .tool = "Grep", .kind = .{ .read_path = root } };
@@ -1638,13 +1638,50 @@ test "grep: trimmed path matches permission target and reports configured timeou
     try std.testing.expect(!ws_res.is_error);
     try std.testing.expect(std.mem.find(u8, ws_res.content.string, "src/tools/a.ts") != null);
 
-    // 3. Partial-result timeout note uses the configured seconds value.
+    // 2b. JS Unicode whitespace (NBSP, ideographic space, etc.) is trimmed in both permissionTarget and work; ZWSP is not.
+    for ([_][]const u8{
+        "\u{00A0}src/tools\u{00A0}",
+        "\u{3000}src/tools\u{3000}",
+        "\u{FEFF}\x0b\x0c\u{202F}src/tools\u{2028}\u{2029}",
+    }) |padded| {
+        var ucall = call;
+        ucall.input = try json.object(a, .{ .pattern = "needle", .path = padded });
+        try std.testing.expectEqualStrings(expected_dir, permissionTarget(&host, &ucall).kind.read_path);
+        var ust: State = .{ .host = &host, .call = &ucall, .access = .init(null, scope) };
+        const ures = (try work(&ust, a)).?;
+        try std.testing.expect(!ures.is_error);
+        try std.testing.expect(std.mem.find(u8, ures.content.string, "src/tools/a.ts") != null);
+    }
+    {
+        var uws = call;
+        uws.input = try json.object(a, .{ .pattern = "needle", .path = "\u{00A0}\u{3000}\u{2003}" });
+        try std.testing.expectEqualStrings(root, permissionTarget(&host, &uws).kind.read_path);
+        var uws_st: State = .{ .host = &host, .call = &uws, .access = .init(null, scope) };
+        const uws_res = (try work(&uws_st, a)).?;
+        try std.testing.expect(!uws_res.is_error);
+        try std.testing.expect(std.mem.find(u8, uws_res.content.string, "src/tools/a.ts") != null);
+
+        var zwsp = call;
+        zwsp.input = try json.object(a, .{ .pattern = "needle", .path = "\u{200B}src/tools" });
+        const expected_zwsp = try std.fs.path.join(a, &.{ root, "\u{200B}src/tools" });
+        try std.testing.expectEqualStrings(expected_zwsp, permissionTarget(&host, &zwsp).kind.read_path);
+        var zwsp_st: State = .{ .host = &host, .call = &zwsp, .access = .init(null, scope) };
+        const zwsp_res = (try work(&zwsp_st, a)).?;
+        try std.testing.expect(zwsp_res.is_error);
+    }
+
+    // 3. Partial-result timeout note uses the configured seconds value (including parseInt suffixes like "30s").
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", "30s");
+    const parsed_s = walk.timeoutSeconds(&env_map);
+    try std.testing.expectEqual(@as(u32, 30), parsed_s);
     const partial_res = try format(a, scope, .{ .pattern = "needle", .root = root, .mode = .files_with_matches }, .{
         .files = &.{.{ .rel = "src/tools/a.ts", .abs = try std.fs.path.join(a, &.{ root, "src/tools/a.ts" }) }},
         .outcome = .timed_out,
         .single = false,
-    }, 45);
-    try std.testing.expect(std.mem.find(u8, partial_res.content.string, "stopped after 45 seconds") != null);
+    }, parsed_s);
+    try std.testing.expect(std.mem.find(u8, partial_res.content.string, "stopped after 30 seconds") != null);
 
     // 4. Zero-result timeout immediately stops when deadline already passed.
     var problem: []const u8 = "";

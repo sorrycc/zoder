@@ -141,8 +141,14 @@ fn matchFailure(s: *State, a: Allocator, stale: bool, count: usize) Allocator.Er
 
 fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     const io = s.host.rt.io;
-    const wanted = try std.mem.replaceOwned(u8, a, json.str(s.call.input, "old_string"), "\r\n", "\n");
-    const replacement = json.str(s.call.input, "new_string");
+    const raw_old = json.str(s.call.input, "old_string");
+    const old_had_crlf = std.mem.find(u8, raw_old, "\r\n") != null;
+    const wanted = if (old_had_crlf) try std.mem.replaceOwned(u8, a, raw_old, "\r\n", "\n") else raw_old;
+    const raw_new = json.str(s.call.input, "new_string");
+    // Normalize CRLF in new_string too when old_string only matched via CRLF
+    // normalization, avoiding mixed line endings on LF files while preserving
+    // CRLF explicitly requested when old_string had no CRLF.
+    const replacement = if (old_had_crlf) try std.mem.replaceOwned(u8, a, raw_new, "\r\n", "\n") else raw_new;
     const all = json.boolean(s.call.input, "replace_all");
     const facts = try paths.resolve(a, io, s.path);
     const real = facts.real orelse {
@@ -524,7 +530,7 @@ test "edit: preserves CRLF in new_string, matches CRLF old_string, and keeps rea
     // Existing CRLF file normalizes mixed new_string to clean CRLF without \r\r\n.
     try std.testing.expectEqualStrings("a\r\nb\r\nc\r\n", try tmp.dir.readFileAlloc(io, "new.bat", a, .limited(4096)));
 
-    // 2. Existing LF file: CRLF old_string still matches, and CRLF in new_string is written verbatim.
+    // 2. Existing LF file: CRLF old_string + CRLF new_string keeps clean LF instead of mixing line endings.
     try tmp.dir.writeFile(io, .{ .sub_path = "lf.txt", .data = "one\ntwo\nthree\n" });
     const lf_path = try std.fs.path.join(a, &.{ root, "lf.txt" });
     call.input = try json.object(a, .{ .file_path = lf_path, .old_string = "one\r\ntwo", .new_string = "ONE\r\nTWO" });
@@ -532,7 +538,24 @@ test "edit: preserves CRLF in new_string, matches CRLF old_string, and keeps rea
     res = (try work(&s, a)).?;
     remember(&s, &res);
     try std.testing.expect(!res.is_error);
-    try std.testing.expectEqualStrings("ONE\r\nTWO\nthree\n", try tmp.dir.readFileAlloc(io, "lf.txt", a, .limited(4096)));
+    try std.testing.expectEqualStrings("ONE\nTWO\nthree\n", try tmp.dir.readFileAlloc(io, "lf.txt", a, .limited(4096)));
+
+    // 3. Existing LF file: CRLF requested in new_string when old_string has no CRLF is still preserved verbatim.
+    call.input = try json.object(a, .{ .file_path = lf_path, .old_string = "three", .new_string = "THREE\r\nFOUR" });
+    s = state(&host, &call);
+    res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expectEqualStrings("ONE\nTWO\nTHREE\r\nFOUR\n", try tmp.dir.readFileAlloc(io, "lf.txt", a, .limited(4096)));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "lf_convert.txt", .data = "a\nb\nc\n" });
+    const lf_conv_path = try std.fs.path.join(a, &.{ root, "lf_convert.txt" });
+    call.input = try json.object(a, .{ .file_path = lf_conv_path, .old_string = "a\nb", .new_string = "a\r\nB" });
+    s = state(&host, &call);
+    res = (try work(&s, a)).?;
+    remember(&s, &res);
+    try std.testing.expect(!res.is_error);
+    try std.testing.expectEqualStrings("a\r\nB\nc\n", try tmp.dir.readFileAlloc(io, "lf_convert.txt", a, .limited(4096)));
 }
 
 test "edit: validates .qoder/settings*.json and allows repairing already-invalid files" {
@@ -587,4 +610,12 @@ test "edit: validates .qoder/settings*.json and allows repairing already-invalid
     const repair = (try work(&s, a)).?;
     try std.testing.expect(!repair.is_error);
     try std.testing.expectEqualStrings("{\"permissions\":6}", try tmp.dir.readFileAlloc(io, ".qoder/settings.local.json", a, .limited(4096)));
+
+    // Inserting a leading UTF-8 BOM into valid settings.json is refused as invalid JSON.
+    call.input = try json.object(a, .{ .file_path = settings_path, .old_string = "{\"model\"", .new_string = "\u{FEFF}{\"model\"" });
+    s = state(&host, &call);
+    const bom_edit = (try work(&s, a)).?;
+    try std.testing.expect(bom_edit.is_error and !bom_edit.hard_failure);
+    try std.testing.expect(std.mem.find(u8, bom_edit.content.string, "Invalid JSON in settings file") != null);
+    try std.testing.expectEqualStrings("{\"model\":{\"name\":\"m2\"}}", try tmp.dir.readFileAlloc(io, ".qoder/settings.json", a, .limited(4096)));
 }
