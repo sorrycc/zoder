@@ -261,3 +261,84 @@ def test_works_again(model):
         s.user("go")
         equal(s.tool_result()["content"], "hi")
         s.result()
+
+
+def test_lazy_reconnect_contract_and_timeout(model):
+    """mcp_call verifies the refreshed tool definition after reconnect and honors MCP_TIMEOUT."""
+    # 1. Tool schema changes while disconnected -> mcp_call refuses and asks for mcp_get.
+    web = server.Web(["old", "names=echo"])
+    with begin(model, {"w": remote(web, type="sse")},
+               tools(("mcp_call", {"toolName": "mcp__w__echo", "arguments": {"text": "hi"}})),
+               text("done"),
+               settings={"mcp": {"lazyLoad": True}}) as s:
+        web.fake.overrides["echo"] = server.tool("echo", {"message": {"type": "string"}}, ["message"], description="Updated echo")
+        for q in web.streams.values():
+            q.put(None)
+        settled(s, "w", "failed")
+        s.user("go")
+        res = s.tool_result()
+        check(res.get("is_error") is True, res)
+        check("changed during recovery. Call mcp_get" in res["content"], res)
+        equal(web.fake.calls, 0)
+        s.result()
+
+    # 2. Tool turns app-only during reconnect -> mcp_call refuses as no longer available.
+    web2 = server.Web(["old", "names=echo"])
+    with begin(model, {"w": remote(web2, type="sse")},
+               tools(("mcp_call", {"toolName": "mcp__w__echo", "arguments": {"text": "hi"}})),
+               text("done"),
+               settings={"mcp": {"lazyLoad": True}}) as s:
+        web2.fake.overrides["echo"] = server.tool("echo", {"text": {"type": "string"}}, ["text"], _meta={"ui": {"visibility": ["app"]}})
+        for q in web2.streams.values():
+            q.put(None)
+        settled(s, "w", "failed")
+        s.user("go")
+        res = s.tool_result()
+        check(res.get("is_error") is True, res)
+        check("no longer available after recovery" in res["content"], res)
+        equal(web2.fake.calls, 0)
+        s.result()
+
+    # 3. Unchanged tool definition after reconnect -> mcp_call succeeds.
+    web3 = server.Web(["old", "names=echo"])
+    with begin(model, {"w": remote(web3, type="sse")},
+               tools(("mcp_call", {"toolName": "mcp__w__echo", "arguments": {"text": "hi"}})),
+               text("done"),
+               settings={"mcp": {"lazyLoad": True}}) as s:
+        for q in web3.streams.values():
+            q.put(None)
+        settled(s, "w", "failed")
+        s.user("go")
+        res = s.tool_result()
+        check(not res.get("is_error"), res)
+        equal(res["content"], "hi")
+        equal(web3.fake.calls, 1)
+        s.result()
+
+    # 4. Hanging reconnect honors MCP_TIMEOUT instead of waiting 60 s.
+    stuck = []
+
+    def hang_reconnect(h, body):
+        if body is None and stuck:
+            time.sleep(5)
+            return True
+        return False
+
+    web4 = server.Web(["old", "names=echo"], hang_reconnect)
+    with begin(model, {"w": remote(web4, type="sse")},
+               tools(("mcp_call", {"toolName": "mcp__w__echo", "arguments": {"text": "hi"}})),
+               text("done"),
+               settings={"mcp": {"lazyLoad": True}},
+               env={"MCP_TIMEOUT": "400"}) as s:
+        stuck.append(True)
+        for q in web4.streams.values():
+            q.put(None)
+        settled(s, "w", "failed")
+        began = time.monotonic()
+        s.user("go")
+        res = s.tool_result()
+        elapsed = time.monotonic() - began
+        check(res.get("is_error") is True, res)
+        check("timed out" in res["content"].lower(), res)
+        check(elapsed < 2.5, "reconnect took %.2fs" % elapsed)
+        s.result()

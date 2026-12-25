@@ -755,6 +755,7 @@ const App = struct {
                 .registry = &registry,
                 .data = plan.data,
                 .secrets = .{ .ptr = &sign_in, .get = q.oauth_flow.SignIn.secrets },
+                .is_hidden = .{ .ptr = engine, .check = q.permission.isHiddenToolPtr },
                 .max_tokens = app.positive("QODER_CLI_MAX_MCP_OUTPUT_TOKENS"),
                 .max_description = app.positive("QODER_MAX_MCP_DESCRIPTION_LENGTH"),
             },

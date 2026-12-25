@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const regex = @import("../base/regex.zig");
 const util = @import("../base/util.zig");
 const ranges = @import("../base/unicode_ranges.zig");
 const names = @import("names.zig");
@@ -108,8 +109,26 @@ fn breaks(text: []const u8, start: usize, i: usize) bool {
     return i > start and std.ascii.isUpper(before) and i + 1 < text.len and std.ascii.isLower(text[i + 1]);
 }
 
+fn allocLower(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    const ascii = for (raw) |ch| {
+        if (ch >= 0x80) break false;
+    } else true;
+    if (ascii) return std.ascii.allocLowerString(a, raw);
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(a, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const cp, const n = decode(raw[i..]);
+        i += n;
+        var buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(regex.toLower(cp), &buf) catch continue;
+        try out.appendSlice(a, buf[0..len]);
+    }
+    return out.items;
+}
+
 fn word(a: Allocator, out: *Terms, raw: []const u8) Allocator.Error!void {
-    const w = try std.ascii.allocLowerString(a, raw);
+    const w = try allocLower(a, raw);
     for (stop_words) |s| if (std.mem.eql(u8, s, w)) return;
     const plain = for (w) |ch| {
         if (ch >= 0x80) break false;
@@ -170,13 +189,18 @@ pub fn resolveServer(servers: []const Server, wanted: []const u8) ?[]const u8 {
 }
 
 fn sameKey(x: []const u8, y: []const u8) bool {
-    if (x.len != y.len) return false;
-    for (x, y) |p, q| {
-        const l = if (p == '-') '_' else std.ascii.toLower(p);
-        const r = if (q == '-') '_' else std.ascii.toLower(q);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < x.len and j < y.len) {
+        const cx, const nx = decode(x[i..]);
+        const cy, const ny = decode(y[j..]);
+        i += nx;
+        j += ny;
+        const l: u21 = if (cx == '-') '_' else regex.toLower(cx);
+        const r: u21 = if (cy == '-') '_' else regex.toLower(cy);
         if (l != r) return false;
     }
-    return true;
+    return i == x.len and j == y.len;
 }
 
 /// Indexes into `items`, the best first. Equal ones keep their order.
@@ -270,8 +294,23 @@ test "mcp search: words" {
         .{ "queries boxes classes pass is", "query|box|class|pass" },
         .{ "搜索文件 x", "搜索|索文|文件|x" },
         .{ "搜", "搜" },
+        .{ "CAFÉ ÜBER ŁÓDŹ ΑΛΦΑ ПРИВЕТ", "café|über|łódź|αλφα|привет" },
         .{ "", "" },
     }) |x| try testing.expectEqualStrings(x[1], try std.mem.join(a, "|", try tokenize(a, x[0])));
+}
+
+test "mcp search: non-ASCII case folding in queries and server names" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = [_]Item{
+        .{ .name = "mcp__café-api__résumé_lookup", .server = "café-api", .description = "Überblick über Łódź и Привет Άλφα" },
+    };
+    const servers = [_]Server{.{ .name = "café-api", .description = "Café services" }};
+    for ([_][]const u8{ "RÉSUMÉ", "résumé", "ÜBERBLICK", "ŁÓDŹ", "ПРИВЕТ", "ΆΛΦΑ" }) |q| {
+        try testing.expectEqualSlices(usize, &.{0}, try search(a, &items, &servers, q, "CAFÉ_API", 8));
+    }
+    try testing.expectEqualStrings("café-api", resolveServer(&servers, "CAFÉ_API").?);
 }
 
 test "mcp search: ranking" {

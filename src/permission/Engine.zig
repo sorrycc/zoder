@@ -209,11 +209,21 @@ pub fn warnings(e: *const Engine, a: Allocator, known: []const []const u8) Alloc
     return out.items;
 }
 
+/// Whether a rule denies `name` completely or `tools.exclude` removes it.
+pub fn isHiddenTool(e: *const Engine, name: []const u8) bool {
+    return e.snapshot.toolRule(.deny, name) != null or e.snapshot.isExcluded(name);
+}
+
+pub fn isHiddenToolPtr(ptr: *anyopaque, name: []const u8) bool {
+    const e: *const Engine = @ptrCast(@alignCast(ptr));
+    return e.isHiddenTool(name);
+}
+
 /// Tools that a rule denies completely or `tools.exclude` removes; the model
 /// does not see them.
 pub fn hiddenTools(e: *const Engine, a: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    for (names) |n| if (e.snapshot.toolRule(.deny, n) != null or e.snapshot.isExcluded(n)) try out.append(a, n);
+    for (names) |n| if (e.isHiddenTool(n)) try out.append(a, n);
     return out.items;
 }
 

@@ -535,6 +535,23 @@ fn appendUnit(gpa: Allocator, out: *std.ArrayList(u8), cp: u32) Allocator.Error!
 /// Highest code point `otherCase` maps.
 const fold_max: u32 = 0x45F;
 
+/// Lowercase mapping for ASCII, Latin-1, Latin Extended-A, Greek, and Cyrillic,
+/// covering the same scripts folded by `otherCase`.
+pub fn toLower(cp: u21) u21 {
+    return switch (cp) {
+        'A'...'Z', 0xC0...0xD6, 0xD8...0xDE, 0x391...0x3A1, 0x3A3...0x3A9, 0x3AA, 0x3AB, 0x410...0x42F => cp + 32,
+        0x400...0x40F => cp + 80,
+        0x178 => 0xFF,
+        0x100...0x12E, 0x132...0x136, 0x14A...0x176 => if (cp & 1 == 0) cp + 1 else cp,
+        0x139...0x147, 0x179...0x17D => if (cp & 1 == 1) cp + 1 else cp,
+        0x386 => 0x3AC,
+        0x388...0x38A => cp + 37,
+        0x38C => 0x3CC,
+        0x38E, 0x38F => cp + 63,
+        else => cp,
+    };
+}
+
 /// The simple other-case partner of `cp`; see `appendFolds` for a third form.
 fn otherCase(cp: u32) ?u32 {
     return switch (cp) {

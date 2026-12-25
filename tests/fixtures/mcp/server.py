@@ -92,6 +92,9 @@ class Fake:
         self.on = dict((w.split("=", 1) + [True])[:2] for w in words)
         self.extra = []
         self.extra_prompts = []
+        self.overrides = {}
+        self.vis_toggled = False
+        self.list_done = None
         self.waiting = {}
         self.next_id = 1000
         self.calls = 0
@@ -104,8 +107,21 @@ class Fake:
 
     def tools(self):
         names = self.on["names"].split(",") if "names" in self.on else None
-        base = TOOLS + ([tool("change_prompts")] if "prompts" in self.on else [])
-        out = [t for t in base if names is None or t["name"] in names]
+        base = list(TOOLS)
+        if "prompts" in self.on:
+            base.append(tool("change_prompts"))
+        if "visibility" in self.on:
+            app_vis = ["model"] if self.vis_toggled else ["app"]
+            both_vis = ["app"] if self.vis_toggled else ["model", "app"]
+            base.extend([
+                tool("app_only", description="App-only tool", _meta={"ui": {"visibility": app_vis}}),
+                tool("bad_vis", description="Invalid visibility tool", _meta={"ui": {"visibility": "app"}}),
+                tool("model_both", description="Model and app tool", _meta={"ui": {"visibility": both_vis}}),
+                tool("vis_toggle", description="Toggles tool visibility", _meta={"ui": {"visibility": ["model"]}}),
+            ])
+        if "unicode" in self.on:
+            base.append(tool("résumé_lookup", description="Überblick über Łódź и Привет Άλφα"))
+        out = [self.overrides.get(t["name"], t) for t in base if names is None or t["name"] in names]
         out += [tool("extra_%03d" % i, description="Number %d of many" % i) for i in range(int(self.on.get("many", 0)))]
         return out + self.extra
 
@@ -285,6 +301,15 @@ class Fake:
             return {"content": [text("later it is")]}
         if name == "roots":
             return {"content": [text(json.dumps(self.ask("roots/list", tell)["result"]))]}
+        if name in ("app_only", "bad_vis", "model_both", "résumé_lookup"):
+            return {"content": [text("called " + name)]}
+        if name == "vis_toggle":
+            self.vis_toggled = not self.vis_toggled
+            ev = threading.Event()
+            self.list_done = ev
+            tell({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            ev.wait(timeout=2.0)
+            return {"content": [text("toggled")]}
         if name.startswith("extra_"):
             return {"content": [text(name)]}
         return {"content": [text("Unknown tool: " + name)], "isError": True}
@@ -315,6 +340,8 @@ def stdio(words):
         out = fake.handle(m, tell)
         if out is not None:
             tell(out)
+            if m.get("method") == "tools/list" and fake.list_done is not None:
+                fake.list_done.set()
 
     for line in sys.stdin:
         if "garbage" in fake.on:

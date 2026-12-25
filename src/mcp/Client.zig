@@ -32,8 +32,6 @@ const modern_version = "2026-07-28";
 /// Latest first.
 const legacy_versions = [_][]const u8{ "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07" };
 const default_request_ms = 30_000;
-/// For everything until the tools are known, with all second tries.
-const connect_budget_ms = 60_000;
 const stdio_probe_ms = 5_000;
 const max_tools = 1000;
 const max_prompts = 1000;
@@ -205,7 +203,7 @@ fn set(x: *Client, slot: *[]const u8, text: []const u8) void {
 }
 
 fn requestMs(x: *const Client) u64 {
-    return envMs(x, "MCP_TIMEOUT") orelse default_request_ms;
+    return @min(envMs(x, "MCP_TIMEOUT") orelse default_request_ms, max_tool_ms);
 }
 
 fn envMs(x: *const Client, name: []const u8) ?u64 {
@@ -223,7 +221,7 @@ pub fn connect(x: *Client, cont: c.Runtime.Cont) void {
     if (x.status == .connected) return x.settle();
     x.status = .connecting;
     x.set(&x.problem, "");
-    x.deadline_ms = util.monoMs(x.env.rt.io) + connect_budget_ms;
+    x.deadline_ms = util.monoMs(x.env.rt.io) +| @as(i64, @intCast(x.requestMs()));
     x.old_http = x.server.kind == .sse;
     if (x.server.problem) |p| return x.fail(p);
     x.begin(x.probes());
@@ -321,7 +319,13 @@ fn needsAuth(x: *Client, f: Failure) void {
 fn settle(x: *Client) void {
     for (x.waiters.items) |cont| x.env.rt.complete(cont, .{ .ok = x.status == .connected });
     x.waiters.clearRetainingCapacity();
-    for (x.queue.items) |k| x.env.rt.complete(.{ .ctx = k, .func = Call.connected }, .{ .ok = x.status == .connected });
+    for (x.queue.items) |k| {
+        if (x.status != .connected) {
+            if (x.status == .auth_required) k.connect_kind = .unauthorized;
+            if (x.problem.len > 0) k.connect_error = k.call.arena.dupe(u8, x.problem) catch null;
+        }
+        x.env.rt.complete(.{ .ctx = k, .func = Call.connected }, .{ .ok = x.status == .connected });
+    }
     x.queue.clearRetainingCapacity();
 }
 
@@ -361,9 +365,11 @@ fn onDiscovered(x: *Client, r: Answer) Allocator.Error!void {
         .failed => |f| switch (f.kind) {
             .unauthorized => return x.needsAuth(f),
             .insufficient_scope => return x.fail(f.text),
-            .timeout, .not_connected => if (!x.pinsModern()) {
+            .timeout, .not_connected => if (!x.pinsModern() and util.monoMs(x.env.rt.io) < x.deadline_ms) {
                 // It may be busy with a message it does not know.
                 return x.begin(false);
+            } else {
+                return x.fail(if (f.kind == .timeout) "Connection timed out: the MCP server did not answer in time" else f.text);
             },
             .transport => return x.tryOlder(f),
             .status => {
@@ -438,6 +444,7 @@ fn established(x: *Client, v: json.Value) Allocator.Error!void {
     // One that says nothing is still asked for tools; prompts only when declared.
     x.has_tools = abilities != .object or json.get(abilities, "tools") != null;
     x.has_prompts = abilities == .object and if (json.get(abilities, "prompts")) |p| p != .null else false;
+    if (!x.has_tools) x.clearTools();
     if (!x.has_prompts) x.clearPrompts();
     if (x.link) |l| if (l.vtable.listen) |f| f(l.ptr, x.version);
     x.list_attempt = 0;
@@ -452,6 +459,13 @@ fn established(x: *Client, v: json.Value) Allocator.Error!void {
     }
     if (x.has_tools) try x.list();
     if (x.has_prompts) try x.listPrompts();
+}
+
+fn clearTools(x: *Client) void {
+    if (x.tools.len == 0) return;
+    x.retired.append(x.env.rt.gpa, x.catalog) catch x.catalog.deinit();
+    x.catalog = .init(x.env.rt.gpa);
+    x.tools = &.{};
 }
 
 fn clearPrompts(x: *Client) void {
@@ -516,10 +530,45 @@ fn onPage(x: *Client, r: Answer) Allocator.Error!void {
     x.page(cursor);
 }
 
+/// Whether an MCP tool is visible to the model according to `_meta.ui.visibility`.
+/// Ported from QC `mcp/tools/mcpAppToolMetadata.ts` (`isMcpAppToolVisible(..., 'model')`).
+/// No declaration means visible; any present non-array declaration (such as `"app"`)
+/// or array without `"model"` hides the tool from the model.
+pub fn isVisibleToModel(t: json.Value) bool {
+    const meta = json.get(t, "_meta") orelse return true;
+    if (meta != .object) return true;
+    const ui = json.get(meta, "ui") orelse return true;
+    if (ui != .object) return true;
+    const visibility = json.get(ui, "visibility") orelse return true;
+    if (visibility != .array) return false;
+    for (visibility.array.items) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "model")) return true;
+    }
+    return false;
+}
+
+/// Whether two snapshots of a tool have the same model-facing contract,
+/// matching QC `lazyToolContract` in `sessionMcpManager.ts`.
+pub fn contractEql(a: *const Tool, b: *const Tool) bool {
+    if (!std.mem.eql(u8, a.qualified, b.qualified)) return false;
+    if (!std.mem.eql(u8, a.name, b.name)) return false;
+    if (!std.mem.eql(u8, a.original, b.original)) return false;
+    if (!std.mem.eql(u8, a.description, b.description)) return false;
+    if (a.read_only != b.read_only) return false;
+    if (json.boolean(a.annotations, "destructiveHint") != json.boolean(b.annotations, "destructiveHint")) return false;
+    if (json.boolean(a.annotations, "openWorldHint") != json.boolean(b.annotations, "openWorldHint")) return false;
+    if (!json.eql(a.schema, b.schema)) return false;
+    if (a.renamed.len != b.renamed.len) return false;
+    for (a.renamed, b.renamed) |ra, rb| {
+        if (!std.mem.eql(u8, ra.new, rb.new) or !std.mem.eql(u8, ra.original, rb.original)) return false;
+    }
+    return true;
+}
+
 fn addTool(x: *Client, l: *Listing, t: json.Value) Allocator.Error!void {
     const a = l.arena.allocator();
     const original = json.str(t, "name");
-    if (original.len == 0 or !x.server.offers(original)) return;
+    if (original.len == 0 or !x.server.offers(original) or !isVisibleToModel(t)) return;
     const own = try a.dupe(u8, original);
     const qualified = try names.qualified(a, x.server.name, own);
     // Several that look the same to the model: it could not tell them apart.
@@ -871,13 +920,18 @@ fn look(x: *Client, rt: *c.Runtime) void {
     i = 0;
     while (i < x.queue.items.len) {
         const k = x.queue.items[i];
-        if (!k.call.cancel.requested()) {
+        const canceled = k.call.cancel.requested();
+        const late = k.wait_deadline_ms > 0 and now >= k.wait_deadline_ms;
+        if (!canceled and !late) {
             i += 1;
             continue;
         }
         // Only the call gives up; others may need the connection.
         _ = x.queue.orderedRemove(i);
-        k.finish(.{ .failed = .{ .kind = .canceled, .text = "The call was cancelled" } });
+        k.finish(.{ .failed = if (canceled)
+            .{ .kind = .canceled, .text = "The call was cancelled" }
+        else
+            .{ .kind = .timeout, .text = "MCP connection recovery timed out." } });
         if (x.closed) return;
         i = 0;
     }
@@ -1000,12 +1054,28 @@ const Call = struct {
     original: []const u8,
     args: json.Value,
     cont: CallCont,
+    /// For `mcp_call`: verify the refreshed tool contract after a reconnect.
+    verify_tool: ?*const Tool = null,
+    reconnected: bool = false,
+    /// Deadline while waiting in `x.queue` for connection recovery.
+    wait_deadline_ms: i64 = 0,
+    /// Captured from `Client.status`/`Client.problem` in `settle()` so `connected()` never reads a destroyed client.
+    connect_kind: Failure.Kind = .not_connected,
+    connect_error: ?[]const u8 = null,
     /// The server forgot the session once; the call did not run then.
     retried: bool = false,
 
     fn start(k: *Call) void {
         const x = k.x;
-        if (x.status == .connected and x.stale_ms == null) return k.send() catch k.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+        if (x.status == .connected and x.stale_ms == null) {
+            if (k.reconnected) {
+                k.reconnected = false;
+                if (k.verify_tool) |expected| {
+                    if (k.contractFailure(expected)) |why| return k.finish(.{ .failed = .{ .kind = .status, .text = why } });
+                }
+            }
+            return k.send() catch k.finish(.{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+        }
         if (x.stale_ms != null or x.status == .connecting) return k.wait();
         if (x.status == .disconnected and x.server.isRemote()) {
             k.wait();
@@ -1014,9 +1084,28 @@ const Call = struct {
         k.finish(.{ .failed = x.unavailable() });
     }
 
-    /// Until there is a connection, or the call is cancelled.
+    fn contractFailure(k: *Call, expected: *const Tool) ?[]const u8 {
+        const x = k.x;
+        const a = k.call.arena;
+        if (x.problem.len > 0) {
+            return std.fmt.allocPrint(a, "Failed to refresh tools from MCP server \"{s}\" during recovery: {s}", .{ x.server.name, x.problem }) catch x.problem;
+        }
+        const current: *const Tool = for (x.tools) |*t| {
+            if (std.mem.eql(u8, t.qualified, expected.qualified)) break t;
+        } else {
+            return std.fmt.allocPrint(a, "MCP tool '{s}' is no longer available after recovery.", .{expected.qualified}) catch "MCP tool is no longer available after recovery.";
+        };
+        if (current != expected and !contractEql(expected, current)) {
+            return std.fmt.allocPrint(a, "MCP tool '{s}' changed during recovery. Call mcp_get and request the tool again.", .{expected.qualified}) catch "MCP tool changed during recovery. Call mcp_get and request the tool again.";
+        }
+        return null;
+    }
+
+    /// Until there is a connection, or the call is cancelled or times out.
     fn wait(k: *Call) void {
         const x = k.x;
+        k.reconnected = true;
+        k.wait_deadline_ms = util.monoMs(x.env.rt.io) +| @as(i64, @intCast(x.requestMs()));
         x.queue.append(x.env.rt.gpa, k) catch @panic("out of memory"); // the call would wait for ever
         x.tick() catch {};
     }
@@ -1025,7 +1114,7 @@ const Call = struct {
         const k: *Call = @ptrCast(@alignCast(ctx.?));
         if (k.call.cancel.requested()) return k.finish(.{ .failed = .{ .kind = .canceled, .text = "The call was cancelled" } });
         // The client may be gone by now, but only when it failed.
-        if (!r.ok) return k.finish(.{ .failed = .{ .kind = .not_connected, .text = "The MCP server is not connected" } });
+        if (!r.ok) return k.finish(.{ .failed = .{ .kind = k.connect_kind, .text = k.connect_error orelse "The MCP server is not connected" } });
         k.start();
     }
 
@@ -1097,6 +1186,15 @@ fn unavailable(x: *const Client) Failure {
 pub fn callTool(x: *Client, call: *c.ToolCall, original: []const u8, args: json.Value, cont: CallCont) void {
     const k = call.arena.create(Call) catch return cont.func(cont.ctx, x.env.rt, .{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
     k.* = .{ .x = x, .call = call, .original = original, .args = args, .cont = cont };
+    k.start();
+}
+
+/// Like `callTool`, for `mcp_call`: if the client had to reconnect before
+/// sending, refuses the call if `expected` disappeared or its definition
+/// changed during recovery.
+pub fn callToolVerified(x: *Client, call: *c.ToolCall, expected: *const Tool, args: json.Value, cont: CallCont) void {
+    const k = call.arena.create(Call) catch return cont.func(cont.ctx, x.env.rt, .{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
+    k.* = .{ .x = x, .call = call, .original = expected.original, .args = args, .cont = cont, .verify_tool = expected };
     k.start();
 }
 
@@ -1239,6 +1337,195 @@ test "mcp client: prompts discovery, paging, list_changed and getPrompt" {
     // Disconnecting clears cached prompts so a reconnect without prompts does not keep stale ones.
     x.disconnect(.disconnected);
     try testing.expectEqual(0, x.prompts.len);
+}
+
+test "mcp client: _meta.ui.visibility filtering and list_changed" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Unit-level visibility rule matrix matching QC mcpAppToolMetadata.ts.
+    const Cases = struct { []const u8, bool };
+    for ([_]Cases{
+        .{ "{}", true },
+        .{ "{\"_meta\":null}", true },
+        .{ "{\"_meta\":\"x\"}", true },
+        .{ "{\"_meta\":{}}", true },
+        .{ "{\"_meta\":{\"ui\":null}}", true },
+        .{ "{\"_meta\":{\"ui\":{}}}", true },
+        .{ "{\"_meta\":{\"ui\":{\"resourceUri\":\"ui://x\"}}}", true },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":[\"model\"]}}}", true },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":[\"model\",\"app\"]}}}", true },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":[\"app\",\"model\"]}}}", true },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":[\"app\"]}}}", false },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":[]}}}", false },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":\"app\"}}}", false },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":\"model\"}}}", false },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":null}}}", false },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":true}}}", false },
+        .{ "{\"_meta\":{\"ui\":{\"visibility\":{}}}}", false },
+    }) |tc| {
+        try testing.expectEqual(tc[1], isVisibleToModel(json.parseOrNull(a, tc[0]).?));
+    }
+
+    const env: Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    var nothing: u8 = 0;
+    const x = try create(&env, &.{ .name = "s", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &nothing, .changed = Silent.changed, .needs_auth = Silent.needsAuthNow });
+    defer x.destroy();
+    x.link = .{ .ptr = &nothing, .vtable = &.{ .send = Silent.send, .abort = Silent.abort, .close = Silent.close } };
+    x.status = .connected;
+
+    // App-only and malformed tools are dropped, and an app-only tool with a colliding
+    // normalized name does not suppress the model-visible tool.
+    try x.list();
+    x.deliver(json.parseOrNull(a,
+        \\{"id":1,"result":{"tools":[
+        \\  {"name":"open"},
+        \\  {"name":"both","_meta":{"ui":{"visibility":["model","app"]}}},
+        \\  {"name":"app_only","_meta":{"ui":{"visibility":["app"]}}},
+        \\  {"name":"bad_str","_meta":{"ui":{"visibility":"app"}}},
+        \\  {"name":"bad_null","_meta":{"ui":{"visibility":null}}},
+        \\  {"name":"same name","_meta":{"ui":{"visibility":["app"]}}},
+        \\  {"name":"same_name"}
+        \\]}}
+    ).?);
+    try testing.expectEqual(3, x.tools.len);
+    try testing.expectEqualStrings("open", x.tools[0].original);
+    try testing.expectEqualStrings("both", x.tools[1].original);
+    try testing.expectEqualStrings("same_name", x.tools[2].original);
+
+    // notifications/tools/list_changed updates visibility dynamically.
+    x.deliver(json.parseOrNull(a, "{\"method\":\"notifications/tools/list_changed\"}").?);
+    x.deliver(json.parseOrNull(a,
+        \\{"id":2,"result":{"tools":[
+        \\  {"name":"open","_meta":{"ui":{"visibility":["app"]}}},
+        \\  {"name":"app_only","_meta":{"ui":{"visibility":["model","app"]}}}
+        \\]}}
+    ).?);
+    try testing.expectEqual(1, x.tools.len);
+    try testing.expectEqualStrings("app_only", x.tools[0].original);
+}
+
+test "mcp client: callToolVerified checks contract after reconnect and honors MCP_TIMEOUT" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    try t.env.put("MCP_TIMEOUT", "150");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Recorder = struct {
+        sent_calls: usize = 0,
+        fn send(ptr: *anyopaque, m: transport.Outgoing) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, m.method, "tools/call")) self.sent_calls += 1;
+        }
+        fn abort(_: *anyopaque, _: i64) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    const Got = struct {
+        done: bool = false,
+        ok: bool = false,
+        kind: ?Failure.Kind = null,
+        text: []const u8 = "",
+        a: Allocator,
+        fn on(ctx: *anyopaque, _: *c.Runtime, o: CallOutcome) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            g.done = true;
+            switch (o) {
+                .result => g.ok = true,
+                .failed => |f| {
+                    g.ok = false;
+                    g.kind = f.kind;
+                    g.text = g.a.dupe(u8, f.text) catch "";
+                },
+            }
+        }
+    };
+
+    var rec: Recorder = .{};
+    const env: Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    var nothing: u8 = 0;
+    const x = try create(&env, &.{ .name = "remote", .scope = .user, .source = "test", .kind = .http, .url = "http://127.0.0.1:1/mcp" }, .{ .ptr = &nothing, .changed = Silent.changed, .needs_auth = Silent.needsAuthNow });
+    defer x.destroy();
+    x.link = .{ .ptr = &rec, .vtable = &.{ .send = Recorder.send, .abort = Recorder.abort, .close = Recorder.close } };
+    x.status = .connected;
+
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":1,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}").?);
+    try testing.expectEqual(1, x.tools.len);
+    const v1_tool = &x.tools[0];
+
+    var scope: c.Scope = undefined;
+    scope.rt = t.rt;
+    scope.cancel = .{};
+    var call_obj: c.ToolCall = .{ .id = "c1", .name = "mcp_call", .input = json.emptyObject(), .arena = a, .scope = &scope, .cancel = &scope.cancel, .message_uuid = @splat('0') };
+
+    // 1. Reconnect with changed schema refuses without sending tools/call.
+    x.status = .connecting;
+    var got: Got = .{ .a = a };
+    x.callToolVerified(&call_obj, v1_tool, json.parseOrNull(a, "{\"text\":\"hi\"}").?, .{ .ctx = &got, .func = Got.on });
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}}]}}").?);
+    t.rt.pumpUntil(&got.done);
+    try testing.expect(!got.ok);
+    try testing.expect(std.mem.find(u8, got.text, "changed during recovery. Call mcp_get") != null);
+    try testing.expectEqual(0, rec.sent_calls);
+
+    // 2. Reconnect where tool became app-only refuses as no longer available.
+    const v2_tool = &x.tools[0];
+    x.status = .connecting;
+    got = .{ .a = a };
+    x.callToolVerified(&call_obj, v2_tool, json.parseOrNull(a, "{\"msg\":\"hi\"}").?, .{ .ctx = &got, .func = Got.on });
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":3,\"result\":{\"tools\":[{\"name\":\"echo\",\"_meta\":{\"ui\":{\"visibility\":[\"app\"]}}}]}}").?);
+    t.rt.pumpUntil(&got.done);
+    try testing.expect(!got.ok);
+    try testing.expect(std.mem.find(u8, got.text, "no longer available after recovery") != null);
+    try testing.expectEqual(0, rec.sent_calls);
+
+    // 3. Reconnect with identical contract sends tools/call.
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":4,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}}]}}").?);
+    const v3_tool = &x.tools[0];
+    x.status = .connecting;
+    got = .{ .a = a };
+    x.callToolVerified(&call_obj, v3_tool, json.parseOrNull(a, "{\"msg\":\"hi\"}").?, .{ .ctx = &got, .func = Got.on });
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":5,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}}]}}").?);
+    // Drain queued completion so Call.connected sends tools/call (id 6).
+    t.rt.pumpOnce();
+    try testing.expectEqual(1, rec.sent_calls);
+    x.deliver(json.parseOrNull(a, "{\"id\":6,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}").?);
+    try testing.expect(got.done and got.ok);
+
+    // 4. Reconnect wait honors MCP_TIMEOUT (150ms).
+    x.status = .connecting;
+    got = .{ .a = a };
+    const started = util.monoMs(testing.io);
+    x.callToolVerified(&call_obj, v3_tool, json.parseOrNull(a, "{\"msg\":\"hi\"}").?, .{ .ctx = &got, .func = Got.on });
+    t.rt.pumpUntil(&got.done);
+    try testing.expect(!got.ok);
+    try testing.expectEqual(.timeout, got.kind.?);
+    try testing.expectEqualStrings("MCP connection recovery timed out.", got.text);
+    try testing.expect(util.monoMs(testing.io) - started < 1500);
+
+    // 5. Reconnect hitting 401 preserves `.unauthorized` failure kind for queued calls.
+    x.status = .connecting;
+    got = .{ .a = a };
+    x.callToolVerified(&call_obj, v3_tool, json.parseOrNull(a, "{\"msg\":\"hi\"}").?, .{ .ctx = &got, .func = Got.on });
+    x.needsAuth(.{ .kind = .unauthorized, .text = "Unauthorized" });
+    t.rt.pumpUntil(&got.done);
+    try testing.expect(!got.ok);
+    try testing.expectEqual(.unauthorized, got.kind.?);
+
+    // 6. Huge MCP_TIMEOUT is clamped safely without i64 cast/addition overflow.
+    try t.env.put("MCP_TIMEOUT", "18446744073709551615");
+    try testing.expectEqual(max_tool_ms, x.requestMs());
 }
 
 test "fuzz mcp messages" {

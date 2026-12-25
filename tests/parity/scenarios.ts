@@ -860,7 +860,31 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'mcp_lazy', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: { ...fake('names=echo,add,odd keys,fail,later'), description: 'Does things' }, 'other one': fake('names=echo,slow', 'instructions=Other instructions') } }, replies: [
     use(['mcp_list', {}], ['mcp_list', { keyword: 'echo', includeDescription: true }], ['mcp_list', { server: 'other one' }], ['mcp_list', { keyword: 'add numbers', limit: 1 }]),
     use(['mcp_get', { toolName: 'mcp__fake__odd_keys' }], ['mcp_get', { toolName: 'mcp__fake__ech' }]),
-    use(['mcp_call', { toolName: 'mcp__fake__echo', arguments: { text: 'lazy' } }], ['mcp_call', { toolName: 'mcp__fake__echo' }], ['mcp_call', { toolName: 'nope' }], ['mcp_call', { toolName: 'mcp__fake__fail' }]), hello], exit: 0, requests: 4 },
+    use(['mcp_call', { toolName: 'mcp__fake__echo', arguments: { text: 'lazy' } }], ['mcp_call', { toolName: 'mcp__fake__echo' }], ['mcp_call', { toolName: 'nope' }], ['mcp_call', { toolName: 'mcp__fake__fail' }]), hello], exit: 0, requests: 4,
+    zigCheck: (zig) => {
+      const names = (zig.requests[0]?.mcp_meta_tools ?? []).map((t: any) => t.function?.name);
+      return JSON.stringify(names) === JSON.stringify(['mcp_call', 'mcp_get', 'mcp_list']) ? [] : [`expected mcp_meta_tools in request[0], got ${JSON.stringify(names)}`];
+    } },
+  { name: 'mcp_visibility-lazy', args: ['-p', 'hi', '--yolo'], settings: { permissions: { allow: ['mcp__fake__app_only', 'mcp__fake__bad_vis'] }, mcpServers: { fake: fake('visibility', 'names=echo,app_only,bad_vis,model_both,vis_toggle') } }, replies: [
+    use(['mcp_list', {}], ['mcp_get', { toolName: 'mcp__fake__app_only' }], ['mcp_get', { toolName: 'mcp__fake__bad_vis' }], ['mcp_get', { toolName: 'mcp__fake__model_both' }]),
+    use(['mcp_call', { toolName: 'mcp__fake__app_only', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__bad_vis', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__model_both', arguments: {} }]),
+    use(['mcp_call', { toolName: 'mcp__fake__vis_toggle', arguments: {} }]),
+    use(['mcp_list', {}], ['mcp_call', { toolName: 'mcp__fake__app_only', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__model_both', arguments: {} }]),
+    hello], exit: 0, requests: 5 },
+  { name: 'mcp_visibility-eager', args: ['-p', 'hi', '--yolo'], settings: { ...eager, permissions: { allow: ['mcp__fake__app_only', 'mcp__fake__bad_vis'] }, mcpServers: { fake: fake('visibility', 'names=echo,app_only,bad_vis,model_both') } }, replies: [
+    use(['mcp__fake__app_only', {}], ['mcp__fake__bad_vis', {}], ['mcp__fake__model_both', {}]), hello], exit: 0, requests: 2 },
+  { name: 'mcp_lazy-unicode-search', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: fake('unicode', 'names=echo,résumé_lookup') } }, replies: [
+    use(['mcp_list', { keyword: 'RÉSUMÉ' }], ['mcp_list', { keyword: 'ÜBERBLICK' }], ['mcp_list', { keyword: 'ПРИВЕТ' }]), hello], exit: 0, requests: 2 },
+  { name: 'mcp_call-hidden-no-leak', args: ['-p', 'hi'], differs: ['stderr', 'stdout', 'request[0].body.messages[1].content', 'request[1].body.messages'], settings: { tools: { exclude: ['mcp__fake__echo'] }, permissions: { deny: ['mcp__fake__add'] }, mcpServers: { fake: fake('names=echo,add,fail') } }, replies: [
+    use(['mcp_call', { toolName: 'mcp__fake__echo', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__add', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__fail', arguments: {} }]), hello], exit: 0, requests: 2,
+    zigCheck: (zig) => {
+      const text = JSON.stringify(zig.stdout);
+      const out: string[] = [];
+      if (text.includes('tool parameter validation failed')) out.push('hidden tool leaked parameter validation error');
+      if (!text.includes('No connected MCP server offers a tool named mcp__fake__echo.')) out.push('excluded tool missing unknown-tool refusal');
+      if (!text.includes('No connected MCP server offers a tool named mcp__fake__add.')) out.push('denied tool missing unknown-tool refusal');
+      return out;
+    } },
   { name: 'mcp_lazy-mixed', args: hooked, settings: { ...hooks({ PreToolUse: [{ ...sh('cat'), if: 'mcp__a__*' }], PostToolUse: [sh('cat')] }), permissions: { allow: ['mcp__a'] }, mcpServers: { a: { ...fake('names=echo,add'), toolOverrides: { echo: { alwaysLoad: true } } }, b: fake('names=echo') } }, unordered: true, replies: [
     use(['mcp_call', { toolName: 'mcp__a__add', arguments: { a: 1, b: 2 } }]), use(['mcp_call', { toolName: 'mcp__b__echo', arguments: { text: 'x' } }]), hello], exit: 0 },
   { name: 'mcp_lazy-many', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { big: fake('many=400', 'instructions=' + 'words and '.repeat(600)), small: fake('names=echo') } }, replies: [hello], exit: 0 },

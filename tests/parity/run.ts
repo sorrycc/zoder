@@ -248,8 +248,15 @@ function compare(s: Scenario, qc: Outcome, zig: Outcome | null): string[] {
   diff(qc.opening, zig.opening, 'opening', problems, s.differs);
   diff(qc.stdout, zig.stdout, 'stdout', problems, s.differs);
   diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
-  const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);
+  const bare = (o: Outcome) => o.requests.map(({ system, mcp_meta_tools, ...rest }) => rest);
   diff(bare(qc), bare(zig), 'request', problems, s.differs);
+  if (!s.differs?.includes('request')) {
+    for (const [i, z] of zig.requests.entries()) {
+      if (z.mcp_meta_tools.length > 0) {
+        diff(qc.requests[i]?.mcp_meta_tools ?? [], z.mcp_meta_tools, `request[${i}].mcp_meta_tools`, problems, s.differs);
+      }
+    }
+  }
   if (s.zigCheck) problems.push(...s.zigCheck(zig));
   // One line per conversation is enough.
   const known = new Set<string>();

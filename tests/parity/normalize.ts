@@ -13,6 +13,8 @@ const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
 /** What QC adds to the input of hooks for its own server. */
 const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
+/** Lazy MCP meta-tools whose definitions are compared whenever zoder sends them. */
+const MCP_META_TOOLS = new Set(['mcp_list', 'mcp_get', 'mcp_call']);
 /** Tools that both sides have; the list of agents names those one must not use. */
 const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CreateGoal', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'GetGoal', 'Glob', 'Grep', 'Monitor', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'UpdateGoal', 'WebFetch', 'Write']);
 
@@ -195,16 +197,19 @@ function hookInput(raw: string, p: Paths): any {
 export const plain = (s: string, p: Paths) => text(s, p);
 
 /** The request with only the names of its tools, and the system prompt split off. */
-export function request(r: Recorded, p: Paths): { route: string; path: string; headers: any; body: any; system: string[] } {
+export function request(r: Recorded, p: Paths): { route: string; path: string; headers: any; body: any; system: string[]; mcp_meta_tools: any[] } {
   const route = text(r.route, p);
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.headers)) {
     if (!SKIPPED_HEADERS.has(k)) headers[k] = k === 'session-id' ? '<sid>' : v;
   }
   const body = structuredClone(r.body);
-  if (!body || typeof body !== 'object') return { route, path: r.path, headers, body, system: [] };
+  if (!body || typeof body !== 'object') return { route, path: r.path, headers, body, system: [], mcp_meta_tools: [] };
   // Those of MCP servers are the same on both sides; QC has more of the others.
   const mcp = (body.tools ?? []).filter((t: any) => t.function?.name.startsWith('mcp__'));
+  const mcpMeta = (body.tools ?? [])
+    .filter((t: any) => MCP_META_TOOLS.has(t.function?.name))
+    .sort((a: any, b: any) => (a.function.name < b.function.name ? -1 : 1));
   const names = (body.tools ?? []).map((t: any) => t.function?.name).filter((n: string) => SHARED_TOOLS.has(n));
   delete body.tools;
   if (mcp.length > 0) body.mcp_tools = mcp;
@@ -225,5 +230,5 @@ export function request(r: Recorded, p: Paths): { route: string; path: string; h
     // Of these nothing may be left; see OWN_FILES.
     else if (Array.isArray(m.content)) m.content = m.content.filter((b: any) => typeof b.text !== 'string' || text(b.text, p) !== '');
   }
-  return { route, path: r.path, headers: walk(headers, p), body: walk(body, p), system: system.map((s) => text(s, p)) };
+  return { route, path: r.path, headers: walk(headers, p), body: walk(body, p), system: system.map((s) => text(s, p)), mcp_meta_tools: walk(mcpMeta, p) };
 }

@@ -228,6 +228,8 @@ pub const Session = struct {
     replay_string: bool = false,
     /// Set by the final transcript flush barrier.
     store_flushed: bool = false,
+    /// `Engine.changes` when `chooseTools` last rebuilt `scope.tools`.
+    engine_changes: u64 = 0,
 
     pub fn init(s: *Session, rt: *Runtime, svc: *const c.Services, emitter: *Emitter, scope: *c.Scope, o: Options) void {
         s.* = .{
@@ -260,6 +262,7 @@ pub const Session = struct {
                 .store = o.store,
             },
             .before_request = undefined,
+            .engine_changes = o.engine.changes,
         };
         s.before_request = .{s.compactor.beforeRequest()};
         s.compactor.project_messages = .{ .ptr = s, .func = projectMessages };
@@ -528,7 +531,8 @@ pub const Session = struct {
 
     /// Makes the tools that servers offer now visible. No tool may be running.
     pub fn refresh(s: *Session) error{OutOfMemory}!void {
-        if (try s.o.mcp.sync()) try s.chooseTools();
+        const synced = try s.o.mcp.sync();
+        if (synced or s.o.engine.changes != s.engine_changes) try s.chooseTools();
     }
 
     /// The main conversation is an agent of this type from now on: it has the
@@ -551,6 +555,7 @@ pub const Session = struct {
         const limits: toolset.MainLimits = if (s.o.main_agent) |d| try toolset.mainLimits(a, d, s.o.registry) else .{};
         try hidden.appendSlice(a, limits.deny);
         s.scope.tools = try c.ToolView.mainView(a, s.o.registry, .{ .deny = hidden.items, .deny_agent_types = limits.deny_types, .allow_agent_types = limits.allow_types });
+        s.engine_changes = s.o.engine.changes;
     }
 
     /// For `init` frames.

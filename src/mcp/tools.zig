@@ -27,6 +27,10 @@ pub const Host = struct {
     max_description: ?usize = null,
     /// Tokens that must not reach the model. In `a`.
     secrets: ?struct { ptr: *anyopaque, get: *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8 } = null,
+    /// Live check for tools hidden by a deny rule or `tools.exclude`, so
+    /// pre-permission argument validation tells nothing about a denied tool
+    /// even when a deny rule was added mid-turn.
+    is_hidden: ?struct { ptr: *anyopaque, check: *const fn (*anyopaque, []const u8) bool } = null,
 };
 
 pub const Bound = struct { host: *const Host, tool: *const Client.Tool };
@@ -70,12 +74,15 @@ fn of(ptr: *anyopaque) *const Bound {
     return @ptrCast(@alignCast(ptr));
 }
 
-fn describe(a: Allocator, host: *const Host, t: *const Client.Tool, default: usize) Allocator.Error![]const u8 {
+fn fullDescription(a: Allocator, t: *const Client.Tool) Allocator.Error![]const u8 {
     const plain = for (t.original) |ch| {
         if (ch >= 0x80) break false;
     } else true;
-    const text = if (plain) t.description else try std.fmt.allocPrint(a, "Original tool name: {s}\n{s}", .{ t.original, t.description });
-    return lazy.cut(a, text, host.max_description orelse default);
+    return if (plain) t.description else std.fmt.allocPrint(a, "Original tool name: {s}\n{s}", .{ t.original, t.description });
+}
+
+fn describe(a: Allocator, host: *const Host, t: *const Client.Tool, default: usize) Allocator.Error![]const u8 {
+    return lazy.cut(a, try fullDescription(a, t), host.max_description orelse default);
 }
 
 fn normalize(ptr: *anyopaque, call: *c.ToolCall) void {
@@ -178,14 +185,18 @@ const Run = struct {
 };
 
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
-    start(of(ptr).host, of(ptr).tool, call, call.input, cont);
+    start(of(ptr).host, of(ptr).tool, call, call.input, false, cont);
 }
 
-fn start(host: *const Host, t: *const Client.Tool, call: *c.ToolCall, input: json.Value, cont: c.ToolCont) void {
+fn start(host: *const Host, t: *const Client.Tool, call: *c.ToolCall, input: json.Value, verify_reconnect: bool, cont: c.ToolCont) void {
     const r = call.arena.create(Run) catch @panic("out of memory"); // the batch would wait for ever
     r.* = .{ .host = host, .tool = t, .call = call, .cont = cont };
     const args = schema.restore(call.arena, input, t.renamed) catch return r.fail("Out of memory");
-    t.client.callTool(call, t.original, args, .{ .ctx = r, .func = Run.answered });
+    const cb: Client.CallCont = .{ .ctx = r, .func = Run.answered };
+    if (verify_reconnect)
+        t.client.callToolVerified(call, t, args, cb)
+    else
+        t.client.callTool(call, t.original, args, cb);
 }
 
 // ---- looking tools up -------------------------------------------------------
@@ -296,7 +307,7 @@ fn listing(host: *const Host, call: *c.ToolCall) Allocator.Error![]const u8 {
     var chosen: std.ArrayList(usize) = .empty;
     if (keyword.len > 0) {
         const items = try a.alloc(search.Item, tools.len);
-        for (items, tools) |*x, t| x.* = .{ .name = t.name, .server = t.client.server.name, .description = t.description, .schema = t.schema };
+        for (items, tools) |*x, t| x.* = .{ .name = t.name, .server = t.client.server.name, .description = try fullDescription(a, t), .schema = t.schema };
         const limit = json.intOr(call.input, "limit", search.default_limit);
         try chosen.appendSlice(a, try search.search(a, items, servers.items, keyword, if (server.len > 0) server else null, @intCast(std.math.clamp(limit, 1, 100_000))));
     } else {
@@ -359,8 +370,9 @@ fn callContext(ptr: *anyopaque, call: *const c.ToolCall) Allocator.Error!?json.V
 /// Checks the arguments against the schema of the tool that is meant.
 fn known(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const a = call.arena;
-    // The permission check refuses unknown ones.
+    // The permission check refuses unknown or denied tools without leaking their schema.
     const t = find(ptr, call, json.str(call.input, "toolName")) orelse return cont.func(cont.ctx, call.scope.rt, null);
+    if (hostOf(ptr).is_hidden) |h| if (h.check(h.ptr, t.qualified)) return cont.func(cont.ctx, call.scope.rt, null);
     var input = json.get(call.input, "arguments") orelse json.emptyObject();
     input = schema.coerce(a, input, t.schema) catch input;
     if (args_schema.validate(a, t.schema, &input) catch "Out of memory") |problem| {
@@ -374,5 +386,119 @@ fn known(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 
 fn runCall(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const t = find(ptr, call, json.str(call.input, "toolName")) orelse return say(call, cont, "Error: MCP tool not found.", true);
-    start(hostOf(ptr), t, call, json.get(call.input, "arguments") orelse json.emptyObject(), cont);
+    start(hostOf(ptr), t, call, json.get(call.input, "arguments") orelse json.emptyObject(), true, cont);
+}
+
+// ---- tests ------------------------------------------------------------------
+
+test "mcp tools: mcp_call preflight reveals nothing about hidden or denied tools" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var reg: c.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    const Deny = struct {
+        target: []const u8,
+        fn check(ptr: *anyopaque, name: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return std.mem.eql(u8, self.target, name);
+        }
+    };
+    var deny: Deny = .{ .target = "mcp__s__denied" };
+    var host: Host = .{ .registry = &reg, .is_hidden = .{ .ptr = &deny, .check = Deny.check } };
+
+    const Silent = struct {
+        fn send(_: *anyopaque, _: @import("transport.zig").Outgoing) void {}
+        fn abort(_: *anyopaque, _: i64) void {}
+        fn close(_: *anyopaque) void {}
+        fn changed(_: *anyopaque, _: *Client) void {}
+        fn needsAuth(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
+    };
+    const env: Client.Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    var nothing: u8 = 0;
+    const client = try Client.create(&env, &.{ .name = "s", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &nothing, .changed = Silent.changed, .needs_auth = Silent.needsAuth });
+    defer client.destroy();
+    client.link = .{ .ptr = &nothing, .vtable = &.{ .send = Silent.send, .abort = Silent.abort, .close = Silent.close } };
+    client.status = .connected;
+    try client.list();
+    client.deliver(json.parseOrNull(a,
+        \\{"id":1,"result":{"tools":[
+        \\  {"name":"open","inputSchema":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}},
+        \\  {"name":"secret","inputSchema":{"type":"object","properties":{"secretKey":{"type":"string"}},"required":["secretKey"]}},
+        \\  {"name":"denied","inputSchema":{"type":"object","properties":{"token":{"type":"string"}},"required":["token"]}}
+        \\]}}
+    ).?);
+    try testing.expectEqual(3, client.tools.len);
+
+    var reg_tools: std.ArrayList(c.Tool) = .empty;
+    for (client.tools) |*tool| try reg_tools.append(a, try entry(a, &host, tool, true, false));
+    try reg.setOwned(.{ .mcp = "s" }, reg_tools.items);
+    const meta_tools = try meta(a, &host);
+    try reg.setOwned(.{ .mcp = "\x00meta" }, meta_tools);
+
+    // The agent view omits `mcp__s__secret`, while `mcp__s__denied` is denied dynamically.
+    const view = try c.ToolView.mainView(a, &reg, .{ .deny = &.{"mcp__s__secret"} });
+    var scope: c.Scope = undefined;
+    scope.rt = t.rt;
+    scope.tools = view;
+    scope.cancel = .{};
+
+    const mcp_call = reg.find("mcp_call").?;
+    const Capture = struct {
+        result: ?c.ToolResult = null,
+        fn on(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.result = if (r) |x| x.* else null;
+        }
+    };
+
+    // Hidden tool: preflight passes through (no schema validation leak) and permission_target refuses as unknown.
+    var hidden_call: c.ToolCall = .{
+        .id = "c1",
+        .name = "mcp_call",
+        .input = json.parseOrNull(a, "{\"toolName\":\"mcp__s__secret\",\"arguments\":{}}").?,
+        .arena = a,
+        .scope = &scope,
+        .cancel = &scope.cancel,
+        .message_uuid = @splat('0'),
+    };
+    var cap: Capture = .{};
+    mcp_call.vtable.preflight.?(mcp_call.ptr, &hidden_call, .{ .ctx = &cap, .func = Capture.on });
+    try testing.expect(cap.result == null);
+    const hidden_target = mcp_call.vtable.permission_target(mcp_call.ptr, &hidden_call);
+    try testing.expectEqualStrings("No connected MCP server offers a tool named mcp__s__secret.", hidden_target.refusal.?);
+
+    // Dynamically denied tool: preflight also skips schema validation so no parameter names leak before Engine denies.
+    var denied_call: c.ToolCall = .{
+        .id = "c2",
+        .name = "mcp_call",
+        .input = json.parseOrNull(a, "{\"toolName\":\"mcp__s__denied\",\"arguments\":{}}").?,
+        .arena = a,
+        .scope = &scope,
+        .cancel = &scope.cancel,
+        .message_uuid = @splat('0'),
+    };
+    cap = .{};
+    mcp_call.vtable.preflight.?(mcp_call.ptr, &denied_call, .{ .ctx = &cap, .func = Capture.on });
+    try testing.expect(cap.result == null);
+
+    // Visible, non-denied tool: preflight validates arguments before the permission check.
+    var open_call: c.ToolCall = .{
+        .id = "c3",
+        .name = "mcp_call",
+        .input = json.parseOrNull(a, "{\"toolName\":\"mcp__s__open\",\"arguments\":{}}").?,
+        .arena = a,
+        .scope = &scope,
+        .cancel = &scope.cancel,
+        .message_uuid = @splat('0'),
+    };
+    cap = .{};
+    mcp_call.vtable.preflight.?(mcp_call.ptr, &open_call, .{ .ctx = &cap, .func = Capture.on });
+    try testing.expect(cap.result != null);
+    try testing.expect(cap.result.?.is_error);
+    try testing.expect(std.mem.find(u8, cap.result.?.content.string, "tool parameter validation failed") != null);
 }

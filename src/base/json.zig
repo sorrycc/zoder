@@ -797,6 +797,49 @@ pub fn writeString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
 }
 
+/// Deep structural equality matching JSON / JS `isDeepStrictEqual` semantics.
+pub fn eql(a: Value, b: Value) bool {
+    return switch (a) {
+        .null => b == .null,
+        .bool => |x| b == .bool and x == b.bool,
+        .integer => |x| switch (b) {
+            .integer => |y| x == y,
+            .float => |y| intFloatEql(x, y),
+            else => false,
+        },
+        .float => |x| switch (b) {
+            .float => |y| x == y,
+            .integer => |y| intFloatEql(y, x),
+            else => false,
+        },
+        .number_string => |x| b == .number_string and std.mem.eql(u8, x, b.number_string),
+        .string => |x| b == .string and std.mem.eql(u8, x, b.string),
+        .array => |x| blk: {
+            if (b != .array or x.items.len != b.array.items.len) break :blk false;
+            for (x.items, b.array.items) |ai, bi| {
+                if (!eql(ai, bi)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => |x| blk: {
+            if (b != .object or x.count() != b.object.count()) break :blk false;
+            for (x.keys(), x.values()) |k, av| {
+                const bv = b.object.get(k) orelse break :blk false;
+                if (!eql(av, bv)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn intFloatEql(i: i64, f: f64) bool {
+    if (!std.math.isFinite(f) or @trunc(f) != f) return false;
+    const as_f: f64 = @floatFromInt(i);
+    if (as_f != f) return false;
+    // Avoid false equality beyond f64's exact integer precision (2^53).
+    return i >= -(1 << 53) and i <= (1 << 53);
+}
+
 /// Zero-allocation byte length of `stringify(v)`.
 pub fn encodedLen(v: Value) usize {
     var discard_buf: [256]u8 = undefined;
@@ -879,6 +922,18 @@ pub fn fmtValue(v: Value) std.fmt.Alt(Value, formatValue) {
 
 fn formatValue(v: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
     return write(w, v, .{});
+}
+
+test "json: eql compares nested values independent of key order" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = parseOrNull(a, "{\"a\":1,\"b\":[true,null,\"hi\",{\"y\":2,\"x\":3}]}").?;
+    const y = parseOrNull(a, "{\"b\":[true,null,\"hi\",{\"x\":3,\"y\":2.0}],\"a\":1}").?;
+    const z = parseOrNull(a, "{\"a\":1,\"b\":[true,null,\"hi\",{\"x\":3,\"y\":4}]}").?;
+    try std.testing.expect(eql(x, y));
+    try std.testing.expect(!eql(x, z));
+    try std.testing.expect(!eql(.{ .integer = 1 }, .{ .string = "1" }));
 }
 
 test "json: nesting has a limit" {

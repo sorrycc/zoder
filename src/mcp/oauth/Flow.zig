@@ -861,13 +861,17 @@ pub fn signInTool(ptr: *anyopaque, a: Allocator, server: []const u8) Allocator.E
     const raw = if (e) |y| y.client.server.raw else json.Value.null;
     const place = json.strOr(raw, "httpUrl", json.str(raw, "url"));
     const kind: []const u8 = if (json.str(raw, "httpUrl").len > 0) "HTTP" else if (place.len > 0) "SSE" else "remote";
+    const description = if (s.one_shot)
+        try std.fmt.allocPrint(a, "The `{s}` MCP server ({s} at {s}) is installed but requires authentication. In single-prompt mode this session cannot wait for a browser OAuth callback; calling this tool returns instructions telling the user to run `zoder mcp login {s}` in a terminal and then re-run. Do not call any other `{s}` tools until authentication is complete.", .{ server, kind, place, server, server })
+    else
+        try std.fmt.allocPrint(a, "The `{s}` MCP server ({s} at {s}) is installed but requires authentication. Call this tool to start the OAuth flow — you'll receive an authorization URL to complete in your browser. Once authentication is complete, the server's real tools will become available automatically. IMPORTANT: Call this tool ALONE — do not call any other `{s}` tools in the same turn. Its tools will only be available after this authentication completes and the next turn begins.", .{ server, kind, place, server });
     return .{
         .ptr = x,
         .vtable = &.{ .traits = toolTraits, .validate = toolValid, .permission_target = toolTarget, .run = toolRun },
         .title = try std.fmt.allocPrint(a, "{s} - authenticate (MCP)", .{server}),
         .spec = .{
             .name = name,
-            .description = try std.fmt.allocPrint(a, "The `{s}` MCP server ({s} at {s}) is installed but requires authentication. Call this tool to start the OAuth flow — you'll receive an authorization URL to complete in your browser. Once authentication is complete, the server's real tools will become available automatically. IMPORTANT: Call this tool ALONE — do not call any other `{s}` tools in the same turn. Its tools will only be available after this authentication completes and the next turn begins.", .{ server, kind, place, server }),
+            .description = description,
             .input_schema = try json.object(a, .{ .type = "object", .properties = json.emptyObject() }),
         },
     };
@@ -939,4 +943,46 @@ test "oauth flow: redirect addresses" {
     try testing.expectEqualStrings("/", pathOf("http://localhost:1"));
     try testing.expectEqualStrings(" (access_denied)", plainCode(a, "access_denied"));
     try testing.expectEqualStrings("", plainCode(a, "<b>"));
+}
+
+test "oauth flow: signInTool description matches single-prompt and multi-turn modes" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var reg: c.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    const m = try Manager.init(t.rt, .{
+        .registry = &reg,
+        .client = .{ .rt = t.rt, .cwd = "/", .roots = &.{} },
+        .host = .{ .registry = &reg },
+    });
+    defer m.deinit();
+    try m.configure(&.{.{
+        .name = "locked",
+        .scope = .user,
+        .source = "test",
+        .kind = .http,
+        .url = "https://locked.example/mcp",
+        .raw = json.parseOrNull(a, "{\"httpUrl\":\"https://locked.example/mcp\"}").?,
+    }});
+
+    var sign_in: SignIn = .{
+        .rt = t.rt,
+        .manager = m,
+        .store = .{ .io = t.rt.io, .file = "", .locks = "" },
+        .client = undefined,
+        .one_shot = true,
+    };
+    const one_shot_tool = try signInTool(&sign_in, a, "locked");
+    try testing.expectEqualStrings("mcp__locked__authenticate", one_shot_tool.spec.name);
+    try testing.expect(std.mem.find(u8, one_shot_tool.spec.description, "zoder mcp login locked") != null);
+    try testing.expect(std.mem.find(u8, one_shot_tool.spec.description, "authorization URL") == null);
+
+    sign_in.one_shot = false;
+    const interactive_tool = try signInTool(&sign_in, a, "locked");
+    try testing.expect(std.mem.find(u8, interactive_tool.spec.description, "authorization URL") != null);
 }
