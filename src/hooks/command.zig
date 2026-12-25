@@ -33,10 +33,23 @@ pub const Options = struct {
     env: child_env.Options,
     timeout_ms: u64,
     cancel: *const c.Cancel,
+    /// Used after a sync hook dynamically detaches via `{"async": true}`.
+    bg_cancel: ?*const c.Cancel = null,
     lenient: bool = false,
+    /// True for non-rewake background hooks: parse JSON regardless of exit code.
+    async_response: bool = false,
     /// Where the hook can write `export` lines.
     env_file: ?[]const u8 = null,
     on_progress: ?Progress = null,
+    /// When set, a first stdout line of `{"async": true}` detaches the process
+    /// into the background: `on_detach` runs on the main thread right away,
+    /// and `cont` receives the final output when the child later exits.
+    on_detach: ?Detach = null,
+};
+
+pub const Detach = struct {
+    ctx: *anyopaque,
+    func: *const fn (*anyopaque, *c.Runtime) void,
 };
 
 /// Main thread, at most once a second while the hook prints, and before its
@@ -65,6 +78,13 @@ const Run = struct {
     both: std.ArrayList(u8) = .empty,
     dropped: bool = false,
     shown: usize = 0,
+    header_checked: bool = false,
+    detached: bool = false,
+
+    fn notifyDetach(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+        const r: *Run = @ptrCast(@alignCast(ctx.?));
+        if (r.o.on_detach) |d| d.func(d.ctx, rt);
+    }
 
     fn report(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
         const r: *Run = @ptrCast(@alignCast(ctx.?));
@@ -126,6 +146,17 @@ const Run = struct {
         // and may never stop writing.
         var left: usize = max_last_reads;
         while (left > 0 and r.drain(&ch)) left -= 1;
+        // A fast hook may print `{"async": true}\n...` and exit before `serve()`
+        // drained stdout; check the first line here so it still detaches cleanly.
+        if (!r.header_checked and r.o.on_detach != null) {
+            if (std.mem.findScalar(u8, r.stdout.items, '\n')) |nl| {
+                r.header_checked = true;
+                if (types.isAsyncHeaderLine(a, r.o.event, r.stdout.items[0..nl]) catch false) {
+                    r.detached = true;
+                    r.rt.complete(.{ .ctx = r, .func = notifyDetach }, .{});
+                }
+            }
+        }
         const status = child.reap(ch.pid);
         r.flush();
         if (o.env_file) |file| r.exports = session_env.take(a, io, file, status.code == 0);
@@ -143,7 +174,8 @@ const Run = struct {
             const gone_ = child.leaderGone(ch.pid);
             if (gone_) return .exited;
             const now = util.monoMs(io);
-            if (r.o.cancel.requested()) return .canceled;
+            const active_cancel = if (r.detached) (r.o.bg_cancel orelse r.o.cancel) else r.o.cancel;
+            if (active_cancel.requested()) return .canceled;
             if (now - start_ms >= r.o.timeout_ms) return .timeout;
             const ready = child.wait(ch, rest.len > 0, poll_ms);
             if (ready.stdin or rest.len == 0) if (ch.stdin >= 0) {
@@ -154,7 +186,19 @@ const Run = struct {
                 };
                 if (rest.len == 0) child.closeFd(&ch.stdin);
             };
-            if (r.drain(ch) and next_progress == std.math.maxInt(i64)) next_progress = now + progress_ms;
+            if (r.drain(ch)) {
+                if (next_progress == std.math.maxInt(i64)) next_progress = now + progress_ms;
+                if (!r.header_checked and r.o.on_detach != null) {
+                    if (std.mem.findScalar(u8, r.stdout.items, '\n')) |nl| {
+                        r.header_checked = true;
+                        const first_line = r.stdout.items[0..nl];
+                        if (types.isAsyncHeaderLine(r.arena.allocator(), r.o.event, first_line) catch false) {
+                            r.detached = true;
+                            r.rt.complete(.{ .ctx = r, .func = notifyDetach }, .{});
+                        }
+                    }
+                }
+            }
             if (now >= next_progress) {
                 r.flush();
                 next_progress = now + progress_ms;
@@ -228,9 +272,26 @@ const Run = struct {
         // QC counts a hook that a signal ended as one that said nothing.
         const code = if (status.signal != null) 0 else status.code;
         const stderr = util.trimSpace(r.stderr.items);
+        if (r.o.async_response or r.detached) {
+            const eff = try types.readAsyncJson(a, r.o.event, r.stdout.items);
+            const outcome: @FieldType(types.Response, "outcome") = if (code == 0) .success else .@"error";
+            return .{
+                .effect = eff,
+                .failure = if (code != 0 and eff == null) (if (stderr.len > 0) stderr else "No stderr output") else "",
+                .exit_code = code,
+                .response = r.response(code, outcome, null),
+            };
+        }
         switch (code) {
             0 => {},
-            2 => return .{ .effect = types.blocking(if (stderr.len > 0) stderr else "Hook blocked with exit code 2"), .exit_code = 2, .response = r.response(2, .@"error", null) },
+            2 => {
+                var eff = types.blocking(if (stderr.len > 0) stderr else "Hook blocked with exit code 2");
+                eff.display_reason = try std.fmt.allocPrint(a, "{t} hook blocked with exit code 2", .{r.o.event});
+                if (r.o.event == .Stop or r.o.event == .SubagentStop) {
+                    eff.stop_stderr = if (r.stderr.items.len > 0) r.stderr.items else "Hook blocked with exit code 2";
+                }
+                return .{ .effect = eff, .exit_code = 2, .response = r.response(2, .@"error", null) };
+            },
             else => return .{ .failure = if (stderr.len > 0) stderr else "No stderr output", .exit_code = code, .response = r.response(code, .@"error", null) },
         }
         const reader: types.Reader = .{ .event = r.o.event, .lenient = r.o.lenient };

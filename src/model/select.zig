@@ -163,7 +163,7 @@ test "providers select: main, routing, parents and overrides" {
     }
     // Without a parent, compaction and subagents keep the parameters of the
     // main model, but not for another one.
-    for ([_]types.Purpose{ .compact, .subagent, .title }, [_]u32{ 5, 5, 32_000 }) |purpose, want| {
+    for ([_]types.Purpose{ .compact, .subagent, .title }, [_]u32{ 5, 5, 64_000 }) |purpose, want| {
         var ctx = base;
         ctx.purpose = purpose;
         try std.testing.expectEqual(want, (try s.choose(a, ctx)).params.max_output_tokens);
@@ -203,11 +203,11 @@ test "providers select: subagent parameters" {
     ctx.requested_key = "p/other";
     ctx.main_key = "p/other";
     const other = try s.choose(a, ctx);
-    try std.testing.expect(other.params.max_output_tokens == 32_000 and other.params.effort == .high and other.params.top_k == null);
+    try std.testing.expect(other.params.max_output_tokens == 64_000 and other.params.effort == .high and other.params.top_k == null);
     ctx.purpose = .compact;
     ctx.requested_key = null;
     ctx.parent = null;
-    try std.testing.expectEqual(32_000, (try s.choose(a, ctx)).params.max_output_tokens);
+    try std.testing.expectEqual(64_000, (try s.choose(a, ctx)).params.max_output_tokens);
 
     const Case = struct { text: []const u8, want: providers.Effort };
     for ([_]Case{ .{ .text = "low", .want = .low }, .{ .text = "1024", .want = .low }, .{ .text = "1025", .want = .medium }, .{ .text = "8193", .want = .high }, .{ .text = "24577", .want = .xhigh }, .{ .text = "49153", .want = .max }, .{ .text = "bogus", .want = .high } }) |x| {

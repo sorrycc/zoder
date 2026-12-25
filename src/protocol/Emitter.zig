@@ -69,8 +69,7 @@ fn stop(e: *Emitter, err: anyerror) void {
 
 /// Writes a control envelope. Only with stream-json, where every line is JSON.
 pub fn control(e: *Emitter, v: json.Value) void {
-    if (e.broken) return;
-    std.debug.assert(e.format == .@"stream-json");
+    if (e.broken or e.format != .@"stream-json") return;
     e.writeLine(v) catch |err| e.stop(err);
 }
 

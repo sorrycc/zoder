@@ -442,7 +442,7 @@ test "wire chat: request body" {
     t.provider.base_url = "https://api.openai.com/v1";
     const body = try json.parse(a, try encode(a, t.selection(), t.request(try common.testMessages(a))));
     try std.testing.expectEqualStrings("none", json.str(body, "reasoning_effort"));
-    try std.testing.expectEqual(32000, json.int(body, "max_completion_tokens"));
+    try std.testing.expectEqual(64000, json.int(body, "max_completion_tokens"));
     try std.testing.expect(json.get(json.arr(body, "messages")[2], "reasoning_content") == null);
     for ([_][]const u8{ "https://api.openai.com", "HTTPS://API.OpenAI.com:443/v1" }) |u| try std.testing.expect(isOpenAi(u));
     for ([_][]const u8{ "http://api.openai.com/v1", "https://api.openai.com:8443", "https://api.openai.com.example/v1" }) |u| try std.testing.expect(!isOpenAi(u));

@@ -26,9 +26,13 @@ The matcher targets the destination model. Both events receive
 `to_model`. The model fields carry catalog display names, and matchers compare the
 same destination model value.
 
-Both events are notification-only: `deny`, `ask`, `block`, exit code 2,
-execution failures, and timeouts do not veto the model change. They never open
-a confirmation dialog or send a model-switch confirmation request to a host.
+A synchronous Pre hook can reject the change with `{"decision":"block","reason":"policy"}`,
+`decision: "deny"`, `hookSpecificOutput.permissionDecision: "deny"`, `continue: false`,
+or exit code 2. The previous model stays active and Post does not run.
+SDK `set_model` also rejects `hookSpecificOutput.permissionDecision: "ask"`
+because it cannot prompt for confirmation. Execution errors, timeouts and
+background results do not veto the change.
+Neither event opens a confirmation dialog.
 Pre output, including `hookSpecificOutput.additionalContext` and plain stdout,
 is not injected into model context. Neither event includes a switch-source field.
 SDK and remote clients keep the existing `set_model` request format; configuring
@@ -36,7 +40,7 @@ these hooks does not require additional request parameters.
 
 Execution uses the same sync/async mechanics as `PostToolUse`. By default,
 Pre is awaited before applying the change and Post is awaited after applying
-it. Ordinary hooks can delay completion, but cannot prevent the change.
+it. A rejected `set_model` returns the error code `MODEL_SWITCH_BLOCKED_BY_HOOK`.
 Hooks configured with `async: true` run in the background through the existing
 runner. Per-type timeout defaults and explicit `timeout` values are unchanged.
 `asyncRewake` retains the existing consumer-dependent behavior.
@@ -188,7 +192,7 @@ The hook script must `exit 2` (and write its diagnostic to `stderr` /
 | `StopFailure`   | Agent encounters fatal error and must stop (notification-only) |
 | `PreCompact`    | Before context compaction                                     |
 | `PostCompact`   | After context compaction                                      |
-| `PreModelSwitch` | Before an explicit session model change; notification only    |
+| `PreModelSwitch` | Before an explicit model change, can reject the switch      |
 | `PostModelSwitch` | After an explicit session model change; notification only    |
 
 `TeammateIdle` input includes `teammate_name` and `team_name`. Exit code 2

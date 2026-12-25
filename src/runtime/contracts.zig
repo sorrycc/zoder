@@ -351,6 +351,26 @@ pub const PermissionTarget = struct {
     no_suggestions: bool = false,
 };
 
+pub const SchemaPathSegment = union(enum) {
+    key: []const u8,
+    index: usize,
+};
+
+pub const SchemaIssue = struct {
+    keyword: enum { required, type, @"enum", additionalProperties, other },
+    path: []const SchemaPathSegment = &.{},
+    message: []const u8,
+    missing_property: ?[]const u8 = null,
+    expected_type: ?[]const u8 = null,
+    allowed_values: ?json.Value = null,
+};
+
+pub const ValidationDetail = struct {
+    message: []const u8,
+    issue: ?SchemaIssue = null,
+    required: []const []const u8 = &.{},
+};
+
 /// `permission_target` is required so that a new tool cannot forget it.
 pub const Tool = struct {
     ptr: *anyopaque,
@@ -366,6 +386,8 @@ pub const Tool = struct {
     title: ?[]const u8 = null,
     /// Longer results go to a file. In UTF-16 units.
     max_result_chars: u32 = 50_000,
+    /// Whether parameter validation errors use model-aligned formatting.
+    align_model_validation_errors: bool = true,
 
     pub const VTable = struct {
         /// Repairs the input before it is checked against the schema.
@@ -375,6 +397,9 @@ pub const Tool = struct {
         validate: *const fn (*anyopaque, *ToolCall) ?[]const u8,
         /// Optional replacement message when schema validation fails.
         steer: ?*const fn (*anyopaque, *const ToolCall) ?[]const u8 = null,
+        /// Optional model-facing formatter for validation failures. Returning null
+        /// falls back to `"Error: <display> tool parameter validation failed: ..."`.
+        format_validation_error: ?*const fn (*anyopaque, *const ToolCall, ValidationDetail) Allocator.Error!?[]const u8 = null,
         /// Like `validate`, for a call that is well-formed and still cannot
         /// run. The model gets the text as it is, and no hook hears of it.
         refuse: ?*const fn (*anyopaque, *ToolCall) ?[]const u8 = null,
@@ -399,6 +424,7 @@ pub const ToolCall = struct {
     /// Hooks and permission replies may replace it.
     input: json.Value,
     input_modified_by_hook: bool = false,
+    input_modified_by_permission: bool = false,
     /// True once an external approval surface (`can_use_tool`) approved this call.
     approved_by_host: bool = false,
     /// The assistant message that made the call.
@@ -436,6 +462,8 @@ pub const ToolResult = struct {
     content: json.Value,
     is_error: bool = false,
     hard_failure: bool = false,
+    /// Raw error message for PostToolUseFailure hooks when `content` is model-formatted.
+    error_message: ?[]const u8 = null,
     /// The frame field `tool_use_result`.
     structured: ?json.Value = null,
     /// Messages behind the result. The first `followup_shown` also appear in
@@ -445,6 +473,8 @@ pub const ToolResult = struct {
     query_overlay: ?QueryOverlay = null,
     /// An entry of `result.permission_denials`.
     denial: ?json.Value = null,
+    /// Optional `approval` metadata on tool_result `user` frame (`--include-hook-events`).
+    approval: ?json.Value = null,
     /// Ends the Turn after this batch, with this error.
     stop: ?[]const u8 = null,
     /// A hook wants no more model requests: ends the Turn after this batch, but
@@ -774,6 +804,16 @@ pub const HookOutcome = struct {
     goal_continuation: bool = false,
     hook_name: []const u8 = "",
     hook_command: []const u8 = "",
+    /// Visible formatted reason for `--include-hook-events` decision reporting.
+    display_reason: []const u8 = "",
+    /// Pre-formatted continuation text for Stop / SubagentStop.
+    stop_inject: []const u8 = "",
+    /// True when Stop / SubagentStop should continue (blocking decision or additionalContext).
+    stop_continue: bool = false,
+    /// SessionStart `hookSpecificOutput.initialUserMessage` (last completed non-blank).
+    initial_user_message: []const u8 = "",
+    /// True when winning decision's output had `suppressOutput: true`.
+    suppress_output: bool = false,
     stop: bool = false,
     stop_reason: []const u8 = "",
     /// Set when an unsupported `type: "agent"` hook failed closed.
@@ -976,6 +1016,9 @@ pub const TurnResult = struct {
     origin: ?InputKind = null,
     /// Shown instead of `usage`, even where token counts are hidden.
     shown_usage: ?types.Usage = null,
+    /// Optional hook decision metadata on `result` frames (`--include-hook-events`).
+    hook_event: ?[]const u8 = null,
+    display_reason: ?[]const u8 = null,
 };
 /// Main thread, exactly once. The result is valid only during the call.
 pub const TurnDone = struct {
@@ -989,7 +1032,7 @@ pub const Frame = union(enum) {
     /// An assistant message made up by the client.
     synthetic: []const u8,
     user: User,
-    user_replay: struct { content: json.Value, uuid: Uuid, timestamp: ?[]const u8 = null },
+    user_replay: struct { content: json.Value, uuid: []const u8, timestamp: ?[]const u8 = null },
     stream_event: struct { event: types.Event, request_id: []const u8 },
     api_retry: RetryInfo,
     /// Emitted by the session layer only.
@@ -1021,6 +1064,11 @@ pub const Frame = union(enum) {
         replay: bool = false,
         /// Why a call did not run, such as "permission-rule".
         denial_kind: ?[]const u8 = null,
+        /// Optional hook decision metadata (`--include-hook-events`).
+        hook_event: ?[]const u8 = null,
+        display_reason: ?[]const u8 = null,
+        /// Optional tool approval metadata on tool_result user frames (`--include-hook-events`).
+        approval: ?json.Value = null,
     };
 };
 

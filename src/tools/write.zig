@@ -8,6 +8,7 @@ const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const notebook = @import("notebook.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
@@ -15,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .preflight = preflight,
     .permission_target = permissionTarget,
     .run = run,
@@ -35,6 +37,11 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
     host.pinPath(call, "file_path");
     return null;
+}
+
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(call.arena, "Write", call.input, detail);
+    return try model_errors.toolUseError(call.arena, detail.message);
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -91,15 +98,26 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     const facts = try paths.resolve(a, io, s.path);
     const real = facts.real orelse {
         const r = text_file.resolveReason(facts.resolve_err);
-        return .{ .problem = try Host.failed(a, true, "Error accessing path properties for validation: {s}. Reason: {s}: {s}, stat '{s}'", .{ s.path, r.code, r.message, s.path }) };
+        const reason = try std.fmt.allocPrint(a, "{s}: {s}, stat '{s}'", .{ r.code, r.message, s.path });
+        const raw = try std.fmt.allocPrint(a, "Error accessing path properties for validation: {s}. Reason: {s}", .{ s.path, reason });
+        return .{ .problem = try model_errors.xmlFailure(a, try std.fmt.allocPrint(a, "Error calling tool (Write): {s}", .{reason}), raw, true) };
     };
     const answer = try s.access.read(a, facts);
     if (answer == .denied) return .{ .problem = Host.failure(a, "Read permission denied for this file.", true) };
     const old = text_file.read(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.NotFound => .{ .ready = .{ .old = null, .real = real } },
-        error.IsDirectory => .{ .problem = try Host.failed(a, true, "Path is a directory, not a file: {s}", .{s.path}) },
-        error.NotDirectory => .{ .problem = try Host.failed(a, true, "Error accessing path properties for validation: {s}. Reason: ENOTDIR: not a directory, stat '{s}'", .{ s.path, s.path }) },
+        error.IsDirectory => .{ .problem = try model_errors.xmlFailure(
+            a,
+            try std.fmt.allocPrint(a, "{s} is a directory, not a file. To create a file inside it, include the file name in file_path.", .{s.path}),
+            try std.fmt.allocPrint(a, "Path is a directory, not a file: {s}", .{s.path}),
+            true,
+        ) },
+        error.NotDirectory => blk: {
+            const reason = try std.fmt.allocPrint(a, "ENOTDIR: not a directory, stat '{s}'", .{s.path});
+            const raw = try std.fmt.allocPrint(a, "Error accessing path properties for validation: {s}. Reason: {s}", .{ s.path, reason });
+            break :blk .{ .problem = try model_errors.xmlFailure(a, try std.fmt.allocPrint(a, "Error calling tool (Write): {s}", .{reason}), raw, true) };
+        },
         error.AccessDenied => .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}': EACCES: permission denied, open '{s}' (EACCES)", .{ s.path, s.path }) },
         error.NotRegular => .{ .problem = try Host.failed(a, true, "Path is not a regular file: {s}", .{s.path}) },
         error.TooLarge, error.Failed => .{ .problem = try Host.failed(a, true, "Error checking existing file '{s}'", .{s.path}) },
@@ -118,9 +136,9 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
         const same = if (last) |l| l.full and std.mem.eql(u8, &l.hash, &text_file.hash(old.content)) else false;
         const is_ipynb = notebook.isExtension(std.fs.path.extension(s.path));
         if (!same and !(last == null and answer == .automatic and !is_ipynb)) return .{ .problem = if (unread)
-            Host.failure(a, "File has not been read yet. Read it first before writing to it.", true)
+            try model_errors.xmlFailure(a, "File has not been read yet. Read it first before writing to it.", null, true)
         else
-            Host.failure(a, "File has been modified since it was last read. Read it again before attempting to write it.", false) };
+            try model_errors.xmlFailure(a, model_errors.stale_file_message, "File has been modified since it was last read. Read it again before attempting to write it.", false) };
     }
     return .{ .ready = .{ .old = old, .real = real } };
 }
@@ -142,10 +160,11 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     defer s.host.write_lock.unlock(io);
     // The link may point somewhere else than when the user agreed.
     const now = (try paths.resolve(a, io, s.path)).real orelse "";
-    if (!std.mem.eql(u8, now, ready.real)) return Host.failure(a, "File has been modified since it was last read. Read it again before attempting to write it.", false);
+    if (!std.mem.eql(u8, now, ready.real)) return try model_errors.xmlFailure(a, model_errors.stale_file_message, "File has been modified since it was last read. Read it again before attempting to write it.", false);
     const mtime = text_file.replace(a, io, ready.real, data, ready.old) catch |e| {
         const message = try text_file.describeWrite(a, s.path, e);
-        return Host.failure(a, message, e != error.Changed);
+        if (e == error.Changed) return try model_errors.xmlFailure(a, model_errors.stale_file_message, message, false);
+        return Host.failure(a, message, true);
     };
     const by_hook = s.call.input_modified_by_hook;
     s.written = .{ .hash = text_file.hash(content), .mtime_ms = mtime, .full = true, .not_in_context = by_hook };
@@ -220,7 +239,7 @@ test "write: existing .ipynb requires prior read even when auto-allowed" {
     s = state(&host, &call);
     const stale = (try checkOnly(&s, a)).?;
     try std.testing.expect(stale.is_error);
-    try std.testing.expect(std.mem.find(u8, stale.content.string, "File has been modified since it was last read") != null);
+    try std.testing.expect(std.mem.find(u8, stale.content.string, model_errors.stale_file_message) != null);
 
     // 34-Chinese-char and 255-byte ASCII filenames succeed end-to-end through Write without leftover temp files.
     const repeat = @import("../test_util.zig").repeat;

@@ -102,11 +102,29 @@ pub fn projectMessages(a: Allocator, messages: []const types.Message, startup: S
     }
 
     var out_blocks: std.ArrayList(types.Block) = .empty;
+    var hoisted_hooks: std.ArrayList(types.Block) = .empty;
     var stripped = false;
     var i: usize = 0;
 
     if (env_idx) |e_idx| {
-        try out_blocks.appendSlice(a, blocks[0 .. e_idx + 1]);
+        // Hoist any complete SessionStart hook reminders that landed after the summary
+        // in the leading pre-assistant user message back to tier 0 (before `# Environment`),
+        // matching QC `LEADING_PRE_PREFIX_TIERS` in `reorderLeadingSegmentForAPI`.
+        // Never hoist the final trailing block if it is the human prompt itself.
+        const hoist_end = if (blocks.len > e_idx + 1) blocks.len - 1 else blocks.len;
+        var k: usize = e_idx + 1;
+        while (k < hoist_end) : (k += 1) {
+            if (blocks[k] == .text and isLeadingHookBlock(blocks[k].text.text)) {
+                var text = blocks[k].text.text;
+                while (std.mem.endsWith(u8, text, "\n\n")) text = text[0 .. text.len - 1];
+                try hoisted_hooks.append(a, .{ .text = .{ .text = text } });
+                stripped = true;
+            }
+        }
+        // Preserve existing tier-0 blocks before `# Environment`, then append newly hoisted ones.
+        try out_blocks.appendSlice(a, blocks[0..e_idx]);
+        try out_blocks.appendSlice(a, hoisted_hooks.items);
+        try out_blocks.append(a, blocks[e_idx]);
         i = e_idx + 1;
         while (i < blocks.len and blocks[i] == .text and isPrePrefixAfterEnvironment(blocks[i].text.text)) : (i += 1) {
             try out_blocks.append(a, blocks[i]);
@@ -125,11 +143,21 @@ pub fn projectMessages(a: Allocator, messages: []const types.Message, startup: S
 
     if (startup.instructions) |text| try out_blocks.append(a, .{ .text = .{ .text = text } });
     if (startup.model_decision_rules) |text| try out_blocks.append(a, .{ .text = .{ .text = text } });
-    try out_blocks.appendSlice(a, blocks[i..]);
+    const skip_limit = if (env_idx != null and blocks.len > 0) blocks.len - 1 else blocks.len;
+    for (blocks[i..], i..) |b, idx| {
+        if (hoisted_hooks.items.len > 0 and idx < skip_limit and b == .text and isLeadingHookBlock(b.text.text)) continue;
+        try out_blocks.append(a, b);
+    }
 
     const out = try a.dupe(types.Message, messages);
     out[0].blocks = out_blocks.items;
     return out;
+}
+
+fn isLeadingHookBlock(text: []const u8) bool {
+    if (!std.mem.startsWith(u8, text, "<system-reminder>\nSessionStart")) return false;
+    const trimmed = std.mem.trimEnd(u8, text, "\r\n");
+    return std.mem.endsWith(u8, trimmed, "</system-reminder>");
 }
 
 const Tier = enum {

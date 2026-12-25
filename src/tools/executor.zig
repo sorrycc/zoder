@@ -15,8 +15,11 @@ const Engine = @import("../permission/Engine.zig");
 const update_json = @import("../permission/update_json.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const schema = @import("schema.zig");
+const model_errors = @import("model_errors.zig");
 const spill = @import("spill.zig");
 const text_file = @import("text_file.zig");
+const hook_merge = @import("../hooks/merge.zig");
+const hook_output = @import("../hooks/output.zig");
 const Allocator = std.mem.Allocator;
 
 pub const canceled_text = "[Request interrupted by user for tool use]";
@@ -49,6 +52,8 @@ pub const Executor = struct {
     repeats: u32 = 0,
     /// Calls whose question is open.
     asking: ?*CallRun = null,
+    /// Emit `hook_event`, `display_reason`, and `approval` on permission/tool frames.
+    include_hook_events: bool = false,
 
     /// The rules or the mode changed: open questions may have an answer now.
     pub fn reconsider(e: *Executor) void {
@@ -208,6 +213,10 @@ const CallRun = struct {
     approved: bool = false,
     /// The approval came through the asker, which must still be there.
     by_asker: bool = false,
+    /// Who answered PermissionRequest / ask prompt (for `approval` frame field).
+    approval_source: enum { none, hook, host } = .none,
+    /// Optional `approval` metadata to emit on the tool_result `user` frame.
+    approval: ?json.Value = null,
     /// The question is open; an answer after that is ignored.
     asked: bool = false,
     next_asking: ?*CallRun = null,
@@ -236,7 +245,7 @@ const CallRun = struct {
         if (call.cancel.requested() or x.run.stopped) return x.fail(canceled_text);
         if (x.repeated()) return x.stopTurn();
         x.tool = x.run.findTool(call.name) orelse return x.notFound();
-        if (x.problem()) |p| return x.failError(p);
+        if (x.problem()) |p| return x.failProblem(p);
         const h = x.run.e.hooks;
         h.fire(h.ptr, call.scope, .PreToolUse, x.hookInput(.{}), .{ .ctx = x, .func = afterPreHook });
     }
@@ -251,18 +260,55 @@ const CallRun = struct {
         return v;
     }
 
+    const Problem = union(enum) {
+        prefixed: []const u8,
+        raw: []const u8,
+    };
+
     /// What is wrong with the input, ready to show.
-    fn problem(x: *CallRun) ?[]const u8 {
+    fn problem(x: *CallRun) ?Problem {
         const tool = x.tool.?;
         const call = x.call;
-        if (Aggregator.toolInputProblem(call.input)) |p| return p;
+        if (Aggregator.toolInputProblem(call.input)) |p| return .{ .prefixed = p };
         if (tool.vtable.normalize) |f| f(tool.ptr, call);
-        const schema_err = schema.validate(call.arena, tool.validation_schema orelse tool.spec.input_schema, &call.input) catch return "Out of memory";
-        const text = (if (schema_err) |se| (if (tool.vtable.steer) |sf| sf(tool.ptr, call) orelse se else se) else null) orelse
-            tool.vtable.validate(tool.ptr, call) orelse return if (tool.vtable.refuse) |f| f(tool.ptr, call) else null;
+        const active_schema = tool.validation_schema orelse tool.spec.input_schema;
+        const schema_issue = schema.validateDetailed(call.arena, active_schema, &call.input) catch return .{ .prefixed = "Out of memory" };
+        const text = (if (schema_issue) |se| (if (tool.vtable.steer) |sf| sf(tool.ptr, call) orelse se.message else se.message) else null) orelse
+            tool.vtable.validate(tool.ptr, call) orelse {
+            if (tool.vtable.refuse) |f| {
+                if (f(tool.ptr, call)) |refusal| {
+                    if (std.mem.startsWith(u8, refusal, "\x00")) return .{ .raw = refusal[1..] };
+                    return .{ .prefixed = refusal };
+                }
+            }
+            return null;
+        };
+        if (tool.align_model_validation_errors) {
+            const detail: c.ValidationDetail = .{
+                .message = text,
+                .issue = schema_issue,
+                .required = schema.requiredKeys(call.arena, active_schema) catch &.{},
+            };
+            const formatted = if (tool.vtable.format_validation_error) |fmt_fn|
+                fmt_fn(tool.ptr, call, detail) catch null
+            else
+                model_errors.formatSchemaValidationError(call.arena, tool.spec.name, call.input, detail) catch null;
+            if (formatted) |m| return .{ .raw = m };
+        }
         // QC shows these tools under other names.
         const name = displayNameForValidation(tool);
-        return std.fmt.allocPrint(call.arena, "{s} tool parameter validation failed: {s}", .{ name, text }) catch text;
+        return .{ .prefixed = std.fmt.allocPrint(call.arena, "{s} tool parameter validation failed: {s}", .{ name, text }) catch text };
+    }
+
+    fn failProblem(x: *CallRun, p: Problem) void {
+        switch (p) {
+            .prefixed => |text| x.failError(text),
+            .raw => |text| x.finish(.{
+                .content = .{ .string = text },
+                .is_error = true,
+                .structured = softFailure(x.call.arena),
+            }),
+        }
     }
 
     fn displayNameForValidation(tool: *const c.Tool) []const u8 {
@@ -316,7 +362,13 @@ const CallRun = struct {
                 std.fmt.allocPrint(x.call.arena, "Agent execution stopped by hook: {s}", .{if (o.stop_reason.len > 0) o.stop_reason else if (o.reason.len > 0) o.reason else "No reason provided"})
             else
                 o.blockedBy(x.call.arena)) catch return x.fail("Out of memory");
-            return x.denied(reason, null, reason, null, null);
+            const e = x.run.e;
+            const hook_event: ?[]const u8 = if (e.include_hook_events) "PreToolUse" else null;
+            const display_reason: ?[]const u8 = if (e.include_hook_events and o.display_reason.len > 0)
+                (x.call.arena.dupe(u8, o.display_reason) catch null)
+            else
+                null;
+            return x.deniedWithHook(reason, null, reason, null, null, hook_event, display_reason);
         }
         x.remind(o) catch return x.fail("Out of memory");
         x.verdict = switch (o.decision) {
@@ -327,7 +379,7 @@ const CallRun = struct {
         if (o.updated_input) |v| {
             x.replaceInput(v) catch return x.fail("Out of memory");
             x.call.input_modified_by_hook = true;
-            if (x.problem()) |p| return x.failError(p);
+            if (x.problem()) |p| return x.failProblem(p);
         }
         x.preflight();
     }
@@ -390,11 +442,23 @@ const CallRun = struct {
         if (x.call.cancel.requested()) return x.fail(canceled_text);
         switch (o.decision) {
             .allow => {
+                x.approval_source = .hook;
                 x.applyUpdates(o.permission.updates) catch return x.fail("Out of memory");
                 return x.approve(o.updated_input, true);
             },
             .deny => {
                 const reason = x.call.arena.dupe(u8, o.reason) catch return x.fail("Out of memory");
+                if (x.run.e.include_hook_events) {
+                    const dr: ?[]const u8 = if (!o.suppress_output)
+                        (hook_output.formatDecisionReason(x.call.arena, reason) catch null)
+                    else
+                        null;
+                    x.approval = json.object(x.call.arena, .{
+                        .decision = "deny",
+                        .source = "hook",
+                        .display_reason = dr,
+                    }) catch null;
+                }
                 if (o.permission.interrupt) x.interrupt(reason);
                 return x.denied(reason, "hook", reason, "permission-rule", null);
             },
@@ -492,10 +556,17 @@ const CallRun = struct {
             .withdrawn => x.failError(withdrawn_text),
             .deny => |d| {
                 const message = x.call.arena.dupe(u8, d.message) catch return x.fail("Out of memory");
+                if (x.run.e.include_hook_events) {
+                    x.approval = json.object(x.call.arena, .{
+                        .decision = "deny",
+                        .source = "host",
+                    }) catch null;
+                }
                 if (d.interrupt) x.interrupt(message);
                 x.denied(message, x.pending.ask.reason.wireName(), message, "user-rejected", null);
             },
             .allow => |a| {
+                x.approval_source = .host;
                 x.applyUpdates(a.updates) catch return x.fail("Out of memory");
                 x.by_asker = true;
                 x.approve(a.updated_input, false);
@@ -509,8 +580,9 @@ const CallRun = struct {
         if (!by_hook) x.call.approved_by_host = true;
         const v = updated orelse return x.authorize();
         x.replaceInput(v) catch return x.fail("Out of memory");
+        x.call.input_modified_by_permission = true;
         if (by_hook) x.call.input_modified_by_hook = true;
-        if (x.problem()) |p| return x.failError(p);
+        if (x.problem()) |p| return x.failProblem(p);
         x.preflight();
     }
 
@@ -519,12 +591,29 @@ const CallRun = struct {
         if (x.call.cancel.requested()) return x.fail(canceled_text);
         // Without the channel nobody stands behind the approval any more.
         if (x.by_asker and x.run.e.asker == null) return x.failError(withdrawn_text);
-        if (d.* == .deny) return x.denyFor(d.deny);
+        if (d.* == .deny) {
+            if (x.run.e.include_hook_events and x.approval_source != .none) {
+                const dr = hook_output.formatDecisionReason(x.call.arena, d.deny.message) catch null;
+                x.approval = json.object(x.call.arena, .{
+                    .decision = "deny",
+                    .source = "recheck",
+                    .approved_by = @as([]const u8, if (x.approval_source == .hook) "hook" else "host"),
+                    .display_reason = dr,
+                }) catch null;
+            }
+            return x.denyFor(d.deny);
+        }
         if (x.run.e.engine) |engine| if (engine.changes != x.changes) {
             x.rechecks += 1;
             if (x.rechecks >= max_rechecks) return x.denied(unstable_text, "other", unstable_text, null, null);
             return x.authorize();
         };
+        if (x.run.e.include_hook_events and x.approval_source != .none) {
+            x.approval = json.object(x.call.arena, .{
+                .decision = "allow",
+                .source = @as([]const u8, if (x.approval_source == .hook) "hook" else "host"),
+            }) catch null;
+        }
         x.execute();
     }
 
@@ -536,6 +625,10 @@ const CallRun = struct {
     /// Reports a refused call to the model, the frame stream and `result`.
     /// Without a type, the message is all there is to say.
     fn denied(x: *CallRun, message: []const u8, reason_type: ?[]const u8, why: []const u8, kind: ?[]const u8, stop: ?[]const u8) void {
+        x.deniedWithHook(message, reason_type, why, kind, stop, null, null);
+    }
+
+    fn deniedWithHook(x: *CallRun, message: []const u8, reason_type: ?[]const u8, why: []const u8, kind: ?[]const u8, stop: ?[]const u8, hook_event: ?[]const u8, display_reason: ?[]const u8) void {
         const a = x.call.arena;
         const e = x.run.e;
         const reason: ?[]const u8 = if (reason_type != null) why else null;
@@ -558,6 +651,8 @@ const CallRun = struct {
             .decision_reason_type = reason_type,
             .decision_reason = reason,
             .tool_denial_kind = kind,
+            .hook_event = hook_event,
+            .display_reason = display_reason,
         })) |frame| out.emit(out.ptr, x.call.scope, .{ .system = frame }) else |_| {};
         x.finish(.{
             .content = .{ .string = std.fmt.allocPrint(a, "Error: {s}", .{message}) catch message },
@@ -610,10 +705,14 @@ const CallRun = struct {
         const h = x.run.e.hooks;
         const event: c.HookEvent = if (x.result.is_error) .PostToolUseFailure else .PostToolUse;
         const kind = json.str(x.result.structured orelse .null, "errorType");
-        const text = if (x.result.is_error) types.resultText(x.call.arena, x.result.content, "\n") catch "" else "";
+        const raw_err_full = x.result.error_message orelse blk: {
+            const text = if (x.result.is_error) types.resultText(x.call.arena, x.result.content, "\n") catch "" else "";
+            break :blk if (std.mem.startsWith(u8, text, "Error: ")) text["Error: ".len..] else text;
+        };
+        const raw_err = if (x.result.is_error) (hook_merge.truncateFailureInput(x.call.arena, raw_err_full) catch raw_err_full) else raw_err_full;
         const payload = if (x.result.is_error)
             x.hookInput(.{
-                .@"error" = if (std.mem.startsWith(u8, text, "Error: ")) text["Error: ".len..] else text,
+                .@"error" = raw_err,
                 .error_type = @as(?[]const u8, if (kind.len > 0) kind else null),
             })
         else
@@ -626,6 +725,7 @@ const CallRun = struct {
         const a = x.call.arena;
         x.result = r.*;
         x.result.content = try json.clone(a, r.content);
+        if (r.error_message) |m| x.result.error_message = try a.dupe(u8, m);
         if (r.structured) |v| x.result.structured = try json.clone(a, v);
         if (r.followup.len > 0) {
             const messages = try a.alloc(types.Message, r.followup.len);
@@ -857,6 +957,7 @@ const CallRun = struct {
         };
         var final = result;
         final.hook_stop = x.hook_stop;
+        if (x.approval) |ap| final.approval = ap;
         if (x.reminders.items.len > 0 and !x.call.cancel.requested()) final.followup = x.withReminders(result.followup) catch result.followup;
         x.run.batch.results[x.index] = final;
         if (!x.begun) {

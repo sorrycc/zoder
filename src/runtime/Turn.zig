@@ -46,6 +46,8 @@ pub const Options = struct {
     max_goal_continuations: u32 = default_max_goal_continuations,
     /// Called when the safety ceiling halts a runaway goal loop.
     on_goal_cap: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque) void } = null,
+    /// Emit `hook_event` / `display_reason` on Stop continuation and result frames.
+    include_hook_events: bool = false,
 };
 
 pub const malformed_retry_disable_env = "QODER_DISABLE_MALFORMED_TOOL_USE_RETRY";
@@ -514,12 +516,27 @@ fn fireStop(t: *Turn, comptime next: AfterHook) void {
 
 fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
     const reason = t.last_stop;
+    const is_main = t.scope.agent_id == null;
+    const emit_hook_meta = is_main and t.opts.include_hook_events;
     if (o.unsupported_agent and !t.canceled()) {
         const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by headless qodercli yet.");
         return t.fail(.{ .kind = .unknown, .message = msg });
     }
-    if (o.stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .terminal = "hook_stopped" });
-    if (o.decision != .deny or t.canceled()) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason });
+    if (o.stop) {
+        const dr: ?[]const u8 = if (emit_hook_meta and o.display_reason.len > 0)
+            try t.arena.allocator().dupe(u8, o.display_reason)
+        else
+            null;
+        return t.finish(.{
+            .outcome = .end_turn,
+            .stop_reason = reason,
+            .terminal = "hook_stopped",
+            .hook_event = if (emit_hook_meta) "Stop" else null,
+            .display_reason = dr,
+        });
+    }
+    const should_continue = o.stop_continue or o.decision == .deny;
+    if (!should_continue or t.canceled()) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason });
     if (o.goal_continuation) {
         if (t.goal_continuations >= t.opts.max_goal_continuations) {
             if (t.opts.on_goal_cap) |cb| cb.func(cb.ptr);
@@ -531,8 +548,17 @@ fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
         t.user_stop_continuations += 1;
     }
     t.continuations += 1;
-    const inject = if (o.model_injection.len > 0) o.model_injection else if (o.reason.len > 0) o.reason else "A Stop hook asked to continue.";
-    try t.addSyntheticUser(inject, true);
+    const inject = if (o.stop_inject.len > 0)
+        o.stop_inject
+    else if (o.model_injection.len > 0)
+        o.model_injection
+    else if (o.reason.len > 0)
+        o.reason
+    else
+        "A Stop hook asked to continue.";
+    const hook_event: ?[]const u8 = if (emit_hook_meta) "Stop" else null;
+    const display_reason: ?[]const u8 = if (emit_hook_meta and o.decision == .deny and o.display_reason.len > 0) o.display_reason else null;
+    try t.addSyntheticUserMeta(inject, true, hook_event, display_reason);
     t.goto(prepare);
 }
 
@@ -583,8 +609,19 @@ fn outputLimitPrompt(a: Allocator, r: *const types.Response) error{OutOfMemory}!
 }
 
 fn addSyntheticUser(t: *Turn, text: []const u8, visible: bool) error{OutOfMemory}!void {
+    return t.addSyntheticUserMeta(text, visible, null, null);
+}
+
+fn addSyntheticUserMeta(t: *Turn, text: []const u8, visible: bool, hook_event: ?[]const u8, display_reason: ?[]const u8) error{OutOfMemory}!void {
     const block: Block = .{ .text = .{ .text = text } };
-    if (visible) t.emit(.{ .user = .{ .block = block, .uuid = ids.newUuid(t.rt.io), .timestamp_ms = nowMs(t), .synthetic = true } });
+    if (visible) t.emit(.{ .user = .{
+        .block = block,
+        .uuid = ids.newUuid(t.rt.io),
+        .timestamp_ms = nowMs(t),
+        .synthetic = true,
+        .hook_event = hook_event,
+        .display_reason = display_reason,
+    } });
     try t.append(.{ .role = .user, .blocks = &.{block} }, .{ .synthetic = true });
 }
 
@@ -831,6 +868,7 @@ fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) 
     for (blocks, 0..) |b, i| {
         const result = if (results) |rs| rs[i] else null;
         const structured = if (result) |r| r.structured else null;
+        const approval = if (result) |r| r.approval else null;
         const kind = if (result) |r| (if (r.denial) |d| json.str(d, "tool_denial_kind") else "") else "";
         t.emit(.{ .user = .{
             .denial_kind = if (kind.len > 0) kind else null,
@@ -838,6 +876,7 @@ fn addResults(t: *Turn, blocks: []const Block, results: ?[]const ?c.ToolResult) 
             .uuid = if (blocks.len > 1) ids.derive(uuid, @intCast(i)) else uuid,
             .timestamp_ms = nowMs(t),
             .structured = structured,
+            .approval = approval,
         } });
     }
     if (results) |rs| for (rs) |result| if (result) |r| for (r.followup[0..r.followup_shown]) |m| for (m.blocks) |x| t.emit(.{ .user = .{

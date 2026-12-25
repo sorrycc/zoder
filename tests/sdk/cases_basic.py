@@ -279,15 +279,17 @@ def test_reader_leaves(model):
 
 
 def test_scripts_keep_the_plain_session(model):
-    """Without an SDK, lines run one by one and control lines are ignored."""
+    """Without an SDK, headless stream-json handles its 4 control subtypes and rejects initialize."""
     with Session(model, [text("one"), text("two")], sdk=False) as s:
         s.send({"type": "control_request", "request_id": "1", "request": {"subtype": "initialize"}})
         s.user("a")
         s.user("b")
         s.end()
         s.exit(0)
-        equal([f["type"] for f in s.frames if f.get("subtype") != "hook_diagnostics"], ["system", "assistant", "result"] * 2)
-        equal(s.frames[0]["capabilities"], [])
+        equal([f["type"] for f in s.frames if f.get("subtype") != "hook_diagnostics"], ["control_response"] + ["system", "assistant", "result"] * 2)
+        equal(s.frames[0]["response"]["error_code"], "unsupported_request")
+        init_frame = next(f for f in s.frames if f.get("subtype") == "init")
+        equal(init_frame["capabilities"], ["interrupt_receipt_v1", "interrupt_cancel_queued_v1"])
 
 
 def test_commands_do_not_see_account_credentials(model):

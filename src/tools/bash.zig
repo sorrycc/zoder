@@ -5,7 +5,9 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const ids = @import("../base/ids.zig");
 const util = @import("../base/util.zig");
+const child = @import("../base/child.zig");
 const env_mod = @import("../base/env.zig");
 const shell_prefix = @import("../base/shell_prefix.zig");
 const c = @import("../runtime/contracts.zig");
@@ -15,6 +17,7 @@ const analyze = @import("../permission/shell/analyze.zig");
 const readonly = @import("../permission/shell/readonly.zig");
 const danger = @import("../permission/shell/danger.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const spill = @import("spill.zig");
 const Process = @import("shell/process.zig");
 const Allocator = std.mem.Allocator;
@@ -22,7 +25,11 @@ const Io = std.Io;
 
 const default_timeout_ms = 120_000;
 const max_timeout_ms = 600_000;
+const single_shot_background_timeout_ms = 600_000;
+const default_background_timeout_ms = 1_800_000;
 const max_background_timeout_ms = 7_200_000;
+/// Node setTimeout overflows above 2^31 - 1; 0 disables the timer.
+const max_timer_ms: u64 = 2_147_483_647;
 const max_background = 64;
 const long_sleep_seconds = 25;
 const inline_bytes = 30_000;
@@ -32,26 +39,99 @@ const omitted_mark = "\n… middle omitted …\n";
 const preview_chars = (2000 - 20) / 2;
 const tail_preview_bytes = 4096;
 
+pub const Timeouts = struct {
+    fg_default_ms: u64,
+    fg_max_ms: u64,
+    bg_default_ms: u64,
+    bg_max_ms: u64,
+};
+
+fn envPositiveIntMs(env: *const std.process.Environ.Map, name: []const u8) ?u64 {
+    const raw = std.mem.trim(u8, util.getenv(env, name), " \t\r\n");
+    if (raw.len == 0) return null;
+    const f = std.fmt.parseFloat(f64, raw) catch return null;
+    if (!std.math.isFinite(f)) return null;
+    const floored = @floor(f);
+    if (!(floored >= 1.0 and floored <= @as(f64, @floatFromInt(max_timer_ms)))) return null;
+    return @intFromFloat(floored);
+}
+
+pub fn resolveTimeouts(env: *const std.process.Environ.Map, single_shot_print: bool) Timeouts {
+    const fg_default = envPositiveIntMs(env, "QODER_BASH_DEFAULT_TIMEOUT_MS") orelse default_timeout_ms;
+    const fg_max = @max(envPositiveIntMs(env, "QODER_BASH_MAX_TIMEOUT_MS") orelse max_timeout_ms, fg_default);
+    const bg_max = @max(max_background_timeout_ms, fg_max);
+    const mode_default: u64 = if (single_shot_print) single_shot_background_timeout_ms else default_background_timeout_ms;
+    const bg_env = envPositiveIntMs(env, "QODER_BASH_DEFAULT_BACKGROUND_TIMEOUT_MS") orelse 0;
+    const bg_default = @min(@max(@max(mode_default, fg_default), bg_env), bg_max);
+    return .{
+        .fg_default_ms = fg_default,
+        .fg_max_ms = fg_max,
+        .bg_default_ms = bg_default,
+        .bg_max_ms = bg_max,
+    };
+}
+
+const LoginPathCache = struct {
+    shell_env: []const u8,
+    home_env: []const u8,
+    path_env: ?[]const u8,
+    captured: []const u8,
+};
+
 pub const Bash = struct {
     host: *Host,
     tasks: *Tasks,
     /// How child processes see the environment.
     env: env_mod.Options = .{},
-    /// How long a command may run in the background by default.
-    background_timeout_ms: u64 = 600_000,
+    /// Single-shot `-p` text mode uses a 10m background default; stream-json/SDK uses 30m.
+    single_shot_print: bool = true,
     /// Terminate a command whose output file exceeds this size.
     max_output_bytes: u64 = Process.default_max_output_bytes,
     /// What hooks want each command to have in its environment, as a script.
     session_env: ?struct { ctx: *anyopaque, script: *const fn (*anyopaque, session_id: []const u8) ?[]const u8 } = null,
+    /// Session-lived arena set by `tool()`, used to cache the login-shell PATH.
+    tool_arena: ?Allocator = null,
+    login_cache: ?LoginPathCache = null,
+
+    pub fn timeouts(b: *const Bash) Timeouts {
+        return resolveTimeouts(b.host.rt.env, b.single_shot_print);
+    }
 
     pub fn tool(b: *Bash, arena: Allocator) Allocator.Error!c.Tool {
-        return .{ .ptr = b, .spec = try Host.spec(arena, "Bash"), .vtable = &vtable };
+        b.tool_arena = arena;
+        var s = try Host.spec(arena, "Bash");
+        const t = b.timeouts();
+        const default_fg_changed = t.fg_default_ms != default_timeout_ms or t.fg_max_ms != max_timeout_ms;
+        const default_bg_changed = t.bg_default_ms != single_shot_background_timeout_ms or t.bg_max_ms != max_background_timeout_ms;
+        if (default_fg_changed or default_bg_changed) {
+            const fg_pair = try std.fmt.allocPrint(arena, "(default {d}, max {d})", .{ t.fg_default_ms, t.fg_max_ms });
+            const fg_param = try std.fmt.allocPrint(arena, "(foreground default {d}, max {d})", .{ t.fg_default_ms, t.fg_max_ms });
+            const bg_pair = try std.fmt.allocPrint(arena, "(default {d}, max {d})", .{ t.bg_default_ms, t.bg_max_ms });
+            // Replace background first so a custom fg_pair equal to "(default 600000, max 7200000)" cannot be overwritten.
+            if (default_bg_changed) s.description = try util.replaceAll(arena, s.description, "(default 600000, max 7200000)", bg_pair);
+            if (default_fg_changed) s.description = try util.replaceAll(arena, s.description, "(default 120000, max 600000)", fg_pair);
+            var schema_copy = try json.clone(arena, s.input_schema);
+            if (schema_copy == .object) if (schema_copy.object.getPtr("properties")) |props| if (props.* == .object) {
+                if (default_bg_changed) if (props.object.getPtr("run_in_background")) |rib| if (rib.* == .object) if (rib.object.getPtr("description")) |d| if (d.* == .string) {
+                    d.* = .{ .string = try util.replaceAll(arena, d.string, "(default 600000, max 7200000)", bg_pair) };
+                };
+                if (props.object.getPtr("timeout")) |to| if (to.* == .object) if (to.object.getPtr("description")) |d| if (d.* == .string) {
+                    var desc = d.string;
+                    if (default_bg_changed) desc = try util.replaceAll(arena, desc, "(default 600000, max 7200000)", bg_pair);
+                    if (default_fg_changed) desc = try util.replaceAll(arena, desc, "(foreground default 120000, max 600000)", fg_param);
+                    d.* = .{ .string = desc };
+                };
+            };
+            s.input_schema = schema_copy;
+        }
+        return .{ .ptr = b, .spec = s, .vtable = &vtable };
     }
 };
 
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .preflight = preflight,
     .permission_target = permissionTarget,
     .run = run,
@@ -70,6 +150,11 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     return null;
 }
 
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(call.arena, "Bash", call.input, detail);
+    return try model_errors.toolUseError(call.arena, detail.message);
+}
+
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
     return .{ .tool = "Bash", .kind = .{ .shell = .{ .command = json.str(call.input, "command"), .cwd = call.scope.cwd } } };
 }
@@ -77,7 +162,7 @@ fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
 fn preflight(_: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const rt = call.scope.rt;
     const message = blockedSleep(call.arena, json.str(call.input, "command"), call.scope.tools.contains("Monitor")) catch null;
-    if (message == null or json.boolean(call.input, "run_in_background") or timeout(call.input, false) < long_sleep_seconds * 1000) return cont.func(cont.ctx, rt, null);
+    if (message == null or json.boolean(call.input, "run_in_background")) return cont.func(cont.ctx, rt, null);
     cont.func(cont.ctx, rt, &.{
         .content = .{ .string = message.? },
         .is_error = true,
@@ -135,15 +220,15 @@ fn blockedSleep(a: Allocator, command: []const u8, has_monitor: bool) Allocator.
     return out.items;
 }
 
-fn timeout(input: json.Value, background: bool) u64 {
-    const v = json.get(input, "timeout") orelse return if (background) 0 else default_timeout_ms;
+fn timeout(input: json.Value, background: bool, t: Timeouts) u64 {
+    const v = json.get(input, "timeout") orelse return if (background) 0 else t.fg_default_ms;
     const ms: f64 = switch (v) {
         .integer => |n| @floatFromInt(n),
         .float => |f| f,
         else => 0,
     };
-    if (!(ms >= 1)) return if (background) 0 else default_timeout_ms;
-    return std.math.lossyCast(u64, @min(ms, @as(f64, if (background) max_background_timeout_ms else max_timeout_ms)));
+    if (!(ms >= 1)) return if (background) 0 else t.fg_default_ms;
+    return std.math.lossyCast(u64, @min(ms, @as(f64, @floatFromInt(if (background) t.bg_max_ms else t.fg_max_ms))));
 }
 
 // ---- one command ------------------------------------------------------------
@@ -175,6 +260,11 @@ const Run = struct {
     /// Explains exit code 1.
     exit_one: []const u8,
     shell: []const u8 = "",
+    login_path: ?[]const u8 = null,
+    from_cache: bool = false,
+    cache_shell_env: []const u8 = "",
+    cache_home_env: []const u8 = "",
+    cache_path_env: ?[]const u8 = null,
     process: ?*Process = null,
     task: bool = false,
     started: bool = false,
@@ -213,7 +303,8 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
     const x = try analyze.analyze(a, command);
     const id = Tasks.newShellId(rt.io);
     const dir = try b.host.data.tasks(a, call.scope.session_id);
-    const asked = timeout(call.input, background);
+    const t = b.timeouts();
+    const asked = timeout(call.input, background, t);
     r.* = .{
         .b = b,
         .rt = rt,
@@ -228,22 +319,35 @@ fn begin(b: *Bash, call: *c.ToolCall, cont: c.ToolCont) Allocator.Error!void {
         .cwd = try a.dupe(u8, call.scope.cwd),
         .output = try std.fmt.allocPrint(a, "{s}/{s}.output", .{ dir, id }),
         .cwd_file = try std.fmt.allocPrint(a, "{s}/{s}.cwd", .{ dir, id }),
-        .timeout_ms = if (background and asked == 0) b.background_timeout_ms else asked,
+        .timeout_ms = if (background and asked == 0) t.bg_default_ms else asked,
         .background = background,
-        .detachable = !background and !std.mem.eql(u8, firstProgram(x), "sleep"),
+        .detachable = !background,
         .leaves_children = x.incomplete != null or x.base.background,
         .exit_one = expectedExitOne(x),
     };
+    const shell_env = util.getenv(rt.env, "SHELL");
+    const home_env = util.getenv(rt.env, "HOME");
+    const path_env = rt.env.get("PATH");
+    if (b.login_cache) |lc| {
+        const same_path = if (lc.path_env) |lp|
+            (if (path_env) |p| std.mem.eql(u8, lp, p) else false)
+        else
+            path_env == null;
+        if (std.mem.eql(u8, lc.shell_env, shell_env) and std.mem.eql(u8, lc.home_env, home_env) and same_path) {
+            r.login_path = try a.dupe(u8, lc.captured);
+            r.from_cache = true;
+        }
+    }
+    if (!r.from_cache) {
+        r.cache_shell_env = try a.dupe(u8, shell_env);
+        r.cache_home_env = try a.dupe(u8, home_env);
+        if (path_env) |p| r.cache_path_env = try a.dupe(u8, p);
+    }
     // After the last allocation above, which a copy would not know about, and
     // before `prepare` starts, which allocates here on another thread.
     r.arena = arena;
     try rt.spawn(.{ .ctx = r, .func = prepared }, prepare, r);
     r.scope.retain();
-}
-
-fn firstProgram(x: analyze.Analysis) []const u8 {
-    for (x.execs) |e| if (e.command.source.ptr == (if (x.base.commands.len > 0) x.base.commands[0].source.ptr else undefined)) return e.name;
-    return "";
 }
 
 /// What exit code 1 of the last command means, or "" when it is a failure.
@@ -279,7 +383,98 @@ fn prepare(_: Allocator, r: *Run) c.Runtime.Result {
         r.cwd = r.scope.workspace.root;
     }
     r.shell = findShell(a, io, r.rt.env) catch return .{ .ok = false };
+    if (r.login_path == null and !isHiddenKey(r.b.env.hidden, "PATH")) {
+        r.login_path = captureLoginPath(a, io, r.shell, r.rt.env, r.b.env, r.b.host.data.root, r.cwd) catch null;
+    }
     return .{};
+}
+
+const login_probe_timeout_ms = 5_000;
+
+/// Captures `$PATH` after login shell initialization (`shell -c -l "source '<script>'"`),
+/// matching QC `ShellSnapshot.ts` (`24e89b7b9e`). Keeping argv single-line avoids
+/// corrupting `/proc/$$/cmdline` on Linux.
+fn captureLoginPath(
+    a: Allocator,
+    io: Io,
+    shell: []const u8,
+    base_env: *const std.process.Environ.Map,
+    env_opts: env_mod.Options,
+    data_root: []const u8,
+    cwd: []const u8,
+) Allocator.Error!?[]const u8 {
+    const name = util.basename(shell);
+    const is_zsh = std.mem.eql(u8, name, "zsh");
+    const is_bash = std.mem.eql(u8, name, "bash");
+    if (!is_zsh and !is_bash) return null;
+
+    var probe_opts = env_opts;
+    probe_opts.extra = &.{};
+    probe_opts.clean_git = false;
+    var probe_env = try env_mod.filter(a, base_env, probe_opts);
+    try probe_env.put("SHELL", shell);
+    try probe_env.put("GIT_EDITOR", "true");
+
+    const snap_dir = try std.fs.path.join(a, &.{ data_root, "shell-snapshots" });
+    Io.Dir.cwd().createDirPath(io, snap_dir) catch return null;
+    const tag = ids.newUuid(io);
+    const script_path = try std.fmt.allocPrint(a, "{s}/path-{s}.script", .{ snap_dir, &tag });
+    const out_path = try std.fmt.allocPrint(a, "{s}/path-{s}.out", .{ snap_dir, &tag });
+    defer Io.Dir.cwd().deleteFile(io, script_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, out_path) catch {};
+
+    var script_buf: std.ArrayList(u8) = .empty;
+    const home = probe_env.get("HOME") orelse "";
+    if (home.len > 0) {
+        const rc = try std.fs.path.join(a, &.{ home, if (is_zsh) ".zshrc" else ".bashrc" });
+        if (util.exists(io, rc)) {
+            try script_buf.print(a, "source {s} < /dev/null >/dev/null 2>&1\n", .{try quoted(a, rc)});
+        }
+    }
+    try script_buf.print(a, "builtin printf '%s' \"$PATH\" >| {s}\n", .{try quoted(a, out_path)});
+
+    {
+        const sf = Io.Dir.cwd().createFile(io, script_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return null;
+        defer sf.close(io);
+        sf.writeStreamingAll(io, script_buf.items) catch return null;
+    }
+
+    const spawn_cmd = try std.fmt.allocPrint(a, "source {s}", .{try quoted(a, script_path)});
+    var ch = child.start(a, .{
+        .argv = &.{ shell, "-c", "-l", spawn_cmd },
+        .env = &probe_env,
+        .cwd = cwd,
+    }) catch return null;
+    defer ch.closeAll();
+    child.closeFd(&ch.stdin);
+
+    const start_ms = util.monoMs(io);
+    var timed_out = false;
+    var sink: [4096]u8 = undefined;
+    while (true) {
+        if (child.leaderGone(ch.pid)) break;
+        if (util.monoMs(io) - start_ms >= login_probe_timeout_ms) {
+            timed_out = true;
+            break;
+        }
+        _ = child.wait(&ch, false, 25);
+        for ([_]*child.Fd{ &ch.stdout, &ch.stderr }) |fd| {
+            if (fd.* < 0) continue;
+            switch (child.read(fd.*, &sink)) {
+                .bytes, .again => {},
+                .closed => child.closeFd(fd),
+            }
+        }
+        if (ch.stdout < 0 and ch.stderr < 0) std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    if (timed_out) {
+        child.killGroup(io, ch.pid, 0);
+        _ = child.reap(ch.pid);
+        return null;
+    }
+    const status = child.reap(ch.pid);
+    if (status.signal != null or status.code != 0) return null;
+    return util.readFile(a, io, out_path, 1 << 20);
 }
 
 /// `SHELL` when it is bash or zsh, else the first of them in the usual places.
@@ -385,20 +580,42 @@ pub const LaunchEnv = struct {
 };
 
 pub fn launchEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.Error!LaunchEnv {
+    return launchEnvWithLoginPath(b, a, scope, null);
+}
+
+fn hasExtraKey(extra: []const [2][]const u8, key: []const u8) bool {
+    for (extra) |kv| if (std.mem.eql(u8, kv[0], key)) return true;
+    return false;
+}
+
+fn isHiddenKey(hidden: []const []const u8, key: []const u8) bool {
+    for (hidden) |k| if (std.mem.eql(u8, k, key)) return true;
+    return false;
+}
+
+fn launchEnvWithLoginPath(b: *const Bash, a: Allocator, scope: *const c.Scope, raw_login_path: ?[]const u8) Allocator.Error!LaunchEnv {
+    const login_path = if (isHiddenKey(b.env.hidden, "PATH")) null else raw_login_path;
     var env = try childEnv(b, a, scope);
-    const effective_path = try a.dupe(u8, env.get("PATH") orelse "");
+    const has_settings_path = hasExtraKey(b.env.extra, "PATH");
+    const effective_path = if (!has_settings_path)
+        (if (login_path) |lp| try a.dupe(u8, lp) else try a.dupe(u8, env.get("PATH") orelse ""))
+    else
+        try a.dupe(u8, env.get("PATH") orelse "");
     if (shell_prefix.resolve(scope.rt.env) != null) {
         var host_o = b.env;
         host_o.clean_git = scope.workspace.clean_git_env;
         host_o.extra = &.{};
         const host_env = try env_mod.filter(a, scope.rt.env, host_o);
-        const host_path = try a.dupe(u8, host_env.get("PATH") orelse "");
-        if (host_env.get("PATH")) |hp| {
-            try env.put("PATH", hp);
+        const host_path = if (login_path) |lp| try a.dupe(u8, lp) else try a.dupe(u8, host_env.get("PATH") orelse "");
+        if (login_path != null or host_env.get("PATH") != null) {
+            try env.put("PATH", host_path);
         } else {
             _ = env.swapRemove("PATH");
         }
         return .{ .env = env, .host_path = host_path, .path = effective_path };
+    }
+    if (!has_settings_path) {
+        if (login_path) |lp| try env.put("PATH", lp);
     }
     return .{ .env = env, .host_path = effective_path, .path = effective_path };
 }
@@ -406,6 +623,15 @@ pub fn launchEnv(b: *const Bash, a: Allocator, scope: *const c.Scope) Allocator.
 fn prepared(ctx: ?*anyopaque, rt: *c.Runtime, res: c.Runtime.Result) void {
     const r: *Run = @ptrCast(@alignCast(ctx.?));
     const a = r.call.?.arena;
+    if (!r.from_cache) if (r.login_path) |lp| if (r.b.tool_arena) |ta| {
+        const s_env = ta.dupe(u8, r.cache_shell_env) catch null;
+        const h_env = ta.dupe(u8, r.cache_home_env) catch null;
+        const p_env: ?[]const u8 = if (r.cache_path_env) |p| ta.dupe(u8, p) catch null else null;
+        const cap = ta.dupe(u8, lp) catch null;
+        if (s_env != null and h_env != null and cap != null and (r.cache_path_env == null or p_env != null)) {
+            r.b.login_cache = .{ .shell_env = s_env.?, .home_env = h_env.?, .path_env = p_env, .captured = cap.? };
+        }
+    };
     if (r.call.?.cancel.requested()) return giveUp(r, .{ .content = .{ .string = "Command was cancelled by user before it could start." }, .is_error = true });
     if (r.background and r.b.tasks.runningShells() >= max_background) return giveUp(r, Host.failure(a, "Too many background commands are running. Stop one with TaskStop first.", false));
     if (!res.ok) return giveUp(r, Host.failure(a, "Out of memory", false));
@@ -420,7 +646,7 @@ fn giveUp(r: *Run, result: c.ToolResult) void {
 
 fn launch(r: *Run) Allocator.Error!void {
     const a = r.arena.allocator();
-    const launch_env = try launchEnv(r.b, a, r.scope);
+    const launch_env = try launchEnvWithLoginPath(r.b, a, r.scope, r.login_path);
     r.process = try Process.start(r.rt, .{
         .argv = &.{ r.shell, "-c", try script(r, &launch_env) },
         .env = &launch_env.env,
@@ -474,7 +700,7 @@ fn whenDone(r: *const Run) []const u8 {
 /// Makes a task of the running command.
 fn detach(r: *Run) Allocator.Error!void {
     const now = Io.Clock.real.now(r.rt.io).toMilliseconds();
-    const limit = if (r.background) r.timeout_ms else r.b.background_timeout_ms;
+    const limit = if (r.background) r.timeout_ms else r.b.timeouts().bg_default_ms;
     _ = try r.b.tasks.register(.{
         .key = &r.id,
         .public_id = &r.id,
@@ -506,7 +732,7 @@ fn onDeadline(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
     if (r.call.?.cancel.requested()) return; // the worker sees it as well
     if (r.b.tasks.runningShells() >= max_background) return p.stop(.timeout);
     detach(r) catch return p.stop(.timeout);
-    p.extend(r.b.background_timeout_ms, &rt.root_cancel);
+    p.extend(r.b.timeouts().bg_default_ms, &rt.root_cancel);
     rt.spawn(.{ .ctx = r, .func = afterTail }, readTail, r) catch afterTail(r, rt, .{});
 }
 
@@ -534,7 +760,11 @@ fn afterTail(ctx: ?*anyopaque, _: *c.Runtime, res: c.Runtime.Result) void {
     const id: []const u8 = a.dupe(u8, &r.id) catch "";
     const output_file = a.dupe(u8, r.output) catch "";
     const command = a.dupe(u8, r.command) catch "";
-    const line = std.fmt.allocPrint(a, "Command did not complete within its {d}s timeout and was moved to the background (ID: {s}).", .{ @max(1, (r.timeout_ms + 500) / 1000), id }) catch "";
+    const timeout_text = if (r.timeout_ms < 1000)
+        std.fmt.allocPrint(a, "{d}ms", .{r.timeout_ms}) catch ""
+    else
+        std.fmt.allocPrint(a, "{d}s", .{(r.timeout_ms + 500) / 1000}) catch "";
+    const line = std.fmt.allocPrint(a, "Command did not complete within its {s} timeout and was moved to the background (ID: {s}).", .{ timeout_text, id }) catch "";
     r.answer(.{
         .content = .{ .string = std.fmt.allocPrint(a, "{s}{s}{s} Output is being written to: {s}.{s} If it is still running after {s} in the background, it will be stopped and you will be notified. It is running now: do not start a second copy while it runs. If it is no longer needed, stop it with TaskStop.{s} To check interim output, use Read on that file path.", .{
             res.text,
@@ -542,7 +772,7 @@ fn afterTail(ctx: ?*anyopaque, _: *c.Runtime, res: c.Runtime.Result) void {
             line,
             output_file,
             whenDone(r),
-            duration(a, r.b.background_timeout_ms) catch "",
+            duration(a, r.b.timeouts().bg_default_ms) catch "",
             if (res.text.len > 0) "" else " No output had been read from it when it was moved. A program that buffers its output, or a pipe into one such as tail, can keep the output file empty until the command finishes.",
         }) catch "" },
         .structured = json.object(a, .{
@@ -1395,24 +1625,24 @@ test "bash: preserves process PATH across zsh/bash, fg/bg, special entries, and 
         const is_zsh = std.mem.endsWith(u8, shell_path, "zsh");
         try env.env.put("SHELL", shell_path);
 
-        // 1. Fake venv at front of PATH (foreground) + login files ignored + zshenv PATH discarded.
+        // 1. Login-shell initialized PATH includes profile additions; non-PATH exports from
+        // login profiles are not inherited by non-login runs.
         try env.env.put("PATH", venv_path);
-        const py = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
-        try std.testing.expect(!py.is_error);
-        try std.testing.expectEqualStrings("FAKE-VENV-PYTHON3", py.content.string);
-
         const inspect = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
             .command = "printf '%s|%s|%s|%s' \"$PATH\" \"${ZPROFILE_EXPORT:-}\" \"${BASH_PROFILE_EXPORT:-}\" \"${ZSHENV_EXPORT:-}\"",
         }));
         try std.testing.expect(!inspect.is_error);
-        const want_inspect = try std.fmt.allocPrint(a, "{s}|||{s}", .{ venv_path, if (is_zsh) "from_zshenv" else "" });
-        try std.testing.expectEqualStrings(want_inspect, inspect.content.string);
+        const want_prefix = if (is_zsh) "/only-zprofile/bin:" else "/only-bash-profile/bin:";
+        try std.testing.expect(std.mem.startsWith(u8, inspect.content.string, want_prefix));
+        try std.testing.expect(std.mem.find(u8, inspect.content.string, venv_bin) != null);
+        const want_suffix = if (is_zsh) "|||from_zshenv" else "|||";
+        try std.testing.expect(std.mem.endsWith(u8, inspect.content.string, want_suffix));
 
-        // 2. Fake venv at front of PATH (background).
+        // 2. Background command sees the same login-shell PATH.
         st.notified_content = null;
-        _ = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3", .run_in_background = true }));
+        _ = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "printf '%s' \"$PATH\"", .run_in_background = true }));
         while (st.notified_content == null) env.rt.pumpOnce();
-        try std.testing.expectEqualStrings("FAKE-VENV-PYTHON3\n\n[exited with code 0]\n", st.notified_content.?);
+        try std.testing.expect(std.mem.startsWith(u8, st.notified_content.?, want_prefix));
 
         // 3. Inline `PATH=... command` override still works.
         const inline_override = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
@@ -1421,28 +1651,23 @@ test "bash: preserves process PATH across zsh/bash, fg/bg, special entries, and 
         try std.testing.expect(!inline_override.is_error);
         try std.testing.expectEqualStrings("OVERRIDE-PYTHON3", inline_override.content.string);
 
-        // 4. PATH with spaces, quotes, $, and leading/double/trailing empty entries.
+        // 4. PATH with spaces still resolves tools after login-shell init.
         try env.env.put("PATH", complex_path);
         const complex = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
-            .command = "printf '%s|%s|%s' \"$PATH\" \"$(spaced-tool)\" \"$(qtool)\"",
+            .command = "spaced-tool",
         }));
         try std.testing.expect(!complex.is_error);
-        try std.testing.expectEqualStrings(
-            try std.fmt.allocPrint(a, "{s}|SPACED-TOOL-OK|QTOOL-OK", .{complex_path}),
-            complex.content.string,
-        );
+        try std.testing.expectEqualStrings("SPACED-TOOL-OK", complex.content.string);
 
-        // 5. Empty PATH="" and unset PATH both yield empty, set PATH with no fallback to /usr/bin.
+        // 5. Empty PATH="" and unset PATH still receive login-shell initialized PATH.
         for ([_]bool{ true, false }) |set_empty| {
             if (set_empty) try env.env.put("PATH", "") else _ = env.env.swapRemove("PATH");
             const empty_res = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{
                 .command = "printf '%s|%s' \"$PATH\" \"${PATH+set}\"",
             }));
             try std.testing.expect(!empty_res.is_error);
-            try std.testing.expectEqualStrings("|set", empty_res.content.string);
-
-            const missing_ls = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "command -v ls" }));
-            try std.testing.expect(missing_ls.is_error);
+            try std.testing.expect(std.mem.startsWith(u8, empty_res.content.string, want_prefix));
+            try std.testing.expect(std.mem.endsWith(u8, empty_res.content.string, "|set"));
         }
     }
     try std.testing.expect(shells_tested > 0);
@@ -1582,11 +1807,12 @@ test "bash: PATH works with QODER_ENV_FILE, settings env.PATH, and shell prefix"
     try std.testing.expectEqualStrings("SETTINGS-PYTHON3", prefixed_settings.content.string);
     try std.testing.expectEqualStrings("HOST_WRAP\n", util.readFile(a, io, prefix_log, 4096).?);
 
-    // 4. Without settings.json env.PATH, bare QODER_SHELL_PREFIX preserves host venv PATH.
+    // 4. Without settings.json env.PATH, bare QODER_SHELL_PREFIX preserves login-shell host PATH.
+    try writeExec(tmp.dir, "host-bin/host-tool", "#!/bin/sh\necho HOST-TOOL\n");
     bash.env.extra = &.{};
-    const prefixed_host = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "python3" }));
+    const prefixed_host = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "host-tool" }));
     try std.testing.expect(!prefixed_host.is_error);
-    try std.testing.expectEqualStrings("HOST-PYTHON3", prefixed_host.content.string);
+    try std.testing.expectEqualStrings("HOST-TOOL", prefixed_host.content.string);
     try std.testing.expectEqualStrings("HOST_WRAP\nHOST_WRAP\n", util.readFile(a, io, prefix_log, 4096).?);
 
     // 5. A sandbox prefix that clears and restricts PATH keeps its restricted PATH.
@@ -1607,11 +1833,61 @@ test "bash: PATH works with QODER_ENV_FILE, settings env.PATH, and shell prefix"
         sandboxed.content.string,
     );
 
-    // 6. Filtered/hidden host PATH does not leak into outer env or script when prefixed.
+    // 6. Filtered/hidden host PATH does not leak into outer env or script even if a login path was captured.
     bash.env.hidden = &.{"PATH"};
-    const le = try launchEnv(&bash, a, scope);
+    const le = try launchEnvWithLoginPath(&bash, a, scope, "/leaked/login/bin");
     try std.testing.expect(le.env.get("PATH") == null);
     try std.testing.expectEqualStrings("", le.host_path);
     try std.testing.expectEqualStrings("", le.path);
     bash.env.hidden = &.{};
+}
+
+test "bash: timeout environment variables and sleep blocking rules" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+
+    // Defaults for single-shot print vs stream-json/SDK.
+    const def_single = resolveTimeouts(&env, true);
+    try std.testing.expectEqual(@as(u64, 120_000), def_single.fg_default_ms);
+    try std.testing.expectEqual(@as(u64, 600_000), def_single.fg_max_ms);
+    try std.testing.expectEqual(@as(u64, 600_000), def_single.bg_default_ms);
+    try std.testing.expectEqual(@as(u64, 7_200_000), def_single.bg_max_ms);
+
+    const def_stream = resolveTimeouts(&env, false);
+    try std.testing.expectEqual(@as(u64, 1_800_000), def_stream.bg_default_ms);
+
+    // Invalid, non-positive, and > INT32_MAX values are ignored.
+    try env.put("QODER_BASH_DEFAULT_TIMEOUT_MS", "0");
+    try env.put("QODER_BASH_MAX_TIMEOUT_MS", "-100");
+    try env.put("QODER_BASH_DEFAULT_BACKGROUND_TIMEOUT_MS", "2147483648");
+    const ignored = resolveTimeouts(&env, true);
+    try std.testing.expectEqual(@as(u64, 120_000), ignored.fg_default_ms);
+    try std.testing.expectEqual(@as(u64, 600_000), ignored.fg_max_ms);
+    try std.testing.expectEqual(@as(u64, 600_000), ignored.bg_default_ms);
+
+    // Custom values: fg_max >= fg_default, bg_default clamped to [max(mode_default, fg_default), bg_max].
+    try env.put("QODER_BASH_DEFAULT_TIMEOUT_MS", "700.9");
+    try env.put("QODER_BASH_MAX_TIMEOUT_MS", "500");
+    try env.put("QODER_BASH_DEFAULT_BACKGROUND_TIMEOUT_MS", "900000");
+    const custom = resolveTimeouts(&env, true);
+    try std.testing.expectEqual(@as(u64, 700), custom.fg_default_ms);
+    try std.testing.expectEqual(@as(u64, 700), custom.fg_max_ms);
+    try std.testing.expectEqual(@as(u64, 900_000), custom.bg_default_ms);
+
+    // Foreground default > 7.2M raises bg_max and bg_default with it.
+    try env.put("QODER_BASH_DEFAULT_TIMEOUT_MS", "8000000");
+    try env.put("QODER_BASH_MAX_TIMEOUT_MS", "9000000");
+    const raised = resolveTimeouts(&env, true);
+    try std.testing.expectEqual(@as(u64, 8_000_000), raised.fg_default_ms);
+    try std.testing.expectEqual(@as(u64, 9_000_000), raised.fg_max_ms);
+    try std.testing.expectEqual(@as(u64, 8_000_000), raised.bg_default_ms);
+    try std.testing.expectEqual(@as(u64, 9_000_000), raised.bg_max_ms);
+
+    // Leading sleep >= 25s is blocked; short sleep is allowed.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect((try blockedSleep(a, "sleep 30 && echo hi", false)) != null);
+    try std.testing.expect((try blockedSleep(a, "sleep 5 && echo hi", false)) == null);
+    try std.testing.expect((try blockedSleep(a, "echo hi && sleep 30", false)) == null);
 }

@@ -9,6 +9,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const task_store = @import("task_store.zig");
 const TaskStore = task_store.TaskStore;
 const Task = task_store.Task;
@@ -60,6 +61,7 @@ const create_vtable: c.Tool.VTable = .{
     .traits = createTraits,
     .validate = noValidate,
     .steer = steerCreate,
+    .format_validation_error = formatCreateValidationError,
     .permission_target = createPermission,
     .run = runCreate,
 };
@@ -67,6 +69,7 @@ const create_vtable: c.Tool.VTable = .{
 const get_vtable: c.Tool.VTable = .{
     .traits = readTraits,
     .validate = noValidate,
+    .format_validation_error = formatGetValidationError,
     .permission_target = getPermission,
     .run = runGet,
 };
@@ -74,6 +77,7 @@ const get_vtable: c.Tool.VTable = .{
 const list_vtable: c.Tool.VTable = .{
     .traits = readTraits,
     .validate = noValidate,
+    .format_validation_error = formatListValidationError,
     .permission_target = listPermission,
     .run = runList,
 };
@@ -82,9 +86,27 @@ const update_vtable: c.Tool.VTable = .{
     .normalize = normalizeUpdate,
     .traits = updateTraits,
     .validate = noValidate,
+    .format_validation_error = formatUpdateValidationError,
     .permission_target = updatePermission,
     .run = runUpdate,
 };
+
+fn formatCreateValidationError(ptr: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    if (steerCreate(ptr, call) != null) return try model_errors.toolUseError(call.arena, detail.message);
+    return try model_errors.formatValidationWithFallback(call.arena, "TaskCreate", call.input, detail);
+}
+
+fn formatGetValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    return try model_errors.formatValidationWithFallback(call.arena, "TaskGet", call.input, detail);
+}
+
+fn formatListValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    return try model_errors.formatValidationWithFallback(call.arena, "TaskList", call.input, detail);
+}
+
+fn formatUpdateValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    return try model_errors.formatValidationWithFallback(call.arena, "TaskUpdate", call.input, detail);
+}
 
 fn createTraits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
     return .{ .read_only = false, .concurrency_safe = false };
@@ -307,9 +329,15 @@ fn cloneTask(a: Allocator, t: Task) Allocator.Error!Task {
     };
 }
 
+fn taskFailure(a: Allocator, msg: []const u8, stopped: bool) c.ToolResult {
+    if (stopped) return Host.failure(a, msg, false);
+    return model_errors.xmlFailure(a, msg, msg, true) catch Host.failure(a, msg, true);
+}
+
 fn cloneToolResult(a: Allocator, r: c.ToolResult) Allocator.Error!c.ToolResult {
     var out = r;
     out.content = try json.clone(a, r.content);
+    if (r.error_message) |m| out.error_message = try a.dupe(u8, m);
     if (r.structured) |st| out.structured = try json.clone(a, st);
     return out;
 }
@@ -337,7 +365,7 @@ fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             const a = s.call.arena;
             if (s.err_msg) |msg| {
-                const res = Host.failure(a, msg, true);
+                const res = taskFailure(a, msg, false);
                 return s.cont.func(s.cont.ctx, rt, &res);
             }
             // Copy task from job_arena into call.arena before job_arena is freed.
@@ -386,7 +414,7 @@ fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
         fn afterRollback(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             const b = s.block.?;
-            const res = Host.failure(s.call.arena, b.reason, !b.stopped);
+            const res = taskFailure(s.call.arena, b.reason, b.stopped);
             s.cont.func(s.cont.ctx, rt, &res);
         }
     };
@@ -450,7 +478,7 @@ fn runGet(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 }
 
 fn getJob(store: *TaskStore, a: Allocator, task_id: []const u8) Allocator.Error!c.ToolResult {
-    const maybe = store.getTask(a, task_id) catch |err| return Host.failure(a, storeErrorMessage(err), true);
+    const maybe = store.getTask(a, task_id) catch |err| return taskFailure(a, storeErrorMessage(err), false);
     if (maybe == null or maybe.?.isInternal()) {
         return .{
             .content = .{ .string = "Task not found" },
@@ -528,7 +556,7 @@ fn runList(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 }
 
 fn listJob(store: *TaskStore, a: Allocator) Allocator.Error!c.ToolResult {
-    const tasks = store.listTasks(a) catch |err| return Host.failure(a, storeErrorMessage(err), true);
+    const tasks = store.listTasks(a) catch |err| return taskFailure(a, storeErrorMessage(err), false);
     const built = try buildTaskList(a, tasks);
     return .{
         .content = .{ .string = built.text },
@@ -804,9 +832,10 @@ fn buildUpdateNotFound(a: Allocator, task_id: []const u8) Allocator.Error!c.Tool
 
 fn buildUpdateFailure(a: Allocator, task_id: []const u8, msg: []const u8, hard: bool) Allocator.Error!c.ToolResult {
     return .{
-        .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{msg}) },
+        .content = .{ .string = if (hard) try model_errors.toolUseError(a, msg) else try std.fmt.allocPrint(a, "Error: {s}", .{msg}) },
         .is_error = true,
         .hard_failure = hard,
+        .error_message = msg,
         .structured = try json.object(a, .{
             .success = false,
             .taskId = task_id,
@@ -1137,7 +1166,7 @@ test "task tools: hooks block creation with rollback and block completion" {
     const blocked_create = try invokeTool(&t, scope, create_tool, "{\"subject\":\"Bad\",\"description\":\"nope\"}");
     try testing.expect(blocked_create.is_error);
     try testing.expect(blocked_create.hard_failure);
-    try testing.expectEqualStrings("Error: policy rejected", blocked_create.content.string);
+    try testing.expectEqualStrings("<tool_use_error>policy rejected</tool_use_error>", blocked_create.content.string);
     try testing.expectEqual(0, (try store.listTasks(a)).len);
 
     // Allow creation, then block completion with continue:false (soft failure).

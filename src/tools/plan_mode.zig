@@ -10,6 +10,7 @@ const Engine = @import("../permission/Engine.zig");
 const plan_mod = @import("../agent/plan.zig");
 const GoalManager = @import("../goal/Manager.zig").Manager;
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -65,10 +66,15 @@ fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
 const enter_vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = noValidate,
+    .format_validation_error = formatEnterValidationError,
     .refuse = enterRefuse,
     .permission_target = enterTarget,
     .run = enterRun,
 };
+
+fn formatEnterValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    return try model_errors.formatValidationWithFallback(call.arena, "EnterPlanMode", call.input, detail);
+}
 
 fn enterRefuse(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (call.scope.agent_id != null) return "EnterPlanMode is only available in the main conversation.";
@@ -158,10 +164,15 @@ const exit_vtable: c.Tool.VTable = .{
     .normalize = exitNormalize,
     .traits = traits,
     .validate = noValidate,
+    .format_validation_error = formatExitValidationError,
     .refuse = exitRefuse,
     .permission_target = exitTarget,
     .run = exitRun,
 };
+
+fn formatExitValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    return try model_errors.formatValidationWithFallback(call.arena, "ExitPlanMode", call.input, detail);
+}
 
 fn exitNormalize(_: *anyopaque, call: *c.ToolCall) void {
     // Strip confirmation-only fields from model input and PreToolUse hook edits;

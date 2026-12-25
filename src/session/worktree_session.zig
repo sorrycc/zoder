@@ -299,6 +299,7 @@ pub const WorktreeSession = struct {
             warning: ?[]const u8 = null,
         },
         err: []const u8,
+        not_git_repo: []const u8,
     };
 
     pub const EnterCont = struct {
@@ -352,6 +353,13 @@ pub const WorktreeSession = struct {
         session_id: []const u8,
         info: ?worktree.MainWorktreeInfo = null,
         diag: []const u8 = "",
+        not_git_repo: bool = false,
+
+        fn sameDir(a: Allocator, io: Io, lhs: []const u8, rhs: []const u8) bool {
+            const rl = Io.Dir.cwd().realPathFileAlloc(io, lhs, a) catch lhs;
+            const rr = Io.Dir.cwd().realPathFileAlloc(io, rhs, a) catch rhs;
+            return permission_paths.same(rl, rr);
+        }
 
         fn work(_: Allocator, j: *EnterJob) c.Runtime.Result {
             const a = j.arena.allocator();
@@ -369,7 +377,10 @@ pub const WorktreeSession = struct {
                     .original_cwd = ws.original_cwd,
                     .session_id = j.session_id,
                     .active_worktree_path = if (j.prev_active) |p| p.path else null,
-                }, j.cancel, &j.diag) catch null,
+                }, j.cancel, &j.diag) catch |e| blk: {
+                    if (e == error.NotARepository) j.not_git_repo = sameDir(a, ws.host.io, j.current_cwd, ws.original_cwd);
+                    break :blk null;
+                },
             };
             return .{};
         }
@@ -380,7 +391,7 @@ pub const WorktreeSession = struct {
             const cont = j.cont;
             const info = j.info orelse {
                 const msg = if (j.diag.len > 0) j.diag else "Failed to create or enter worktree.";
-                cont.func(cont.ctx, rt, .{ .err = msg });
+                cont.func(cont.ctx, rt, if (j.not_git_repo) .{ .not_git_repo = msg } else .{ .err = msg });
                 j.arena.deinit();
                 ws.gpa.destroy(j);
                 return;
@@ -565,8 +576,10 @@ pub const WorktreeSession = struct {
         kept: struct { worktree_path: []const u8, original_cwd: []const u8, before_cwd: []const u8, branch: ?[]const u8 },
         removed: struct { worktree_path: []const u8, original_cwd: []const u8, before_cwd: []const u8, branch: ?[]const u8 },
         partial: struct { action: ExitAction, worktree_path: []const u8, original_cwd: []const u8, before_cwd: []const u8, branch: ?[]const u8, message: []const u8 },
-        /// Non-error refusal (changes present, unverified, not in worktree, not owner).
+        /// Non-error refusal (changes present, unverified, not owner).
         refused: []const u8,
+        /// No active worktree session to exit (model-facing tool error).
+        no_active: []const u8,
         /// Hard failure (session stays in worktree).
         failed: []const u8,
     };
@@ -578,7 +591,7 @@ pub const WorktreeSession = struct {
 
     pub fn exit(ws: *WorktreeSession, action: ExitAction, discard_changes: bool, cont: ExitCont) Allocator.Error!void {
         const act = ws.active orelse return ws.finishExitSoon(cont, .{
-            .refused = "No active worktree session to exit. This tool only operates on worktrees created by EnterWorktree or --worktree in the current session.",
+            .no_active = "No-op: there is no active EnterWorktree session to exit. This tool only operates on worktrees created by EnterWorktree in the current session — it will not touch worktrees created manually or in a previous session. No filesystem changes were made.",
         });
         if (act.original_cwd.len == 0) return ws.finishExitSoon(cont, .{
             .refused = "No restorable worktree session is active. The current worktree does not record the directory used before entering it, so ExitWorktree will not guess a destination or change session state.",

@@ -164,7 +164,7 @@ pub const Session = struct {
     before_request: [1]c.BeforeRequest,
     driver: ?Driver = null,
     /// The id the host gave the message that is being submitted.
-    message_uuid: ?c.Uuid = null,
+    message_uuid: ?[]const u8 = null,
     /// Results are not written any more; a protocol error is reported instead.
     silenced: bool = false,
 
@@ -178,6 +178,10 @@ pub const Session = struct {
     first: bool = true,
     /// What the SessionStart hooks say; goes in front of the next message.
     greeting: []const Block = &.{},
+    /// Optional `hookSpecificOutput.initialUserMessage` from SessionStart.
+    initial_user_message: ?[]const u8 = null,
+    /// True after `init` was emitted for the upcoming turn and before `finish`.
+    announced_pending: bool = false,
     /// The SessionStart hooks ran.
     begun: bool = false,
     /// The MCP servers were started.
@@ -220,6 +224,8 @@ pub const Session = struct {
     abandoned_reader: bool = false,
     /// Background tasks did not end in time: the same.
     stuck: bool = false,
+    /// Set by the driver when the current user message had string `message.content`.
+    replay_string: bool = false,
     /// Set by the final transcript flush barrier.
     store_flushed: bool = false,
 
@@ -394,14 +400,32 @@ pub const Session = struct {
             if (piped.len > 0) text = if (text.len > 0) try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ piped, text }) else piped;
         } else text = try s.withInitial(a, text);
         if (text.len == 0) {
-            s.fatal = exit_code.input;
-            return;
+            if (!s.o.hooks.hasEvent(.SessionStart)) {
+                s.fatal = exit_code.input;
+                return;
+            }
+            signals.install(s.rt);
+            try s.context.start(s);
+            s.announce();
+            try s.begin();
+            const init_msg = s.takeInitialUserMessage() orelse {
+                s.fatal = exit_code.input;
+                return;
+            };
+            const init_blocks = [_]Block{.{ .text = .{ .text = init_msg } }};
+            return s.submit(&init_blocks);
         }
         // Not earlier: until here a signal should simply end the process.
         signals.install(s.rt);
         try s.context.start(s);
         const blocks = [_]Block{.{ .text = .{ .text = text } }};
         try s.submit(&blocks);
+    }
+
+    fn takeInitialUserMessage(s: *Session) ?[]const u8 {
+        const msg = s.initial_user_message orelse return null;
+        s.initial_user_message = null;
+        return if (util.trimSpace(msg).len > 0) msg else null;
     }
 
     fn withInitial(s: *const Session, a: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
@@ -655,6 +679,8 @@ pub const Session = struct {
     // ---- one submission -----------------------------------------------------
 
     pub fn announce(s: *Session) void {
+        if (s.announced_pending) return;
+        s.announced_pending = true;
         s.connect() catch {};
         s.refresh() catch {};
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
@@ -745,8 +771,14 @@ pub const Session = struct {
     pub fn submitWithImageMeta(s: *Session, user: []const Block, image_metadata: []const []const u8) error{OutOfMemory}!void {
         s.hopeless = false; // the user may have done something about it
         s.announce();
-        if (s.driver) |d| d.announced(d.ptr);
         try s.begin();
+        if (s.takeInitialUserMessage()) |init_msg| {
+            const init_blocks = [_]Block{.{ .text = .{ .text = init_msg } }};
+            try s.submitWithImageMeta(&init_blocks, &.{});
+            if (s.failed or s.rt.root_cancel.requested()) return;
+            s.announce();
+        }
+        if (s.driver) |d| d.announced(d.ptr);
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -764,13 +796,19 @@ pub const Session = struct {
         if (said.stop or said.decision == .deny) return s.refuse(a, &said);
         try s.record(firstText(user));
         if (s.o.args.replay_user_messages) {
-            var content = json.emptyArray(a);
-            for (user) |b| try json.push(&content, switch (b) {
-                .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),
-                .image => |img| try img.toJson(a),
-                else => continue,
-            });
-            s.emitter.emit(s.scope, .{ .user_replay = .{ .content = content, .uuid = s.message_uuid orelse ids.newUuid(s.rt.io) } });
+            const content: json.Value = if (s.replay_string and user.len == 1 and user[0] == .text)
+                .{ .string = user[0].text.text }
+            else blk: {
+                var arr = json.emptyArray(a);
+                for (user) |b| try json.push(&arr, switch (b) {
+                    .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),
+                    .image => |img| try img.toJson(a),
+                    else => continue,
+                });
+                break :blk arr;
+            };
+            const fallback_uuid = ids.newUuid(s.rt.io);
+            s.emitter.emit(s.scope, .{ .user_replay = .{ .content = content, .uuid = s.message_uuid orelse &fallback_uuid } });
         }
 
         var blocks: std.ArrayList(Block) = .empty;
@@ -1025,7 +1063,17 @@ pub const Session = struct {
         const pre = try s.fire(a, .PreToolUse, try json.object(a, .{ .tool_use_id = id, .tool_name = "Skill", .tool_input = in }));
         if (pre.stop or pre.decision == .deny or pre.decision == .ask) {
             const why = if (pre.stop_reason.len > 0) pre.stop_reason else pre.reason;
-            s.notStarted(if (why.len > 0) why else "Skill call blocked by PreToolUse hook.");
+            const inc = s.o.args.deferred.include_hook_events;
+            s.finish(.{
+                .outcome = .err,
+                .not_started = true,
+                .refused = true,
+                .numeric_code = 500,
+                .hook_event = if (inc) "PreToolUse" else null,
+                .display_reason = if (inc and pre.display_reason.len > 0) pre.display_reason else null,
+                .err = .{ .kind = .invalid_request, .message = if (why.len > 0) why else "Skill call blocked by PreToolUse hook." },
+            });
+            s.failed = true;
             return null;
         }
         if (pre.updated_input) |v| if (v == .object) for (v.object.keys(), v.object.values()) |k, x| try json.put(a, &in, k, x);
@@ -1184,7 +1232,19 @@ pub const Session = struct {
             fn copy(w: *@This(), o: *const c.HookOutcome) Allocator.Error!c.HookOutcome {
                 const list = try w.a.alloc([]const u8, o.reminders.len);
                 for (list, o.reminders) |*x, text| x.* = try w.a.dupe(u8, text);
-                return .{ .ran = o.ran, .decision = o.decision, .stop = o.stop, .unsupported_agent = o.unsupported_agent, .reason = try w.a.dupe(u8, o.reason), .stop_reason = try w.a.dupe(u8, o.stop_reason), .reminders = list, .updated_input = if (o.updated_input) |x| try json.clone(w.a, x) else null };
+                return .{
+                    .ran = o.ran,
+                    .decision = o.decision,
+                    .stop = o.stop,
+                    .unsupported_agent = o.unsupported_agent,
+                    .reason = try w.a.dupe(u8, o.reason),
+                    .stop_reason = try w.a.dupe(u8, o.stop_reason),
+                    .display_reason = try w.a.dupe(u8, o.display_reason),
+                    .initial_user_message = try w.a.dupe(u8, o.initial_user_message),
+                    .suppress_output = o.suppress_output,
+                    .reminders = list,
+                    .updated_input = if (o.updated_input) |x| try json.clone(w.a, x) else null,
+                };
             }
         };
         var wait: Wait = .{ .a = a };
@@ -1200,11 +1260,57 @@ pub const Session = struct {
         s.begun = true;
         const a = s.arena.allocator();
         const o = try s.fire(a, .SessionStart, try json.object(a, .{ .source = @as([]const u8, if (s.o.resumed) "resume" else "startup") }));
+        if (util.trimSpace(o.initial_user_message).len > 0) {
+            s.initial_user_message = o.initial_user_message;
+        }
         var blocks: std.ArrayList(Block) = .empty;
         const log = s.o.store.log();
         const before = if (s.o.resumed) try log.vtable.messages(log.ptr, a, null) else &.{};
-        for (o.reminders) |text| if (!compact.mentions(before, text)) try blocks.append(a, .{ .text = .{ .text = text } });
+        for (o.reminders) |text| {
+            if (!s.o.resumed or !mentionsNormalizedHookOutput(a, before, text)) {
+                try blocks.append(a, .{ .text = .{ .text = text } });
+            }
+        }
         s.greeting = blocks.items;
+    }
+
+    fn normalizeSpillPaths(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+        const prefix = "Full output saved to: ";
+        if (std.mem.find(u8, text, prefix) == null) return util.trimSpace(text);
+        var out: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, util.trimSpace(text), '\n');
+        var first_line = true;
+        while (it.next()) |line| {
+            if (!first_line) try out.append(a, '\n');
+            first_line = false;
+            if (std.mem.find(u8, line, prefix)) |at| {
+                try out.appendSlice(a, line[0 .. at + prefix.len]);
+                try out.appendSlice(a, "<persisted>");
+            } else {
+                try out.appendSlice(a, line);
+            }
+        }
+        return out.items;
+    }
+
+    fn mentionsNormalizedHookOutput(a: Allocator, messages: []const types.Message, text: []const u8) bool {
+        const want = normalizeSpillPaths(a, text) catch return compact.mentions(messages, text);
+        // Strip SessionStart:<source> prefix differences across startup/resume when matching stdout vs context.
+        for (messages) |m| if (m.role == .user) for (m.blocks) |b| if (b == .text) {
+            const norm = normalizeSpillPaths(a, b.text.text) catch continue;
+            if (std.mem.eql(u8, norm, want)) return true;
+            // Match `SessionStart:startup hook success: X` against `SessionStart:resume hook success: X`.
+            const tag = " hook success: ";
+            if (std.mem.find(u8, want, tag)) |wi| if (std.mem.find(u8, norm, tag)) |ni| {
+                if (std.mem.startsWith(u8, want, "<system-reminder>\nSessionStart") and
+                    std.mem.startsWith(u8, norm, "<system-reminder>\nSessionStart") and
+                    std.mem.eql(u8, want[wi..], norm[ni..]))
+                {
+                    return true;
+                }
+            };
+        };
+        return false;
     }
 
     fn end(s: *Session) error{OutOfMemory}!void {
@@ -1247,12 +1353,15 @@ pub const Session = struct {
             why
         else
             "Agent execution blocked by hook";
+        const inc = s.o.args.deferred.include_hook_events;
         s.finish(.{
             .outcome = .err,
             .not_started = true,
             .refused = true,
             .numeric_code = hook_blocked_code,
             .terminal = if (o.stop) "hook_stopped" else null,
+            .hook_event = if (inc) "UserPromptSubmit" else null,
+            .display_reason = if (inc and o.display_reason.len > 0) o.display_reason else null,
             .err = .{ .kind = .invalid_request, .message = msg },
         });
         s.failed = true;
@@ -1327,6 +1436,7 @@ pub const Session = struct {
             .disable_malformed_tool_use_retry = Turn.malformedRetryDisabled(s.o.env),
             .max_goal_continuations = s.goalContinuationCap(),
             .on_goal_cap = .{ .ptr = s, .func = onGoalCap },
+            .include_hook_events = s.o.args.deferred.include_hook_events,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => unreachable, // submissions run one after another
@@ -1382,10 +1492,13 @@ pub const Session = struct {
         for (denials, r.denials) |*x, d| x.* = try json.clone(a, d);
         out.denials = denials;
         if (r.err) |e| out.err = try e.clone(a);
+        if (r.hook_event) |he| out.hook_event = try a.dupe(u8, he);
+        if (r.display_reason) |dr| out.display_reason = try a.dupe(u8, dr);
         s.result = out;
     }
 
     fn report(s: *Session) void {
+        s.announced_pending = false;
         if (s.silenced) return;
         if (s.driver) |d| d.finishing(d.ptr, &s.result.?);
         if (s.emitter.format != .json) s.emitter.emit(s.scope, .{ .result = &s.result.? });
@@ -1429,9 +1542,10 @@ pub const Session = struct {
         s.repeatTitle();
         switch (s.compacted.?) {
             .done => |size| {
+                const compact_uuid = ids.newUuid(s.rt.io);
                 s.emitter.emit(s.scope, .{ .user_replay = .{
                     .content = .{ .string = "<local-command-stdout>Compacted </local-command-stdout>" },
-                    .uuid = ids.newUuid(s.rt.io),
+                    .uuid = &compact_uuid,
                     .timestamp = try time.iso(a, Io.Clock.real.now(s.rt.io).toMilliseconds()),
                 } });
                 s.finish(.{ .outcome = .end_turn, .not_started = true, .shown_usage = .{ .input = size.before, .output = size.after } });

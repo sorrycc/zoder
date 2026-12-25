@@ -859,7 +859,8 @@ fn commandError(a: Allocator, command: []const u8, res: Exited) Allocator.Error!
     else if (std.ascii.findIgnoreCase(detail, "damaged") != null or
         std.ascii.findIgnoreCase(detail, "corrupt") != null or
         std.ascii.findIgnoreCase(detail, "invalid") != null or
-        std.ascii.findIgnoreCase(detail, "xref") != null)
+        std.ascii.findIgnoreCase(detail, "xref") != null or
+        (std.mem.eql(u8, command, "pdfinfo") and std.mem.find(u8, detail, "Syntax Error:") != null))
         .corrupted
     else
         .unknown;

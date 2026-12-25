@@ -63,7 +63,7 @@ def test_changed_input(model):
 
 
 def test_changed_input_is_checked_again(model):
-    for value, message in (({"other": 5}, "required property"), ({"command": "touch secret"}, "denied")):
+    for value, message in (({"other": 5}, "The required parameter"), ({"command": "touch secret"}, "denied")):
         with begin(model, tools(bash("touch one")), text("done"), args=["--disallowed-tools", "Bash(touch secret)"]) as s:
             s.reply(s.incoming_request("can_use_tool"), {"behavior": "allow", "updatedInput": value})
             r = s.tool_result()

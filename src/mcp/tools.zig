@@ -51,6 +51,7 @@ pub fn entry(a: Allocator, host: *const Host, t: *const Client.Tool, deferred: b
         .title = try title(a, t),
         .deferred = deferred,
         .private = private,
+        .align_model_validation_errors = false,
     };
 }
 

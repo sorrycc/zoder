@@ -65,6 +65,7 @@ pub const tool_registry = @import("tools/Registry.zig");
 pub const executor = @import("tools/executor.zig");
 pub const stub = @import("tools/stub.zig");
 pub const schema = @import("tools/schema.zig");
+pub const model_errors = @import("tools/model_errors.zig");
 pub const spill = @import("tools/spill.zig");
 pub const ToolHost = @import("tools/Host.zig");
 pub const text_file = @import("tools/text_file.zig");

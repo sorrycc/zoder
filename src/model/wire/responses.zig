@@ -488,7 +488,7 @@ test "wire responses: request body and URL" {
     t.model.thinking_modes = &.{.adaptive};
     t.params = .{ .effort = .medium };
     try std.testing.expectEqualStrings(
-        \\{"model":"m","input":[{"type":"message","role":"developer","content":"S1\n\nS2"},{"type":"message","role":"user","content":[{"type":"input_text","text":"c1"},{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"hmm"}],"encrypted_content":"enc"},{"type":"message","role":"assistant","content":"t1\nt2"},{"type":"function_call","call_id":"c1","name":"Echo","arguments":"{\"b\":1,\"a\":[2.5]}"},{"type":"function_call_output","call_id":"c1","output":"r1\nr2"},{"type":"message","role":"user","content":"next"}],"stream":true,"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"sid","max_output_tokens":32000,"reasoning":{"effort":"medium","summary":"auto"}}
+        \\{"model":"m","input":[{"type":"message","role":"developer","content":"S1\n\nS2"},{"type":"message","role":"user","content":[{"type":"input_text","text":"c1"},{"type":"input_text","text":"hi"}]},{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"hmm"}],"encrypted_content":"enc"},{"type":"message","role":"assistant","content":"t1\nt2"},{"type":"function_call","call_id":"c1","name":"Echo","arguments":"{\"b\":1,\"a\":[2.5]}"},{"type":"function_call_output","call_id":"c1","output":"r1\nr2"},{"type":"message","role":"user","content":"next"}],"stream":true,"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"sid","max_output_tokens":64000,"reasoning":{"effort":"medium","summary":"auto"}}
     , try encode(a, t.selection(), t.request(try common.testMessages(a))));
 
     t.params = .{ .effort = .none };

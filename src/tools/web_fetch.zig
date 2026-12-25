@@ -16,6 +16,7 @@ const fetch = @import("../model/fetch.zig");
 const net_guard = @import("../model/net_guard.zig");
 const url_mod = @import("../mcp/url.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const spill = @import("spill.zig");
 const html = @import("html.zig");
 const Allocator = std.mem.Allocator;
@@ -44,6 +45,7 @@ max_content_bytes: usize = max_content_length,
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .permission_target = permissionTarget,
     .run = run,
 };
@@ -85,6 +87,30 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (uri.host == null or uri.host.?.isEmpty())
         return std.fmt.allocPrint(call.arena, "Invalid URL: \"{s}\"", .{url}) catch "Invalid URL.";
     return null;
+}
+
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "WebFetch", call.input, detail);
+    const url = json.str(call.input, "url");
+    const parsed = std.Uri.parse(url) catch null;
+    const valid_url = if (parsed) |u| u.scheme.len > 0 and u.host != null and !u.host.?.isEmpty() else false;
+    if (!valid_url) {
+        var path_arr = json.emptyArray(a);
+        try json.push(&path_arr, .{ .string = "url" });
+        const issue = try json.object(a, .{
+            .code = "invalid_format",
+            .format = "url",
+            .path = path_arr,
+            .message = "Invalid URL",
+        });
+        return try model_errors.formatStructuredInputError(a, issue);
+    }
+    const scheme = try std.ascii.allocLowerString(a, parsed.?.scheme);
+    if (util.trimSpace(json.str(call.input, "prompt")).len > 0 and !std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https")) {
+        return try std.fmt.allocPrint(a, "Unsupported protocol {s}:", .{scheme});
+    }
+    return try model_errors.toolUseError(a, detail.message);
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -304,7 +330,7 @@ fn canceledResult() c.ToolResult {
 }
 
 fn processingError(a: Allocator, message: []const u8) Allocator.Error!c.ToolResult {
-    return Host.failure(a, message, true);
+    return model_errors.rawFailure(a, message, message, true);
 }
 
 fn structuredResult(a: Allocator, bytes: usize, code: u16, code_text: []const u8, result: []const u8, duration_ms: i64, url: []const u8) Allocator.Error!json.Value {

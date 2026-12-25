@@ -93,8 +93,8 @@ fn report(x: *Run, r: Result) Allocator.Error!c.ToolResult {
     const a = x.call.arena;
     const name = x.skill.name;
     switch (r) {
-        .failed => |why| return skill_tool.failure(x.call, try std.fmt.allocPrint(a, "Failed to execute forked skill \"{s}\": {s}", .{ name, why }), true),
-        .stopped => return skill_tool.failure(x.call, try std.fmt.allocPrint(a, "Forked skill \"{s}\" was stopped.", .{name}), true),
+        .failed => |why| return skill_tool.plainFailure(x.call, try std.fmt.allocPrint(a, "Failed to execute forked skill \"{s}\": {s}", .{ name, why }), true),
+        .stopped => return skill_tool.plainFailure(x.call, try std.fmt.allocPrint(a, "Forked skill \"{s}\" was stopped.", .{name}), true),
         .ok => |text| {
             const said = std.mem.trim(u8, text orelse "", " \t\r\n");
             const answer = if (said.len > 0) try a.dupe(u8, said) else "Skill execution completed";

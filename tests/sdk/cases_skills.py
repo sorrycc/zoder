@@ -42,7 +42,7 @@ def test_allowlist(model):
         frame = next(f for f in s.frames if f["type"] == "system")
         equal((frame["skills"], frame["slash_commands"]), (["one", "pack", "two"], ["compact", "one", "two"]))
         s.user("go")
-        equal(s.tool_result()["content"], "Error: Skill \"two\" is not in this session's skills allowlist.")
+        equal(s.tool_result()["content"], "<tool_use_error>Skill \"two\" is not in this session's skills allowlist.</tool_use_error>")
         equal(s.tool_result()["content"], "Launching skill: one")
         s.result()
         check("- one: First" in sent(s) and "- two" not in sent(s), "wrong list")

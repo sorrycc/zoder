@@ -27,6 +27,17 @@ pub const Effect = struct {
     /// Plain text output.
     text: []const u8 = "",
     system_message: []const u8 = "",
+    initial_user_message: []const u8 = "",
+    /// Safe notification text for runner-generated errors (e.g. exit code 2, invalid JSON).
+    display_reason: []const u8 = "",
+    /// Raw stderr for Stop/SubagentStop exit-code 2 hooks (without JSON block reminder).
+    stop_stderr: ?[]const u8 = null,
+    /// True when this effect was parsed from a JSON hook output object.
+    from_json: bool = false,
+    /// True when JSON contained `"async": true`.
+    is_async_header: bool = false,
+    /// True when the hook declared `hookSpecificOutput.decision` (PermissionRequest).
+    has_permission_decision: bool = false,
     suppressed: bool = false,
     clear_context: bool = false,
     worktree_path: []const u8 = "",
@@ -94,10 +105,13 @@ const Issues = struct {
 
 /// `v` is an object.
 pub fn check(a: Allocator, event: c.HookEvent, v: json.Value, o: Options) Allocator.Error!Checked {
-    var out: Effect = .{};
+    var out: Effect = .{ .from_json = true };
     var x: Issues = .{ .a = a, .o = o };
     if (v != .object) return .{ .bad = "Hook output is not an object" };
-    if (json.get(v, "async")) |m| if (m == .bool and m.bool) return .{ .ok = out }; // nothing else counts then
+    if (json.get(v, "async")) |m| if (m == .bool and m.bool) {
+        out.is_async_header = true;
+        return .{ .ok = out }; // nothing else counts then
+    };
     const specific = json.get(v, "hookSpecificOutput") orelse .null;
     if (specific == .object and json.get(specific, "hookEventName") == null) {
         const hint = if (specific.object.count() == 1 and json.get(specific, "additionalContext") != null)
@@ -176,6 +190,7 @@ fn readSpecific(x: *Issues, out: *Effect, event: c.HookEvent, v: json.Value) All
                     o.decision = .allow;
                     o.updated_input = input;
                     o.permission.updates = updates;
+                    out.has_permission_decision = true;
                 }
             } else if (std.mem.eql(u8, behavior, "deny")) {
                 const message = try x.string(d, at ++ "decision.", "message");
@@ -184,13 +199,25 @@ fn readSpecific(x: *Issues, out: *Effect, event: c.HookEvent, v: json.Value) All
                     o.decision = .deny;
                     o.reason = if (message.len > 0) message else "Permission denied by hook";
                     o.permission.interrupt = interrupt orelse false;
+                    out.has_permission_decision = true;
                 }
             } else try x.add(at ++ "decision", "Invalid input", .{});
         },
-        .Stop, .SubagentStop => out.clear_context = try x.boolean(v, at, "clearContext") orelse false,
+        .Stop, .SubagentStop => {
+            const clear = try x.boolean(v, at, "clearContext") orelse false;
+            if (same) out.clear_context = clear;
+        },
+        .SessionStart => {
+            const init_msg = try x.string(v, at, "initialUserMessage");
+            if (same and init_msg.len > 0) out.initial_user_message = init_msg;
+        },
         .UserPromptSubmit => {
             _ = try x.string(v, at, "prompt");
             _ = try x.string(v, at, "sessionTitle");
+        },
+        .PreModelSwitch => {
+            _ = try x.option(v, at, "permissionDecision", &.{ "allow", "deny", "ask", "defer" });
+            _ = try x.string(v, at, "permissionDecisionReason");
         },
         .WorktreeCreate => {
             const wp = try x.string(v, at, "worktreePath");
@@ -204,8 +231,140 @@ fn readSpecific(x: *Issues, out: *Effect, event: c.HookEvent, v: json.Value) All
         else => {},
     }
     switch (kind) {
-        .PreToolUse, .PostToolUse, .PostToolUseFailure, .SessionStart, .Setup, .SubagentStart, .Notification, .PreCompact, .PostCompact, .UserPromptSubmit, .CwdChanged, .FileChanged, .PostModelSwitch => out.context = try x.string(v, at, "additionalContext"),
+        .PreToolUse, .PostToolUse, .PostToolUseFailure, .SessionStart, .Setup, .SubagentStart, .Notification, .PreCompact, .PostCompact, .UserPromptSubmit, .CwdChanged, .FileChanged, .PostModelSwitch, .Stop, .SubagentStop => {
+            const ctx_val = try x.string(v, at, "additionalContext");
+            if (same) out.context = ctx_val;
+        },
         else => {},
+    }
+}
+
+/// Escapes `<system-reminder>` and `</system-reminder>` (case-insensitive) inside
+/// hook reminder payloads, matching QC `hookReminderText`.
+pub fn escapeReminderContent(a: Allocator, content: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < content.len) {
+        if (content[i] == '<') {
+            const rest = content[i + 1 ..];
+            const open_tag = "system-reminder>";
+            const close_tag = "/system-reminder>";
+            const is_open = rest.len >= open_tag.len and std.ascii.eqlIgnoreCase(rest[0..open_tag.len], open_tag);
+            const is_close = rest.len >= close_tag.len and std.ascii.eqlIgnoreCase(rest[0..close_tag.len], close_tag);
+            if (is_open or is_close) {
+                try out.appendSlice(a, "&lt;");
+                i += 1;
+                continue;
+            }
+        }
+        try out.append(a, content[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+/// Formats a hook decision reason for `--include-hook-events` wire fields:
+/// strips ANSI/VT control sequences, trims, redacts obvious credentials, and
+/// caps to 2048 UTF-8 bytes without splitting a character.
+pub fn formatDecisionReason(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+    if (raw.len == 0) return null;
+    const stripped = try stripAnsi(a, raw);
+    const trimmed = util.trimSpace(stripped);
+    if (trimmed.len == 0) return null;
+    const clean = try redactText(a, trimmed);
+    if (clean.len == 0) return null;
+    const limit: usize = 2048;
+    if (clean.len <= limit) return clean;
+    return util.cutUtf8(clean, limit);
+}
+
+fn stripAnsi(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b and i + 1 < s.len) {
+            const next = s[i + 1];
+            if (next == '[') {
+                // CSI sequence: ESC [ ... final byte 0x40..0x7E
+                i += 2;
+                while (i < s.len and !(s[i] >= 0x40 and s[i] <= 0x7E)) : (i += 1) {}
+                if (i < s.len) i += 1;
+                continue;
+            } else if (next == ']') {
+                // OSC sequence: ESC ] ... BEL or ESC \
+                i += 2;
+                while (i < s.len) : (i += 1) {
+                    if (s[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+                continue;
+            } else if (next >= 0x40 and next <= 0x5F) {
+                i += 2;
+                continue;
+            }
+        }
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+fn redactText(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    // If valid JSON object/array, reuse `redact` on secret keys.
+    const t = util.trimSpace(text);
+    if (t.len > 0 and (t[0] == '{' or t[0] == '[')) {
+        if (json.parseOrNull(a, t)) |v| {
+            const r = try redactWithTag(a, v, "[redacted]");
+            return json.stringifyOpts(a, r, .{ .sort_keys = false });
+        }
+    }
+    // Plain text: redact `Bearer <tok>` and common `sk-...` tokens.
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (i + 7 <= text.len and std.ascii.eqlIgnoreCase(text[i .. i + 6], "bearer") and (text[i + 6] == ' ' or text[i + 6] == '\t')) {
+            try out.appendSlice(a, text[i .. i + 6]);
+            i += 6;
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) try out.append(a, text[i]);
+            const tok_start = i;
+            while (i < text.len and !std.ascii.isWhitespace(text[i]) and text[i] != '"' and text[i] != '\'') : (i += 1) {}
+            if (i > tok_start) try out.appendSlice(a, "[redacted]");
+            continue;
+        }
+        if (i + 3 <= text.len and std.mem.startsWith(u8, text[i..], "sk-") and (i == 0 or !std.ascii.isAlphanumeric(text[i - 1]))) {
+            var j = i + 3;
+            while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_' or text[j] == '-')) : (j += 1) {}
+            if (j - i >= 16) {
+                try out.appendSlice(a, "[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        try out.append(a, text[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+fn redactWithTag(a: Allocator, v: json.Value, tag: []const u8) Allocator.Error!json.Value {
+    switch (v) {
+        .object => |o| {
+            var out = json.emptyObject();
+            for (o.keys(), o.values()) |k, x| try json.put(a, &out, k, if (secret(k)) .{ .string = tag } else try redactWithTag(a, x, tag));
+            return out;
+        },
+        .array => |list| {
+            var out = json.emptyArray(a);
+            for (list.items) |x| try json.push(&out, try redactWithTag(a, x, tag));
+            return out;
+        },
+        else => return v,
     }
 }
 
@@ -279,6 +438,31 @@ test "hooks output: effects" {
     try testing.expectEqual(.none, (try of(a, .PermissionRequest, "{\"decision\":\"approve\"}")).outcome.decision);
     try testing.expectEqual(.deny, (try of(a, .PermissionRequest, "{\"decision\":\"block\"}")).outcome.decision);
     try testing.expect((try check(a, .Stop, json.parseOrNull(a, "{\"decision\":null}").?, .{ .nulls = true })) == .ok);
+
+    // Mismatched hookEventName ignores additionalContext too.
+    const mismatch = try of(a, .PreToolUse, "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"wrong\"}}");
+    try testing.expectEqualStrings("", mismatch.context);
+
+    // Stop / SubagentStop additionalContext and SessionStart initialUserMessage.
+    const stop_ctx = try of(a, .Stop, "{\"hookSpecificOutput\":{\"hookEventName\":\"Stop\",\"additionalContext\":\"keep going\"}}");
+    try testing.expectEqualStrings("keep going", stop_ctx.context);
+    const sub_ctx = try of(a, .SubagentStop, "{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStop\",\"additionalContext\":\"finish up\"}}");
+    try testing.expectEqualStrings("finish up", sub_ctx.context);
+    const init_msg = try of(a, .SessionStart, "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"initialUserMessage\":\"boot prompt\"}}");
+    try testing.expectEqualStrings("boot prompt", init_msg.initial_user_message);
+
+    // escapeReminderContent escapes closing tag case-insensitively while preserving case.
+    try testing.expectEqualStrings("a &lt;/SYSTEM-REMINDER> b", try escapeReminderContent(a, "a </SYSTEM-REMINDER> b"));
+
+    // formatDecisionReason strips ANSI, redacts secrets (including multi-space Bearer), and caps at 2048 bytes.
+    const cleaned = (try formatDecisionReason(a, "\x1b[31mDenied token sk-ant-api03-123456789012345678901234567890 Bearer   secret_tok_123\x1b[0m")).?;
+    try testing.expect(std.mem.find(u8, cleaned, "\x1b") == null);
+    try testing.expect(std.mem.find(u8, cleaned, "sk-ant-api03") == null);
+    try testing.expect(std.mem.find(u8, cleaned, "secret_tok_123") == null);
+    const huge = try a.alloc(u8, 3000);
+    @memset(huge, 'z');
+    const capped = (try formatDecisionReason(a, huge)).?;
+    try testing.expect(capped.len <= 2048);
 }
 
 test "hooks output: messages are those of QC" {

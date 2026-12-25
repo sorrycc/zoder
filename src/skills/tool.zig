@@ -8,7 +8,9 @@ const c = @import("../runtime/contracts.zig");
 const HookEngine = @import("../hooks/Engine.zig");
 const Engine = @import("../permission/Engine.zig");
 const ToolHost = @import("../tools/Host.zig");
+const model_errors = @import("../tools/model_errors.zig");
 const body = @import("body.zig");
+const listing = @import("listing.zig");
 const Catalog = @import("Catalog.zig");
 const Skill = Catalog.Skill;
 const Allocator = std.mem.Allocator;
@@ -71,8 +73,18 @@ fn isMain(call: *const c.ToolCall) bool {
 }
 
 pub fn failure(call: *c.ToolCall, text: []const u8, hard: bool) c.ToolResult {
-    const own = std.fmt.allocPrint(call.arena, "Error: {s}", .{text}) catch text;
-    return .{ .content = .{ .string = own }, .is_error = true, .structured = json.object(call.arena, .{ .isHardFailure = hard }) catch null };
+    return model_errors.xmlFailure(call.arena, text, text, hard) catch .{
+        .content = .{ .string = text },
+        .is_error = true,
+        .error_message = text,
+        .structured = json.object(call.arena, .{ .isHardFailure = hard }) catch null,
+    };
+}
+
+pub fn plainFailure(call: *c.ToolCall, text: []const u8, hard: bool) c.ToolResult {
+    var r = ToolHost.failure(call.arena, text, hard);
+    r.error_message = text;
+    return r;
 }
 
 pub fn noFork(a: Allocator, name: []const u8) Allocator.Error![]const u8 {
@@ -81,18 +93,26 @@ pub fn noFork(a: Allocator, name: []const u8) Allocator.Error![]const u8 {
 
 fn preflight(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const rt = call.scope.rt;
-    const problem = check(of(ptr), call) catch "Out of memory";
-    if (problem) |text| return cont.func(cont.ctx, rt, &failure(call, text, false));
+    const problem = check(of(ptr), call) catch {
+        const res = failure(call, "Out of memory", false);
+        return cont.func(cont.ctx, rt, &res);
+    };
+    if (problem) |res| return cont.func(cont.ctx, rt, &res);
     cont.func(cont.ctx, rt, null);
 }
 
-fn check(s: *SkillTool, call: *c.ToolCall) Allocator.Error!?[]const u8 {
+fn check(s: *SkillTool, call: *c.ToolCall) Allocator.Error!?c.ToolResult {
     const a = call.arena;
     const name = json.str(call.input, "skill");
-    const skill = s.catalog.get(name) orelse return try s.catalog.notFound(a, name, isMain(call));
+    const skill = s.catalog.get(name) orelse {
+        const raw = try s.catalog.notFound(a, name, isMain(call));
+        const requested = try listing.oneLine(a, util.trimSpace(name));
+        const model_msg = try std.fmt.allocPrint(a, "Unknown skill: {s}", .{requested});
+        return try model_errors.xmlFailure(a, model_msg, raw, false);
+    };
     // One that is switched off is refused by the permission check.
-    if (try s.catalog.refusal(a, skill, false, isMain(call))) |r| return if (r.off) null else r.text;
-    return if (skill.fork and s.fork == null) try noFork(a, skill.name) else null;
+    if (try s.catalog.refusal(a, skill, false, isMain(call))) |r| return if (r.off) null else failure(call, r.text, false);
+    return if (skill.fork and s.fork == null) failure(call, try noFork(a, skill.name), false) else null;
 }
 
 /// A skill that brings rights, hooks or a shell with it needs consent.
@@ -123,10 +143,10 @@ const Run = struct {
     fn rendered(ctx: *anyopaque, rt: *c.Runtime, r: body.Rendered) void {
         const x: *Run = @ptrCast(@alignCast(ctx));
         switch (r) {
-            .failed => |why| x.cont.func(x.cont.ctx, rt, &failure(x.call, why, true)),
+            .failed => |why| x.cont.func(x.cont.ctx, rt, &plainFailure(x.call, why, true)),
             .ok => |text| {
                 if (x.skill.fork) return x.s.fork.?.run(x.s.fork.?.ptr, x.call, x.skill, text, x.cont);
-                const result = x.done(text) catch failure(x.call, "Out of memory", true);
+                const result = x.done(text) catch plainFailure(x.call, "Out of memory", true);
                 x.cont.func(x.cont.ctx, rt, &result);
             },
         }

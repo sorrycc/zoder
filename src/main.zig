@@ -405,11 +405,12 @@ const App = struct {
         const stdio_prompts = if (args.deferred.permission_prompt_tool) |t| std.ascii.eqlIgnoreCase(t, "stdio") else false;
         const sdk = q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT").len > 0;
         const lines = args.input_format == .@"stream-json";
-        // Scripts that only write user messages keep the plain session.
-        const controlled = stdio_prompts or (sdk and lines);
-        if (controlled and plan.format != .@"stream-json")
+        const sdk_or_prompts = stdio_prompts or (sdk and lines);
+        const headless_stream = lines and !sdk_or_prompts;
+        const controlled = sdk_or_prompts or headless_stream;
+        if (sdk_or_prompts and plan.format != .@"stream-json")
             return app.fail(exit_code.failure, "Error: --permission-prompt-tool=stdio requires --output-format=stream-json.\n", .{});
-        if (controlled and !lines and (args.prompt == null or args.prompt.?.len == 0) and attachments.prefix.len == 0)
+        if (sdk_or_prompts and !lines and (args.prompt == null or args.prompt.?.len == 0) and attachments.prefix.len == 0)
             return app.fail(exit_code.input, "Error: --permission-prompt-tool=stdio needs the prompt as an argument, because stdin carries the answers.\n", .{});
         const servers = try app.mcpServers(plan);
         var declared: std.ArrayList([]const u8) = .empty;
@@ -510,7 +511,7 @@ const App = struct {
             .host = &host,
             .tasks = &tasks,
             .env = try app.childEnv(plan),
-            .background_timeout_ms = if (args.input_format == .text) 600_000 else 1_800_000,
+            .single_shot_print = args.input_format == .text,
         };
         var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
         const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk));
@@ -648,7 +649,7 @@ const App = struct {
         hooks.client = &net;
         hooks.provider = provider;
         hooks.warn = .{ .ptr = app, .func = warnText };
-        hooks.overflow_dir = try std.fmt.allocPrint(a, "{s}/tmp/{s}", .{ plan.data.root, choice.id });
+        hooks.overflow_dir = try plan.data.toolResults(a, choice.id);
         const hook_problems = try app.configureHooks(plan, &hooks);
         var session_env: q.SessionEnv = .{
             .gpa = app.gpa,
@@ -667,6 +668,7 @@ const App = struct {
             .engine = engine,
             .data = plan.data,
             .repeat_limit = q.executor.repeatLimit(app.env),
+            .include_hook_events = args.deferred.include_hook_events and plan.format == .@"stream-json",
         };
         var emitter: q.Emitter = .{
             .rt = rt,
@@ -909,6 +911,7 @@ const App = struct {
         var control: q.control_session.ControlSession = undefined;
         if (controlled) control.init(&session, &executor, .{
             .sdk = sdk and lines,
+            .headless_stream = headless_stream,
             .stdio_prompts = stdio_prompts,
             .home = plan.paths.home,
             .text_prompt = if (lines) null else if (initial.len > 0 and asked.len > 0) try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ initial, asked }) else if (initial.len > 0) initial else asked,
@@ -916,8 +919,8 @@ const App = struct {
             .catalog = catalog,
             .hooks = &hooks,
             .custom = if (fake == null) &custom else null,
-            .manager = if (with_manager) fake_manager.manager() else sign_in.vtable(),
-            .fake_manager = with_manager,
+            .manager = if (headless_stream) null else if (with_manager) fake_manager.manager() else sign_in.vtable(),
+            .fake_manager = with_manager and !headless_stream,
             .oauth_limit_ms = (if (test_tools) std.fmt.parseInt(u64, q.util.getenv(app.env, "ZODER_TEST_OAUTH_LIMIT_MS"), 10) catch null else null) orelse q.OAuth.default_limit_ms,
             .python = std.mem.eql(u8, q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT"), "sdk-py"),
             .declared_servers = declared.items,

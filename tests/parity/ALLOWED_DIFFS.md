@@ -1,6 +1,6 @@
 # Intended differences from QC
 
-Baseline: qodercli `dd73dc4ed7`, run from source (`packages/cli/bin.ts`) with
+Baseline: qodercli `e219ffcd0b`, run from source (`packages/cli/bin.ts`) with
 Qoder branding. `run.ts` compares exit code, stdout, stderr and every model
 request; anything not listed here is a failure.
 
@@ -284,4 +284,3 @@ the reference here. The cases are in `tests/sdk`.
 | `can_use_tool` has no `details` | The contract of QC forbids them, and they are large |
 | `set_model` refuses a model that is not configured | It would fail later, with the next message |
 | `resolve_model` with a `custom_model` needs `url` | There is no platform that knows the address |
-| Only `--permission-prompt-tool stdio` or an SDK opens the protocol | Scripts that write user messages keep running line by line, as with QC today |

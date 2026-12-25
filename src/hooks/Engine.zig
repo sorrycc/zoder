@@ -112,6 +112,8 @@ arena: ?std.heap.ArenaAllocator = null,
 registered: std.ArrayList(Hook) = .empty,
 scoped: std.ArrayList(Scoped) = .empty,
 waiting: std.ArrayList([]const u8) = .empty,
+/// Last async SessionStart digest per hook key (cleared on sync SessionStart).
+last_async_session_start: std.StringHashMapUnmanaged([20]u8) = .empty,
 /// Background hooks that run, and those of them that may start a Turn.
 background: usize = 0,
 rewaking: usize = 0,
@@ -154,9 +156,18 @@ pub fn hasEvent(e: *const Engine, event: c.HookEvent) bool {
 pub fn deinit(e: *Engine) void {
     for (e.waiting.items) |t| e.rt.gpa.free(t);
     e.waiting.deinit(e.rt.gpa);
+    var it = e.last_async_session_start.keyIterator();
+    while (it.next()) |k| e.rt.gpa.free(k.*);
+    e.last_async_session_start.deinit(e.rt.gpa);
     for (e.scoped.items) |*s| s.arena.deinit();
     e.scoped.deinit(e.rt.gpa);
     if (e.arena) |*a| a.deinit();
+}
+
+pub fn clearAsyncSessionStartDedup(e: *Engine) void {
+    var it = e.last_async_session_start.keyIterator();
+    while (it.next()) |k| e.rt.gpa.free(k.*);
+    e.last_async_session_start.clearRetainingCapacity();
 }
 
 fn allocator(e: *Engine) Allocator {
@@ -311,8 +322,11 @@ const Run = struct {
     cont: c.HookCont,
     input: json.Value = .null,
     tool_name: []const u8 = "",
+    session_source: []const u8 = "",
     calls: []Call = &.{},
     effects: []output.Effect = &.{},
+    completed_order: []usize = &.{},
+    completed_len: usize = 0,
     open: usize = 1, // `fire` itself
     /// Position in `calls` when they run one after the other.
     next: ?usize = null,
@@ -340,7 +354,12 @@ const Run = struct {
         };
         run.settle() catch {
             // Without memory nothing is known, and a tool must not run on that.
-            run.merged = .{ .outcome = .{ .ran = true, .decision = if (run.event == .PreToolUse) .deny else .none, .reason = "Out of memory" } };
+            run.merged = .{ .outcome = .{
+                .ran = true,
+                .decision = if (run.event == .PreToolUse) .deny else .none,
+                .reason = "Out of memory",
+                .display_reason = if (run.event == .PreToolUse) "PreToolUse hook system error" else "",
+            } };
             run.e.rt.post(&run.node);
         };
     }
@@ -348,6 +367,7 @@ const Run = struct {
     fn settle(run: *Run) Allocator.Error!void {
         const a = run.arena.allocator();
         var effects = run.effects;
+        var completed: []const usize = run.completed_order[0..run.completed_len];
         if (run.e.enabled and run.event == .Stop and run.scope.agent_id == null and !run.scope.cancel.requested()) {
             if (run.e.system_stop) |sys| {
                 const eff = try sys.run(sys.ptr, a);
@@ -355,9 +375,22 @@ const Run = struct {
                 @memcpy(combined[0..effects.len], effects);
                 combined[effects.len] = eff;
                 effects = combined;
+                if (completed.len == run.effects.len) {
+                    var combined_order = try a.alloc(usize, completed.len + 1);
+                    @memcpy(combined_order[0..completed.len], completed);
+                    combined_order[completed.len] = effects.len - 1;
+                    completed = combined_order;
+                }
             }
         }
-        run.merged = try merge.merge(a, run.event, run.tool_name, effects, .{ .ptr = run.e, .newPath = overflowPath });
+        run.merged = try merge.mergeWith(a, run.event, effects, .{ .ptr = run.e, .newPath = overflowPath }, .{
+            .tool_name = run.tool_name,
+            .session_source = run.session_source,
+            .completed_order = if (completed.len == effects.len) completed else null,
+        });
+        if (run.event == .SessionStart and run.merged.outcome.reminders.len > 0) {
+            run.e.clearAsyncSessionStartDedup();
+        }
         if (run.e.talk and run.merged.system_message.len > 0) try run.e.tell("{s}", .{run.merged.system_message});
         if (run.merged.overflow.len == 0) return run.e.rt.post(&run.node);
         try run.e.rt.spawn(.{ .ctx = run, .func = saved }, save, run);
@@ -452,8 +485,17 @@ const Call = struct {
                 var o = try commandOptions(e, a, h, run.scope, run.input, call.index);
                 o.timeout_ms = run.timeoutOf(h);
                 o.cancel = run.cancel();
+                o.bg_cancel = &e.background_cancel;
                 if (e.frames != null) o.on_progress = .{ .ctx = call, .func = onProgress };
-                try command.start(e.rt, o, .{ .ctx = call, .func = onCommand });
+                if (run.event != .SessionEnd and h.rewake == null) {
+                    const ds = try DetachedCommand.create(e, call, run.scope, run.event, call.chosen, call.index, &call.id, call.started_ms, run.tool_name, run.session_source);
+                    errdefer ds.destroy();
+                    o.on_detach = .{ .ctx = ds, .func = DetachedCommand.onDetach };
+                    if (e.frames != null) o.on_progress = .{ .ctx = ds, .func = DetachedCommand.onProgress };
+                    try command.start(e.rt, o, .{ .ctx = ds, .func = DetachedCommand.onCommand });
+                } else {
+                    try command.start(e.rt, o, .{ .ctx = call, .func = onCommand });
+                }
             },
             .http => |x| {
                 const client = e.client orelse return call.refuse("HTTP hooks are not available");
@@ -555,12 +597,16 @@ const Call = struct {
         if (run.e.talk and x.failure.len > 0) run.e.tell("[hook] {t} {s}: {s}", .{ run.event, util.firstLine(h.name, 200), x.failure }) catch {};
         if (x.effect) |effect| {
             call.keep(effect) catch {
-                run.effects[call.index] = .{ .outcome = .{ .ran = true, .decision = if (run.event == .PreToolUse) .deny else .none, .reason = "Out of memory" } };
+                run.effects[call.index] = .{ .outcome = .{ .ran = true, .decision = if (run.event == .PreToolUse) .deny else .none, .reason = "Out of memory" }, .display_reason = if (run.event == .PreToolUse) "PreToolUse hook system error" else "" };
             };
             run.e.retire(call.chosen, x);
         } else if (x.failure.len > 0) {
             const msg = run.arena.allocator().dupe(u8, x.failure) catch x.failure;
             run.effects[call.index] = .{ .outcome = .{}, .failed = true, .failure_message = msg };
+        }
+        if (run.completed_len < run.completed_order.len) {
+            run.completed_order[run.completed_len] = call.index;
+            run.completed_len += 1;
         }
         run.done();
     }
@@ -580,6 +626,9 @@ const Call = struct {
         x.context = try a.dupe(u8, x.context);
         x.text = try a.dupe(u8, x.text);
         x.system_message = try a.dupe(u8, x.system_message);
+        x.initial_user_message = try a.dupe(u8, x.initial_user_message);
+        x.display_reason = try a.dupe(u8, x.display_reason);
+        if (x.stop_stderr) |ss| x.stop_stderr = try a.dupe(u8, ss);
         x.worktree_path = try a.dupe(u8, x.worktree_path);
         // The host knows what it said; the names are for everybody else.
         switch (call.chosen.hook.action) {
@@ -636,7 +685,12 @@ fn fire(ptr: *anyopaque, scope: *c.Scope, event: c.HookEvent, input: json.Value,
     if (e.enabled) e.start(run, input) catch {
         run.effects = &.{};
         if (event == .PreToolUse) {
-            run.merged = .{ .outcome = .{ .ran = true, .decision = .deny, .reason = "Out of memory" } };
+            run.merged = .{ .outcome = .{
+                .ran = true,
+                .decision = .deny,
+                .reason = "Out of memory",
+                .display_reason = "PreToolUse hook system error",
+            } };
             return e.rt.post(&run.node);
         }
     };
@@ -649,6 +703,7 @@ fn start(e: *Engine, run: *Run, input: json.Value) Allocator.Error!void {
     if (list.len == 0) return;
     run.input = try e.describe(a, run.scope, run.event, input);
     if (matcher.isToolEvent(run.event)) run.tool_name = try a.dupe(u8, json.str(input, "tool_name"));
+    if (run.event == .SessionStart) run.session_source = try a.dupe(u8, json.str(input, "source"));
 
     var calls: std.ArrayList(Call) = .empty;
     var sequential = false;
@@ -665,6 +720,8 @@ fn start(e: *Engine, run: *Run, input: json.Value) Allocator.Error!void {
     if (calls.items.len == 0) return;
     run.effects = try a.alloc(output.Effect, calls.items.len);
     @memset(run.effects, .{ .outcome = .{} });
+    run.completed_order = try a.alloc(usize, calls.items.len);
+    run.completed_len = 0;
     run.calls = calls.items;
     if (run.event == .SessionEnd) run.until_ms = util.monoMs(e.rt.io) + @as(i64, @intCast(endTime(run.calls)));
     run.scope.retain();
@@ -763,6 +820,7 @@ const Background = struct {
                 if (try command.pluginProblem(a, x) != null) return b.drop();
                 var o = try commandOptions(e, a, &b.hook, scope, b.input, 0);
                 o.lenient = true;
+                o.async_response = b.hook.rewake == null or e.rewake == null;
                 o.cancel = &e.background_cancel;
                 o.env_file = null;
                 if (e.frames != null) o.on_progress = .{ .ctx = b, .func = onProgress };
@@ -836,12 +894,14 @@ const Background = struct {
             const summary = try summaryOf(a, stdout) orelse try collapse(a, r.summary orelse "Stop hook feedback");
             return say.func(say.ptr, try std.fmt.allocPrint(a, "<task-notification>\n<summary>{s}</summary>\n</task-notification>\n<system-reminder>{s} {s}</system-reminder>", .{ try escapeXml(a, summary), prefix, effect.outcome.reason }));
         }
-        const text = util.trimSpace(if (util.trimSpace(effect.context).len > 0) effect.context else effect.text);
-        if (text.len == 0) return;
-        if (e.waiting.items.len >= max_waiting) return e.tell("Warning: too many background hooks have something to say; one was dropped.", .{});
-        const own = try std.fmt.allocPrint(e.rt.gpa, "<system-reminder>\n{s}\n</system-reminder>\n", .{util.truncateUtf16(text, merge.max_text)});
-        errdefer e.rt.gpa.free(own);
-        try e.waiting.append(e.rt.gpa, own);
+        const matcher_label = if (b.hook.event == .SessionStart)
+            json.str(b.input, "source")
+        else if (matcher.isToolEvent(b.hook.event))
+            json.str(b.input, "tool_name")
+        else
+            "";
+        const hook_key = try b.hook.key(a);
+        try e.enqueueAsyncJson(a, b.hook.event, hook_key, matcher_label, b.scope.session_id, effect);
     }
 
     /// A hook can print its own summary as JSON.
@@ -879,6 +939,179 @@ const Background = struct {
             else => try out.append(a, ch),
         };
         return out.items;
+    }
+};
+
+// ---- dynamic detach & async JSON delivery -----------------------------------
+
+fn enqueueAsyncJson(
+    e: *Engine,
+    a: Allocator,
+    event: c.HookEvent,
+    hook_key: []const u8,
+    matcher_label: []const u8,
+    session_id: []const u8,
+    effect: output.Effect,
+) Allocator.Error!void {
+    if (!effect.from_json) return;
+    const sys = effect.system_message;
+    const ctx = effect.context;
+    if (sys.len == 0 and ctx.len == 0) return;
+
+    if (event == .SessionStart) {
+        var sha = std.crypto.hash.Sha1.init(.{});
+        sha.update(session_id);
+        sha.update("\x00");
+        sha.update(sys);
+        sha.update("\x00");
+        sha.update(ctx);
+        var digest: [20]u8 = undefined;
+        sha.final(&digest);
+        if (std.mem.eql(u8, matcher_label, "resume")) {
+            if (e.last_async_session_start.get(hook_key)) |prev| {
+                if (std.mem.eql(u8, &prev, &digest)) return;
+            }
+        }
+        const slot = try e.last_async_session_start.getOrPut(e.rt.gpa, hook_key);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = e.rt.gpa.dupe(u8, hook_key) catch {
+                _ = e.last_async_session_start.remove(hook_key);
+                return error.OutOfMemory;
+            };
+        }
+        slot.value_ptr.* = digest;
+    }
+
+    const identity = if (matcher_label.len > 0)
+        try std.fmt.allocPrint(a, "{t}:{s}", .{ event, matcher_label })
+    else
+        @tagName(event);
+
+    for ([_][]const u8{ sys, ctx }) |text| {
+        if (text.len == 0) continue;
+        if (e.waiting.items.len >= max_waiting) {
+            return e.tell("Warning: too many background hooks have something to say; one was dropped.", .{});
+        }
+        const escaped = try output.escapeReminderContent(a, text);
+        const own = try std.fmt.allocPrint(e.rt.gpa, "<system-reminder>\n{s} hook additional context: {s}\n</system-reminder>\n", .{ identity, escaped });
+        errdefer e.rt.gpa.free(own);
+        try e.waiting.append(e.rt.gpa, own);
+    }
+}
+
+/// Owns state for a sync command hook that may dynamically detach via `{"async": true}`.
+const DetachedCommand = struct {
+    e: *Engine,
+    arena: std.heap.ArenaAllocator,
+    call: ?*Call,
+    scope: *c.Scope,
+    event: c.HookEvent,
+    chosen: Chosen,
+    call_index: usize,
+    has_env_file: bool,
+    hook_name: []const u8,
+    hook_key: []const u8,
+    matcher_label: []const u8,
+    session_id: []const u8,
+    id: ids.Uuid,
+    started_ms: i64,
+    detached: bool = false,
+
+    fn create(
+        e: *Engine,
+        call: *Call,
+        scope: *c.Scope,
+        event: c.HookEvent,
+        chosen: Chosen,
+        call_index: usize,
+        id: *const ids.Uuid,
+        started_ms: i64,
+        tool_name: []const u8,
+        session_source: []const u8,
+    ) Allocator.Error!*DetachedCommand {
+        const h = chosen.hook;
+        const ds = try e.rt.gpa.create(DetachedCommand);
+        errdefer e.rt.gpa.destroy(ds);
+        ds.* = .{
+            .e = e,
+            .arena = .init(e.rt.gpa),
+            .call = call,
+            .scope = scope,
+            .event = event,
+            .chosen = chosen,
+            .call_index = call_index,
+            .has_env_file = hasEnvFile(h),
+            .hook_name = "",
+            .hook_key = "",
+            .matcher_label = "",
+            .session_id = "",
+            .id = id.*,
+            .started_ms = started_ms,
+        };
+        errdefer ds.arena.deinit();
+        const a = ds.arena.allocator();
+        ds.hook_name = try a.dupe(u8, h.name);
+        ds.hook_key = try h.key(a);
+        ds.matcher_label = try a.dupe(u8, if (event == .SessionStart) session_source else tool_name);
+        ds.session_id = try a.dupe(u8, scope.session_id);
+        return ds;
+    }
+
+    fn destroy(ds: *DetachedCommand) void {
+        const gpa = ds.e.rt.gpa;
+        ds.arena.deinit();
+        gpa.destroy(ds);
+    }
+
+    fn onDetach(ctx: *anyopaque, _: *c.Runtime) void {
+        const ds: *DetachedCommand = @ptrCast(@alignCast(ctx));
+        if (ds.detached) return;
+        const call = ds.call orelse return;
+        ds.detached = true;
+        ds.call = null;
+        ds.scope.retain();
+        if (ds.e.slotOf(ds.chosen)) |s| s.users += 1;
+        ds.e.background += 1;
+        call.ended(&.{});
+    }
+
+    fn onProgress(ctx: *anyopaque, r: *const types.Response) void {
+        const ds: *DetachedCommand = @ptrCast(@alignCast(ctx));
+        if (ds.detached) {
+            const h: Hook = .{ .event = ds.event, .source = .runtime, .name = ds.hook_name, .action = .{ .callback = "" } };
+            frameProgress(ds.e, ds.scope, &ds.id, &h, r);
+        } else if (ds.call) |call| {
+            Call.onProgress(call, r);
+        }
+    }
+
+    fn onCommand(ctx: *anyopaque, rt: *c.Runtime, ended_: *const types.Ended, exports: []const u8) void {
+        const ds: *DetachedCommand = @ptrCast(@alignCast(ctx));
+        if (!ds.detached) {
+            const call = ds.call.?;
+            ds.destroy();
+            Call.onCommand(call, rt, ended_, exports);
+            return;
+        }
+        const e = ds.e;
+        if (ds.has_env_file) if (e.session_env) |se| se.set(ds.call_index, exports) catch {};
+        if (ended_.response) |*r| {
+            const h: Hook = .{ .event = ds.event, .source = .runtime, .name = ds.hook_name, .action = .{ .callback = "" } };
+            frameResponse(e, ds.scope, &ds.id, &h, r, util.monoMs(e.rt.io) - ds.started_ms);
+        }
+        if (ended_.effect) |eff| {
+            e.enqueueAsyncJson(ds.arena.allocator(), ds.event, ds.hook_key, ds.matcher_label, ds.session_id, eff) catch {};
+        }
+        if (ended_.effect != null) {
+            e.retire(ds.chosen, ended_);
+        } else if (ds.chosen.hook.once and ended_.failure.len == 0 and (ended_.exit_code orelse 1) == 0) {
+            if (e.slotOf(ds.chosen)) |s| s.gone[ds.chosen.scoped.?.index] = true;
+        }
+        if (e.slotOf(ds.chosen)) |s| s.users -= 1;
+        e.background -= 1;
+        ds.scope.release();
+        ds.destroy();
+        e.sweep();
     }
 };
 
@@ -1028,14 +1261,17 @@ test "hooks engine: a refusal wins, and errors do not block" {
 test "hooks engine: background hooks and hooks of a skill" {
     var f: Fixture = undefined;
     try f.init(
-        \\{"PreToolUse":[{"async":true,"hooks":[{"type":"command","command":"echo later"}]}],
+        \\{"PreToolUse":[{"async":true,"hooks":[
+        \\ {"type":"command","command":"echo plain-ignored"},
+        \\ {"type":"command","command":"echo '{\"systemMessage\":\"later\"}'"}]}],
         \\ "Stop":[{"hooks":[{"type":"command","command":"echo why >&2; exit 2","asyncRewake":true}]}]}
     );
     defer f.deinit();
     try testing.expect(!f.run(.PreToolUse, bash_ls).ran);
     while (f.e.background > 0) f.t.rt.pumpOnce();
     const said = try f.e.drainAsync(f.arena.allocator());
-    try testing.expectEqualStrings("<system-reminder>\nlater\n</system-reminder>\n", said[0]);
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings("<system-reminder>\nPreToolUse:Bash hook additional context: later\n</system-reminder>\n", said[0]);
 
     // Without anybody to wake it is an ordinary hook.
     try testing.expectEqual(.deny, f.run(.Stop, "{}").decision);
@@ -1077,7 +1313,7 @@ test "hooks engine: a hook that runs once stays until it succeeded" {
     defer f.deinit();
     try f.e.registerScoped("skill:x", json.parseOrNull(f.arena.allocator(),
         \\{"PreToolUse":[{"hooks":[{"type":"command","command":"echo no >&2; exit 2","once":true}]}],
-        \\ "PostToolUse":[{"async":true,"hooks":[{"type":"command","command":"echo once","once":true}]}]}
+        \\ "PostToolUse":[{"async":true,"hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"once\"}'","once":true}]}]}
     ).?, .skill);
     for (0..2) |_| try testing.expectEqual(.deny, f.run(.PreToolUse, bash_ls).decision);
     for (0..2) |_| {

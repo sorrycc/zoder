@@ -150,9 +150,45 @@ pub const Reader = struct {
     }
 
     fn refuse(_: Reader, a: Allocator, what: []const u8, why: []const u8) Allocator.Error!Result {
-        return .{ .effect = blocking(try std.fmt.allocPrint(a, "{s}: {s}", .{ what, why })) };
+        var eff = blocking(try std.fmt.allocPrint(a, "{s}: {s}", .{ what, why }));
+        eff.display_reason = "Invalid PreToolUse hook output";
+        return .{ .effect = eff };
     }
 };
+
+/// Parses a single JSON line as a hook output object (for async hooks).
+pub fn parseJsonLine(a: Allocator, event: c.HookEvent, line: []const u8) Allocator.Error!?Effect {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return null;
+    const v = json.parseOrNull(a, trimmed) orelse return null;
+    if (v != .object) return null;
+    return switch (try output.check(a, event, v, .{})) {
+        .ok => |eff| eff,
+        .bad => null,
+    };
+}
+
+/// Reads an async hook response from stdout: whole stdout as JSON first, then
+/// scanning line by line for the first valid JSON hook output without `async: true`.
+pub fn readAsyncJson(a: Allocator, event: c.HookEvent, raw_stdout: []const u8) Allocator.Error!?Effect {
+    if (try parseJsonLine(a, event, raw_stdout)) |eff| {
+        return if (eff.is_async_header) null else eff;
+    }
+    var it = std.mem.splitScalar(u8, raw_stdout, '\n');
+    while (it.next()) |line| {
+        if (try parseJsonLine(a, event, line)) |eff| {
+            if (!eff.is_async_header) return eff;
+        }
+    }
+    return null;
+}
+
+/// True when `first_line` is a valid `{"async": true}` detach header.
+pub fn isAsyncHeaderLine(a: Allocator, event: c.HookEvent, first_line: []const u8) Allocator.Error!bool {
+    if (std.mem.find(u8, first_line, "\"async\"") == null) return false;
+    const eff = (try parseJsonLine(a, event, first_line)) orelse return false;
+    return eff.is_async_header;
+}
 
 pub fn blocking(reason: []const u8) Effect {
     return .{ .outcome = .{ .ran = true, .decision = .deny, .reason = reason } };

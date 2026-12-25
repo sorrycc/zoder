@@ -85,10 +85,13 @@ fn requestId(v: json.Value) ?[]const u8 {
 
 fn parseRequest(v: json.Value) Line {
     const id = requestId(v) orelse return .{ .skip = "control request without request_id" };
-    const body = json.get(v, "request") orelse return .{ .bad_request = id };
-    if (body != .object) return .{ .bad_request = id };
-    const name = text(body, "subtype") orelse text(body, "type") orelse return .{ .bad_request = id };
-    return .{ .request = .{ .id = id, .name = name, .body = body } };
+    if (json.get(v, "request")) |body| {
+        if (body != .object) return .{ .bad_request = id };
+        const name = text(body, "subtype") orelse text(body, "type") orelse return .{ .bad_request = id };
+        return .{ .request = .{ .id = id, .name = name, .body = body } };
+    }
+    if (text(v, "subtype")) |name| return .{ .request = .{ .id = id, .name = name, .body = v } };
+    return .{ .bad_request = id };
 }
 
 fn parseResponse(v: json.Value) Line {
@@ -127,11 +130,16 @@ pub fn success(arena: Allocator, id: []const u8, data: ?json.Value) Allocator.Er
 }
 
 pub fn failure(arena: Allocator, id: []const u8, message: []const u8, code: ?[]const u8) Allocator.Error!json.Value {
+    return failureCoded(arena, id, message, code, null);
+}
+
+pub fn failureCoded(arena: Allocator, id: []const u8, message: []const u8, code: ?[]const u8, error_code: ?[]const u8) Allocator.Error!json.Value {
     return json.object(arena, .{ .type = "control_response", .response = try json.object(arena, .{
         .subtype = "error",
         .request_id = id,
         .@"error" = message,
         .code = code,
+        .error_code = error_code,
     }) });
 }
 
@@ -156,6 +164,10 @@ test "envelope: requests, aliases and names" {
     const old = (try parse(a, "{\"type\":\"control_request\",\"requestId\":\"2\",\"request\":{\"type\":\"set_model\"}}")).request;
     try testing.expectEqualStrings("2", old.id);
     try testing.expectEqualStrings("set_model", old.name);
+    const flat = (try parse(a, "{\"type\":\"control_request\",\"request_id\":\"4\",\"subtype\":\"interrupt\",\"cancel_queued\":true}")).request;
+    try testing.expectEqualStrings("4", flat.id);
+    try testing.expectEqualStrings("interrupt", flat.name);
+    try testing.expect(json.boolean(flat.body, "cancel_queued"));
     for ([_][]const u8{
         "{\"type\":\"control_request\",\"request_id\":\"3\"}",
         "{\"type\":\"control_request\",\"request_id\":\"3\",\"request\":[]}",
@@ -208,6 +220,7 @@ test "envelope: built frames" {
     for ([_]Case{
         .{ .v = try success(a, "1", null), .want = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"1\"}}" },
         .{ .v = try failure(a, "1", "missing mode", null), .want = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"1\",\"error\":\"missing mode\"}}" },
+        .{ .v = try failureCoded(a, "1", "unsupported", null, "unsupported_request"), .want = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"1\",\"error\":\"unsupported\",\"error_code\":\"unsupported_request\"}}" },
         .{ .v = try cancel(a, "1"), .want = "{\"type\":\"control_cancel_request\",\"request_id\":\"1\"}" },
         .{ .v = try request(a, "1", try json.object(a, .{ .subtype = "x" })), .want = "{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"x\"}}" },
     }) |case| try testing.expectEqualStrings(case.want, try json.stringifyOpts(a, case.v, .{ .sort_keys = false }));

@@ -1212,7 +1212,7 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'image-limit-tool-and-user', provider: visionModel, setup: writePng('pic.png'),
     env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
     args: streamIn,
-    stdin: user('start') + user([taggedImg(0)]) + user(taggedImgs(2, 1)),
+    stdin: user('start') + user([taggedImg(0)], { priority: 'later' }) + user(taggedImgs(2, 1), { priority: 'later' }),
     replies: [say('ready'), use(['Read', { file_path: '<ws>/pic.png' }]), say('after read'), say('after two more')], exit: 0, requests: 4 },
   { name: 'image-limit-ratio-zero', provider: visionModel,
     env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0' },
@@ -1227,7 +1227,7 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'image-limit-anthropic', provider: { ...claude, ...visionModel }, setup: writePng('pic.png'),
     env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
     args: streamIn,
-    stdin: user('start') + user([taggedImg(0)]) + user(taggedImgs(2, 1)),
+    stdin: user('start') + user([taggedImg(0)], { priority: 'later' }) + user(taggedImgs(2, 1), { priority: 'later' }),
     replies: [
       helloClaude,
       { body: messages.start() + messages.tool(0, 'toolu_1', 'Read', '{"file_path":"<ws>/pic.png"}') + messages.end('tool_use') },
@@ -1237,7 +1237,7 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'image-limit-responses', provider: { ...gpt, ...visionModel }, setup: writePng('pic.png'),
     env: { QODER_MAX_REQUEST_IMAGES: '3', QODER_REQUEST_IMAGE_HEADROOM_RATIO: '0.4' },
     args: streamIn,
-    stdin: user('start') + user([taggedImg(0)]) + user(taggedImgs(2, 1)),
+    stdin: user('start') + user([taggedImg(0)], { priority: 'later' }) + user(taggedImgs(2, 1), { priority: 'later' }),
     replies: [
       helloResponses,
       { body: responses.start() + responses.tool(0, 'call_1', 'Read', '{"file_path":"<ws>/pic.png"}') + responses.end() },
@@ -1364,7 +1364,7 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     ],
     exit: 0, requests: 12 },
   { name: 'task-list-reminder-initial', args: streamIn,
-    stdin: user('make task') + Array.from({ length: 10 }, (_, i) => user(`step ${i + 1}`)).join(''),
+    stdin: user('make task') + Array.from({ length: 10 }, (_, i) => user(`step ${i + 1}`, { priority: 'later' })).join(''),
     replies: [
       use(['TaskCreate', { subject: 'Open initial', description: 'open task' }]),
       say('created'),
@@ -3910,8 +3910,8 @@ PY`;
     zigCheck: (zig) => {
       const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
       const errs: string[] = [];
-      if (!msgs.includes('No active worktree session to exit')) errs.push('missing no-active-worktree message');
-      if (!msgs.includes('Provide at most one of name or path')) errs.push('missing mutual exclusion message');
+      if (!msgs.includes('No-op: there is no active EnterWorktree session to exit')) errs.push('missing no-active-worktree message');
+      if (!msgs.includes('Provide at most one of `name` or `path`')) errs.push('missing mutual exclusion message');
       if (!msgs.includes('must not contain')) errs.push('missing invalid slug message');
       if (!msgs.includes('is not inside a Git repository')) errs.push('missing non-git message');
       return errs;
@@ -4240,5 +4240,168 @@ PY`;
       return errs;
     },
     exit: 0,
+  },
+
+  // ---- e219ffcd0b parity coverage: output limit recovery, tool errors, headless control, bash env, hooks
+  {
+    name: 'max-tokens-next-turn',
+    args: streamIn,
+    stdin: user('first') + user('second', { priority: 'later' }),
+    replies: [{ body: chat.text('cut ') + chat.end('length') }, say('recovered'), say('next turn')],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'tool-errors-validation',
+    args: ['-p', 'check tool errors', '--yolo'],
+    files: { 'a.txt': 'hello\nworld\n' },
+    replies: [
+      use(
+        ['Read', {}],
+        ['Read', { file_path: '<ws>/a.txt', offset: -1 }],
+        ['Read', { file_path: '<ws>/missing.txt' }],
+        ['Edit', { file_path: '<ws>/a.txt', old_string: 'absent', new_string: 'x' }],
+        ['TaskStop', {}],
+        ['CronList', { unexpected: 1 }],
+        ['CronDelete', { id: 'no-such-job' }],
+        ['Monitor', {}],
+        ['ExitWorktree', { action: 'drop' }],
+      ),
+      say('handled errors'),
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'stream-control-requests',
+    args: streamIn,
+    other: { models: [{ model: 'm2' }] },
+    stdin:
+      JSON.stringify({ type: 'keep_alive' }) + '\n' +
+      JSON.stringify({ type: 'control_request', request_id: 'r5', request: { subtype: 'cancel_async_message', message_uuid: 'missing-id' } }) + '\n' +
+      JSON.stringify({ type: 'control_request', request_id: 'r6', request: { subtype: 'mcp_status' } }) + '\n' +
+      JSON.stringify({ type: 'control_request', request_id: 'r1', request: { subtype: 'set_model', model: 'stream-control-requests-other/m2' } }) + '\n' +
+      JSON.stringify({ type: 'control_request', request_id: 'r3', request: { subtype: 'set_permission_mode', mode: 'acceptEdits' } }) + '\n' +
+      JSON.stringify({ type: 'control_request', request_id: 'r4', request: { subtype: 'set_permission_mode', mode: 'bogus' } }) + '\n' +
+      user('hello after control'),
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'stream-mid-turn-join',
+    args: [...streamIn, '--yolo'],
+    stdin:
+      user('first') +
+      user('joined mid turn', { uuid: '11111111-1111-4111-8111-111111111111' }) +
+      user('separate turn', { priority: 'later' }),
+    replies: [
+      use(['Bash', { command: 'sleep 0.2; echo ok' }]),
+      say('saw joined'),
+      say('saw later'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'stream-exit-last-result',
+    args: streamIn,
+    stdin: user('first') + user('second', { priority: 'later' }),
+    replies: [httpError(400, { message: 'bad first turn' }), say('second ok')],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'stream-exit-last-error',
+    args: streamIn,
+    stdin: user('first') + user('second', { priority: 'later' }),
+    replies: [say('first ok'), httpError(400, { message: 'bad second turn' })],
+    exit: 1,
+    requests: 2,
+  },
+  {
+    name: 'bash-timeout-env',
+    unordered: true,
+    args: ['-p', 'check bash timeouts', '--yolo'],
+    env: {
+      QODER_BASH_DEFAULT_TIMEOUT_MS: '700',
+      QODER_BASH_MAX_TIMEOUT_MS: '1500',
+      QODER_BASH_DEFAULT_BACKGROUND_TIMEOUT_MS: '2000',
+    },
+    replies: [
+      use(['Bash', { command: 'sleep 30 && echo too-long' }]),
+      use(['Bash', { command: 'sleep 1.2 && echo bg-done' }]),
+      say('after timeout'),
+      say('seen bg'),
+    ],
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'hooks_large-output-spill',
+    args: ['-p', 'hi'],
+    settings: hooks({
+      UserPromptSubmit: [
+        sh('python3 -c "print(\'A\' * 12000)"'),
+        sh('python3 -c "import time; time.sleep(0.15); print(\'B\' * 6000)"'),
+      ],
+    }),
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'hooks_precompact-plain-text',
+    unordered: true,
+    differs: [...counts(4), 'stdout[7].usage.input_tokens', 'stdout[7].usage.output_tokens'],
+    args: ['-p', 'first ' + 'long '.repeat(400), '--session-id', sessionId],
+    settings: hooks({
+      PreCompact: [
+        sh('echo "preserve build notes"'),
+        out('PreCompact', { additionalContext: 'json ctx ignored' }),
+        sh('python3 -c "print(\'P\' * 12000)"'),
+      ],
+    }),
+    replies: [say('one'), say('<summary>S</summary>'), say('two')],
+    then: [['-p', '/compact', '--resume', sessionId], ['-p', 'second', '--resume', sessionId]],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'hooks_session-initial-message',
+    args: ['-p', 'follow up'],
+    settings: hooks({
+      SessionStart: [out('SessionStart', { initialUserMessage: 'boot message from hook' })],
+    }),
+    replies: [say('booted'), say('followed up')],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'hooks_stop-context',
+    args: ['-p', 'hi'],
+    settings: hooks({
+      Stop: [
+        sh('python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({\'hookSpecificOutput\':{\'hookEventName\':\'Stop\',\'additionalContext\':\'one more step\'}}) if not d.get(\'stop_hook_active\') else \'{}\')"'),
+      ],
+    }),
+    replies: [say('first'), say('finished')],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'hooks_async-json',
+    args: ['-p', 'hi', '--yolo'],
+    settings: {
+      hooks: {
+        PreToolUse: [
+          { async: true, hooks: [json({ systemMessage: 'async sys', hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: 'async extra' } })] },
+          { hooks: [sh('echo \'{"async": true}\'; sleep 0.2')] },
+        ],
+      },
+    },
+    replies: [use(['Bash', { command: 'sleep 0.5; echo done' }]), hello],
+    exit: 0,
+    requests: 2,
   },
 ];

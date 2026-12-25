@@ -8,6 +8,7 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
+const time = @import("../base/time.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
@@ -39,6 +40,8 @@ const Allocator = std.mem.Allocator;
 
 /// What this program really does; also in `init` frames.
 pub const capabilities = [_][]const u8{ "interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1" };
+/// Capabilities supported by plain `--input-format stream-json` without an SDK host.
+pub const headless_capabilities = [_][]const u8{ "interrupt_receipt_v1", "interrupt_cancel_queued_v1" };
 
 /// Of a tool result that is too large for a hook request.
 const hook_preview_bytes = 32_768;
@@ -48,6 +51,8 @@ const init_required_text = "initialize_required: user message received before su
 pub const Options = struct {
     /// The host announced itself as an SDK, which must initialize first.
     sdk: bool,
+    /// Plain `--input-format stream-json` without an SDK host or stdio prompts.
+    headless_stream: bool = false,
     /// The prompt comes from the arguments; stdin carries only replies.
     text_prompt: ?[]const u8 = null,
     /// The host answers permission questions.
@@ -91,8 +96,10 @@ pub const ControlSession = struct {
     init_request: ?*Request = null,
     input_ended: bool = false,
     running: bool = false,
+    prepared: bool = false,
+    saw_user: bool = false,
     /// Ids of messages that joined the running Turn.
-    joined: std.ArrayList(ids.Uuid) = .empty,
+    joined: std.ArrayList([]const u8) = .empty,
     /// Set when the input broke; the session ends with this error.
     broken: ?[]const u8 = null,
     /// Agents of the host that cannot be used.
@@ -132,14 +139,18 @@ pub const ControlSession = struct {
         };
         s.control.init(s.rt, session.emitter, .{ .ptr = s, .func = onEvent });
         s.control.replies_only = o.text_prompt != null;
+        s.control.headless_stream = o.headless_stream;
         s.asker = .{ .control = &s.control, .registry = executor.registry, .home = o.home, .warn = .{ .ptr = s, .func = warn } };
-        o.hooks.caller = .{ .ptr = s, .call = callHook };
-        o.hooks.warn = .{ .ptr = s, .func = warn };
+        if (!o.headless_stream) {
+            o.hooks.caller = .{ .ptr = s, .call = callHook };
+            o.hooks.warn = .{ .ptr = s, .func = warn };
+            session.o.mcp.o.client.bridge = sdk_mcp.bridge(&s.control);
+        }
         o.hooks.session.model = .{ .ptr = s, .get = modelName };
         if (o.stdio_prompts) executor.asker = s.asker.asker();
-        session.o.mcp.o.client.bridge = sdk_mcp.bridge(&s.control);
         session.o.tasks.main_input = s.queue.mainInput();
-        session.o.capabilities = &capabilities;
+        session.o.capabilities = if (o.headless_stream) &headless_capabilities else &capabilities;
+        if (o.headless_stream) s.phase = .ready;
         session.driver = .{ .ptr = s, .run = run, .waiting = hasInput, .next = next, .drain = drain, .announced = announced, .finishing = finishing };
         s.rt.on_cancel = .{ .ctx = s, .func = onCancel };
         if (o.manager) |m| {
@@ -157,6 +168,7 @@ pub const ControlSession = struct {
         for (s.waiting.items) |r| r.destroy();
         s.waiting.deinit(s.rt.gpa);
         if (s.init_request) |r| r.destroy();
+        s.clearJoined();
         s.joined.deinit(s.rt.gpa);
         s.queue.deinit();
         s.control.deinit();
@@ -184,7 +196,10 @@ pub const ControlSession = struct {
                 return;
             },
         };
-        try s.session.prepare();
+        if (!s.o.headless_stream) {
+            try s.session.prepare();
+            s.prepared = true;
+        }
         if (s.o.text_prompt) |text| {
             s.phase = .ready;
             const blocks = [_]types.Block{.{ .text = .{ .text = text } }};
@@ -206,6 +221,12 @@ pub const ControlSession = struct {
             } else s.rt.pumpOnce();
         }
         if (s.broken) |text| {
+            if (s.o.headless_stream and s.saw_user and !s.prepared) {
+                try s.session.prepare();
+                s.prepared = true;
+                s.session.announce();
+                try s.session.begin();
+            }
             s.session.silenced = false;
             s.session.reject(text, null);
             s.session.fatal = exit_code.failure;
@@ -322,24 +343,61 @@ pub const ControlSession = struct {
                 m.blocks = u.blocks;
                 m.image_metadata = u.image_metadata;
             },
-            .unsupported => |kind| m.problem = try std.fmt.allocPrint(a, "Unsupported content block type: {s}", .{util.cutUtf8(kind, 64)}),
+            .unsupported => |kind| {
+                if (s.o.headless_stream) {
+                    s.session.say("Invalid stream-json user content block", .{});
+                    s.session.fatal = exit_code.input;
+                    s.session.silenced = true;
+                    return s.stop();
+                }
+                m.problem = try std.fmt.allocPrint(a, "Unsupported content block type: {s}", .{util.cutUtf8(kind, 64)});
+            },
             .image_error => |why| {
                 m.problem = why;
                 m.image_error = true;
             },
         }
-        const id = json.str(v, "uuid");
-        if (ids.isUuid(id)) m.uuid = id;
+        m.string_content = content == .string;
+        const raw_id = util.trimSpace(json.str(v, "uuid"));
+        var generated_uuid: ids.Uuid = undefined;
+        if (s.o.headless_stream) {
+            if (raw_id.len > 0) {
+                m.uuid = raw_id;
+            } else {
+                generated_uuid = ids.newUuid(s.rt.io);
+                m.uuid = &generated_uuid;
+            }
+        } else if (ids.isUuid(raw_id)) {
+            m.uuid = raw_id;
+        }
         m.priority = std.meta.stringToEnum(InputQueue.Priority, json.str(v, "priority")) orelse .next;
         m.should_query = json.boolOr(v, "shouldQuery", true);
-        if (m.blocks.len > 0 and m.blocks[0] == .text) m.command = std.mem.startsWith(u8, util.trimSpace(m.blocks[0].text.text), "/");
+        if (content == .string) {
+            if (m.blocks.len > 0 and m.blocks[0] == .text) m.command = std.mem.startsWith(u8, util.trimSpace(m.blocks[0].text.text), "/");
+        } else if (content == .array) {
+            if (m.blocks.len > 0 and m.blocks[m.blocks.len - 1] == .text and std.mem.startsWith(u8, util.trimSpace(m.blocks[m.blocks.len - 1].text.text), "/")) {
+                if (m.priority == .next) m.priority = .later;
+            }
+            // `/plan` is never injected mid-turn even in array form.
+            if (isPlanBlocks(a, m.blocks)) m.command = true;
+        }
         s.session.hopeless = false; // reports that wait may be answered again
+        s.saw_user = true;
         switch (try s.queue.push(m)) {
             .accepted => if (m.uuid) |uuid| s.lifecycle(uuid, .queued),
             .duplicate => if (s.session.o.args.replay_user_messages) s.replay(a, m) catch {},
             .full => s.session.say("Warning: too many messages are waiting; one was dropped.", .{}),
         }
         if (s.running and m.priority == .now) s.interruptTurn();
+    }
+
+    fn isPlanBlocks(a: Allocator, blocks: []const types.Block) bool {
+        var buf: std.ArrayList(u8) = .empty;
+        for (blocks) |b| if (b == .text) buf.appendSlice(a, b.text.text) catch return false;
+        const t = util.trimSpace(buf.items);
+        if (t.len < 5) return false;
+        if (!std.ascii.eqlIgnoreCase(t[0..5], "/plan")) return false;
+        return t.len == 5 or std.ascii.isWhitespace(t[5]);
     }
 
     fn replay(s: *ControlSession, a: Allocator, m: InputQueue.UserInput) Allocator.Error!void {
@@ -349,7 +407,8 @@ pub const ControlSession = struct {
             .image => |img| try img.toJson(a),
             else => continue,
         });
-        s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = m.uuid.?[0..36].* } });
+        const fallback_uuid = ids.newUuid(s.rt.io);
+        s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = m.uuid orelse &fallback_uuid } });
     }
 
     // ---- turns --------------------------------------------------------------
@@ -371,27 +430,38 @@ pub const ControlSession = struct {
         const m = &item.input;
         defer s.session.o.tasks.retry(); // there is room for another one
         try s.describeServers(s.arena.allocator());
-        s.joined.clearRetainingCapacity();
+        s.clearJoined();
         s.running = true;
         defer {
             s.running = false;
             // Every job of the Turn has ended by now.
             s.session.scope.cancel.reset();
             s.session.message_uuid = null;
+            s.session.replay_string = false;
         }
         // The exit code follows the last result.
         s.session.failed = false;
+        s.session.replay_string = m.string_content;
         if (m.origin != null) return s.session.answer(&s.queue, item);
-        if (m.uuid) |id| s.session.message_uuid = id[0..36].*;
+        s.session.message_uuid = m.uuid;
         if (m.problem) |text| {
             if (m.uuid) |id| s.lifecycle(id, .started);
-            if (m.image_error) s.session.rejectImage(text) else s.session.reject(text, null);
+            if (m.image_error) {
+                if (s.o.headless_stream) s.session.announce();
+                s.session.rejectImage(text);
+            } else s.session.reject(text, null);
         } else if (!m.should_query) {
             if (m.uuid) |id| s.lifecycle(id, .started);
             try s.keep(m);
             if (m.uuid) |id| s.lifecycle(id, .completed);
             return;
-        } else try s.session.submitWithImageMeta(m.blocks, m.image_metadata);
+        } else {
+            if (s.o.headless_stream and !s.prepared) {
+                try s.session.prepare();
+                s.prepared = true;
+            }
+            try s.session.submitWithImageMeta(m.blocks, m.image_metadata);
+        }
         if (m.uuid) |id| s.lifecycle(id, endState(&s.session.result.?));
     }
 
@@ -430,12 +500,17 @@ pub const ControlSession = struct {
 
     fn announced(ptr: *anyopaque) void {
         const s = from(ptr);
-        if (s.session.message_uuid) |id| s.lifecycle(&id, .started);
+        if (s.session.message_uuid) |id| s.lifecycle(id, .started);
     }
 
     fn finishing(ptr: *anyopaque, r: *const c.TurnResult) void {
         const s = from(ptr);
-        for (s.joined.items) |id| s.lifecycle(&id, endState(r));
+        for (s.joined.items) |id| s.emitLifecycle(id, endState(r));
+        s.clearJoined();
+    }
+
+    fn clearJoined(s: *ControlSession) void {
+        for (s.joined.items) |id| s.rt.gpa.free(id);
         s.joined.clearRetainingCapacity();
     }
 
@@ -444,6 +519,7 @@ pub const ControlSession = struct {
         const items = try s.queue.drainForStep(a);
         defer for (items) |i| i.destroy(s.rt.gpa);
         var out: std.ArrayList(c.PendingInput) = .empty;
+        var started_uuids: std.ArrayList([]const u8) = .empty;
         const with_user = for (items) |i| {
             if (i.input.origin == null) break true;
         } else false;
@@ -454,7 +530,7 @@ pub const ControlSession = struct {
                 try out.append(a, try s.session.admit(a, m.blocks[0].text.text, from_, .{ .mid_turn = true, .with_user = with_user }));
                 continue;
             }
-            const uuid: ids.Uuid = if (m.uuid) |id| id[0..36].* else ids.newUuid(s.rt.io);
+            const uuid: ids.Uuid = if (m.uuid) |id| (if (ids.isUuid(id)) id[0..36].* else ids.newUuid(s.rt.io)) else ids.newUuid(s.rt.io);
             const message = try (types.Message{ .role = .user, .blocks = m.blocks }).clone(a);
             try out.append(a, .{ .message = message, .source_uuid = uuid });
             if (m.image_metadata.len > 0) {
@@ -462,22 +538,33 @@ pub const ControlSession = struct {
                 for (meta_blocks, m.image_metadata) |*slot, text| slot.* = .{ .text = .{ .text = try a.dupe(u8, text) } };
                 try out.append(a, .{ .message = .{ .role = .user, .blocks = meta_blocks }, .synthetic = true });
             }
-            var content = json.emptyArray(a);
-            for (message.blocks) |b| try json.push(&content, switch (b) {
-                .text => |t| try json.object(a, .{ .type = "text", .text = t.text }),
-                .image => |img| try img.toJson(a),
-                else => continue,
-            });
-            s.session.emitter.emit(s.session.scope, .{ .user_replay = .{ .content = content, .uuid = uuid } });
-            if (m.uuid != null) {
-                s.lifecycle(&uuid, .started);
-                try s.joined.append(s.rt.gpa, uuid);
+            var text_buf: std.ArrayList(u8) = .empty;
+            for (message.blocks) |b| if (b == .text) try text_buf.appendSlice(a, b.text.text);
+            if (text_buf.items.len > 0) {
+                var content = json.emptyArray(a);
+                try json.push(&content, try json.object(a, .{ .type = "text", .text = text_buf.items }));
+                const now_ms = std.Io.Clock.real.now(s.rt.io).toMilliseconds();
+                s.session.emitter.emit(s.session.scope, .{ .user_replay = .{
+                    .content = content,
+                    .uuid = m.uuid orelse &uuid,
+                    .timestamp = try time.iso(a, now_ms),
+                } });
             }
+            if (m.uuid) |id| try started_uuids.append(a, try a.dupe(u8, id));
+        }
+        for (started_uuids.items) |id| {
+            s.emitLifecycle(id, .started);
+            try s.joined.append(s.rt.gpa, try s.rt.gpa.dupe(u8, id));
         }
         return out.items;
     }
 
     fn lifecycle(s: *ControlSession, uuid: []const u8, state: InputQueue.State) void {
+        if (s.o.headless_stream) return;
+        s.emitLifecycle(uuid, state);
+    }
+
+    fn emitLifecycle(s: *ControlSession, uuid: []const u8, state: InputQueue.State) void {
         if (!s.queue.mark(uuid, state)) return;
         var arena: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer arena.deinit();
@@ -515,6 +602,14 @@ pub const ControlSession = struct {
 
     fn request(s: *ControlSession, r: envelope.Request) Allocator.Error!void {
         if (s.phase == .closing) return s.control.fail(r.id, closing_text, null);
+        if (s.o.headless_stream) {
+            const known = std.meta.stringToEnum(Known, r.name) orelse return s.control.unsupportedSubtype(r.id, r.name);
+            switch (known) {
+                .interrupt, .set_model, .set_permission_mode, .cancel_async_message => {},
+                else => return s.control.unsupportedSubtype(r.id, r.name),
+            }
+            return s.handle(r.id, r.name, r.body);
+        }
         if (s.oauth != null and std.meta.stringToEnum(OAuth.Name, r.name) != null) {
             if (s.phase != .ready) return s.postpone(r);
             return s.handle(r.id, r.name, r.body);
@@ -563,27 +658,37 @@ pub const ControlSession = struct {
             .interrupt => {
                 s.interruptTurn();
                 const waiting = try s.queue.uuids(a);
-                if (!json.boolean(body, "cancel_queued")) return k.reply(id, try json.object(a, .{ .still_queued = waiting }));
+                const cancel_queued = json.boolean(body, "cancel_queued") or json.boolean(body, "cancelQueued");
+                if (!cancel_queued) return k.reply(id, try json.object(a, .{ .still_queued = waiting }));
                 s.queue.clearHost();
                 for (waiting) |uuid| s.takenBack(uuid);
                 k.reply(id, try json.object(a, .{ .still_queued = json.emptyArray(a), .cancelled = waiting }));
             },
             .cancel_async_message => {
-                const uuid = json.str(body, "message_uuid");
+                const uuid = util.trimSpace(json.str(body, "message_uuid"));
                 if (uuid.len == 0) return k.fail(id, "missing message_uuid", null);
                 const removed = s.queue.removeByUuid(uuid);
                 if (removed) s.takenBack(uuid);
                 k.reply(id, try json.object(a, .{ .cancelled = removed }));
             },
             .set_model => {
-                const key = json.str(body, "model");
-                if (key.len == 0) return k.fail(id, "missing model", null);
-                if (!s.setModel(key)) return k.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
-                k.reply(id, null);
+                const key = util.trimSpace(json.str(body, "model"));
+                if (s.o.headless_stream) {
+                    if (key.len > 0 and !s.setModel(key)) return k.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
+                    k.reply(id, try json.object(a, .{ .model = s.session.o.model_display }));
+                } else {
+                    if (key.len == 0) return k.fail(id, "missing model", null);
+                    if (!s.setModel(key)) return k.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
+                    k.reply(id, null);
+                }
             },
             .set_permission_mode => {
-                const raw = json.str(body, "mode");
+                const raw = util.trimSpace(json.str(body, "mode"));
                 if (raw.len == 0) return k.fail(id, "missing mode", null);
+                const preserve_plan = json.boolean(body, "preservePlanMode") or json.boolean(body, "preserve_plan_mode");
+                if (preserve_plan and s.session.o.engine.effectiveMode(s.session.scope) == .plan) {
+                    return k.reply(id, null);
+                }
                 if (try s.setMode(a, raw)) |problem| return k.fail(id, problem, null);
                 k.reply(id, null);
             },
@@ -768,7 +873,14 @@ pub const ControlSession = struct {
     /// For `init` frames.
     fn describeServers(s: *ControlSession, a: Allocator) Allocator.Error!void {
         var out: std.ArrayList(c.InitInfo.McpServer) = .empty;
-        for (try s.session.o.mcp.statuses(a)) |x| try out.append(a, .{ .name = x.name, .status = wireStatus(x.status) });
+        for (try s.session.o.mcp.statuses(a)) |x| {
+            const st = if (s.o.headless_stream) switch (x.status) {
+                .auth_required => "needs-auth",
+                .disabled, .blocked => "disconnected",
+                else => |t| @tagName(t),
+            } else wireStatus(x.status);
+            try out.append(a, .{ .name = x.name, .status = st });
+        }
         for (s.o.declared_servers) |name| if (s.session.o.mcp.find(name) == null) try out.append(a, .{ .name = name, .status = "failed" });
         s.session.o.mcp_servers = out.items;
     }

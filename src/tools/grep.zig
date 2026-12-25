@@ -35,7 +35,7 @@ const vtable: c.Tool.VTable = .{
 };
 
 pub fn tool(arena: Allocator, host: *Host) Allocator.Error!c.Tool {
-    return .{ .ptr = host, .spec = try Host.spec(arena, "Grep"), .vtable = &vtable, .max_result_chars = max_result_chars };
+    return .{ .ptr = host, .spec = try Host.spec(arena, "Grep"), .vtable = &vtable, .max_result_chars = max_result_chars, .align_model_validation_errors = false };
 }
 
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {

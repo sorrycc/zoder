@@ -9,6 +9,7 @@ const c = @import("../runtime/contracts.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Inbox = @import("../runtime/inbox.zig");
 const ToolHost = @import("../tools/Host.zig");
+const model_errors = @import("../tools/model_errors.zig");
 const origin = @import("origin.zig");
 const task_record = @import("task_record.zig");
 const Background = @import("background.zig");
@@ -30,9 +31,23 @@ pub fn tool(arena: Allocator, b: *Background) Allocator.Error!c.Tool {
     return .{ .ptr = b, .spec = try ToolHost.spec(arena, "SendMessage"), .vtable = &.{
         .traits = traits,
         .validate = validate,
+        .format_validation_error = formatValidationError,
         .permission_target = target,
         .run = run,
     } };
+}
+
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue) |iss| {
+        if (iss.keyword == .required and json.get(call.input, "to") == null) {
+            return try model_errors.formatMissingParameters(a, "SendMessage", &.{"to"});
+        }
+        if (iss.keyword == .type and iss.path.len == 1 and iss.path[0] == .key and std.mem.eql(u8, iss.path[0].key, "message")) {
+            return try model_errors.formatInputIssues(a, "SendMessage", &.{"The parameter `message` matches none of the accepted forms"});
+        }
+    }
+    return try model_errors.formatValidationWithFallback(a, "SendMessage", call.input, detail);
 }
 
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {

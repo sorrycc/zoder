@@ -7,11 +7,15 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const Allocator = std.mem.Allocator;
+
+const missing_task_id = "Missing required parameter: task_id";
 
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .permission_target = permissionTarget,
     .run = run,
 };
@@ -26,6 +30,11 @@ fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
 
 fn validate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
     return null;
+}
+
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    if (detail.issue) |iss| if (iss.keyword == .required) return try model_errors.toolUseError(call.arena, missing_task_id);
+    return model_errors.formatSchemaValidationError(call.arena, "TaskStop", call.input, detail);
 }
 
 /// Only reaches what this session started, so it needs no question.
@@ -85,7 +94,8 @@ fn stop(tasks: *Tasks, call: *c.ToolCall, stopped: *?*Tasks.Task) Allocator.Erro
             error.NotRunning => try std.fmt.allocPrint(a, "Task {s} is not running (status: {t})", .{ known.?.public_id, known.?.status }),
             error.NotOwner => try std.fmt.allocPrint(a, "Task {s} is owned by {s}; agent {s} cannot stop it.", .{ known.?.public_id, known.?.owner_agent_id orelse "main session", call.scope.agent_id.? }),
         };
-        return .{ .content = .{ .string = try std.fmt.allocPrint(a, "<tool_use_error>{s}</tool_use_error>", .{text}) }, .is_error = true };
+        const model_msg = if (e == error.NotFound and id.len == 0) missing_task_id else text;
+        return try model_errors.xmlFailure(a, model_msg, text, false);
     };
     stopped.* = task;
     const command = if (task.kind == .local_bash) task.command else task.description;

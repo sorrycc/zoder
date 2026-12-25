@@ -197,7 +197,7 @@ def test_stream_json_oversized_image_keeps_running(model):
         r2 = s.result()
         equal((r2["is_error"], r2["result"]), (False, "kept going"))
         s.end()
-        s.exit(1)
+        s.exit(0)
         equal(len(s.requests()), 1)
 
 

@@ -7,6 +7,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const parser = @import("cron/parser.zig");
 const Manager = @import("cron/manager.zig").Manager;
 const manager_mod = @import("cron/manager.zig");
@@ -45,6 +46,7 @@ fn noValidate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
 const create_vtable: c.Tool.VTable = .{
     .traits = mutatingTraits,
     .validate = validateCreate,
+    .format_validation_error = formatCreateValidationError,
     .permission_target = createPermission,
     .run = runCreate,
 };
@@ -52,6 +54,7 @@ const create_vtable: c.Tool.VTable = .{
 const delete_vtable: c.Tool.VTable = .{
     .traits = mutatingTraits,
     .validate = validateDelete,
+    .format_validation_error = formatDeleteValidationError,
     .permission_target = deletePermission,
     .run = runDelete,
 };
@@ -66,6 +69,7 @@ const list_vtable: c.Tool.VTable = .{
 const wakeup_vtable: c.Tool.VTable = .{
     .traits = mutatingTraits,
     .validate = validateWakeup,
+    .format_validation_error = formatWakeupValidationError,
     .permission_target = wakeupPermission,
     .run = runWakeup,
 };
@@ -162,6 +166,31 @@ fn validateCreate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     return null;
 }
 
+fn formatCreateValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "CronCreate", call.input, detail);
+    const cron = json.str(call.input, "cron");
+    if (util.trimSpace(cron).len == 0) {
+        return try model_errors.toolUseError(a, try std.fmt.allocPrint(a, "Invalid cron expression '{s}'. Expected 5 fields: M H DoM Mon DoW.", .{cron}));
+    }
+    return try model_errors.toolUseError(a, detail.message);
+}
+
+fn formatDeleteValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "CronDelete", call.input, detail);
+    return try model_errors.toolUseError(a, try std.fmt.allocPrint(a, "No scheduled job with id '{s}'", .{json.str(call.input, "id")}));
+}
+
+fn formatWakeupValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "ScheduleWakeup", call.input, detail);
+    if (json.get(call.input, "delaySeconds") == null or util.trimSpace(json.str(call.input, "reason")).len == 0) {
+        return "`delaySeconds` and `reason` are required when `stop` is not true.";
+    }
+    return detail.message;
+}
+
 fn runCreate(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const a = call.arena;
     const result = execCreate(from(ptr), a, call.input) catch Host.failure(a, "Out of memory", false);
@@ -190,7 +219,9 @@ fn execCreate(t: *CronTools, a: Allocator, in: json.Value) Allocator.Error!c.Too
     }
 
     if (parser.parseCronExpression(cron) == null) {
-        return Host.failed(a, true, "Invalid cron expression '{s}'.", .{cron});
+        const msg = try std.fmt.allocPrint(a, "Invalid cron expression '{s}'.", .{cron});
+        const guidance = try std.fmt.allocPrint(a, "{s} Expected 5 fields: M H DoM Mon DoW.", .{msg});
+        return try model_errors.xmlFailure(a, guidance, msg, true);
     }
     const now = t.manager.nowMs();
     if (parser.nextCronRunMs(cron, now) == null) {
@@ -255,8 +286,11 @@ fn runDelete(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const id = json.str(call.input, "id");
     const result = if (from(ptr).manager.removeTask(id))
         c.ToolResult{ .content = .{ .string = std.fmt.allocPrint(a, "Cancelled job {s}.", .{id}) catch "Cancelled job." } }
-    else
-        Host.failed(a, true, "No scheduled job with id '{s}'.", .{id}) catch Host.failure(a, "Out of memory", false);
+    else blk: {
+        const msg = std.fmt.allocPrint(a, "No scheduled job with id '{s}'", .{id}) catch "No scheduled job";
+        const raw = std.fmt.allocPrint(a, "{s}.", .{msg}) catch msg;
+        break :blk model_errors.xmlFailure(a, msg, raw, true) catch Host.failure(a, "Out of memory", false);
+    };
     respond(call, cont, result);
 }
 

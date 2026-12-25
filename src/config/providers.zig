@@ -11,7 +11,7 @@ const Environ = std.process.Environ;
 const Value = json.Value;
 
 pub const default_context_window = 128_000;
-pub const default_max_output_tokens = 32_000;
+pub const default_max_output_tokens = 64_000;
 const implicit_alibaba_context_window = 200_000;
 const default_first_payload_timeout_ms = 180_000;
 const default_stream_idle_timeout_ms = 300_000;

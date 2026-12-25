@@ -227,7 +227,11 @@ fn refusal(s: *Agents, call: *c.ToolCall) Allocator.Error!?[]const u8 {
     const wanted = requestedType(call.input);
     if (isFork(wanted)) return "Agent type 'fork' is not available because fork agents are disabled.";
     return switch (try s.registry.match(a, wanted)) {
-        .unknown, .ambiguous => |text| text,
+        .unknown => blk: {
+            const avail = try std.mem.join(a, ", ", s.registry.active.keys());
+            break :blk try std.fmt.allocPrint(a, "\x00Agent type '{s}' not found. Available agents: {s}", .{ wanted, avail });
+        },
+        .ambiguous => |text| text,
         .found => |d| Registry.refusal(a, d, scope.tools, try s.engine.deniedAgents(a)),
     };
 }

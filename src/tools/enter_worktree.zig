@@ -10,11 +10,13 @@ const c = @import("../runtime/contracts.zig");
 const worktree = @import("../agent/worktree.zig");
 const WorktreeSession = @import("../session/worktree_session.zig").WorktreeSession;
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const Allocator = std.mem.Allocator;
 
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .permission_target = permissionTarget,
     .run = run,
 };
@@ -48,6 +50,27 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     return null;
 }
 
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "EnterWorktree", call.input, detail);
+    const has_name = json.get(call.input, "name") != null and json.get(call.input, "name").? != .null;
+    const has_path = json.get(call.input, "path") != null and json.get(call.input, "path").? != .null;
+    if (has_name and has_path) {
+        return try model_errors.formatStructuredInputError(a, try json.object(a, .{
+            .code = "custom",
+            .path = json.emptyArray(a),
+            .message = "Provide at most one of `name` or `path`, not both.",
+        }));
+    }
+    var path_arr = json.emptyArray(a);
+    try json.push(&path_arr, .{ .string = if (has_path) "path" else "name" });
+    return try model_errors.formatStructuredInputError(a, try json.object(a, .{
+        .code = "custom",
+        .message = detail.message,
+        .path = path_arr,
+    }));
+}
+
 fn permissionTarget(_: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
     return .{ .tool = "EnterWorktree", .kind = .none, .default = .allow };
 }
@@ -62,7 +85,14 @@ const Pending = struct {
         const a = p.call.arena;
         const result: c.ToolResult = switch (out) {
             .ok => |r| formatOk(a, r) catch Host.failure(a, "Out of memory", true),
-            .err => |msg| Host.failure(a, a.dupe(u8, msg) catch msg, true),
+            .err => |msg| blk: {
+                const dup = a.dupe(u8, msg) catch msg;
+                break :blk model_errors.rawFailure(a, dup, dup, true);
+            },
+            .not_git_repo => |msg| blk: {
+                const dup = a.dupe(u8, msg) catch msg;
+                break :blk model_errors.xmlFailure(a, "Cannot enter worktree: the current directory is not in a git repository.", dup, true) catch model_errors.rawFailure(a, dup, dup, true);
+            },
         };
         const cont = p.cont;
         p.ws.gpa.destroy(p);
@@ -168,7 +198,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             worktree.randomSlug(a, ws.rt.io) catch return finishNow(ws.rt, cont, Host.failure(a, "Out of memory", true));
         if (worktree.slugProblem(a, slug) catch null) |why| {
             const text = std.fmt.allocPrint(a, "Invalid worktree name: {s}", .{why}) catch why;
-            return finishNow(ws.rt, cont, Host.failure(a, text, true));
+            return finishNow(ws.rt, cont, model_errors.rawFailure(a, text, text, true));
         }
         break :blk .{ .create = slug };
     };

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const json = @import("../base/json.zig");
+const c = @import("../runtime/contracts.zig");
 const Allocator = std.mem.Allocator;
 const Value = json.Value;
 
@@ -12,46 +13,84 @@ const max_depth = 32;
 
 /// Converts values of `input` in place. Returns the problem, or null.
 pub fn validate(arena: Allocator, schema: Value, input: *Value) Allocator.Error!?[]const u8 {
-    return check(arena, schema, input, "params", 0);
+    return if (try validateDetailed(arena, schema, input)) |issue| issue.message else null;
 }
 
-fn check(a: Allocator, schema: Value, v: *Value, path: []const u8, depth: usize) Allocator.Error!?[]const u8 {
-    if (depth > max_depth) return try std.fmt.allocPrint(a, "{s} is nested too deeply", .{path});
+/// Converts values of `input` in place. Returns structured failure info, or null.
+pub fn validateDetailed(arena: Allocator, schema: Value, input: *Value) Allocator.Error!?c.SchemaIssue {
+    var segs: std.ArrayList(c.SchemaPathSegment) = .empty;
+    return check(arena, schema, input, "params", &segs, 0);
+}
+
+/// Extracts top-level `required` property names from a JSON schema.
+pub fn requiredKeys(arena: Allocator, schema: Value) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (json.arr(schema, "required")) |name| {
+        if (name == .string) try out.append(arena, name.string);
+    }
+    return out.items;
+}
+
+fn check(a: Allocator, schema: Value, v: *Value, path: []const u8, segs: *std.ArrayList(c.SchemaPathSegment), depth: usize) Allocator.Error!?c.SchemaIssue {
+    if (depth > max_depth) return .{ .keyword = .other, .path = try a.dupe(c.SchemaPathSegment, segs.items), .message = try std.fmt.allocPrint(a, "{s} is nested too deeply", .{path}) };
     const want = json.str(schema, "type");
-    if (want.len > 0 and !try coerce(a, want, v)) return try std.fmt.allocPrint(a, "{s} must be {s}", .{ path, want });
+    if (want.len > 0 and !try coerce(a, want, v)) return .{
+        .keyword = .type,
+        .path = try a.dupe(c.SchemaPathSegment, segs.items),
+        .message = try std.fmt.allocPrint(a, "{s} must be {s}", .{ path, want }),
+        .expected_type = want,
+    };
 
     if (json.get(schema, "minimum")) |min| if (number(v.*)) |n| if (n < number(min) orelse n)
-        return try std.fmt.allocPrint(a, "{s} must be >= {s}", .{ path, try json.stringify(a, min) });
+        return .{ .keyword = .other, .path = try a.dupe(c.SchemaPathSegment, segs.items), .message = try std.fmt.allocPrint(a, "{s} must be >= {s}", .{ path, try json.stringify(a, min) }) };
     if (json.get(schema, "maximum")) |max| if (number(v.*)) |n| if (n > number(max) orelse n)
-        return try std.fmt.allocPrint(a, "{s} must be <= {s}", .{ path, try json.stringify(a, max) });
+        return .{ .keyword = .other, .path = try a.dupe(c.SchemaPathSegment, segs.items), .message = try std.fmt.allocPrint(a, "{s} must be <= {s}", .{ path, try json.stringify(a, max) }) };
     if (json.get(schema, "enum")) |list| {
         const found = for (json.items(list)) |x| {
             if (std.meta.activeTag(x) == .string and v.* == .string and std.mem.eql(u8, x.string, v.string)) break true;
         } else false;
-        if (!found) return try std.fmt.allocPrint(a, "{s} must be equal to one of the allowed values", .{path});
+        if (!found) return .{
+            .keyword = .@"enum",
+            .path = try a.dupe(c.SchemaPathSegment, segs.items),
+            .message = try std.fmt.allocPrint(a, "{s} must be equal to one of the allowed values", .{path}),
+            .allowed_values = list,
+        };
     }
     if (v.* == .array) if (json.get(schema, "items")) |item| {
         for (v.array.items, 0..) |*x, i| {
-            if (try check(a, item, x, try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), depth + 1)) |p| return p;
+            try segs.append(a, .{ .index = i });
+            defer _ = segs.pop();
+            if (try check(a, item, x, try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), segs, depth + 1)) |p| return p;
         }
     };
     if (v.* != .object) return null;
 
     for (json.arr(schema, "required")) |name| {
         if (name == .string and v.object.get(name.string) == null)
-            return try std.fmt.allocPrint(a, "{s} must have required property '{s}'", .{ path, name.string });
+            return .{
+                .keyword = .required,
+                .path = try a.dupe(c.SchemaPathSegment, segs.items),
+                .message = try std.fmt.allocPrint(a, "{s} must have required property '{s}'", .{ path, name.string }),
+                .missing_property = name.string,
+            };
     }
     const properties = json.get(schema, "properties") orelse return null;
     if (properties != .object) return null;
     if (!json.boolOr(schema, "additionalProperties", true)) {
         for (v.object.keys()) |key| if (properties.object.get(key) == null) {
             const prefix = if (path.len > "params/".len) path["params/".len..] else "";
-            return try std.fmt.allocPrint(a, "An unexpected parameter `{s}{s}{s}` was provided", .{ prefix, if (prefix.len > 0) "." else "", key });
+            return .{
+                .keyword = .additionalProperties,
+                .path = try a.dupe(c.SchemaPathSegment, segs.items),
+                .message = try std.fmt.allocPrint(a, "An unexpected parameter `{s}{s}{s}` was provided", .{ prefix, if (prefix.len > 0) "." else "", key }),
+            };
         };
     }
     for (properties.object.keys(), properties.object.values()) |key, sub| {
         const x = v.object.getPtr(key) orelse continue;
-        if (try check(a, sub, x, try std.fmt.allocPrint(a, "{s}/{s}", .{ path, key }), depth + 1)) |p| return p;
+        try segs.append(a, .{ .key = key });
+        defer _ = segs.pop();
+        if (try check(a, sub, x, try std.fmt.allocPrint(a, "{s}/{s}", .{ path, key }), segs, depth + 1)) |p| return p;
     }
     return null;
 }
@@ -114,7 +153,7 @@ fn coerce(a: Allocator, want: []const u8, v: *Value) Allocator.Error!bool {
 fn parseNumber(s: []const u8) ?Value {
     // `parseInt` and `parseFloat` accept more than JSON does.
     if (s.len == 0 or s.len > 64) return null;
-    for (s) |c| if (!std.ascii.isDigit(c) and std.mem.findScalar(u8, "+-.eE", c) == null) return null;
+    for (s) |ch| if (!std.ascii.isDigit(ch) and std.mem.findScalar(u8, "+-.eE", ch) == null) return null;
     if (std.fmt.parseInt(i64, s, 10)) |n| return .{ .integer = n } else |_| {}
     const f = std.fmt.parseFloat(f64, s) catch return null;
     return if (std.math.isFinite(f)) .{ .float = f } else null;

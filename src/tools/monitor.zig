@@ -9,6 +9,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const Bash = @import("bash.zig").Bash;
 const Pipeline = @import("monitor_pipeline.zig");
 const MonitorProcess = @import("shell/monitor_process.zig");
@@ -103,6 +104,7 @@ const vtable: c.Tool.VTable = .{
     .normalize = normalize,
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .permission_target = permissionTarget,
     .run = run,
 };
@@ -152,7 +154,63 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     return null;
 }
 
-/// C0 and C1 control characters other than tab (0x09) and newline (0x0a).
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue) |iss| {
+        if (iss.keyword == .required and json.get(call.input, "description") == null) {
+            return try model_errors.formatMissingParameters(a, "Monitor", &.{"description"});
+        }
+        return model_errors.formatSchemaValidationError(a, "Monitor", call.input, detail);
+    }
+    if (json.get(call.input, "timeout_ms")) |v| {
+        const ms: f64 = switch (v) {
+            .integer => |n| @floatFromInt(n),
+            .float => |f| f,
+            else => -1,
+        };
+        if (!(ms >= @as(f64, @floatFromInt(min_timeout_ms)) and ms <= @as(f64, @floatFromInt(schema_max_timeout_ms)))) {
+            const high = ms > @as(f64, @floatFromInt(schema_max_timeout_ms));
+            var path_arr = json.emptyArray(a);
+            try json.push(&path_arr, .{ .string = "timeout_ms" });
+            const issue = if (high)
+                try json.object(a, .{
+                    .origin = "number",
+                    .code = "too_big",
+                    .maximum = schema_max_timeout_ms,
+                    .inclusive = true,
+                    .path = path_arr,
+                    .message = "timeout_ms must be ≤ 3600000",
+                })
+            else
+                try json.object(a, .{
+                    .origin = "number",
+                    .code = "too_small",
+                    .minimum = min_timeout_ms,
+                    .inclusive = true,
+                    .path = path_arr,
+                    .message = "Too small: expected number to be >=1000",
+                });
+            return try model_errors.formatStructuredInputError(a, issue);
+        }
+    }
+    if (json.get(call.input, "command")) |v| if (v == .string and hasHiddenControlChars(v.string)) {
+        var path_arr = json.emptyArray(a);
+        try json.push(&path_arr, .{ .string = "command" });
+        return try model_errors.formatStructuredInputError(a, try json.object(a, .{
+            .code = "custom",
+            .path = path_arr,
+            .message = "command contains control characters that would be hidden in the approval dialog",
+        }));
+    };
+    if (json.get(call.input, "ws")) |v| if (v != .null) {
+        return try model_errors.toolUseError(a, ws_unsupported_message);
+    };
+    return try model_errors.formatStructuredInputError(a, try json.object(a, .{
+        .code = "custom",
+        .path = json.emptyArray(a),
+        .message = detail.message,
+    }));
+}
 fn hasHiddenControlChars(s: []const u8) bool {
     var i: usize = 0;
     while (i < s.len) {

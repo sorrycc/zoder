@@ -225,7 +225,8 @@
   "description": "List all active scheduled cron jobs, including their IDs, schedules, prompts, and settings.",
   "input_schema": {
    "type": "object",
-   "properties": {}
+   "properties": {},
+   "additionalProperties": false
   }
  },
  {

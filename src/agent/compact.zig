@@ -339,6 +339,7 @@ fn contextBlocks(a: Allocator, messages: []const Message, keep_startup: bool) Al
         if (std.mem.startsWith(u8, text, jit_instructions.memory_reminder_prefix)) continue;
         if (std.mem.startsWith(u8, text, goal_templates.goal_state_reminder_prefix)) continue;
         if (std.mem.startsWith(u8, text, attachments.invalid_image_prefix)) continue;
+        if (std.mem.startsWith(u8, text, "<system-reminder>\nSessionStart")) continue;
         if (attachments.isPdfReference(text)) continue;
         if (!std.mem.startsWith(u8, text, "<system-reminder>")) break;
         try out.append(a, blocks[i]);

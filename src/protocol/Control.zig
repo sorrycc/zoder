@@ -42,6 +42,8 @@ lines: usize = 0,
 open: bool = true,
 /// Only replies count; stdin is not where the prompt comes from.
 replies_only: bool = false,
+/// Plain `--input-format stream-json` without an SDK host.
+headless_stream: bool = false,
 
 pub fn init(k: *Control, rt: *c.Runtime, emitter: *Emitter, handler: Handler) void {
     k.* = .{
@@ -117,7 +119,7 @@ fn route(k: *Control, x: envelope.Line, a: std.mem.Allocator, line: []const u8) 
         .malformed => if (!k.replies_only) k.brokenLine(a, k.lines, util.utf16Len(line)),
         .user => |v| if (!k.replies_only) k.emit(.{ .user = v }),
         .request => |r| if (!k.replies_only) k.emit(.{ .request = r }) else k.unsupported(r.id, r.name),
-        .bad_request => |id| k.fail(id, "Malformed control request", null),
+        .bad_request => |id| if (k.headless_stream) k.unsupportedSubtype(id, "") else k.fail(id, "Malformed control request", null),
         .response => |r| _ = k.pending.settle(r.id, switch (r.result) {
             .success => |v| .{ .success = v },
             .failure => |f| .{ .failure = .{ .message = f.message, .code = f.code } },
@@ -144,13 +146,24 @@ pub fn reply(k: *Control, id: []const u8, data: ?json.Value) void {
 }
 
 pub fn fail(k: *Control, id: []const u8, message: []const u8, code: ?[]const u8) void {
+    k.failCoded(id, message, code, null);
+}
+
+pub fn failCoded(k: *Control, id: []const u8, message: []const u8, code: ?[]const u8, error_code: ?[]const u8) void {
     var arena: std.heap.ArenaAllocator = .init(k.rt.gpa);
     defer arena.deinit();
-    k.send(envelope.failure(arena.allocator(), id, message, code));
+    k.send(envelope.failureCoded(arena.allocator(), id, message, code, error_code));
 }
 
 pub fn unsupported(k: *Control, id: []const u8, name: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(k.rt.gpa);
     defer arena.deinit();
     k.fail(id, envelope.unsupportedText(arena.allocator(), name) catch "Unsupported control request type", null);
+}
+
+pub fn unsupportedSubtype(k: *Control, id: []const u8, name: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(k.rt.gpa);
+    defer arena.deinit();
+    const msg = std.fmt.allocPrint(arena.allocator(), "Unsupported control request subtype: {s}", .{name}) catch "Unsupported control request subtype: ";
+    k.failCoded(id, msg, null, "unsupported_request");
 }

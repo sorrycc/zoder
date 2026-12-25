@@ -34,7 +34,7 @@ pub const Encoder = struct {
                 .message = .{ .role = "user", .content = u.content },
                 .session_id = e.scope.session_id,
                 .parent_tool_use_id = null,
-                .uuid = @as([]const u8, try e.arena.dupe(u8, &u.uuid)),
+                .uuid = try e.arena.dupe(u8, u.uuid),
                 .timestamp = u.timestamp,
                 .isReplay = true,
             })),
@@ -198,6 +198,9 @@ pub const Encoder = struct {
         };
         return json.object(e.arena, .{
             .type = "user",
+            .hook_event = u.hook_event,
+            .display_reason = u.display_reason,
+            .approval = u.approval,
             .origin = origin,
             .tool_result_meta = meta,
             .message = .{ .role = "user", .content = .{content} },
@@ -319,6 +322,8 @@ pub const Encoder = struct {
         }
         if (!r.not_started or r.refused) try json.put(a, &v, "fast_mode_state", .{ .string = "off" });
         if (r.origin) |kind| try json.put(a, &v, "origin", try e.originOf(kind));
+        if (r.hook_event) |he| try json.put(a, &v, "hook_event", .{ .string = he });
+        if (r.display_reason) |dr| if (dr.len > 0) try json.put(a, &v, "display_reason", .{ .string = dr });
         return e.identify(v);
     }
 };

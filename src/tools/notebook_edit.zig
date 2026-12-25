@@ -8,13 +8,19 @@ const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const notebook = @import("notebook.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
 
+const unread_message = "File has not been read yet. Read it first before writing to it.";
+const missing_source_message = "New source is required unless using edit_mode=delete.";
+const missing_cell_message = "Cell ID must be specified when not inserting a new cell.";
+
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .preflight = preflight,
     .permission_target = permissionTarget,
     .run = run,
@@ -49,7 +55,7 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     }
 
     if (!std.mem.eql(u8, edit_mode, "delete") and json.get(call.input, "new_source") == null) {
-        return "New source is required unless using edit_mode=delete.";
+        return missing_source_message;
     }
 
     if (std.mem.eql(u8, edit_mode, "insert") and json.str(call.input, "cell_type").len == 0) {
@@ -57,10 +63,32 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     }
 
     if (!std.mem.eql(u8, edit_mode, "insert") and json.str(call.input, "cell_id").len == 0) {
-        return "Cell ID must be specified when not inserting a new cell.";
+        return missing_cell_message;
     }
 
     return null;
+}
+
+fn formatValidationError(ptr: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    const edit_mode = if (json.get(call.input, "edit_mode")) |v| (if (v == .string) v.string else "replace") else "replace";
+    if (detail.issue) |iss| {
+        if (iss.keyword == .required and !std.mem.eql(u8, edit_mode, "delete") and json.get(call.input, "new_source") == null) {
+            return try model_errors.formatMissingParameters(a, "NotebookEdit", &.{ "notebook_path", "new_source" });
+        }
+        return model_errors.formatSchemaValidationError(a, "NotebookEdit", call.input, detail);
+    }
+    if (std.mem.eql(u8, detail.message, missing_source_message)) {
+        return try model_errors.formatMissingParameters(a, "NotebookEdit", &.{"new_source"});
+    }
+    if (std.mem.eql(u8, detail.message, missing_cell_message)) {
+        const host: *Host = @ptrCast(@alignCast(ptr));
+        const full = try host.absolute(a, call.scope.cwd, json.str(call.input, "notebook_path"));
+        if (call.scope.read_state.get(full) == null) {
+            return try model_errors.toolUseError(a, unread_message);
+        }
+    }
+    return try model_errors.toolUseError(a, detail.message);
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -115,15 +143,20 @@ fn checkOnly(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
 
 const AccessCheck = union(enum) { problem: c.ToolResult, real: []const u8 };
 
+fn nbFail(a: Allocator, hard: bool, comptime fmt: []const u8, args: anytype) Allocator.Error!c.ToolResult {
+    const msg = try std.fmt.allocPrint(a, fmt, args);
+    return model_errors.xmlFailure(a, msg, msg, hard);
+}
+
 fn checkAccess(s: *State, a: Allocator) Allocator.Error!AccessCheck {
     const io = s.host.rt.io;
     const facts = try paths.resolve(a, io, s.path);
     const real = facts.real orelse {
         const r = text_file.resolveReason(facts.resolve_err);
-        return .{ .problem = try Host.failed(a, true, "{s}: {s}, open '{s}'", .{ r.code, r.message, s.path }) };
+        return .{ .problem = try nbFail(a, true, "{s}: {s}, open '{s}'", .{ r.code, r.message, s.path }) };
     };
     if (try s.access.read(a, facts) == .denied) {
-        return .{ .problem = Host.failure(a, "File is covered by a Read deny rule in your permission settings and cannot be edited.", false) };
+        return .{ .problem = try model_errors.xmlFailure(a, "File is covered by a Read deny rule in your permission settings and cannot be edited.", null, false) };
     }
     return .{ .real = real };
 }
@@ -131,11 +164,11 @@ fn checkAccess(s: *State, a: Allocator) Allocator.Error!AccessCheck {
 fn checkBaseline(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const io = s.host.rt.io;
     const baseline = s.before orelse {
-        return Host.failure(a, "File has not been read yet. Read it first before writing to it.", false);
+        return try model_errors.xmlFailure(a, unread_message, null, false);
     };
     const mtime_ms: i64 = if (std.Io.Dir.cwd().statFile(io, s.path, .{})) |st| st.mtime.toMilliseconds() else |_| 0;
     if (mtime_ms > baseline.mtime_ms) {
-        return Host.failure(a, "File has been modified since read. Read it again before editing.", false);
+        return try model_errors.xmlFailure(a, "File has been modified since read. Read it again before editing.", null, false);
     }
     return null;
 }
@@ -158,20 +191,20 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
 
     const old = text_file.read(a, io, real) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound, error.NotDirectory => try Host.failed(a, true, "ENOENT: no such file or directory, open '{s}'", .{s.path}),
-        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read", .{}),
-        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        error.NotRegular => try Host.failed(a, true, "Path is not a regular file: {s}", .{s.path}),
-        error.TooLarge => try Host.failed(a, true, "File is too large to edit. Maximum editable file size is {d} MB.", .{text_file.max_bytes >> 20}),
-        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        error.NotFound, error.NotDirectory => try nbFail(a, true, "ENOENT: no such file or directory, open '{s}'", .{s.path}),
+        error.IsDirectory => try nbFail(a, true, "EISDIR: illegal operation on a directory, read", .{}),
+        error.AccessDenied => try nbFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => try nbFail(a, true, "Path is not a regular file: {s}", .{s.path}),
+        error.TooLarge => try nbFail(a, true, "File is too large to edit. Maximum editable file size is {d} MB.", .{text_file.max_bytes >> 20}),
+        error.Failed => try nbFail(a, true, "Cannot read '{s}'.", .{s.path}),
     };
-    if (old.not_text) |why| return Host.failure(a, try why.refusal(a), true);
+    if (old.not_text) |why| return try model_errors.xmlFailure(a, try why.refusal(a), null, true);
 
     var root = json.parsePreserveNumbers(a, old.content) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        else => Host.failure(a, "Notebook is not valid JSON.", true),
+        else => try model_errors.xmlFailure(a, "Notebook is not valid JSON.", null, true),
     };
-    if (root != .object) return Host.failure(a, "Notebook is not valid JSON.", true);
+    if (root != .object) return try model_errors.xmlFailure(a, "Notebook is not valid JSON.", null, true);
 
     // Ensure required notebook top-level keys exist while keeping unknown keys and key order.
     if (root.object.get("cells") == null or root.object.get("cells").? != .array) {
@@ -230,7 +263,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
             }
             break :blk try std.fmt.allocPrint(a, "Cell with ID \"{s}\" not found in notebook.", .{cid});
         } else "Cell with ID \"undefined\" not found in notebook.";
-        return Host.failure(a, msg, true);
+        return try model_errors.xmlFailure(a, msg, msg, true);
     }
 
     const nbformat = json.intOr(root, "nbformat", 4);
@@ -277,7 +310,7 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         },
         .replace => {
             const cell = &cells.items[resolved_idx];
-            if (cell.* != .object) return Host.failure(a, "Notebook is not valid JSON.", true);
+            if (cell.* != .object) return try model_errors.xmlFailure(a, "Notebook is not valid JSON.", null, true);
             try cell.object.put(a, "source", .{ .string = new_source });
             if (std.mem.eql(u8, json.str(cell.*, "cell_type"), "code")) {
                 try cell.object.put(a, "execution_count", .null);
@@ -296,11 +329,11 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const encoded = try text_file.encode(a, updated_content, old);
     const now_real = (try paths.resolve(a, io, s.path)).real orelse "";
     if (!std.mem.eql(u8, now_real, real)) {
-        return Host.failure(a, "File has been modified since read. Read it again before editing.", false);
+        return try model_errors.xmlFailure(a, "File has been modified since read. Read it again before editing.", null, false);
     }
     const mtime = text_file.replace(a, io, real, encoded, old) catch |e| {
         const message = try text_file.describeWrite(a, s.path, e);
-        return Host.failure(a, message, e != error.Changed);
+        return try model_errors.xmlFailure(a, message, message, e != error.Changed);
     };
 
     s.written = .{

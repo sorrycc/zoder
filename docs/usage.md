@@ -77,6 +77,9 @@ migrated from there.
 | Variable | Effect |
 |---|---|
 | `QODER_CONFIG_DIR` | Overrides the `~/.qoder` configuration and state directory (same as `--config-dir`) |
+| `QODER_BASH_DEFAULT_TIMEOUT_MS` | Overrides the default foreground Bash timeout in milliseconds (default `120000`, positive integer up to `2147483647`) |
+| `QODER_BASH_MAX_TIMEOUT_MS` | Overrides the maximum foreground Bash timeout in milliseconds (default `600000`, at least the foreground default) |
+| `QODER_BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` | Overrides the default background Bash timeout in milliseconds (default `600000` in single-shot `-p`, `1800000` in `stream-json` and SDK sessions; bounded by the mode/foreground floor and background max) |
 | `QODER_SHELL_PREFIX` / `CLAUDE_CODE_SHELL_PREFIX` | Wraps Bash commands, embedded skill shell commands, POSIX shell command hooks, and stdio MCP servers (`CLAUDE_CODE_SHELL_PREFIX` is used when `QODER_SHELL_PREFIX` is unset). Project `.qoder/.env` and `settings.json` `env` cannot set or override either variable |
 | `QODER_FORCE_ENCRYPTED_FILE_STORAGE` | When set to `true` (qodercli's encrypted credential storage mode), `zoder` refuses to read or write MCP OAuth credentials |
 | `QODER_AGENT_TEAMS` | Set to `1` to enable the `SendMessage` tool for subagents |
@@ -128,7 +131,21 @@ Hooks are configured under `hooks` in settings, matching qodercli.
 Hooks run for these events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
 `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`,
 `Notification`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`,
-`SubagentStart`, `SubagentStop`, `TaskCreated`, and `TaskCompleted`.
+`SubagentStart`, `SubagentStop`, `TaskCreated`, `TaskCompleted`,
+`WorktreeCreate`, and `WorktreeRemove`.
+
+Each synchronous hook field is limited to 10,000 characters before merging:
+larger outputs are saved to the session `tool-results/` directory with a 2 KB
+`<persisted-output>` preview (except `PreCompact`, which accepts plain stdout
+only and cuts overlong output in place). Parallel hook feedback is delivered in
+completion order while permission decisions and input updates follow
+configuration order. `SessionStart` hooks may return `initialUserMessage` to
+start an initial turn; `Stop` and `SubagentStop` hooks may return
+`additionalContext` to continue the turn. Async command hooks (and synchronous
+command hooks that emit `{"async": true}` on their first stdout line) deliver
+JSON `systemMessage` and `additionalContext` only, never plain stdout. With
+`--include-hook-events`, `stream-json` adds `hook_event`, `display_reason`, and
+tool `approval` metadata to the relevant frames.
 
 A hook can be a command, an HTTP request, a prompt, or (in an SDK program) a
 callback. Hooks of `type: "agent"` are not implemented yet: every unloadable
@@ -264,6 +281,12 @@ Models come from `providers` in `~/.qoder/settings.json` or from
 
 Requests and options that are not supported fail immediately with a message.
 
-Without an SDK, `--permission-prompt-tool stdio` opens the same channel for
-permission questions. Plain `--input-format stream-json` stays line-oriented,
-with nobody to answer permission prompts.
+Without an SDK, `--permission-prompt-tool stdio` opens the full control channel
+for permission questions. Plain `--input-format stream-json` reads stdin
+concurrently with running turns, advertises `interrupt_receipt_v1` and
+`interrupt_cancel_queued_v1`, handles `interrupt` (with `cancel_queued`),
+`set_model`, `set_permission_mode`, and `cancel_async_message` control requests
+(returning `error_code: "unsupported_request"` for other subtypes), queues
+mid-turn `user` messages with `priority` (`now`, `next`, `later`) and `uuid`,
+and derives its exit code from the last `result` frame. Permission prompts
+still require an SDK or `--permission-prompt-tool stdio`.

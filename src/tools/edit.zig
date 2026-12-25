@@ -9,12 +9,17 @@ const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const paths = @import("../permission/paths.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const text_file = @import("text_file.zig");
 const Allocator = std.mem.Allocator;
+
+const edit_notebook_error =
+    "File must be a Jupyter notebook (.ipynb file). Use the NotebookEdit tool to edit notebook files.";
 
 const vtable: c.Tool.VTable = .{
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .preflight = preflight,
     .permission_target = permissionTarget,
     .run = run,
@@ -36,9 +41,18 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (std.mem.eql(u8, json.str(call.input, "old_string"), json.str(call.input, "new_string"))) return "No changes to make: old_string and new_string are exactly the same.";
     host.pinPathNormalized(call, "file_path");
     if (std.mem.eql(u8, std.fs.path.extension(json.str(call.input, "file_path")), ".ipynb")) {
-        return "File must be a Jupyter notebook (.ipynb file). Use the NotebookEdit tool to edit notebook files.";
+        return edit_notebook_error;
     }
     return null;
+}
+
+fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "Edit", call.input, detail);
+    if (std.mem.eql(u8, detail.message, edit_notebook_error)) {
+        return try model_errors.toolUseError(a, "File is a Jupyter Notebook. Use the NotebookEdit to edit this file.");
+    }
+    return try model_errors.toolUseError(a, detail.message);
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -94,8 +108,32 @@ fn checkOnly(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     };
 }
 
-fn problem(a: Allocator, hard: bool, comptime fmt: []const u8, args: anytype) Allocator.Error!Prepared {
-    return .{ .problem = try Host.failed(a, hard, fmt, args) };
+fn prepProblem(a: Allocator, hard: bool, comptime fmt: []const u8, args: anytype) Allocator.Error!Prepared {
+    const raw = try std.fmt.allocPrint(a, fmt, args);
+    const wrapped = try std.fmt.allocPrint(a, "Error calling tool (Edit): {s}", .{raw});
+    return .{ .problem = try model_errors.xmlFailure(a, wrapped, raw, hard) };
+}
+
+fn xmlProblem(a: Allocator, hard: bool, model_text: []const u8, raw_text: ?[]const u8) Allocator.Error!Prepared {
+    return .{ .problem = try model_errors.xmlFailure(a, model_text, raw_text, hard) };
+}
+
+fn matchFailure(s: *State, a: Allocator, stale: bool, count: usize) Allocator.Error!Prepared {
+    if (stale) return xmlProblem(a, false, model_errors.stale_file_message, model_errors.stale_file_message);
+    const reason = if (count == 0)
+        "String to replace not found in file."
+    else
+        try std.fmt.allocPrint(a, "Found {d} matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.", .{count});
+    const allow_echo = !s.call.input_modified_by_hook and !s.call.input_modified_by_permission and !json.boolean(s.call.input, "modified_by_user");
+    const model_text = if (allow_echo) blk: {
+        const echo = try model_errors.truncateForXmlEcho(a, json.str(s.call.input, "old_string"), model_errors.max_edit_error_echo_escaped_chars);
+        break :blk try std.fmt.allocPrint(a, "{s}\nString: {s}", .{ reason, echo });
+    } else reason;
+    const raw = if (count == 0)
+        try std.fmt.allocPrint(a, "Found 0 matches for old_string in {s}.", .{s.path})
+    else
+        try std.fmt.allocPrint(a, "Found {d} matches for old_string in {s}.", .{ count, s.path });
+    return xmlProblem(a, false, model_text, raw);
 }
 
 fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
@@ -106,28 +144,32 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     const facts = try paths.resolve(a, io, s.path);
     const real = facts.real orelse {
         const r = text_file.resolveReason(facts.resolve_err);
-        return problem(a, true, "{s}: {s}, open '{s}'", .{ r.code, r.message, s.path });
+        return prepProblem(a, true, "{s}: {s}, open '{s}'", .{ r.code, r.message, s.path });
     };
     const answer = try s.access.read(a, facts);
     if (answer == .denied) return .{ .problem = .{
         .content = .{ .string = "<tool_use_error>File is covered by a Read deny rule in your permission settings and cannot be edited.</tool_use_error>" },
         .is_error = true,
+        .error_message = "File is covered by a Read deny rule in your permission settings and cannot be edited.",
     } };
     const old = text_file.read(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound, error.NotDirectory => if (wanted.len > 0 or e == error.NotDirectory)
-            problem(a, false, "{s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)})
-        else
-            .{ .ready = .{ .old = null, .real = real, .content = replacement, .count = 1 } },
-        error.IsDirectory => problem(a, false, "EISDIR: illegal operation on a directory, read", .{}),
-        error.AccessDenied => problem(a, false, "EACCES: permission denied, open '{s}'", .{s.path}),
-        error.NotRegular => problem(a, false, "Path is not a regular file: {s}", .{s.path}),
-        error.TooLarge => problem(a, false, "File is too large to edit. Maximum editable file size is {d} MB.", .{text_file.max_bytes >> 20}),
-        error.Failed => problem(a, true, "Cannot read '{s}'.", .{s.path}),
+        error.NotFound, error.NotDirectory => if (wanted.len > 0 or e == error.NotDirectory) blk: {
+            const msg = try text_file.missing(a, io, s.call.scope.cwd, s.path);
+            break :blk try xmlProblem(a, false, msg, msg);
+        } else .{ .ready = .{ .old = null, .real = real, .content = replacement, .count = 1 } },
+        error.IsDirectory => prepProblem(a, false, "EISDIR: illegal operation on a directory, read", .{}),
+        error.AccessDenied => prepProblem(a, false, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => prepProblem(a, false, "Path is not a regular file: {s}", .{s.path}),
+        error.TooLarge => prepProblem(a, false, "File is too large to edit. Maximum editable file size is {d} MB.", .{text_file.max_bytes >> 20}),
+        error.Failed => prepProblem(a, true, "Cannot read '{s}'.", .{s.path}),
     };
-    if (old.not_text) |why| return .{ .problem = Host.failure(a, try why.refusal(a), true) };
+    if (old.not_text) |why| return prepProblem(a, true, "{s}", .{try why.refusal(a)});
     if (wanted.len == 0) {
-        if (util.trimSpace(old.content).len > 0) return problem(a, false, "File already exists, cannot create: {s}", .{s.path});
+        if (util.trimSpace(old.content).len > 0) {
+            const raw = try std.fmt.allocPrint(a, "File already exists, cannot create: {s}", .{s.path});
+            return xmlProblem(a, false, "Cannot create new file - file already exists.", raw);
+        }
         return .{ .ready = .{ .old = old, .real = real, .content = replacement, .count = 1 } };
     }
 
@@ -135,22 +177,15 @@ fn prepare(s: *State, a: Allocator) Allocator.Error!Prepared {
     // Also when it is older: `mv` and `cp -p` bring their own time.
     if (s.before) |b| if (old.mtime_ms != b.mtime_ms) {
         stale = !b.full or !std.mem.eql(u8, &b.hash, &text_file.hash(old.content));
-        if (stale and answer != .automatic) return problem(a, false, "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.", .{});
+        if (stale and answer != .automatic) return xmlProblem(a, false, model_errors.stale_file_message, model_errors.stale_file_message);
     };
 
-    const actual = try find(a, old.content, wanted) orelse {
-        const unicode = for (wanted) |ch| {
-            if (ch >= 0x80) break true;
-        } else hasEscape(wanted);
-        return problem(a, false, "Found 0 matches for old_string in {s}. Use Read to inspect the target lines and copy the exact text into old_string, preserving tabs, spaces, and line breaks. Strip the line number and tab prefix from each line.{s}", .{
-            s.path, if (unicode) " For Unicode text, copy the characters or escape sequences as shown by Read." else "",
-        });
-    };
+    const actual = try find(a, old.content, wanted) orelse return matchFailure(s, a, stale, 0);
     const count = std.mem.count(u8, old.content, actual);
-    if (count > 1 and !all) return problem(a, false, "Found {d} matches for old_string in {s}. To edit one occurrence, include enough surrounding context in old_string to make the match unique. To edit every occurrence, set replace_all to true.", .{ count, s.path });
+    if (count > 1 and !all) return matchFailure(s, a, stale, count);
     const styled = try keepEscapes(a, wanted, actual, try keepQuotes(a, wanted, actual, replacement));
     const content = try std.mem.replaceOwned(u8, a, old.content, actual, styled);
-    if (std.mem.eql(u8, content, old.content)) return problem(a, false, "No changes to apply. The old_string and new_string are identical in file: {s}", .{s.path});
+    if (std.mem.eql(u8, content, old.content)) return prepProblem(a, false, "No changes to apply. The old_string and new_string are identical in file: {s}", .{s.path});
     return .{ .ready = .{ .old = old, .real = real, .content = content, .count = count, .stale = stale } };
 }
 
@@ -168,7 +203,8 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     const data = if (plan.old != null) try text_file.encode(a, plan.content, like) else plan.content;
     const mtime = text_file.replace(a, io, plan.real, data, plan.old) catch |e| {
         const message = try text_file.describeWrite(a, s.path, e);
-        return Host.failure(a, message, e != error.Changed);
+        if (e == error.Changed) return try model_errors.xmlFailure(a, message, message, false);
+        return Host.failure(a, message, true);
     };
     const by_hook = s.call.input_modified_by_hook;
     // The agent knows the whole file only if it knew it before.

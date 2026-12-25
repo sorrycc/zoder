@@ -30,6 +30,7 @@ const OWN_FILES: [RegExp, string][] = [
   [/(?:\/private)?\/tmp\/qwen-code-\d+\/[^/\s]+\/<uuid>\/tasks\//g, '<tasks>/'],
   [/(?:<home>|(?:\.\.\/)+home)\/\.qoder\/tmp\/<uuid>\/tasks\//g, '<tasks>/'],
   [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
+  [/<home>\/\.qoder\/tmp\/[^/\s]+\/<uuid>\/tool-results\//g, '<results>/'],
   [/<home>\/\.qoder\/tmp\/[^/\s]+\/tool-outputs\/session-<uuid>\//g, '<results>/'],
   [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
   [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\/subagents\//g, '<subagents>/'],
@@ -67,7 +68,7 @@ function agents(s: string): string {
   return s
     .replace(/^- statusline-setup: .*\n/gm, '')
     .replace(/(\(Tools: All tools except )([^)]*)\)/g, (_, head, list) => `${head}${list.split(', ').filter((n: string) => SHARED_TOOLS.has(n)).join(', ')})`)
-    .replace(/(Available types: .*?)statusline-setup, /g, '$1');
+    .replace(/(Available (?:types|agents): .*?)statusline-setup, /g, '$1');
 }
 
 /** Lists of skills without those of QC alone. QC's order is that of the file system. */

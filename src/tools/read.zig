@@ -7,6 +7,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const tokens = @import("../model/tokens.zig");
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const notebook = @import("notebook.zig");
 const pdf_mod = @import("pdf.zig");
 const text_file = @import("text_file.zig");
@@ -22,6 +23,7 @@ const vtable: c.Tool.VTable = .{
     .normalize = normalize,
     .traits = traits,
     .validate = validate,
+    .format_validation_error = formatValidationError,
     .permission_target = permissionTarget,
     .run = run,
 };
@@ -30,10 +32,49 @@ pub fn tool(arena: Allocator, host: *Host) Allocator.Error!c.Tool {
     return .{ .ptr = host, .spec = try Host.spec(arena, "Read"), .vtable = &vtable, .max_result_chars = std.math.maxInt(u32) };
 }
 
-/// A limit that is not positive counts as not given.
+/// A limit that is not positive counts as not given; negative integer offset becomes 1.
 fn normalize(_: *anyopaque, call: *c.ToolCall) void {
-    const v = json.get(call.input, "limit") orelse return;
-    if ((v == .integer and v.integer <= 0) or (v == .float and v.float <= 0)) _ = call.input.object.orderedRemove("limit");
+    if (call.input != .object) return;
+    if (json.get(call.input, "offset")) |ov| {
+        const neg_int: bool = switch (ov) {
+            .integer => |n| n < 0,
+            .float => |f| std.math.isFinite(f) and f == @trunc(f) and f < 0 and f >= -9007199254740991.0,
+            .string => |s| blk: {
+                const t = std.mem.trim(u8, s, " \t\r\n");
+                if (t.len < 2 or t[0] != '-') break :blk false;
+                for (t[1..]) |ch| if (!std.ascii.isDigit(ch)) break :blk false;
+                const n = std.fmt.parseInt(i64, t, 10) catch break :blk false;
+                break :blk n < 0;
+            },
+            else => false,
+        };
+        if (neg_int) json.put(call.arena, &call.input, "offset", .{ .integer = 1 }) catch {};
+    }
+    const raw_limit = json.get(call.input, "limit") orelse return;
+    const unwrapped = if (raw_limit == .array and raw_limit.array.items.len == 1) raw_limit.array.items[0] else raw_limit;
+    switch (unwrapped) {
+        .integer => |n| if (n <= 0) {
+            _ = call.input.object.orderedRemove("limit");
+        } else if (raw_limit == .array) {
+            json.put(call.arena, &call.input, "limit", .{ .integer = n }) catch {};
+        },
+        .float => |f| if (std.math.isFinite(f) and f <= 0) {
+            _ = call.input.object.orderedRemove("limit");
+        } else if (raw_limit == .array and std.math.isFinite(f) and f == @trunc(f) and f <= 9007199254740991.0) {
+            json.put(call.arena, &call.input, "limit", .{ .integer = @intFromFloat(f) }) catch {};
+        },
+        .string => |s| {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            if (std.fmt.parseInt(i64, t, 10)) |n| {
+                if (n <= 0) {
+                    _ = call.input.object.orderedRemove("limit");
+                } else {
+                    json.put(call.arena, &call.input, "limit", .{ .integer = n }) catch {};
+                }
+            } else |_| {}
+        },
+        else => {},
+    }
 }
 
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
@@ -61,9 +102,9 @@ pub fn isBlockedDevice(path: []const u8) bool {
 
 fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     const host: *Host = @ptrCast(@alignCast(ptr));
-    if (util.trimSpace(json.str(call.input, "file_path")).len == 0) return "The 'file_path' parameter must be non-empty.";
-    host.pinPathNormalized(call, "file_path");
-    const path = json.str(call.input, "file_path");
+    const raw = json.str(call.input, "file_path");
+    if (util.trimSpace(raw).len == 0) return "The 'file_path' parameter must be non-empty.";
+    const path = host.absoluteNormalized(call.arena, call.scope.cwd, raw) catch raw;
     if (std.mem.findScalar(u8, path, 0) != null) return "file_path cannot contain null bytes.";
     if (isBlockedDevice(path))
         return std.fmt.allocPrint(call.arena, "Cannot read '{s}': this device file would block or produce infinite output.", .{path}) catch "Cannot read this device file.";
@@ -80,7 +121,37 @@ fn validate(ptr: *anyopaque, call: *c.ToolCall) ?[]const u8 {
         if (parsed.last) |last| if (last - parsed.first >= pdf_mod.max_pages_per_read)
             return std.fmt.allocPrint(call.arena, "Page range exceeds maximum of {d} pages per request.", .{pdf_mod.max_pages_per_read}) catch "Page range exceeds maximum.";
     }
+    json.put(call.arena, &call.input, "file_path", .{ .string = path }) catch {};
     return null;
+}
+
+fn formatValidationError(ptr: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
+    const a = call.arena;
+    if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "Read", call.input, detail);
+    const raw = util.trimSpace(json.str(call.input, "file_path"));
+    if (raw.len == 0) return try model_errors.toolUseError(a, detail.message);
+    const host: *Host = @ptrCast(@alignCast(ptr));
+    const file = try host.absoluteNormalized(a, call.scope.cwd, raw);
+    if (std.mem.findScalar(u8, file, 0) != null) return try model_errors.toolUseError(a, detail.message);
+    if (isBlockedDevice(file)) {
+        return try model_errors.toolUseError(a, try std.fmt.allocPrint(a, "Cannot read '{s}': this path names a device or process file that this tool does not read.", .{raw}));
+    }
+    const ext = std.fs.path.extension(file);
+    if (listed(&binary_extensions, ext)) {
+        const lower = try std.ascii.allocLowerString(a, ext);
+        return try model_errors.toolUseError(a, try std.fmt.allocPrint(a, "This tool cannot read binary files. The file appears to be a binary {s} file. Use a skill for this file type if one is available, or a shell command or script that can read the format.", .{lower}));
+    }
+    const pages = util.trimSpace(json.str(call.input, "pages"));
+    if (pages.len > 0 and pdf_mod.isExtension(ext)) {
+        if (pdf_mod.parsePageRange(pages)) |parsed| {
+            if (parsed.last) |last| if (last - parsed.first >= pdf_mod.max_pages_per_read) {
+                return try model_errors.toolUseError(a, try std.fmt.allocPrint(a, "Page range \"{s}\" exceeds maximum of {d} pages per request. Please use a smaller range.", .{ pages, pdf_mod.max_pages_per_read }));
+            };
+        } else {
+            return try model_errors.toolUseError(a, try std.fmt.allocPrint(a, "Invalid pages parameter: \"{s}\". Give one page (\"3\") or one range (\"1-5\"), not a list. To read several pages or ranges, read each one separately. Pages are 1-indexed.", .{pages}));
+        }
+    }
+    return try model_errors.toolUseError(a, detail.message);
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -123,21 +194,38 @@ fn remember(s: *State, _: *c.ToolResult) void {
     s.call.scope.read_state.put(s.path, state) catch {}; // an unknown file only costs another Read
 }
 
+fn readFail(a: Allocator, hard: bool, comptime fmt: []const u8, args: anytype) Allocator.Error!c.ToolResult {
+    const msg = try std.fmt.allocPrint(a, fmt, args);
+    return model_errors.rawFailure(a, msg, msg, hard);
+}
+
+fn notFoundResult(a: Allocator, io: std.Io, cwd: []const u8, path: []const u8) Allocator.Error!c.ToolResult {
+    const msg = try text_file.missing(a, io, cwd, path);
+    return .{
+        .content = .{ .string = msg },
+        .is_error = true,
+        .error_message = msg,
+        .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
+    };
+}
+
+fn notDirResult(a: Allocator, path: []const u8) Allocator.Error!c.ToolResult {
+    const msg = try std.fmt.allocPrint(a, "ENOTDIR: not a directory, open '{s}'", .{path});
+    return model_errors.rawFailure(a, msg, msg, true);
+}
+
 fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolResult {
     const io = s.host.rt.io;
     if (!s.vision) {
         const st = std.Io.Dir.cwd().statFile(io, s.path, .{}) catch |e| return switch (e) {
-            error.FileNotFound, error.NotDir => .{
-                .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
-                .is_error = true,
-                .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
-            },
-            error.IsDir => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-            error.AccessDenied, error.PermissionDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-            else => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+            error.FileNotFound => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+            error.NotDir => try notDirResult(a, s.path),
+            error.IsDir => try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+            error.AccessDenied, error.PermissionDenied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+            else => try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
         };
-        if (st.kind == .directory) return try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path});
-        if (st.kind != .file) return try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path});
+        if (st.kind == .directory) return try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path});
+        if (st.kind != .file) return try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path});
         const bare = try std.ascii.allocLowerString(a, ext[1..]);
         return .{
             .content = .{ .string = try std.fmt.allocPrint(a, "This file is an image ({s}). The current model does not support reading image files. You can describe what you need from this image, and the user can switch to a vision-capable model, or you can suggest an alternative approach.", .{bare}) },
@@ -146,18 +234,15 @@ fn readImage(s: *State, a: Allocator, ext: []const u8) Allocator.Error!c.ToolRes
     }
     const img = switch (try image_mod.readFileWithOptions(a, io, s.path, .{ .scratch = s.host.rt.gpa })) {
         .ok => |v| v,
-        .not_found, .not_directory => return .{
-            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
-            .is_error = true,
-            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
-        },
-        .is_directory => return try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-        .access_denied => return try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        .not_regular => return try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
-        .too_large => |info| return try Host.failed(a, false, "Image file '{s}' is too large: {s}", .{ s.path, try image_mod.tooLargeDetail(a, info) }),
-        .corrupt => |why| return try Host.failed(a, false, "Unable to read image: {s}. Use a valid image file before retrying.", .{why}),
-        .not_an_image => return try Host.failed(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
-        .failed => return try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        .not_found => return try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        .not_directory => return try notDirResult(a, s.path),
+        .is_directory => return try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        .access_denied => return try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        .not_regular => return try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        .too_large => |info| return try readFail(a, false, "Image file '{s}' is too large: {s}", .{ s.path, try image_mod.tooLargeDetail(a, info) }),
+        .corrupt => |why| return try readFail(a, false, "Unable to read image: {s}. Use a valid image file before retrying.", .{why}),
+        .not_an_image => return try readFail(a, false, "File '{s}' is not a valid PNG, JPEG, GIF, or WebP image.", .{s.path}),
+        .failed => return try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
     };
     var blocks = json.emptyArray(a);
     try json.push(&blocks, try image_mod.toJsonBlock(a, img));
@@ -183,21 +268,23 @@ fn readPdf(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
         .scratch = s.host.rt.gpa,
     });
     return switch (outcome) {
-        .canceled => Host.failure(a, "[Request interrupted by user for tool use]", false),
-        .not_found, .not_directory => .{
-            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
-            .is_error = true,
-            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
-        },
-        .access_denied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        .stat_failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
-        .reference => |r| try Host.failed(
+        .canceled => model_errors.rawFailure(a, "[Request interrupted by user for tool use]", null, false),
+        .not_found => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        .not_directory => try notDirResult(a, s.path),
+        .access_denied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        .stat_failed => try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
+        .reference => |r| try readFail(
             a,
             false,
             "This PDF has {d} pages. Use pages to read a range of at most {d} pages.",
             .{ r.page_count, pdf_mod.max_pages_per_read },
         ),
-        .err => |e| Host.failure(a, e.message, e.kind != .unavailable),
+        .err => |e| model_errors.rawFailure(
+            a,
+            if (e.kind == .corrupted) "PDF file is corrupted or invalid." else e.message,
+            e.message,
+            e.kind != .unavailable,
+        ),
         .images => |r| blk: {
             var blocks = json.emptyArray(a);
             for (r.pages) |img| try json.push(&blocks, try image_mod.toJsonBlock(a, img));
@@ -260,26 +347,23 @@ fn readNotebook(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
     const io = s.host.rt.io;
     const t = text_file.read(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound, error.NotDirectory => .{
-            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
-            .is_error = true,
-            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
-        },
-        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        error.NotRegular => try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
-        error.TooLarge => try Host.failed(a, false, "File '{s}' is too large to read. Use the Bash tool to look at parts of it.", .{s.path}),
-        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        error.NotFound => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        error.NotDirectory => try notDirResult(a, s.path),
+        error.IsDirectory => try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        error.AccessDenied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        error.TooLarge => try readFail(a, false, "File '{s}' is too large to read. Use the Bash tool to look at parts of it.", .{s.path}),
+        error.Failed => try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
     };
 
     const cells = notebook.parseForRead(a, t.content) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.InvalidJson => Host.failure(a, "Invalid JSON in Jupyter notebook.", true),
+        error.InvalidJson => model_errors.rawFailure(a, "Invalid JSON in Jupyter notebook.", null, true),
     };
     const cells_val = try notebook.cellsToJsonValue(a, cells);
     const cells_json = try json.stringifyOpts(a, cells_val, .{ .sort_keys = false });
 
-    if (cells_json.len > max_output_bytes) return try Host.failed(
+    if (cells_json.len > max_output_bytes) return try readFail(
         a,
         false,
         "Notebook content ({d} bytes) exceeds maximum allowed size ({d} bytes). Use the available shell tool with jq to read specific portions:\n  cat \"{s}\" | jq '.cells[:20]' # First 20 cells\n  cat \"{s}\" | jq '.cells[100:120]' # Cells 100-120\n  cat \"{s}\" | jq '.cells | length' # Count total cells\n  cat \"{s}\" | jq '.cells[] | select(.cell_type==\"code\") | .source' # All code sources",
@@ -287,7 +371,7 @@ fn readNotebook(s: *State, a: Allocator) Allocator.Error!c.ToolResult {
     );
 
     const count = tokens.text(cells_json);
-    if (count > max_output_tokens) return try Host.failed(
+    if (count > max_output_tokens) return try readFail(
         a,
         false,
         "File content ({d} tokens) exceeds maximum allowed tokens ({d}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",
@@ -330,28 +414,25 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     };
     const t = text_file.read(a, io, s.path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound, error.NotDirectory => .{
-            .content = .{ .string = try std.fmt.allocPrint(a, "Error: {s}", .{try text_file.missing(a, io, s.call.scope.cwd, s.path)}) },
-            .is_error = true,
-            .structured = try json.object(a, .{ .errorType = "file_not_found", .isHardFailure = false }),
-        },
-        error.IsDirectory => try Host.failed(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
-        error.AccessDenied => try Host.failed(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
-        error.NotRegular => try Host.failed(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
-        error.TooLarge => try Host.failed(a, false, "File '{s}' is too large to read. Use the Bash tool to look at parts of it.", .{s.path}),
-        error.Failed => try Host.failed(a, true, "Cannot read '{s}'.", .{s.path}),
+        error.NotFound => try notFoundResult(a, io, s.call.scope.cwd, s.path),
+        error.NotDirectory => try notDirResult(a, s.path),
+        error.IsDirectory => try readFail(a, true, "EISDIR: illegal operation on a directory, read '{s}'", .{s.path}),
+        error.AccessDenied => try readFail(a, true, "EACCES: permission denied, open '{s}'", .{s.path}),
+        error.NotRegular => try readFail(a, false, "Cannot read '{s}': it is not a regular file.", .{s.path}),
+        error.TooLarge => try readFail(a, false, "File '{s}' is too large to read. Use the Bash tool to look at parts of it.", .{s.path}),
+        error.Failed => try readFail(a, true, "Cannot read '{s}'.", .{s.path}),
     };
 
     const wanted = s.limit orelse default_lines;
     const page = slice(t.content, s.offset - 1, wanted);
-    if (s.limit == null and page.text.len > max_output_bytes) return try Host.failed(
+    if (s.limit == null and page.text.len > max_output_bytes) return try readFail(
         a,
         false,
         "File content ({s}) exceeds maximum allowed size (256KB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",
         .{try shortSize(a, t.bytes)},
     );
     const count = tokens.text(page.text);
-    if (count > max_output_tokens) return try Host.failed(
+    if (count > max_output_tokens) return try readFail(
         a,
         false,
         "File content ({d} tokens) exceeds maximum allowed tokens ({d}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.",

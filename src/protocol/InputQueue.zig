@@ -47,6 +47,8 @@ pub const UserInput = struct {
     should_query: bool = true,
     /// Starts with "/": never joins a running turn.
     command: bool = false,
+    /// Original wire `message.content` was a JSON string (not an array).
+    string_content: bool = false,
     /// Why this message cannot be run; reported when its turn comes.
     problem: ?[]const u8 = null,
     /// Whether `problem` came from image validation (`IMAGE_PROCESSING_FAILED`).

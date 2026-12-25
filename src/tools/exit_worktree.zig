@@ -7,6 +7,7 @@ const json = @import("../base/json.zig");
 const c = @import("../runtime/contracts.zig");
 const WorktreeSession = @import("../session/worktree_session.zig").WorktreeSession;
 const Host = @import("Host.zig");
+const model_errors = @import("model_errors.zig");
 const Allocator = std.mem.Allocator;
 
 const vtable: c.Tool.VTable = .{
@@ -51,10 +52,14 @@ const Pending = struct {
             .removed => |r| formatRemoved(a, r) catch Host.failure(a, "Out of memory", true),
             .partial => |r| formatPartial(a, r) catch Host.failure(a, "Out of memory", true),
             .refused => |msg| .{ .content = .{ .string = a.dupe(u8, msg) catch msg } },
+            .no_active => |msg| blk: {
+                const dup = a.dupe(u8, msg) catch msg;
+                break :blk model_errors.xmlFailure(a, dup, dup, true) catch Host.failure(a, dup, true);
+            },
             .failed => |msg| blk: {
                 const verb: []const u8 = if (p.action == .remove) "remove" else "exit";
                 const text = std.fmt.allocPrint(a, "Failed to {s} worktree at {s}: {s}. The session remains in the worktree so it can be inspected or retried.", .{ verb, p.active_path, msg }) catch msg;
-                break :blk Host.failure(a, text, true);
+                break :blk model_errors.xmlFailure(a, text, text, true) catch Host.failure(a, text, true);
             },
         };
         const cont = p.cont;

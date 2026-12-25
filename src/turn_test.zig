@@ -311,7 +311,7 @@ test "turn: tools run in order, in parallel where safe" {
     try std.testing.expectEqual(2, r.num_turns);
     try std.testing.expect(r.duration_ms < 115); // 1 and 2 overlap
     try std.testing.expectEqualStrings(
-        "u:hi|a:let me|call:1|call:2|call:3|call:4|call:5|result:1=slow|result:2=slow2|result:3=bad|result:4=Error: StubEcho tool parameter validation failed: params must have required property 'text'|result:5=Error: Tool \"Nope\" not found. Did you mean \"StubEcho\"?|",
+        "u:hi|a:let me|call:1|call:2|call:3|call:4|call:5|result:1=slow|result:2=slow2|result:3=bad|result:4=<tool_use_error>InputValidationError: StubEcho failed due to the following issue:\nThe required parameter `text` is missing</tool_use_error>|result:5=Error: Tool \"Nope\" not found. Did you mean \"StubEcho\"?|",
         try k.sentText(1),
     );
 }
@@ -367,7 +367,7 @@ test "turn: output limit is raised once" {
     try std.testing.expectEqualStrings("max_output_tokens", r.err.?.code.?);
     try std.testing.expectEqual(types.StopReason.max_tokens, r.stop_reason.?);
     try std.testing.expectEqual(2, k.script.sent.items.len);
-    try std.testing.expectEqual(64_000, k.script.sent.items[1].limit.?);
+    try std.testing.expectEqual(128_000, k.script.sent.items[1].limit.?);
     try std.testing.expect(std.mem.find(u8, try k.sentText(1), "- c (N)\nReissue") != null);
     try std.testing.expectEqualStrings("A!:one  Us:prompt A!:one  S:The model reached its output token limit ", w.out.items);
 }
