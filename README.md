@@ -1,6 +1,9 @@
 # zoder
 
-zoder is the Zig version of qodercli, focused on headless use: scripts, CI, evaluations and the Agent SDKs. It ships as a single binary and has no terminal UI. It behaves like qodercli in `-p` mode and shares configuration and sessions with it, under the command `zoder` so both can be installed side by side.
+> [!NOTE]
+> This repository is an experiment. Expect breaking changes, and do not rely on it for production use.
+
+zoder is the Zig version of qodercli, shipped as a single binary. It currently supports headless use: scripts, CI, evaluations and the Agent SDKs. A terminal UI is planned. It behaves like qodercli in `-p` mode and shares configuration and sessions with it, under the command `zoder` so both can be installed side by side.
 
 qodercli's source is available in [Qwen Code](https://github.com/QwenLM/qwen-code/tree/main/packages/harness) under `packages/harness`, its open-source version.
 
@@ -90,3 +93,7 @@ Measured from a `zig build -Doptimize=small` release build on an Apple silicon M
 - [docs/usage.md](docs/usage.md): CLI options, plan mode, data directories, environment variables, PDF and images, MCP and OAuth, hooks, skills, instruction files, output styles, subagents, worktrees, and SDK details
 - [docs/development.md](docs/development.md): build and test commands, parity suite, test environment variables, and source layout
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): code taken from other projects
+
+## License
+
+zoder is released under the [MIT License](LICENSE). Some files come from other projects and keep their own licenses, including Apache-2.0; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

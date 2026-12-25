@@ -3,5 +3,5 @@
     .version = "0.2.0",
     .fingerprint = 0xff5a04285f553bb3,
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "THIRD_PARTY_NOTICES.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" },
 }
