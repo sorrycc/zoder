@@ -49,6 +49,10 @@ pub const Effective = struct {
     alias_expanded: bool = false,
     /// True when an executed command invokes a function from the user's profile.
     function_shadow: bool = false,
+    /// First profile function name invoked by the command, if any.
+    shadowed_function: ?[]const u8 = null,
+    /// True when alias expansion overflowed or encountered ambiguous syntax.
+    alias_incomplete: bool = false,
 };
 
 const max_alias_depth: u8 = 8;
@@ -58,21 +62,32 @@ pub const AliasExpand = struct {
     text: []const u8,
     changed: bool = false,
     overflow: bool = false,
+    incomplete: ?[]const u8 = null,
 };
 
 /// Expands regular aliases from `aliases` in shell command positions,
-/// following POSIX/bash/zsh rules (unquoted bare command words, recursive with
-/// cycle protection, and trailing-space next-word expansion).
+/// following bash and zsh lexing rules for line continuations, `$'...'`,
+/// `$"..."`, comments, here-documents, parameter/command substitutions,
+/// cycle protection, and trailing-space next-word expansion. Fails closed
+/// via `incomplete` whenever shell quoting or structure is ambiguous.
 pub fn expandAliases(a: Allocator, command: []const u8, aliases: []const c.ShellProfile.Alias) Allocator.Error!AliasExpand {
     if (aliases.len == 0 or command.len == 0) return .{ .text = command };
     var active: [max_alias_depth][]const u8 = undefined;
     var out: std.ArrayList(u8) = .empty;
     var changed = false;
     var overflow = false;
-    _ = try expandSlice(a, command, aliases, active[0..0], 0, &out, &changed, &overflow);
-    if (overflow) return .{ .text = command, .changed = changed, .overflow = true };
-    if (!changed) return .{ .text = command };
-    return .{ .text = out.items, .changed = true };
+    var incomplete: ?[]const u8 = null;
+    var exp: AliasExpander = .{
+        .a = a,
+        .aliases = aliases,
+        .changed = &changed,
+        .overflow = &overflow,
+        .incomplete = &incomplete,
+    };
+    _ = try exp.expandSlice(command, active[0..0], 0, &out, false);
+    if (overflow) return .{ .text = command, .changed = changed, .overflow = true, .incomplete = incomplete orelse "alias expansion exceeded maximum depth" };
+    if (!changed) return .{ .text = command, .incomplete = incomplete };
+    return .{ .text = out.items, .changed = true, .incomplete = incomplete };
 }
 
 fn findAlias(aliases: []const c.ShellProfile.Alias, name: []const u8) ?[]const u8 {
@@ -86,14 +101,14 @@ fn inActive(active: []const []const u8, name: []const u8) bool {
 }
 
 fn isCmdIntroKeyword(word: []const u8) bool {
-    return analyze.oneOf(&.{ "if", "then", "elif", "else", "do", "while", "until", "!", "time" }, word);
+    return analyze.oneOf(&.{ "{", "if", "then", "elif", "else", "do", "while", "until", "!", "time", "coproc", "noglob", "nocorrect" }, word);
 }
 
 fn isBareAliasWord(word: []const u8) bool {
     if (word.len == 0) return false;
     for (word) |ch| {
         switch (ch) {
-            '\'', '"', '\\', '/', '$', '`', '=' => return false,
+            '\'', '"', '\\', '/', '$', '`', '=', '{', '}' => return false,
             else => {},
         }
     }
@@ -115,273 +130,1200 @@ fn isAllDigits(s: []const u8) bool {
     return true;
 }
 
-/// Scans one shell word starting at `i` (stopping at unquoted shell
-/// metacharacters), setting `has_subst` if any `$(...)` or backtick appears.
-fn scanShellWord(src: []const u8, start: usize, has_subst: *bool) usize {
-    var i = start;
-    while (i < src.len) {
-        const c0 = src[i];
-        if (std.mem.findScalar(u8, " \t\n;&|()<>{}", c0) != null) break;
-        if (c0 == '\'') {
-            i += 1;
-            while (i < src.len and src[i] != '\'') i += 1;
-            if (i < src.len) i += 1;
-        } else if (c0 == '"') {
-            i += 1;
-            while (i < src.len and src[i] != '"') {
-                if (src[i] == '\\' and i + 1 < src.len) {
-                    i += 2;
-                } else if (src[i] == '$' and i + 1 < src.len and src[i + 1] == '(') {
-                    has_subst.* = true;
-                    const end = matchingParen(src, i + 2) orelse src.len;
-                    i = @min(end + 1, src.len);
-                } else if (src[i] == '`') {
-                    has_subst.* = true;
-                    const end = matchingBacktick(src, i + 1) orelse src.len;
-                    i = @min(end + 1, src.len);
-                } else {
-                    i += 1;
-                }
-            }
-            if (i < src.len) i += 1;
-        } else if (c0 == '\\' and i + 1 < src.len) {
-            i += 2;
-        } else if (c0 == '$' and i + 1 < src.len and src[i + 1] == '(') {
-            has_subst.* = true;
-            const end = matchingParen(src, i + 2) orelse src.len;
-            i = @min(end + 1, src.len);
-        } else if (c0 == '`') {
-            has_subst.* = true;
-            const end = matchingBacktick(src, i + 1) orelse src.len;
-            i = @min(end + 1, src.len);
-        } else {
-            i += 1;
-        }
-    }
-    return i;
-}
-
-fn expandSlice(
+const AliasExpander = struct {
     a: Allocator,
-    src: []const u8,
     aliases: []const c.ShellProfile.Alias,
-    active: []const []const u8,
-    depth: u8,
-    out: *std.ArrayList(u8),
     changed: *bool,
     overflow: *bool,
-) Allocator.Error!bool {
-    if (overflow.*) return false;
-    if (depth > max_alias_depth) {
-        overflow.* = true;
-        return false;
-    }
-    var i: usize = 0;
-    var at_cmd = true;
-    while (i < src.len) {
-        if (out.items.len > max_expanded_bytes) {
-            overflow.* = true;
-            return false;
-        }
-        const ch = src[i];
-        if (ch == ' ' or ch == '\t') {
-            try out.append(a, ch);
-            i += 1;
-            continue;
-        }
-        if (ch == '\n' or ch == ';' or ch == '(' or ch == ')' or ch == '{' or ch == '}') {
-            try out.append(a, ch);
-            at_cmd = ch != ')' and ch != '}';
-            i += 1;
-            continue;
-        }
-        if (ch == '&' and i + 1 < src.len and src[i + 1] == '>') {
-            // Combined redirection `&>` / `&>>` preserves `at_cmd` (e.g. `&>/dev/null ls`).
-            try out.appendSlice(a, "&>");
-            i += 2;
-            if (i < src.len and src[i] == '>') {
-                try out.append(a, '>');
-                i += 1;
-            }
-            while (i < src.len and (src[i] == ' ' or src[i] == '\t')) {
-                try out.append(a, src[i]);
-                i += 1;
-            }
-            var target_subst = false;
-            const target_end = scanShellWord(src, i, &target_subst);
-            const target = src[i..target_end];
-            if (target_subst) {
-                try expandWordSubsts(a, target, aliases, active, depth, out, changed, overflow);
-            } else {
-                try out.appendSlice(a, target);
-            }
-            i = target_end;
-            continue;
-        }
-        if (ch == '&' or ch == '|') {
-            if (i + 1 < src.len and (src[i + 1] == ch or (ch == '|' and src[i + 1] == '&'))) {
-                try out.appendSlice(a, src[i .. i + 2]);
-                i += 2;
-            } else {
-                try out.append(a, ch);
-                i += 1;
-            }
-            at_cmd = true;
-            continue;
-        }
-        if (ch == '#') {
-            const end = std.mem.findScalarPos(u8, src, i, '\n') orelse src.len;
-            try out.appendSlice(a, src[i..end]);
-            i = end;
-            continue;
-        }
-        if (ch == '<' or ch == '>') {
-            // Copy redirection operator and its target word while preserving `at_cmd`,
-            // so leading redirections (`>out ls`, `2>/dev/null ls`) still expand the
-            // command word that follows (as zsh does).
-            try out.append(a, ch);
-            i += 1;
-            if (i < src.len and (src[i] == '<' or src[i] == '>' or src[i] == '&' or src[i] == '|')) {
-                try out.append(a, src[i]);
-                i += 1;
-            }
-            if (i < src.len and src[i] == '<') {
-                try out.append(a, src[i]);
-                i += 1;
-            }
-            while (i < src.len and (src[i] == ' ' or src[i] == '\t')) {
-                try out.append(a, src[i]);
-                i += 1;
-            }
-            var target_subst = false;
-            const target_end = scanShellWord(src, i, &target_subst);
-            const target = src[i..target_end];
-            if (target_subst) {
-                try expandWordSubsts(a, target, aliases, active, depth, out, changed, overflow);
-            } else {
-                try out.appendSlice(a, target);
-            }
-            i = target_end;
-            continue;
-        }
+    incomplete: *?[]const u8,
 
-        // Scan one shell word, preserving quotes and recursively expanding
-        // aliases inside `$(...)` and `` `...` ``.
-        const word_start = i;
-        var has_subst = false;
-        i = scanShellWord(src, word_start, &has_subst);
-        const word = src[word_start..i];
-        // A leading fd number attached directly to a redirection (`2>/dev/null ls`)
-        // is part of the redirection, not the command word.
-        if (at_cmd and isAllDigits(word) and i < src.len and (src[i] == '<' or src[i] == '>')) {
-            try out.appendSlice(a, word);
-            continue;
+    const PendingHeredoc = struct {
+        delimiter: []const u8,
+        quoted: bool,
+        strip_tabs: bool,
+    };
+
+    const CaseState = enum { expect_in, in_pattern, in_body };
+
+    const SliceResult = struct {
+        pos: usize,
+        at_cmd: bool,
+        hit_rparen: bool = false,
+    };
+
+    fn noteIncomplete(e: *AliasExpander, why: []const u8) void {
+        if (e.incomplete.* == null) e.incomplete.* = why;
+    }
+
+    fn skipContinuations(src: []const u8, start: usize) usize {
+        var i = start;
+        while (i + 1 < src.len and src[i] == '\\' and src[i + 1] == '\n') i += 2;
+        return i;
+    }
+
+    fn nextNonContByte(src: []const u8, start: usize) ?struct { ch: u8, pos: usize } {
+        const j = skipContinuations(src, start);
+        if (j >= src.len) return null;
+        return .{ .ch = src[j], .pos = j };
+    }
+
+    fn expandSlice(
+        e: *AliasExpander,
+        src: []const u8,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+        stop_rparen: bool,
+    ) Allocator.Error!SliceResult {
+        if (e.overflow.*) return .{ .pos = src.len, .at_cmd = false };
+        if (depth > max_alias_depth) {
+            e.overflow.* = true;
+            return .{ .pos = src.len, .at_cmd = false };
         }
-        if (at_cmd and isBareAliasWord(word)) {
-            if (!inActive(active, word)) {
-                if (findAlias(aliases, word)) |val| {
-                    changed.* = true;
-                    if (depth >= max_alias_depth) {
-                        overflow.* = true;
-                        return false;
+        var heredocs: std.ArrayList(PendingHeredoc) = .empty;
+        var case_stack: [16]CaseState = undefined;
+        var case_depth: usize = 0;
+        var subshell_depth: usize = 0;
+        var i: usize = 0;
+        var at_cmd = true;
+        var after_time = false;
+        var after_for = false;
+
+        while (i < src.len) {
+            if (out.items.len > max_expanded_bytes) {
+                e.overflow.* = true;
+                return .{ .pos = i, .at_cmd = false };
+            }
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const ch = src[i];
+            if (ch == ' ' or ch == '\t') {
+                try out.append(e.a, ch);
+                i += 1;
+                continue;
+            }
+            if (ch == '\n') {
+                try out.append(e.a, '\n');
+                i += 1;
+                if (heredocs.items.len > 0) {
+                    i = try e.consumeHeredocs(src, i, heredocs.items, active, depth, out);
+                    heredocs.clearRetainingCapacity();
+                }
+                const top_case: ?CaseState = if (case_depth > 0) case_stack[case_depth - 1] else null;
+                at_cmd = top_case != .expect_in and top_case != .in_pattern;
+                after_time = false;
+                after_for = false;
+                continue;
+            }
+            if (ch == '#') {
+                // Comment runs strictly to the next newline; `\<newline>` does not continue it.
+                const end = std.mem.findScalarPos(u8, src, i, '\n') orelse src.len;
+                try out.appendSlice(e.a, src[i..end]);
+                i = end;
+                continue;
+            }
+            if (ch == ';') {
+                after_time = false;
+                after_for = false;
+                const n1 = nextNonContByte(src, i + 1);
+                if (n1 != null and (n1.?.ch == ';' or n1.?.ch == '&' or n1.?.ch == '|')) {
+                    const c1 = n1.?.ch;
+                    i = n1.?.pos + 1;
+                    try out.append(e.a, ';');
+                    try out.append(e.a, c1);
+                    if (c1 == ';') {
+                        const n2 = nextNonContByte(src, i);
+                        if (n2 != null and n2.?.ch == '&') {
+                            try out.append(e.a, '&');
+                            i = n2.?.pos + 1;
+                        }
                     }
-                    var next_active: [max_alias_depth][]const u8 = undefined;
-                    @memcpy(next_active[0..active.len], active);
-                    next_active[active.len] = word;
-                    const inner_at_cmd = try expandSlice(a, val, aliases, next_active[0 .. active.len + 1], depth + 1, out, changed, overflow);
-                    if (overflow.*) return false;
-                    at_cmd = inner_at_cmd or (val.len > 0 and (val[val.len - 1] == ' ' or val[val.len - 1] == '\t'));
+                    if (case_depth > 0 and case_stack[case_depth - 1] == .in_body) {
+                        case_stack[case_depth - 1] = .in_pattern;
+                        at_cmd = false;
+                    } else {
+                        at_cmd = true;
+                    }
                     continue;
                 }
-            }
-            if (isCmdIntroKeyword(word)) {
-                try out.appendSlice(a, word);
+                try out.append(e.a, ';');
+                i += 1;
                 at_cmd = true;
                 continue;
             }
-        }
-        if (at_cmd and isLeadingAssignment(word)) {
-            try expandWordSubsts(a, word, aliases, active, depth, out, changed, overflow);
-            at_cmd = true;
-            continue;
-        }
-        if (has_subst) {
-            try expandWordSubsts(a, word, aliases, active, depth, out, changed, overflow);
-        } else {
-            try out.appendSlice(a, word);
-        }
-        at_cmd = false;
-    }
-    return at_cmd;
-}
+            if (ch == '(') {
+                after_time = false;
+                const in_case_pat = case_depth > 0 and case_stack[case_depth - 1] == .in_pattern;
+                if (!in_case_pat and (at_cmd or after_for)) {
+                    if (nextNonContByte(src, i + 1)) |n1| if (n1.ch == '(') {
+                        // Arithmetic command `(( expr ))` or `for (( ... ))`:
+                        // `<` / `<<` / variables inside are arithmetic, not redirections or commands.
+                        after_for = false;
+                        try out.appendSlice(e.a, "((");
+                        i = try e.expandArithBody(src, n1.pos + 1, active, depth, out);
+                        at_cmd = false;
+                        continue;
+                    };
+                }
+                after_for = false;
+                try out.append(e.a, '(');
+                i += 1;
+                if (in_case_pat) {
+                    at_cmd = false;
+                } else {
+                    subshell_depth += 1;
+                    at_cmd = true;
+                }
+                continue;
+            }
+            if (ch == ')') {
+                after_time = false;
+                after_for = false;
+                if (case_depth > 0 and case_stack[case_depth - 1] == .in_pattern) {
+                    try out.append(e.a, ')');
+                    i += 1;
+                    case_stack[case_depth - 1] = .in_body;
+                    at_cmd = true;
+                    continue;
+                }
+                if (subshell_depth > 0) {
+                    subshell_depth -= 1;
+                    try out.append(e.a, ')');
+                    i += 1;
+                    at_cmd = false;
+                    continue;
+                }
+                if (stop_rparen) {
+                    if (heredocs.items.len > 0) e.noteIncomplete("a here-document is not finished");
+                    return .{ .pos = i, .at_cmd = at_cmd, .hit_rparen = true };
+                }
+                try out.append(e.a, ')');
+                i += 1;
+                at_cmd = false;
+                continue;
+            }
+            if (ch == '&') {
+                after_time = false;
+                after_for = false;
+                const n1 = nextNonContByte(src, i + 1);
+                if (n1 != null and n1.?.ch == '>') {
+                    // Combined redirection `&>` / `&>>` preserves `at_cmd`.
+                    try out.appendSlice(e.a, "&>");
+                    i = n1.?.pos + 1;
+                    const n2 = nextNonContByte(src, i);
+                    if (n2 != null and n2.?.ch == '>') {
+                        try out.append(e.a, '>');
+                        i = n2.?.pos + 1;
+                    }
+                    i = try e.scanRedirectTarget(src, i, active, depth, out);
+                    continue;
+                }
+                if (n1 != null and n1.?.ch == '&') {
+                    try out.appendSlice(e.a, "&&");
+                    i = n1.?.pos + 1;
+                } else {
+                    try out.append(e.a, '&');
+                    i += 1;
+                }
+                at_cmd = true;
+                continue;
+            }
+            if (ch == '|') {
+                after_time = false;
+                after_for = false;
+                const n1 = nextNonContByte(src, i + 1);
+                if (n1 != null and (n1.?.ch == '|' or n1.?.ch == '&')) {
+                    try out.append(e.a, '|');
+                    try out.append(e.a, n1.?.ch);
+                    i = n1.?.pos + 1;
+                    at_cmd = true;
+                    continue;
+                }
+                try out.append(e.a, '|');
+                i += 1;
+                if (case_depth > 0 and case_stack[case_depth - 1] == .in_pattern) {
+                    at_cmd = false;
+                } else {
+                    at_cmd = true;
+                }
+                continue;
+            }
+            if (ch == '<' or ch == '>') {
+                after_for = false;
+                const n1 = nextNonContByte(src, i + 1);
+                // Process substitution `<(...)` / `>(...)`
+                if (n1 != null and n1.?.ch == '(') {
+                    after_time = false;
+                    try out.append(e.a, ch);
+                    try out.append(e.a, '(');
+                    const inner_start = n1.?.pos + 1;
+                    const sub = try e.expandSlice(src[inner_start..], active, depth + 1, out, true);
+                    i = inner_start + sub.pos;
+                    if (sub.hit_rparen and i < src.len and src[i] == ')') {
+                        try out.append(e.a, ')');
+                        i += 1;
+                    } else if (!e.overflow.*) {
+                        e.noteIncomplete("parentheses do not match");
+                    }
+                    at_cmd = false;
+                    continue;
+                }
+                i = try e.scanRedirection(src, i, active, depth, out, &heredocs);
+                continue;
+            }
+            // In zsh, `{cmd;}` starts a command group even without space after `{`,
+            // unless it is a brace expansion (`{a,b}` or `{1..3}`).
+            if (ch == '{' and at_cmd and !looksLikeBraceExpansion(src[i..])) {
+                try out.append(e.a, '{');
+                i += 1;
+                at_cmd = true;
+                after_time = false;
+                after_for = false;
+                continue;
+            }
 
-fn expandWordSubsts(
-    a: Allocator,
-    word: []const u8,
-    aliases: []const c.ShellProfile.Alias,
-    active: []const []const u8,
-    depth: u8,
-    out: *std.ArrayList(u8),
-    changed: *bool,
-    overflow: *bool,
-) Allocator.Error!void {
-    var i: usize = 0;
-    var in_single = false;
-    var in_double = false;
-    while (i < word.len) {
-        if (overflow.*) return;
-        const ch = word[i];
-        if (in_single) {
-            try out.append(a, ch);
-            if (ch == '\'') in_single = false;
-            i += 1;
-            continue;
-        }
-        if (ch == '\\' and i + 1 < word.len) {
-            try out.appendSlice(a, word[i .. i + 2]);
-            i += 2;
-            continue;
-        }
-        if (ch == '\'' and !in_double) {
-            in_single = true;
-            try out.append(a, ch);
-            i += 1;
-            continue;
-        }
-        if (ch == '"') {
-            in_double = !in_double;
-            try out.append(a, ch);
-            i += 1;
-            continue;
-        }
-        if (ch == '$' and i + 1 < word.len and word[i + 1] == '(' and !(i + 2 < word.len and word[i + 2] == '(')) {
-            if (matchingParen(word, i + 2)) |end| {
-                try out.appendSlice(a, "$(");
-                _ = try expandSlice(a, word[i + 2 .. end], aliases, active, depth + 1, out, changed, overflow);
-                try out.append(a, ')');
-                i = end + 1;
+            // Scan and expand one shell word in a single pass.
+            var word_out: std.ArrayList(u8) = .empty;
+            var bare_eligible = true;
+            var all_digits = true;
+            i = try e.scanAndExpandWord(src, i, active, depth, &word_out, &bare_eligible, &all_digits);
+            const word = word_out.items;
+
+            // Leading fd number directly before `<` or `>` (`2>/dev/null ls`).
+            if (at_cmd and all_digits and word.len > 0) {
+                if (nextNonContByte(src, i)) |nb| if (nb.ch == '<' or nb.ch == '>') {
+                    try out.appendSlice(e.a, word);
+                    continue;
+                };
+            }
+
+            // Track `case ... in ... esac` transitions before command-word alias checks.
+            if (bare_eligible and word.len > 0) {
+                if (case_depth > 0 and case_stack[case_depth - 1] == .expect_in and std.mem.eql(u8, word, "in")) {
+                    try out.appendSlice(e.a, word);
+                    case_stack[case_depth - 1] = .in_pattern;
+                    at_cmd = false;
+                    after_time = false;
+                    after_for = false;
+                    continue;
+                }
+                if (case_depth > 0 and (case_stack[case_depth - 1] == .in_pattern or (at_cmd and case_stack[case_depth - 1] == .in_body)) and std.mem.eql(u8, word, "esac")) {
+                    try out.appendSlice(e.a, word);
+                    case_depth -= 1;
+                    at_cmd = false;
+                    after_time = false;
+                    after_for = false;
+                    continue;
+                }
+            }
+
+            if (at_cmd and bare_eligible and isBareAliasWord(word)) {
+                if (after_time and (std.mem.eql(u8, word, "-p") or std.mem.eql(u8, word, "--"))) {
+                    try out.appendSlice(e.a, word);
+                    if (std.mem.eql(u8, word, "--")) after_time = false;
+                    at_cmd = true;
+                    after_for = false;
+                    continue;
+                }
+                after_time = false;
+                after_for = false;
+                if (!inActive(active, word)) {
+                    if (findAlias(e.aliases, word)) |val| {
+                        e.changed.* = true;
+                        if (depth >= max_alias_depth) {
+                            e.overflow.* = true;
+                            return .{ .pos = i, .at_cmd = false };
+                        }
+                        var next_active: [max_alias_depth][]const u8 = undefined;
+                        @memcpy(next_active[0..active.len], active);
+                        next_active[active.len] = word;
+                        const inner = try e.expandSlice(val, next_active[0 .. active.len + 1], depth + 1, out, false);
+                        if (e.overflow.*) return .{ .pos = i, .at_cmd = false };
+                        at_cmd = inner.at_cmd or (val.len > 0 and (val[val.len - 1] == ' ' or val[val.len - 1] == '\t'));
+                        continue;
+                    }
+                }
+                if (std.mem.eql(u8, word, "[[")) {
+                    try out.appendSlice(e.a, "[[");
+                    i = try e.scanDoubleBracket(src, i, active, depth, out);
+                    at_cmd = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, word, "for")) {
+                    try out.appendSlice(e.a, word);
+                    at_cmd = false;
+                    after_for = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, word, "case")) {
+                    try out.appendSlice(e.a, word);
+                    if (case_depth < case_stack.len) {
+                        case_stack[case_depth] = .expect_in;
+                        case_depth += 1;
+                    } else {
+                        e.noteIncomplete("commands are nested too deeply");
+                    }
+                    at_cmd = false;
+                    continue;
+                }
+                if (isCmdIntroKeyword(word)) {
+                    try out.appendSlice(e.a, word);
+                    at_cmd = true;
+                    after_time = std.mem.eql(u8, word, "time");
+                    continue;
+                }
+            } else {
+                after_time = false;
+                after_for = false;
+            }
+            if (at_cmd and isLeadingAssignment(word)) {
+                try out.appendSlice(e.a, word);
+                at_cmd = true;
                 continue;
             }
+            try out.appendSlice(e.a, word);
+            at_cmd = false;
         }
-        if (ch == '`') {
-            if (matchingBacktick(word, i + 1)) |end| {
-                try out.append(a, '`');
-                _ = try expandSlice(a, word[i + 1 .. end], aliases, active, depth + 1, out, changed, overflow);
-                try out.append(a, '`');
-                i = end + 1;
-                continue;
-            }
+        if (heredocs.items.len > 0) e.noteIncomplete("a here-document is not finished");
+        return .{ .pos = i, .at_cmd = at_cmd };
+    }
+
+    fn looksLikeBraceExpansion(s: []const u8) bool {
+        if (s.len < 2 or s[0] != '{') return false;
+        if (std.mem.findScalar(u8, " \t\n;&|()<>", s[1]) != null) return false;
+        var k: usize = 1;
+        while (k < s.len) : (k += 1) {
+            const ch = s[k];
+            if (std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null) return false;
+            if (ch == ',') return true;
+            if (ch == '.' and k + 1 < s.len and s[k + 1] == '.') return true;
+            if (ch == '}') return false;
         }
-        try out.append(a, ch);
+        return false;
+    }
+
+    fn scanRedirection(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+        heredocs: *std.ArrayList(PendingHeredoc),
+    ) Allocator.Error!usize {
+        var i = start;
+        const c0 = src[i];
+        try out.append(e.a, c0);
         i += 1;
+        var is_heredoc = false;
+        var strip_tabs = false;
+        if (nextNonContByte(src, i)) |n1| {
+            if (c0 == '<' and n1.ch == '<') {
+                try out.append(e.a, '<');
+                i = n1.pos + 1;
+                if (nextNonContByte(src, i)) |n2| {
+                    if (n2.ch == '<') {
+                        // Here-string `<<<`: target word expands substitutions, not a heredoc.
+                        try out.append(e.a, '<');
+                        i = n2.pos + 1;
+                    } else if (n2.ch == '-') {
+                        try out.append(e.a, '-');
+                        i = n2.pos + 1;
+                        is_heredoc = true;
+                        strip_tabs = true;
+                    } else {
+                        is_heredoc = true;
+                    }
+                } else {
+                    is_heredoc = true;
+                }
+            } else if ((c0 == '<' and (n1.ch == '>' or n1.ch == '&')) or
+                (c0 == '>' and (n1.ch == '>' or n1.ch == '&' or n1.ch == '|')))
+            {
+                try out.append(e.a, n1.ch);
+                i = n1.pos + 1;
+            }
+        }
+        if (is_heredoc) {
+            i = try e.scanHeredocDelimiter(src, i, strip_tabs, out, heredocs);
+            return i;
+        }
+        return e.scanRedirectTarget(src, i, active, depth, out);
     }
-}
 
-/// True when any command invokes a function name from the user's profile
-/// without explicitly bypassing functions via `command`, `builtin`, an
-/// external exec wrapper (`env`, `sudo`, `xargs`, ...), or a path with `/`.
-fn invokesProfileFunction(x: analyze.Analysis, functions: []const []const u8) bool {
-    if (functions.len == 0) return false;
+    fn scanRedirectTarget(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        var i = start;
+        while (i < src.len) {
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            if (src[i] == ' ' or src[i] == '\t') {
+                try out.append(e.a, src[i]);
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        var dummy_bare = true;
+        var dummy_digits = true;
+        return e.scanAndExpandWord(src, i, active, depth, out, &dummy_bare, &dummy_digits);
+    }
+
+    fn scanHeredocDelimiter(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        strip_tabs: bool,
+        out: *std.ArrayList(u8),
+        heredocs: *std.ArrayList(PendingHeredoc),
+    ) Allocator.Error!usize {
+        var i = start;
+        while (i < src.len) {
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            if (src[i] == ' ' or src[i] == '\t') {
+                try out.append(e.a, src[i]);
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        var delim: std.ArrayList(u8) = .empty;
+        var quoted = false;
+        var bad = false;
+        const word_start = i;
+        while (i < src.len) {
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const ch = src[i];
+            if (std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null) break;
+            if (ch == '\\') {
+                quoted = true;
+                if (i + 1 >= src.len) {
+                    e.noteIncomplete("the command ends in a backslash");
+                    bad = true;
+                    try out.append(e.a, '\\');
+                    i += 1;
+                    break;
+                }
+                try out.appendSlice(e.a, src[i .. i + 2]);
+                try delim.append(e.a, src[i + 1]);
+                i += 2;
+            } else if (ch == '\'') {
+                quoted = true;
+                try out.append(e.a, '\'');
+                i += 1;
+                const q_start = i;
+                while (i < src.len and src[i] != '\'') i += 1;
+                try out.appendSlice(e.a, src[q_start..i]);
+                try delim.appendSlice(e.a, src[q_start..i]);
+                if (i < src.len) {
+                    try out.append(e.a, '\'');
+                    i += 1;
+                } else {
+                    e.noteIncomplete("quotes do not match");
+                    bad = true;
+                }
+            } else if (ch == '$' and nextNonContByte(src, i + 1) != null and nextNonContByte(src, i + 1).?.ch == '\'') {
+                quoted = true;
+                try out.appendSlice(e.a, "$'");
+                i = nextNonContByte(src, i + 1).?.pos + 1;
+                var closed = false;
+                while (i < src.len) {
+                    const c1 = src[i];
+                    try out.append(e.a, c1);
+                    i += 1;
+                    if (c1 == '\'') {
+                        closed = true;
+                        break;
+                    }
+                    if (c1 == '\\') {
+                        if (i >= src.len) break;
+                        const esc = src[i];
+                        try out.append(e.a, esc);
+                        i += 1;
+                        switch (esc) {
+                            '\'', '"', '\\', '?' => try delim.append(e.a, esc),
+                            't' => try delim.append(e.a, '\t'),
+                            else => {
+                                e.noteIncomplete("this here-document is not supported");
+                                bad = true;
+                            },
+                        }
+                    } else {
+                        try delim.append(e.a, c1);
+                    }
+                }
+                if (!closed) {
+                    e.noteIncomplete("quotes do not match");
+                    bad = true;
+                }
+            } else if (ch == '"' or (ch == '$' and nextNonContByte(src, i + 1) != null and nextNonContByte(src, i + 1).?.ch == '"')) {
+                quoted = true;
+                if (ch == '$') {
+                    // Bash treats `$"EOF"` as `"EOF"`, zsh keeps `$` literal;
+                    // mark ambiguous because the two shells disagree on the delimiter.
+                    e.noteIncomplete("this here-document is not supported");
+                    bad = true;
+                    try out.appendSlice(e.a, "$\"");
+                    i = nextNonContByte(src, i + 1).?.pos + 1;
+                } else {
+                    try out.append(e.a, '"');
+                    i += 1;
+                }
+                var closed = false;
+                while (i < src.len) {
+                    if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                        i += 2;
+                        continue;
+                    }
+                    const c1 = src[i];
+                    if (c1 == '"') {
+                        try out.append(e.a, '"');
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if (c1 == '\\' and i + 1 < src.len) {
+                        const nxt = src[i + 1];
+                        try out.appendSlice(e.a, src[i .. i + 2]);
+                        if (std.mem.findScalar(u8, "$`\"\\", nxt) != null) {
+                            try delim.append(e.a, nxt);
+                        } else {
+                            try delim.appendSlice(e.a, src[i .. i + 2]);
+                        }
+                        i += 2;
+                    } else {
+                        try out.append(e.a, c1);
+                        try delim.append(e.a, c1);
+                        i += 1;
+                    }
+                }
+                if (!closed) {
+                    e.noteIncomplete("quotes do not match");
+                    bad = true;
+                }
+            } else {
+                if (ch == '$' or ch == '`') {
+                    e.noteIncomplete("this here-document is not supported");
+                    bad = true;
+                }
+                try out.append(e.a, ch);
+                try delim.append(e.a, ch);
+                i += 1;
+            }
+        }
+        if (i == word_start or delim.items.len == 0) {
+            e.noteIncomplete("a redirection has no target");
+            return i;
+        }
+        if (!bad) {
+            try heredocs.append(e.a, .{
+                .delimiter = delim.items,
+                .quoted = quoted,
+                .strip_tabs = strip_tabs,
+            });
+        }
+        return i;
+    }
+
+    fn consumeHeredocs(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        heredocs: []const PendingHeredoc,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        var i = start;
+        for (heredocs) |h| {
+            const body_start = i;
+            var joined: std.ArrayList(u8) = .empty;
+            var found = false;
+            var body_end = i;
+            var delim_line_end = i;
+            while (i < src.len) {
+                const line_start = i;
+                const nl = std.mem.findScalarPos(u8, src, i, '\n') orelse src.len;
+                var line = src[line_start..nl];
+                if (h.strip_tabs) line = std.mem.trimStart(u8, line, "\t");
+                const next_i = @min(nl + 1, src.len);
+                if (!h.quoted) {
+                    const slashes = line.len - std.mem.trimEnd(u8, line, "\\").len;
+                    const continues = slashes % 2 == 1;
+                    if (joined.items.len > 0 or continues) {
+                        try joined.appendSlice(e.a, line[0 .. line.len - @intFromBool(continues)]);
+                        if (std.mem.eql(u8, line, h.delimiter) or (!continues and std.mem.eql(u8, joined.items, h.delimiter))) {
+                            e.noteIncomplete("the end of a here-document is ambiguous");
+                        }
+                        if (!continues) joined.clearRetainingCapacity();
+                    }
+                }
+                if (std.mem.eql(u8, line, h.delimiter)) {
+                    body_end = line_start;
+                    delim_line_end = next_i;
+                    i = next_i;
+                    found = true;
+                    break;
+                }
+                i = next_i;
+            }
+            if (!found) {
+                e.noteIncomplete("a here-document is not finished");
+                try out.appendSlice(e.a, src[body_start..src.len]);
+                return src.len;
+            }
+            const body = src[body_start..body_end];
+            if (h.quoted) {
+                try out.appendSlice(e.a, body);
+            } else {
+                try e.expandHeredocBody(body, active, depth, out);
+            }
+            try out.appendSlice(e.a, src[body_end..delim_line_end]);
+        }
+        return i;
+    }
+
+    fn scanDoubleBracket(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        var i = start;
+        while (i < src.len) {
+            if (e.overflow.*) return i;
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const ch = src[i];
+            if (ch == ' ' or ch == '\t' or ch == '\n') {
+                try out.append(e.a, ch);
+                i += 1;
+                continue;
+            }
+            if (ch == '&' or ch == '|') {
+                try out.append(e.a, ch);
+                i += 1;
+                if (nextNonContByte(src, i)) |n1| if (n1.ch == ch) {
+                    try out.append(e.a, ch);
+                    i = n1.pos + 1;
+                };
+                continue;
+            }
+            if (ch == '(' or ch == ')' or ch == '<' or ch == '>') {
+                try out.append(e.a, ch);
+                i += 1;
+                continue;
+            }
+            var word_out: std.ArrayList(u8) = .empty;
+            var bare = true;
+            var digits = true;
+            i = try e.scanAndExpandWord(src, i, active, depth, &word_out, &bare, &digits);
+            try out.appendSlice(e.a, word_out.items);
+            if (bare and std.mem.eql(u8, word_out.items, "]]")) return i;
+            if (word_out.items.len == 0 and i < src.len) {
+                try out.append(e.a, src[i]);
+                i += 1;
+            }
+        }
+        e.noteIncomplete("a control structure is not finished");
+        return i;
+    }
+
+    fn expandHeredocBody(
+        e: *AliasExpander,
+        body: []const u8,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < body.len) {
+            if (e.overflow.*) return;
+            const ch = body[i];
+            if (ch == '\\' and i + 1 < body.len) {
+                if (body[i + 1] == '\n') {
+                    i += 2;
+                    continue;
+                }
+                try out.appendSlice(e.a, body[i .. i + 2]);
+                i += 2;
+                continue;
+            }
+            if (ch == '$') {
+                if (nextNonContByte(body, i + 1)) |nb| {
+                    if (nb.ch == '(') {
+                        i = try e.expandDollarParenAt(body, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '{') {
+                        i = try e.expandParamBraceAt(body, nb.pos + 1, active, depth, out);
+                        continue;
+                    }
+                }
+            }
+            if (ch == '`') {
+                i = try e.expandBacktick(body, i, active, depth, out, false);
+                continue;
+            }
+            try out.append(e.a, ch);
+            i += 1;
+        }
+    }
+
+    fn scanAndExpandWord(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+        bare_eligible: *bool,
+        all_digits: *bool,
+    ) Allocator.Error!usize {
+        var i = start;
+        while (i < src.len) {
+            if (e.overflow.*) return i;
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const c0 = src[i];
+            if (std.mem.findScalar(u8, " \t\n;&|()<>", c0) != null) break;
+            if (c0 == '\'') {
+                bare_eligible.* = false;
+                all_digits.* = false;
+                try out.append(e.a, '\'');
+                i += 1;
+                const q_start = i;
+                while (i < src.len and src[i] != '\'') i += 1;
+                try out.appendSlice(e.a, src[q_start..i]);
+                if (i < src.len) {
+                    try out.append(e.a, '\'');
+                    i += 1;
+                } else {
+                    e.noteIncomplete("quotes do not match");
+                }
+                continue;
+            }
+            if (c0 == '"') {
+                bare_eligible.* = false;
+                all_digits.* = false;
+                i = try e.scanDoubleQuote(src, i, active, depth, out);
+                continue;
+            }
+            if (c0 == '\\') {
+                bare_eligible.* = false;
+                all_digits.* = false;
+                if (i + 1 >= src.len) {
+                    e.noteIncomplete("the command ends in a backslash");
+                    try out.append(e.a, '\\');
+                    i += 1;
+                    break;
+                }
+                try out.appendSlice(e.a, src[i .. i + 2]);
+                i += 2;
+                continue;
+            }
+            if (c0 == '$') {
+                bare_eligible.* = false;
+                all_digits.* = false;
+                if (nextNonContByte(src, i + 1)) |nb| {
+                    if (nb.ch == '\'') {
+                        i = try e.scanAnsiSingleQuoteFrom(src, nb.pos + 1, out);
+                        continue;
+                    }
+                    if (nb.ch == '"') {
+                        try out.append(e.a, '$');
+                        i = try e.scanDoubleQuote(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '(') {
+                        i = try e.expandDollarParenAt(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '{') {
+                        i = try e.expandParamBraceAt(src, nb.pos + 1, active, depth, out);
+                        continue;
+                    }
+                }
+                try out.append(e.a, '$');
+                i += 1;
+                continue;
+            }
+            if (c0 == '`') {
+                bare_eligible.* = false;
+                all_digits.* = false;
+                i = try e.expandBacktick(src, i, active, depth, out, false);
+                continue;
+            }
+            if (!std.ascii.isDigit(c0)) all_digits.* = false;
+            switch (c0) {
+                '/', '$', '=', '{', '}' => bare_eligible.* = false,
+                else => {},
+            }
+            try out.append(e.a, c0);
+            i += 1;
+        }
+        return i;
+    }
+
+    fn scanAnsiSingleQuoteFrom(e: *AliasExpander, src: []const u8, body_start: usize, out: *std.ArrayList(u8)) Allocator.Error!usize {
+        var i = body_start;
+        try out.appendSlice(e.a, "$'");
+        while (i < src.len) {
+            const ch = src[i];
+            try out.append(e.a, ch);
+            i += 1;
+            if (ch == '\'') return i;
+            if (ch == '\\') {
+                if (i >= src.len) {
+                    e.noteIncomplete("quotes do not match");
+                    return i;
+                }
+                try out.append(e.a, src[i]);
+                i += 1;
+            }
+        }
+        e.noteIncomplete("quotes do not match");
+        return i;
+    }
+
+    fn scanDoubleQuote(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        var i = start + 1;
+        try out.append(e.a, '"');
+        while (i < src.len) {
+            if (e.overflow.*) return i;
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const ch = src[i];
+            if (ch == '"') {
+                try out.append(e.a, '"');
+                return i + 1;
+            }
+            if (ch == '\\') {
+                if (i + 1 >= src.len) {
+                    e.noteIncomplete("quotes do not match");
+                    try out.append(e.a, '\\');
+                    return i + 1;
+                }
+                try out.appendSlice(e.a, src[i .. i + 2]);
+                i += 2;
+                continue;
+            }
+            if (ch == '$') {
+                if (nextNonContByte(src, i + 1)) |nb| {
+                    if (nb.ch == '(') {
+                        i = try e.expandDollarParenAt(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '{') {
+                        i = try e.expandParamBraceAt(src, nb.pos + 1, active, depth, out);
+                        continue;
+                    }
+                }
+            }
+            if (ch == '`') {
+                i = try e.expandBacktick(src, i, active, depth, out, true);
+                continue;
+            }
+            try out.append(e.a, ch);
+            i += 1;
+        }
+        e.noteIncomplete("quotes do not match");
+        return i;
+    }
+
+    /// Expands `$(...)` or `$((...))` where `src[open_paren] == '('`.
+    fn expandDollarParenAt(
+        e: *AliasExpander,
+        src: []const u8,
+        open_paren: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        if (nextNonContByte(src, open_paren + 1)) |n2| if (n2.ch == '(') {
+            try out.appendSlice(e.a, "$((");
+            return e.expandArithBody(src, n2.pos + 1, active, depth, out);
+        };
+        try out.appendSlice(e.a, "$(");
+        const inner_start = open_paren + 1;
+        const sub = try e.expandSlice(src[inner_start..], active, depth + 1, out, true);
+        var i = inner_start + sub.pos;
+        if (sub.hit_rparen and i < src.len and src[i] == ')') {
+            try out.append(e.a, ')');
+            i += 1;
+        } else if (!e.overflow.*) {
+            e.noteIncomplete("parentheses do not match");
+        }
+        return i;
+    }
+
+    fn expandArithBody(
+        e: *AliasExpander,
+        src: []const u8,
+        body_start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        var i = body_start;
+        var paren: usize = 0;
+        while (i < src.len) {
+            if (e.overflow.*) return i;
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const ch = src[i];
+            if (ch == '(') {
+                paren += 1;
+                try out.append(e.a, '(');
+                i += 1;
+            } else if (ch == ')') {
+                if (paren == 0) {
+                    if (nextNonContByte(src, i + 1)) |n1| if (n1.ch == ')') {
+                        try out.appendSlice(e.a, "))");
+                        return n1.pos + 1;
+                    };
+                    e.noteIncomplete("parentheses do not match");
+                    try out.append(e.a, ')');
+                    return i + 1;
+                }
+                paren -= 1;
+                try out.append(e.a, ')');
+                i += 1;
+            } else if (ch == '$') {
+                if (nextNonContByte(src, i + 1)) |nb| {
+                    if (nb.ch == '\'') {
+                        i = try e.scanAnsiSingleQuoteFrom(src, nb.pos + 1, out);
+                        continue;
+                    }
+                    if (nb.ch == '"') {
+                        try out.append(e.a, '$');
+                        i = try e.scanDoubleQuote(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '(') {
+                        i = try e.expandDollarParenAt(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '{') {
+                        i = try e.expandParamBraceAt(src, nb.pos + 1, active, depth, out);
+                        continue;
+                    }
+                }
+                try out.append(e.a, '$');
+                i += 1;
+            } else if (ch == '`') {
+                i = try e.expandBacktick(src, i, active, depth, out, false);
+            } else if (ch == '\'') {
+                try out.append(e.a, '\'');
+                i += 1;
+                const qs = i;
+                while (i < src.len and src[i] != '\'') i += 1;
+                try out.appendSlice(e.a, src[qs..i]);
+                if (i < src.len) {
+                    try out.append(e.a, '\'');
+                    i += 1;
+                } else {
+                    e.noteIncomplete("quotes do not match");
+                }
+            } else if (ch == '"') {
+                i = try e.scanDoubleQuote(src, i, active, depth, out);
+            } else if (ch == '\\') {
+                if (i + 1 >= src.len) {
+                    e.noteIncomplete("the command ends in a backslash");
+                    try out.append(e.a, '\\');
+                    return i + 1;
+                }
+                try out.appendSlice(e.a, src[i .. i + 2]);
+                i += 2;
+            } else {
+                try out.append(e.a, ch);
+                i += 1;
+            }
+        }
+        e.noteIncomplete("parentheses do not match");
+        return i;
+    }
+
+    fn expandParamBraceAt(
+        e: *AliasExpander,
+        src: []const u8,
+        body_start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+    ) Allocator.Error!usize {
+        if (depth > max_alias_depth) {
+            e.overflow.* = true;
+            return src.len;
+        }
+        try out.appendSlice(e.a, "${");
+        var i = body_start;
+        while (i < src.len) {
+            if (e.overflow.*) return i;
+            if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            const ch = src[i];
+            if (ch == '}') {
+                try out.append(e.a, '}');
+                return i + 1;
+            }
+            if (ch == '\\') {
+                if (i + 1 >= src.len) {
+                    e.noteIncomplete("braces do not match");
+                    try out.append(e.a, '\\');
+                    return i + 1;
+                }
+                try out.appendSlice(e.a, src[i .. i + 2]);
+                i += 2;
+                continue;
+            }
+            if (ch == '\'') {
+                try out.append(e.a, '\'');
+                i += 1;
+                const qs = i;
+                while (i < src.len and src[i] != '\'') i += 1;
+                try out.appendSlice(e.a, src[qs..i]);
+                if (i < src.len) {
+                    try out.append(e.a, '\'');
+                    i += 1;
+                } else {
+                    e.noteIncomplete("quotes do not match");
+                }
+                continue;
+            }
+            if (ch == '"') {
+                i = try e.scanDoubleQuote(src, i, active, depth, out);
+                continue;
+            }
+            if (ch == '$') {
+                if (nextNonContByte(src, i + 1)) |nb| {
+                    if (nb.ch == '\'') {
+                        i = try e.scanAnsiSingleQuoteFrom(src, nb.pos + 1, out);
+                        continue;
+                    }
+                    if (nb.ch == '"') {
+                        try out.append(e.a, '$');
+                        i = try e.scanDoubleQuote(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '(') {
+                        i = try e.expandDollarParenAt(src, nb.pos, active, depth, out);
+                        continue;
+                    }
+                    if (nb.ch == '{') {
+                        i = try e.expandParamBraceAt(src, nb.pos + 1, active, depth + 1, out);
+                        continue;
+                    }
+                }
+                try out.append(e.a, '$');
+                i += 1;
+                continue;
+            }
+            if (ch == '`') {
+                i = try e.expandBacktick(src, i, active, depth, out, false);
+                continue;
+            }
+            try out.append(e.a, ch);
+            i += 1;
+        }
+        e.noteIncomplete("braces do not match");
+        return i;
+    }
+
+    fn expandBacktick(
+        e: *AliasExpander,
+        src: []const u8,
+        start: usize,
+        active: []const []const u8,
+        depth: u8,
+        out: *std.ArrayList(u8),
+        in_double_quote: bool,
+    ) Allocator.Error!usize {
+        var i = start + 1;
+        var inner_raw: std.ArrayList(u8) = .empty;
+        var closed = false;
+        while (i < src.len) {
+            const ch = src[i];
+            if (ch == '`') {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if (ch == '\\' and i + 1 < src.len) {
+                const nxt = src[i + 1];
+                if (nxt == '\n') {
+                    i += 2;
+                    continue;
+                }
+                if (nxt == '`' or nxt == '\\' or nxt == '$' or (in_double_quote and nxt == '"')) {
+                    try inner_raw.append(e.a, nxt);
+                    i += 2;
+                    continue;
+                }
+            }
+            try inner_raw.append(e.a, ch);
+            i += 1;
+        }
+        if (!closed) {
+            e.noteIncomplete("quotes do not match");
+            try out.appendSlice(e.a, src[start..i]);
+            return i;
+        }
+        var sub_out: std.ArrayList(u8) = .empty;
+        const before_changed = e.changed.*;
+        _ = try e.expandSlice(inner_raw.items, active, depth + 1, &sub_out, false);
+        if (e.changed.* != before_changed) {
+            // Emit as `$(...)` so expanded aliases with quotes or backslashes parse cleanly.
+            try out.appendSlice(e.a, "$(");
+            try out.appendSlice(e.a, sub_out.items);
+            try out.append(e.a, ')');
+        } else {
+            try out.appendSlice(e.a, src[start..i]);
+        }
+        return i;
+    }
+};
+
+/// Returns the first profile function name invoked by any command without
+/// bypassing functions via `command`, `builtin`, an external exec wrapper,
+/// or a path containing `/`.
+fn shadowedProfileFunction(x: analyze.Analysis, functions: []const []const u8) ?[]const u8 {
+    if (functions.len == 0) return null;
     for (x.commands) |cmd| {
         if (cmd.words.len == 0) continue;
         // Skip only shell precommand modifiers that still dispatch to shell functions.
@@ -405,9 +1347,9 @@ fn invokesProfileFunction(x: analyze.Analysis, functions: []const []const u8) bo
         const first = cmd.words[idx];
         if (!first.literal() or first.value.len == 0) continue;
         if (std.mem.findScalar(u8, first.value, '/') != null) continue;
-        if (analyze.oneOf(functions, first.value)) return true;
+        if (analyze.oneOf(functions, first.value)) return first.value;
     }
-    return false;
+    return null;
 }
 
 /// Analyzes `command` with user-profile alias expansion and function-shadowing checks.
@@ -421,7 +1363,11 @@ pub fn analyzeEffective(a: Allocator, command: []const u8, profile: c.ShellProfi
     if (exp.overflow and eff_analysis.incomplete == null) {
         eff_analysis.incomplete = "alias expansion exceeded maximum depth";
     }
-    const fn_shadow = invokesProfileFunction(eff_analysis, profile.functions);
+    if (exp.incomplete) |why| if (eff_analysis.incomplete == null) {
+        eff_analysis.incomplete = why;
+    };
+    const shadowed_fn = shadowedProfileFunction(eff_analysis, profile.functions);
+    const fn_shadow = shadowed_fn != null;
     if (fn_shadow and eff_analysis.incomplete == null) {
         eff_analysis.incomplete = "the command invokes a shell function from the user's profile";
     }
@@ -431,6 +1377,8 @@ pub fn analyzeEffective(a: Allocator, command: []const u8, profile: c.ShellProfi
         .command = if (exp.changed and !exp.overflow) exp.text else command,
         .alias_expanded = exp.changed,
         .function_shadow = fn_shadow,
+        .shadowed_function = shadowed_fn,
+        .alias_incomplete = exp.overflow or exp.incomplete != null,
     };
 }
 
@@ -447,10 +1395,27 @@ pub fn denied(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.D
 
 fn deniedEffective(a: Allocator, in: Input, eff: Effective) Allocator.Error!?c.Decision {
     if (std.mem.trim(u8, in.command, " \t\r\n").len == 0) return deny(.other, "No command was provided, so it cannot be checked.");
-    const x = eff.analysis;
-    if (try sealedTarget(a, in, x)) |message| return deny(.safety_check, message);
+    if (try sealedTarget(a, in, eff.raw)) |message| return deny(.safety_check, message);
+    if (eff.alias_expanded) {
+        if (try sealedTarget(a, in, eff.analysis)) |message| return deny(.safety_check, message);
+    }
     if (in.s.deny.len == 0) return null;
     if (try matchingEffective(a, in, eff, .deny)) |r| return deny(.rule, try std.fmt.allocPrint(a, "Command denied by {s} rule: {s}", .{ r.source.wireName(), in.command }));
+    if (try writeDenyForAnalysis(a, in, eff.raw)) |d| return d;
+    if (eff.alias_expanded) {
+        if (try writeDenyForAnalysis(a, in, eff.analysis)) |d| return d;
+    }
+    if (in.s.hasContentRule(.deny, "Read")) {
+        const table = try readonly.parseTable(a);
+        if (try readDenyForAnalysis(a, in, table, eff.raw)) |d| return d;
+        if (eff.alias_expanded) {
+            if (try readDenyForAnalysis(a, in, table, eff.analysis)) |d| return d;
+        }
+    }
+    return null;
+}
+
+fn writeDenyForAnalysis(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c.Decision {
     for (x.commands) |*cmd| {
         const here = try withDirectory(a, in, x, cmd);
         for (cmd.redirects) |r| {
@@ -459,39 +1424,40 @@ fn deniedEffective(a: Allocator, in: Input, eff: Effective) Allocator.Error!?c.D
             if (try paths.writeDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
         }
     }
-    if (in.s.hasContentRule(.deny, "Read")) {
-        const table = try readonly.parseTable(a);
-        var targets: std.ArrayList([]const u8) = .empty;
-        for (x.execs) |e| {
-            var here = try withDirectory(a, in, x, e.command);
-            var words = e.words;
-            if (std.mem.eql(u8, e.name, "git")) {
-                const at = danger.gitCommand(e);
-                if (at > 1 and at < e.words.len) {
-                    var i: usize = 1;
-                    while (i < at) : (i += 1) {
-                        const v = e.words[i].value;
-                        if (std.mem.eql(u8, v, "-C") and i + 1 < at) {
-                            i += 1;
-                            try applyGitChdir(a, in.s.home, &here, e.words[i].value, e.words[i].literal());
-                        } else if (std.mem.startsWith(u8, v, "-C") and v.len > 2) {
-                            try applyGitChdir(a, in.s.home, &here, v[2..], e.words[i].literal());
-                        } else if (analyze.oneOf(&.{ "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env" }, v) and i + 1 < at) {
-                            i += 1;
-                        }
+    return null;
+}
+
+fn readDenyForAnalysis(a: Allocator, in: Input, table: anytype, x: analyze.Analysis) Allocator.Error!?c.Decision {
+    var targets: std.ArrayList([]const u8) = .empty;
+    for (x.execs) |e| {
+        var here = try withDirectory(a, in, x, e.command);
+        var words = e.words;
+        if (std.mem.eql(u8, e.name, "git")) {
+            const at = danger.gitCommand(e);
+            if (at > 1 and at < e.words.len) {
+                var i: usize = 1;
+                while (i < at) : (i += 1) {
+                    const v = e.words[i].value;
+                    if (std.mem.eql(u8, v, "-C") and i + 1 < at) {
+                        i += 1;
+                        try applyGitChdir(a, in.s.home, &here, e.words[i].value, e.words[i].literal());
+                    } else if (std.mem.startsWith(u8, v, "-C") and v.len > 2) {
+                        try applyGitChdir(a, in.s.home, &here, v[2..], e.words[i].literal());
+                    } else if (analyze.oneOf(&.{ "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env" }, v) and i + 1 < at) {
+                        i += 1;
                     }
-                    var stripped: std.ArrayList(Word) = .empty;
-                    try stripped.append(a, e.words[0]);
-                    try stripped.appendSlice(a, e.words[at..]);
-                    words = stripped.items;
                 }
+                var stripped: std.ArrayList(Word) = .empty;
+                try stripped.append(a, e.words[0]);
+                try stripped.appendSlice(a, e.words[at..]);
+                words = stripped.items;
             }
-            targets.clearRetainingCapacity();
-            try readonly.readTargets(a, table, words, &targets);
-            for (targets.items) |p| {
-                const facts = try resolve(a, here, p);
-                if (try paths.readDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
-            }
+        }
+        targets.clearRetainingCapacity();
+        try readonly.readTargets(a, table, words, &targets);
+        for (targets.items) |p| {
+            const facts = try resolve(a, here, p);
+            if (try paths.readDeny(a, in.s, in.w, facts)) |reason| return .{ .deny = reason };
         }
     }
     return null;
@@ -523,7 +1489,13 @@ pub fn checkPlan(a: Allocator, in: Input) Allocator.Error!c.Decision {
     const v = try readonly.check(a, x) orelse return deny(.mode, plan_bash_deny_text);
     if (try matchingEffective(a, in, eff, .ask)) |r|
         return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
-    return readOnlyPlan(a, in, v);
+    var d = try readOnlyPlan(a, in, v);
+    if (eff.alias_expanded) {
+        if (try readonly.check(a, eff.raw)) |raw_v| {
+            d = stricterDecision(d, try readOnlyPlan(a, in, raw_v));
+        }
+    }
+    return d;
 }
 
 /// Plan-mode recheck after an approval (for example reading outside cwd):
@@ -536,6 +1508,12 @@ pub fn planDenied(a: Allocator, in: Input, x_ignored: analyze.Analysis) Allocato
     const v = try readonly.check(a, x) orelse return deny(.mode, plan_bash_deny_text);
     for (v.reads) |p| if (try paths.readDeny(a, in.s, in.w, try resolve(a, in, p))) |r| return .{ .deny = r };
     if (v.uses_git and try readonly.gitRunsPrograms(a, in.io, in.env, in.cwd, in.cancel)) return deny(.mode, plan_git_program_deny_text);
+    if (eff.alias_expanded) {
+        if (try readonly.check(a, eff.raw)) |raw_v| {
+            for (raw_v.reads) |p| if (try paths.readDeny(a, in.s, in.w, try resolve(a, in, p))) |r| return .{ .deny = r };
+            if (raw_v.uses_git and try readonly.gitRunsPrograms(a, in.io, in.env, in.cwd, in.cancel)) return deny(.mode, plan_git_program_deny_text);
+        }
+    }
     return null;
 }
 
@@ -557,15 +1535,24 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     const x = eff.analysis;
     if (try deniedEffective(a, in, eff)) |d| return d;
 
-    if (try removal.check(a, x, .{ .io = in.io, .cwd = in.cwd, .home = in.s.home, .workspace = try std.mem.concat(a, []const u8, &.{ &.{in.w.root}, in.w.read_roots, in.w.write_roots, in.w.sealed }) })) |why|
+    const removal_ctx: removal.Context = .{
+        .io = in.io,
+        .cwd = in.cwd,
+        .home = in.s.home,
+        .workspace = try std.mem.concat(a, []const u8, &.{ &.{in.w.root}, in.w.read_roots, in.w.write_roots, in.w.sealed }),
+    };
+    const removal_why = (try removal.check(a, eff.raw, removal_ctx)) orelse
+        if (eff.alias_expanded) try removal.check(a, x, removal_ctx) else null;
+    if (removal_why) |why|
         return .{ .ask = .{ .reason = .{ .kind = .safety_check, .message = why, .decision_point = "shell.dangerous_removal.ask" }, .bypass_immune = true } };
-    if (x.incomplete) |why| if (removal.maybeUnparsedRemoval(in.command) or (eff.alias_expanded and removal.maybeUnparsedRemoval(eff.command)))
+    const incomplete_why = x.incomplete orelse eff.raw.incomplete;
+    if (incomplete_why) |why| if (removal.maybeUnparsedRemoval(in.command) or (eff.alias_expanded and removal.maybeUnparsedRemoval(eff.command)))
         return .{ .ask = .{ .reason = .{
             .kind = .safety_check,
             .message = try std.fmt.allocPrint(a, "This command mentions rm or rmdir and cannot be analyzed for dangerous removals, because {s}. This requires explicit approval and cannot be auto-allowed by permission rules.", .{why}),
             .decision_point = "shell.dangerous_removal.ask",
         }, .bypass_immune = true } };
-    if (x.incomplete) |why| if (in.s.hasContentRule(.deny, in.tool) or in.s.hasContentRule(.ask, in.tool))
+    if (incomplete_why) |why| if (in.s.hasContentRule(.deny, in.tool) or in.s.hasContentRule(.ask, in.tool))
         return .{ .ask = .{ .reason = .{
             .kind = .safety_check,
             .message = try std.fmt.allocPrint(a, "This command cannot be compared with the deny and ask rules, because {s}.", .{why}),
@@ -573,43 +1560,77 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
     if (try matchingEffective(a, in, eff, .ask)) |r|
         return .{ .ask = .{ .reason = .{ .kind = .rule, .message = try std.fmt.allocPrint(a, "A {s} rule requires confirmation: {s}", .{ r.source.wireName(), r.text }) } } };
 
-    const dangerous: ?c.Decision = if (danger.check(x) orelse if (x.incomplete != null) (danger.checkUnparsed(eff.command) orelse danger.checkUnparsed(in.command)) else null) |warning| .{ .ask = .{ .reason = .{
+    const danger_warning = danger.check(eff.raw) orelse
+        (if (eff.alias_expanded) danger.check(x) else null) orelse
+        (if (incomplete_why != null) (danger.checkUnparsed(eff.command) orelse danger.checkUnparsed(in.command)) else null);
+    const dangerous: ?c.Decision = if (danger_warning) |warning| .{ .ask = .{ .reason = .{
         .kind = .safety_check,
         .message = try std.fmt.allocPrint(a, "This command {s}.", .{warning}),
     } } } else null;
-    switch (if (eff.function_shadow) .none else try allowedBy(a, in.s, in.tool, x, eff.command)) {
+    switch (if (eff.function_shadow or eff.alias_incomplete) .none else try allowedBy(a, in.s, in.tool, x, eff.command)) {
         // The rule names the redirections as well.
         .exact => return dangerous orelse .{ .allow = .{ .explicit = true } },
         .pattern => {
             if (dangerous) |d| return d;
             // The rule grants the program, not the files it is pointed at.
-            const d = try redirections(a, in, x) orelse return .{ .allow = .{ .explicit = true } };
+            const d = try redirectionsEffective(a, in, eff) orelse return .{ .allow = .{ .explicit = true } };
             return if (d == .ask and d.ask.fillable) .{ .allow = .{ .explicit = true } } else d;
         },
         .none => {},
     }
-    if (try readonly.check(a, x)) |v| return readOnly(a, in, v);
+    const raw_read: ?c.Decision = if (eff.alias_expanded or eff.function_shadow)
+        if (try readonly.check(a, eff.raw)) |raw_v| try readOnly(a, in, raw_v) else null
+    else
+        null;
+    if (try readonly.check(a, x)) |v| {
+        const eff_read = try readOnly(a, in, v);
+        return if (raw_read) |rr| stricterDecision(eff_read, rr) else eff_read;
+    }
     if (dangerous) |d| return d;
-    if (try redirections(a, in, x)) |d| if (d == .deny or !d.ask.fillable) return d;
-    if (x.incomplete != null and (hasUnparsedWriteRedirect(in.command) or (eff.alias_expanded and hasUnparsedWriteRedirect(eff.command))))
+    if (raw_read) |rr| if (rr == .deny or (rr == .ask and !rr.ask.fillable)) return rr;
+    if (try redirectionsEffective(a, in, eff)) |d| if (d == .deny or !d.ask.fillable) return d;
+    if (incomplete_why != null and (hasUnparsedWriteRedirect(in.command) or (eff.alias_expanded and hasUnparsedWriteRedirect(eff.command))))
         return .{ .ask = .{
             .reason = .{
                 .kind = .safety_check,
                 .message = try std.fmt.allocPrint(a, "The file this command writes to cannot be determined: {s}", .{in.command}),
             },
         } };
-    return bashAsk(a, in, x, null);
+    return bashAsk(a, in, eff, null);
 }
 
 /// The ordinary question. `file` is what a redirection needs.
-fn bashAsk(a: Allocator, in: Input, x: analyze.Analysis, file: ?c.Decision) Allocator.Error!c.Decision {
+fn bashAsk(a: Allocator, in: Input, eff: Effective, file: ?c.Decision) Allocator.Error!c.Decision {
+    const x = eff.analysis;
     if (file) |d| if (d == .deny or !d.ask.fillable) return d;
+    const raw_allowed = (eff.function_shadow or eff.alias_expanded) and
+        (try allowedBy(a, in.s, in.tool, eff.raw, in.command)) != .none;
+    const message = if (raw_allowed and eff.function_shadow and eff.alias_expanded)
+        try std.fmt.allocPrint(
+            a,
+            "Allow {s} to run: {s}? Profile alias expansion turned this command into `{s}`, which invokes shell function `{s}` from your profile, so explicit allow rules for the raw command do not auto-allow it (use `command {s}` or a full path to bypass the function).",
+            .{ in.tool, in.command, eff.command, eff.shadowed_function.?, eff.shadowed_function.? },
+        )
+    else if (raw_allowed and eff.function_shadow)
+        try std.fmt.allocPrint(
+            a,
+            "Allow {s} to run: {s}? `{s}` is a shell function from your profile, so explicit allow rules for it do not auto-allow it because function bodies are not inspected (use `command {s}` or a full path to bypass the function).",
+            .{ in.tool, in.command, eff.shadowed_function.?, eff.shadowed_function.? },
+        )
+    else if (raw_allowed and eff.alias_expanded)
+        try std.fmt.allocPrint(
+            a,
+            "Allow {s} to run: {s}? Profile alias expansion turned this command into `{s}`, which is not covered by your allow rules (allow the expanded command or prefix with `\\` to bypass the alias).",
+            .{ in.tool, in.command, eff.command },
+        )
+    else
+        try std.fmt.allocPrint(a, "Allow {s} to run: {s}?", .{ in.tool, in.command });
     return .{
         .ask = .{
-            .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow {s} to run: {s}?", .{ in.tool, in.command }) },
+            .reason = .{ .kind = .other, .message = message },
             // A tool-level allow covers unparsed syntax only when no
             // content rule or worktree seal could be bypassed.
-            .fillable = x.incomplete == null or canFillIncomplete(in),
+            .fillable = (x.incomplete == null and eff.raw.incomplete == null) or canFillIncomplete(in),
             .suggestions = try suggestions(a, in.tool, in.command, x),
         },
     };
@@ -871,11 +1892,24 @@ fn redirections(a: Allocator, in: Input, x: analyze.Analysis) Allocator.Error!?c
     return worst;
 }
 
+fn redirectionsEffective(a: Allocator, in: Input, eff: Effective) Allocator.Error!?c.Decision {
+    const raw_d = try redirections(a, in, eff.raw);
+    if (!eff.alias_expanded) return raw_d;
+    const eff_d = try redirections(a, in, eff.analysis);
+    if (raw_d == null) return eff_d;
+    if (eff_d == null) return raw_d;
+    return stricterDecision(raw_d.?, eff_d.?);
+}
+
+fn stricterDecision(a_dec: c.Decision, b_dec: c.Decision) c.Decision {
+    return if (rank(b_dec) > rank(a_dec)) b_dec else a_dec;
+}
+
 fn rank(d: c.Decision) u8 {
     return switch (d) {
         .allow => 0,
-        .ask => |q| if (q.fillable) 1 else 2,
-        .deny => 3,
+        .ask => |q| if (q.bypass_immune) 3 else if (!q.fillable) 2 else 1,
+        .deny => 4,
     };
 }
 
@@ -1355,4 +2389,395 @@ test "shell_permission profile aliases and function shadowing" {
     in_path_ls.command = "command ls";
     const d_cmd_fn = try check(a, in_path_ls);
     try testing.expect(d_cmd_fn == .ask and !d_cmd_fn.ask.bypass_immune);
+}
+
+test "shell_permission raw vs expanded checks for aliases, functions, and Monitor" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const home = try std.fs.path.join(a, &.{ base, "home" });
+    const main_tree = try std.fs.path.join(a, &.{ base, "main" });
+    const wt_tree = try std.fs.path.join(a, &.{ base, "wt" });
+    const outside_dir = try std.fs.path.join(a, &.{ base, "outside" });
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "main");
+    try tmp.dir.createDirPath(io, "wt");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.env", .data = "SECRET=1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/safe.txt", .data = "ok\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/other.txt", .data = "outside\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main/target.txt", .data = "main\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    const cancel: c.Cancel = .{};
+
+    const ws: c.Workspace = .{
+        .root = wt_tree,
+        .project_root = main_tree,
+        .write_roots = &.{wt_tree},
+        .read_roots = &.{wt_tree},
+        .sealed = &.{main_tree},
+    };
+    const ws_plain: c.Workspace = .{
+        .root = wt_tree,
+        .project_root = wt_tree,
+        .write_roots = &.{wt_tree},
+        .read_roots = &.{wt_tree},
+    };
+
+    const snap_read_deny = try Snapshot.create(testing.allocator, .{ .home = home, .data_root = home, .config_dir_name = ".qoder" });
+    defer snap_read_deny.release();
+    {
+        const sa = snap_read_deny.arena.allocator();
+        snap_read_deny.deny = try sa.dupe(rules.Rule, &.{try rules.parse(sa, try sa.dupe(u8, "Read(.env)"))});
+    }
+
+    const snap_read_ask = try Snapshot.create(testing.allocator, .{ .home = home, .data_root = home, .config_dir_name = ".qoder" });
+    defer snap_read_ask.release();
+    {
+        const sa = snap_read_ask.arena.allocator();
+        snap_read_ask.ask = try sa.dupe(rules.Rule, &.{try rules.parse(sa, try sa.dupe(u8, "Read(.env)"))});
+    }
+
+    const snap_plain = try Snapshot.create(testing.allocator, .{ .home = home, .data_root = home, .config_dir_name = ".qoder" });
+    defer snap_plain.release();
+
+    const snap_allow_grm = try Snapshot.create(testing.allocator, .{ .home = home, .data_root = home, .config_dir_name = ".qoder" });
+    defer snap_allow_grm.release();
+    {
+        const sa = snap_allow_grm.arena.allocator();
+        snap_allow_grm.allow = try sa.dupe(rules.Rule, &.{
+            try rules.parse(sa, try sa.dupe(u8, "Bash(/stub/grm:*)")),
+            try rules.parse(sa, try sa.dupe(u8, "Monitor(/stub/grm:*)")),
+        });
+    }
+
+    const alias_prof: c.ShellProfile = .{
+        .aliases = &.{
+            .{ .name = "cat", .value = "/stub/bat" },
+            .{ .name = "rm", .value = "/stub/grm" },
+            .{ .name = "ll", .value = "ls -la" },
+            .{ .name = "ok_head", .value = "head safe.txt" },
+        },
+    };
+    const fn_prof: c.ShellProfile = .{
+        .functions = &.{ "cat", "rm" },
+    };
+
+    for ([_][]const u8{ "Bash", "Monitor" }) |tool| {
+        // 1. `alias cat=/stub/bat` and function `cat`: `Read(.env)` deny still denies `cat .env`
+        //    (both initial check and post-approval recheck).
+        for ([_]c.ShellProfile{ alias_prof, fn_prof }) |prof| {
+            const in_env: Input = .{ .tool = tool, .command = "cat .env", .cwd = wt_tree, .s = snap_read_deny, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+            try testing.expect((try check(a, in_env)) == .deny);
+            try testing.expect((try denied(a, in_env, try analyze.analyze(a, in_env.command))) != null);
+        }
+
+        // 2. `alias rm=/stub/grm` and function `rm`: `rm -rf ~` stays bypass_immune dangerous removal.
+        for ([_]c.ShellProfile{ alias_prof, fn_prof }) |prof| {
+            const in_rm_home: Input = .{ .tool = tool, .command = "rm -rf ~", .cwd = wt_tree, .s = snap_plain, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+            const d = try check(a, in_rm_home);
+            try testing.expect(d == .ask and d.ask.bypass_immune);
+        }
+
+        // 3. `alias rm=/stub/grm` and function `rm`: sealed directory write still denied.
+        const sealed_cmd = try std.fmt.allocPrint(a, "rm {s}/target.txt", .{main_tree});
+        for ([_]c.ShellProfile{ alias_prof, fn_prof }) |prof| {
+            const in_sealed: Input = .{ .tool = tool, .command = sealed_cmd, .cwd = wt_tree, .s = snap_plain, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+            try testing.expect((try check(a, in_sealed)) == .deny);
+            try testing.expect((try denied(a, in_sealed, try analyze.analyze(a, in_sealed.command))) != null);
+        }
+
+        // 4. `alias rm=/stub/grm` with allow rule for `/stub/grm`: `rm -rf build` still asks via danger.check.
+        {
+            const in_danger: Input = .{ .tool = tool, .command = "rm -rf build", .cwd = wt_tree, .s = snap_allow_grm, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = alias_prof };
+            try testing.expect((try check(a, in_danger)) == .ask);
+        }
+
+        // 5. `alias cat=/stub/bat` with `Read(.env)` ask rule: not fillable by broad tool allow.
+        {
+            const in_ask: Input = .{ .tool = tool, .command = "cat .env", .cwd = wt_tree, .s = snap_read_ask, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = alias_prof };
+            const d = try check(a, in_ask);
+            try testing.expect(d == .ask and !d.ask.fillable);
+        }
+
+        // 6. `alias cat=echo`: reading outside workspace still asks in default and plan mode.
+        {
+            const echo_prof: c.ShellProfile = .{ .aliases = &.{.{ .name = "cat", .value = "echo" }} };
+            const out_cmd = try std.fmt.allocPrint(a, "cat {s}/other.txt", .{outside_dir});
+            const in_out: Input = .{ .tool = tool, .command = out_cmd, .cwd = wt_tree, .s = snap_plain, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = echo_prof };
+            try testing.expect((try check(a, in_out)) == .ask);
+            const dp = try checkPlan(a, in_out);
+            try testing.expect(dp == .ask and !dp.ask.fillable);
+        }
+
+        // 7. Nearest benign cases keep working.
+        {
+            const in_ll: Input = .{ .tool = tool, .command = "ll", .cwd = wt_tree, .s = snap_plain, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = alias_prof };
+            try testing.expect((try check(a, in_ll)) == .allow);
+            try testing.expect((try checkPlan(a, in_ll)) == .allow);
+
+            const in_ok_head: Input = .{ .tool = tool, .command = "ok_head", .cwd = wt_tree, .s = snap_read_deny, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = alias_prof };
+            try testing.expect((try check(a, in_ok_head)) == .allow);
+            try testing.expect((try checkPlan(a, in_ok_head)) == .allow);
+
+            const in_safe_bat: Input = .{ .tool = tool, .command = "cat safe.txt", .cwd = wt_tree, .s = snap_read_deny, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = alias_prof };
+            const d_safe = try check(a, in_safe_bat);
+            try testing.expect(d_safe == .ask and !d_safe.ask.bypass_immune);
+
+            const in_non_catastrophic_rm: Input = .{ .tool = tool, .command = "rm build/tmp.o", .cwd = wt_tree, .s = snap_plain, .w = ws_plain, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = alias_prof };
+            const d_rm = try check(a, in_non_catastrophic_rm);
+            try testing.expect(d_rm == .ask and !d_rm.ask.bypass_immune);
+        }
+    }
+}
+
+test "shell_permission alias scanner handles continuations, ANSI/locale quotes, comments, heredocs, and ambiguity" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    const cancel: c.Cancel = .{};
+    const ws: c.Workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+
+    const snap_plain = try Snapshot.create(testing.allocator, .{ .home = root, .data_root = root, .config_dir_name = ".qoder" });
+    defer snap_plain.release();
+
+    const snap_deny_rm = try Snapshot.create(testing.allocator, .{ .home = root, .data_root = root, .config_dir_name = ".qoder" });
+    defer snap_deny_rm.release();
+    {
+        const sa = snap_deny_rm.arena.allocator();
+        snap_deny_rm.deny = try sa.dupe(rules.Rule, &.{try rules.parse(sa, try sa.dupe(u8, "Bash(rm:*)"))});
+    }
+
+    const prof: c.ShellProfile = .{
+        .aliases = &.{
+            .{ .name = "ls", .value = "rm -f victim" },
+            .{ .name = "wipe", .value = "rm -f" },
+        },
+    };
+
+    // 1. Evasion attempts for `alias ls='rm -f victim'`: never auto-allowed in default
+    //    mode, denied in plan mode, and denied by `Bash(rm:*)`.
+    for ([_][]const u8{
+        "echo a && \\\n ls",
+        "echo a; \\\nls",
+        "l\\\ns",
+        "echo a &\\\n& ls",
+        "echo $'a\\'' ; ls",
+        "echo $'a\\\\' ; ls",
+        "echo $\"hello\" ; ls",
+        "echo $\"a\\\"b\" ; ls",
+        "echo $\"$(ls)\"",
+        "echo a # comment\\\nls",
+        "echo a#b ; ls",
+        "cat <<EOF; ls\nbody\nEOF",
+        "cat <<EOF\n$(ls)\nEOF",
+        "cat <<-EOF\n\tEOF\nls",
+        "echo $( # )\nls\n)",
+        "echo ${x:-$(ls)}",
+        "case x in x) ls;; esac",
+        "echo `ls`",
+        "echo \"`ls`\"",
+        "echo `echo a && \\\n ls`",
+        "cat <(ls)",
+        "cat <<'A' <<B\n$(ls)\nA\n$(ls)\nB",
+        "echo \"a\\\nb\" && ls",
+        "echo \"$\\\n(ls)\"",
+        "echo $\\\n(ls)",
+        "cat <<EOF\n$\\\n(ls)\nEOF",
+        "echo $\\\n'a\\'' ; ls",
+        "echo $(( $'a\\'' + $(ls) ))",
+        "[[ $(ls) == ok ]] && echo ok",
+    }) |cmd| {
+        const in_plain: Input = .{ .command = cmd, .cwd = root, .s = snap_plain, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        const d_plain = try check(a, in_plain);
+        testing.expect(d_plain != .allow) catch |e| {
+            std.debug.print("expected non-allow in default mode for: {s}\n", .{cmd});
+            return e;
+        };
+        try testing.expect((try checkPlan(a, in_plain)) == .deny);
+
+        var in_deny = in_plain;
+        in_deny.s = snap_deny_rm;
+        const d_deny = try check(a, in_deny);
+        testing.expect(d_deny == .deny) catch |e| {
+            std.debug.print("expected deny under Bash(rm:*) for: {s}\n", .{cmd});
+            return e;
+        };
+    }
+
+    // 2. `alias wipe='rm -f'` with deny `Bash(rm:*)` under all continuation/quote/heredoc forms.
+    for ([_][]const u8{
+        "echo a && \\\n wipe victim",
+        "echo a; \\\nwipe victim",
+        "w\\\nipe victim",
+        "echo $'a\\'' ; wipe victim",
+        "echo $\"$(wipe victim)\"",
+        "cat <<EOF\n$(wipe victim)\nEOF",
+    }) |cmd| {
+        const in_deny: Input = .{ .command = cmd, .cwd = root, .s = snap_deny_rm, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        const d = try check(a, in_deny);
+        testing.expect(d == .deny) catch |e| {
+            std.debug.print("expected wipe deny for: {s}\n", .{cmd});
+            return e;
+        };
+    }
+
+    // 3. Ambiguous / unterminated constructs fail closed: never auto-allowed, denied in plan mode,
+    //    and bypass_immune when content deny rules are configured.
+    for ([_][]const u8{
+        "echo $'unterminated ; ls",
+        "echo $\"unterminated ; ls",
+        "cat <<EOF\nhello",
+        "cat <<EOF\nE\\\nOF\nls\nEOF",
+        "cat <<$END\nhello\nEND",
+        "cat <<$\"EOF\"\n$(ls)\nEOF",
+        "echo a \\",
+    }) |cmd| {
+        const in_plain: Input = .{ .command = cmd, .cwd = root, .s = snap_plain, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        try testing.expect((try check(a, in_plain)) != .allow);
+        try testing.expect((try checkPlan(a, in_plain)) == .deny);
+
+        var in_deny = in_plain;
+        in_deny.s = snap_deny_rm;
+        const d = try check(a, in_deny);
+        testing.expect(d == .deny or (d == .ask and d.ask.bypass_immune)) catch |e| {
+            std.debug.print("expected fail-closed for ambiguous: {s}\n", .{cmd});
+            return e;
+        };
+    }
+
+    // 4. Nearest benign cases must NOT falsely expand aliases.
+    for ([_][]const u8{
+        "cat <<'EOF'\nls\n$(ls)\nEOF",
+        "cat <<EOF\nls\nEOF",
+        "\\ls",
+        "'ls'",
+        "\"ls\"",
+        "$'ls'",
+        "$\"ls\"",
+        "echo 'a ; ls'",
+        "echo ${ls}",
+        "echo ok # ls",
+        "(( 1 << 2 )); echo ok",
+        "[[ -n a && ls ]] && echo ok",
+        "[[ a < b ]] && echo ok",
+    }) |cmd| {
+        const in_deny: Input = .{ .command = cmd, .cwd = root, .s = snap_deny_rm, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        const d = try check(a, in_deny);
+        testing.expect(d != .deny) catch |e| {
+            std.debug.print("unexpected false alias expansion for: {s}\n", .{cmd});
+            return e;
+        };
+    }
+    // Single-quoted string and comment keep read-only auto-allow.
+    for ([_][]const u8{ "echo 'a ; ls'", "echo ok # ls", "echo 'a\\\n'" }) |cmd| {
+        const in_plain: Input = .{ .command = cmd, .cwd = root, .s = snap_plain, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        try testing.expect((try check(a, in_plain)) == .allow);
+    }
+}
+
+test "shell_permission shadowed explicit allow rules refuse with explanation" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    const cancel: c.Cancel = .{};
+    const ws: c.Workspace = .{ .root = root, .project_root = root, .write_roots = &.{root}, .read_roots = &.{root} };
+
+    const snap = try Snapshot.create(testing.allocator, .{ .home = root, .data_root = root, .config_dir_name = ".qoder" });
+    defer snap.release();
+    {
+        const sa = snap.arena.allocator();
+        snap.allow = try sa.dupe(rules.Rule, &.{
+            try rules.parse(sa, try sa.dupe(u8, "Bash(mytool:*)")),
+            try rules.parse(sa, try sa.dupe(u8, "Bash(git status:*)")),
+            try rules.parse(sa, try sa.dupe(u8, "Monitor(mytool:*)")),
+            try rules.parse(sa, try sa.dupe(u8, "Monitor(git status:*)")),
+        });
+    }
+
+    const prof: c.ShellProfile = .{
+        .aliases = &.{.{ .name = "git", .value = "hub" }},
+        .functions = &.{"mytool"},
+    };
+
+    for ([_][]const u8{ "Bash", "Monitor" }) |tool| {
+        // Function `mytool` with `Bash(mytool:*)`: refused with message naming the profile function.
+        const in_fn: Input = .{ .tool = tool, .command = "mytool arg", .cwd = root, .s = snap, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        const d_fn = try check(a, in_fn);
+        try testing.expect(d_fn == .ask);
+        try testing.expect(std.mem.find(u8, d_fn.ask.reason.message, "profile") != null);
+        try testing.expect(std.mem.find(u8, d_fn.ask.reason.message, "mytool") != null);
+        try testing.expect(std.mem.find(u8, d_fn.ask.reason.message, "function") != null);
+
+        // Alias `git=hub` with `Bash(git status:*)`: refused with message naming the alias expansion.
+        const in_al: Input = .{ .tool = tool, .command = "git status", .cwd = root, .s = snap, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = prof };
+        const d_al = try check(a, in_al);
+        try testing.expect(d_al == .ask);
+        try testing.expect(std.mem.find(u8, d_al.ask.reason.message, "alias") != null);
+        try testing.expect(std.mem.find(u8, d_al.ask.reason.message, "hub status") != null);
+
+        // Nearest working cases: bypassing the alias (`\git status`) or allowing the expanded form (`hub status`) works.
+        var in_no_prof = in_fn;
+        in_no_prof.profile = .{};
+        try testing.expect((try check(a, in_no_prof)) == .allow);
+
+        var in_esc_git = in_al;
+        in_esc_git.command = "\\git status";
+        try testing.expect((try check(a, in_esc_git)) == .allow);
+    }
+
+    // Overflowed alias expansion must not match an exact allow rule, and an alias
+    // cannot make an incomplete raw command (`select`) fillable under restricted content rules.
+    {
+        const snap_exact = try Snapshot.create(testing.allocator, .{ .home = root, .data_root = root, .config_dir_name = ".qoder" });
+        defer snap_exact.release();
+        const sa = snap_exact.arena.allocator();
+        snap_exact.allow = try sa.dupe(rules.Rule, &.{try rules.parse(sa, try sa.dupe(u8, "Bash(a0)"))});
+        snap_exact.deny = try sa.dupe(rules.Rule, &.{try rules.parse(sa, try sa.dupe(u8, "Read(.env)"))});
+        const deep_prof: c.ShellProfile = .{
+            .aliases = &.{
+                .{ .name = "a0", .value = "a1" },
+                .{ .name = "a1", .value = "a2" },
+                .{ .name = "a2", .value = "a3" },
+                .{ .name = "a3", .value = "a4" },
+                .{ .name = "a4", .value = "a5" },
+                .{ .name = "a5", .value = "a6" },
+                .{ .name = "a6", .value = "a7" },
+                .{ .name = "a7", .value = "a8" },
+                .{ .name = "a8", .value = "a9" },
+                .{ .name = "select", .value = "mycmd #" },
+            },
+        };
+        const in_deep: Input = .{ .command = "a0", .cwd = root, .s = snap_exact, .w = ws, .internal = &.{}, .io = io, .env = &env, .cancel = &cancel, .profile = deep_prof };
+        const d_deep = try check(a, in_deep);
+        try testing.expect(d_deep == .ask and !d_deep.ask.fillable);
+
+        var in_sel = in_deep;
+        in_sel.command = "select x in a; do echo hi; done";
+        const d_sel = try check(a, in_sel);
+        try testing.expect(d_sel == .ask and !d_sel.ask.fillable);
+    }
 }

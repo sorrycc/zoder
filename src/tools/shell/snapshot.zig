@@ -19,6 +19,7 @@ const Io = std.Io;
 pub const default_timeout_ms: u64 = 5_000;
 const max_meta_bytes: usize = 4 << 20;
 const max_path_bytes: usize = 1 << 20;
+const snapshot_header = "# zoder-snapshot\n";
 
 pub const Resolved = struct {
     shell: []const u8,
@@ -43,6 +44,7 @@ mu: Io.Mutex = .init,
 arena: ?std.heap.ArenaAllocator = null,
 entry: ?CacheEntry = null,
 timeout_ms: u64 = default_timeout_ms,
+cleaned_stale: bool = false,
 
 /// Removes any snapshot file on disk and frees cached metadata.
 pub fn deinit(s: *Snapshot, io: Io) void {
@@ -102,6 +104,11 @@ pub fn resolve(
 
     s.mu.lockUncancelable(io);
     defer s.mu.unlock(io);
+
+    if (!s.cleaned_stale) {
+        s.cleaned_stale = true;
+        cleanupStale(a, io, data_root);
+    }
 
     if (s.entry) |e| {
         if (sameKey(e, shell_env, home_env, path_env, hide_path)) {
@@ -187,6 +194,98 @@ fn quoted(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(a, "'{s}'", .{try std.mem.replaceOwned(u8, a, s, "'", "'\\''")});
 }
 
+/// Removes leftover zoder-owned snapshot and capture files in
+/// `<data_root>/shell-snapshots/` whose owning process is provably dead
+/// (`kill(pid, 0)` returns `ESRCH`). Never touches live processes, files of
+/// this process, symlinks, QC snapshots, or any file not created by zoder.
+pub fn cleanupStale(a: Allocator, io: Io, data_root: []const u8) void {
+    const snap_dir = std.fs.path.join(a, &.{ data_root, "shell-snapshots" }) catch return;
+    defer a.free(snap_dir);
+    var dir = Io.Dir.cwd().openDir(io, snap_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    const self_pid: i64 = @intCast(std.c.getpid());
+    var stale: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (stale.items) |name| a.free(name);
+        stale.deinit(a);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .file and e.kind != .unknown) continue;
+        const owned = parseOwnedName(e.name) orelse continue;
+        if (owned.pid == self_pid) continue;
+        if (!isPidProvablyDead(owned.pid)) continue;
+        const st = dir.statFile(io, e.name, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .file) continue;
+        if (owned.is_snapshot and st.size > 0) {
+            const f = dir.openFile(io, e.name, .{}) catch continue;
+            defer f.close(io);
+            var hdr: [snapshot_header.len]u8 = undefined;
+            const n = f.readPositionalAll(io, &hdr, 0) catch continue;
+            if (n < snapshot_header.len or !std.mem.eql(u8, hdr[0..snapshot_header.len], snapshot_header)) continue;
+        }
+        const duped = a.dupe(u8, e.name) catch return;
+        stale.append(a, duped) catch {
+            a.free(duped);
+            return;
+        };
+    }
+    for (stale.items) |name| dir.deleteFile(io, name) catch {};
+}
+
+const OwnedFile = struct {
+    pid: i64,
+    is_snapshot: bool,
+};
+
+fn parseOwnedName(name: []const u8) ?OwnedFile {
+    if (std.mem.startsWith(u8, name, "zoder-snapshot-") and std.mem.endsWith(u8, name, ".sh")) {
+        const inner = name["zoder-snapshot-".len .. name.len - ".sh".len];
+        const dash1 = std.mem.findScalar(u8, inner, '-') orelse return null;
+        const pid = std.fmt.parseInt(i64, inner[0..dash1], 10) catch return null;
+        if (pid <= 0) return null;
+        const rest = inner[dash1 + 1 ..];
+        const dash2 = std.mem.findScalar(u8, rest, '-') orelse return null;
+        const shell_name = rest[0..dash2];
+        if (!std.mem.eql(u8, shell_name, "zsh") and !std.mem.eql(u8, shell_name, "bash")) return null;
+        const uuid = rest[dash2 + 1 ..];
+        if (!ids.isUuid(uuid)) return null;
+        return .{ .pid = pid, .is_snapshot = true };
+    }
+    if (std.mem.startsWith(u8, name, "zoder-capture-")) {
+        const rest_all = name["zoder-capture-".len..];
+        const ext_len: usize = if (std.mem.endsWith(u8, rest_all, ".script"))
+            ".script".len
+        else if (std.mem.endsWith(u8, rest_all, ".path"))
+            ".path".len
+        else if (std.mem.endsWith(u8, rest_all, ".meta"))
+            ".meta".len
+        else if (std.mem.endsWith(u8, rest_all, ".tmp"))
+            ".tmp".len
+        else
+            return null;
+        const inner = rest_all[0 .. rest_all.len - ext_len];
+        const dash = std.mem.findScalar(u8, inner, '-') orelse return null;
+        const pid = std.fmt.parseInt(i64, inner[0..dash], 10) catch return null;
+        if (pid <= 0) return null;
+        const uuid = inner[dash + 1 ..];
+        if (!ids.isUuid(uuid)) return null;
+        return .{ .pid = pid, .is_snapshot = false };
+    }
+    return null;
+}
+
+/// Returns true only when `pid` is provably dead (POSIX `kill(pid, 0)` returns `ESRCH`).
+/// Any other outcome (`0`, `EPERM`, out-of-range PID) fails closed as not dead.
+fn isPidProvablyDead(pid: i64) bool {
+    if (pid <= 0) return false;
+    const p: std.c.pid_t = std.math.cast(std.c.pid_t, pid) orelse return false;
+    const r = std.c.kill(p, @fromBackingInt(@intCast(0)));
+    if (r == 0) return false;
+    return std.c.errno(r) == .SRCH;
+}
+
 const Captured = struct {
     login_path: ?[]const u8 = null,
     snapshot_path: ?[]const u8 = null,
@@ -220,12 +319,13 @@ fn capture(
     const snap_dir = try std.fs.path.join(a, &.{ data_root, "shell-snapshots" });
     spill.createPrivateDir(io, snap_dir) catch return .{};
 
+    const pid: i64 = @intCast(std.c.getpid());
     const tag = ids.newUuid(io);
-    const script_path = try std.fmt.allocPrint(a, "{s}/capture-{s}.script", .{ snap_dir, &tag });
-    const path_out = try std.fmt.allocPrint(a, "{s}/capture-{s}.path", .{ snap_dir, &tag });
-    const meta_out = try std.fmt.allocPrint(a, "{s}/capture-{s}.meta", .{ snap_dir, &tag });
-    const tmp_out = try std.fmt.allocPrint(a, "{s}/capture-{s}.tmp", .{ snap_dir, &tag });
-    const snapshot_path = try std.fmt.allocPrint(a, "{s}/snapshot-{s}-{s}.sh", .{ snap_dir, name, &tag });
+    const script_path = try std.fmt.allocPrint(a, "{s}/zoder-capture-{d}-{s}.script", .{ snap_dir, pid, &tag });
+    const path_out = try std.fmt.allocPrint(a, "{s}/zoder-capture-{d}-{s}.path", .{ snap_dir, pid, &tag });
+    const meta_out = try std.fmt.allocPrint(a, "{s}/zoder-capture-{d}-{s}.meta", .{ snap_dir, pid, &tag });
+    const tmp_out = try std.fmt.allocPrint(a, "{s}/zoder-capture-{d}-{s}.tmp", .{ snap_dir, pid, &tag });
+    const snapshot_path = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-{s}-{s}.sh", .{ snap_dir, pid, name, &tag });
     defer Io.Dir.cwd().deleteFile(io, script_path) catch {};
     defer Io.Dir.cwd().deleteFile(io, path_out) catch {};
     defer Io.Dir.cwd().deleteFile(io, meta_out) catch {};
@@ -334,7 +434,7 @@ fn buildCaptureScript(
         try buf.print(a, "builtin printf '%s' \"$PATH\" >| {s}\n", .{try quoted(a, po)});
     }
 
-    try buf.print(a, "builtin printf '# Snapshot file\\nunalias -a 2>/dev/null || true\\n' >| {s}\n", .{q_snap});
+    try buf.print(a, "builtin printf '# zoder-snapshot\\nunalias -a 2>/dev/null || true\\n' >| {s}\n", .{q_snap});
     try buf.print(a, ": >| {s}\n", .{q_meta});
 
     if (is_zsh) {
@@ -699,4 +799,94 @@ test "shell snapshot: handles set -e/-u profiles, multiline bash aliases, and no
         const after_unlock = try cache.cachedProfile(io, a);
         try testing.expect(after_unlock.aliases.len >= 2);
     } else |_| {}
+}
+
+test "shell snapshot: removes stale zoder snapshots of dead processes without touching live or foreign files" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const data_root = try std.fs.path.join(a, &.{ root, "data" });
+    const snap_dir = try std.fs.path.join(a, &.{ data_root, "shell-snapshots" });
+    try spill.createPrivateDir(io, snap_dir);
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+
+    // Get a provably dead PID by starting and reaping a short-lived process.
+    var dead_ch = try child.start(a, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .env = &env, .cwd = root });
+    dead_ch.closeAll();
+    _ = child.reap(dead_ch.pid);
+    const dead_pid: i64 = @intCast(dead_ch.pid);
+
+    // Start a live child process to simulate another running zoder process.
+    var live_ch = try child.start(a, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .env = &env, .cwd = root });
+    defer {
+        child.killGroup(io, live_ch.pid, 0);
+        live_ch.closeAll();
+        _ = child.reap(live_ch.pid);
+    }
+    const live_pid: i64 = @intCast(live_ch.pid);
+    const self_pid: i64 = @intCast(std.c.getpid());
+
+    const id1 = ids.newUuid(io);
+    const id2 = ids.newUuid(io);
+    const id3 = ids.newUuid(io);
+    const id4 = ids.newUuid(io);
+    const id5 = ids.newUuid(io);
+    const id6 = ids.newUuid(io);
+    const id7 = ids.newUuid(io);
+
+    const stale_snap = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-zsh-{s}.sh", .{ snap_dir, dead_pid, &id1 });
+    const stale_empty = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-bash-{s}.sh", .{ snap_dir, dead_pid, &id2 });
+    const stale_cap = try std.fmt.allocPrint(a, "{s}/zoder-capture-{d}-{s}.script", .{ snap_dir, dead_pid, &id3 });
+    const live_other = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-zsh-{s}.sh", .{ snap_dir, live_pid, &id4 });
+    const live_self = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-zsh-{s}.sh", .{ snap_dir, self_pid, &id5 });
+    const qc_snap = try std.fmt.allocPrint(a, "{s}/snapshot-zsh-1700000000000-abc123.sh", .{snap_dir});
+    const foreign_file = try std.fmt.allocPrint(a, "{s}/keep.txt", .{snap_dir});
+    const wrong_header = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-zsh-{s}.sh", .{ snap_dir, dead_pid, &id6 });
+    const victim_file = try std.fs.path.join(a, &.{ root, "victim.txt" });
+    const symlink_snap = try std.fmt.allocPrint(a, "{s}/zoder-snapshot-{d}-zsh-{s}.sh", .{ snap_dir, dead_pid, &id7 });
+
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = stale_snap, .data = "# zoder-snapshot\nunalias -a\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = stale_empty, .data = "" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = stale_cap, .data = "echo hi\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = live_other, .data = "# zoder-snapshot\nunalias -a\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = live_self, .data = "# zoder-snapshot\nunalias -a\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = qc_snap, .data = "# Snapshot file\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = foreign_file, .data = "keep\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = wrong_header, .data = "# not made by zoder\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = victim_file, .data = "# zoder-snapshot\nkeep\n" });
+    try Io.Dir.cwd().symLink(io, victim_file, symlink_snap, .{});
+
+    // Running resolve triggers stale cleanup and writes a PID-tagged zoder snapshot.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zshrc", .data = "alias ok='echo ok'\n" });
+    try env.put("SHELL", "/bin/zsh");
+    try env.put("HOME", root);
+    var cache: Snapshot = .{};
+    defer cache.deinit(io);
+    const res = try cache.resolve(testing.allocator, a, io, &env, .{}, data_root, root);
+    try testing.expect(res.snapshot_path != null);
+    const expected_prefix = try std.fmt.allocPrint(a, "zoder-snapshot-{d}-", .{self_pid});
+    try testing.expect(std.mem.startsWith(u8, util.basename(res.snapshot_path.?), expected_prefix));
+
+    // Dead-process zoder files were removed.
+    try testing.expect(!util.exists(io, stale_snap));
+    try testing.expect(!util.exists(io, stale_empty));
+    try testing.expect(!util.exists(io, stale_cap));
+
+    // Live, QC, foreign, wrong-header, and symlink/victim files were untouched.
+    try testing.expect(util.exists(io, live_other));
+    try testing.expect(util.exists(io, live_self));
+    try testing.expect(util.exists(io, qc_snap));
+    try testing.expect(util.exists(io, foreign_file));
+    try testing.expect(util.exists(io, wrong_header));
+    try testing.expect(util.exists(io, victim_file));
+    try testing.expect(util.exists(io, symlink_snap));
+
+    // Direct cleanupStale call with testing.allocator verifies zero memory leaks.
+    cleanupStale(testing.allocator, io, data_root);
 }

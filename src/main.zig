@@ -526,6 +526,7 @@ const App = struct {
             .started_in_yolo = mode == .bypass_permissions,
         };
         bash_to_clean = &bash;
+        q.bash_tool.ShellSnapshot.cleanupStale(a, app.io, plan.data.root);
         bash.applyTestOverrides(app.env, test_tools);
         var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
         const session_original_cwd: []const u8 = if (choice.source == null)

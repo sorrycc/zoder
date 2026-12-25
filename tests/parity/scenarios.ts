@@ -5137,6 +5137,100 @@ PY`;
     },
   },
   {
+    name: 'bash-profile-alias-raw-restrictions',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--yolo'],
+    env: { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
+    settings: { permissions: { deny: ['Read(.env)'] } },
+    files: {
+      '.env': 'SECRET_ENV_VALUE=1\n',
+      'stub-bat.sh': 'cat "$1"\n',
+      'stub-grm.sh': 'echo STUB_GRM "$@"\n',
+      '~/.zshrc': [
+        "alias cat='sh stub-bat.sh'",
+        "alias rm='sh stub-grm.sh'",
+        '',
+      ].join('\n'),
+    },
+    replies: [
+      use(['Bash', { command: 'cat .env' }]),
+      use(['Bash', { command: 'rm -rf ~' }]),
+      use(['Monitor', { description: 'watch env', command: 'cat .env' }]),
+      use(['Monitor', { description: 'watch rm', command: 'rm -rf ~' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 5,
+    check(r) {
+      const raw = r.rawStdout;
+      const errs: string[] = [];
+      if (raw.includes('SECRET_ENV_VALUE')) errs.push('expected cat .env alias to be denied by Read(.env)');
+      if (raw.includes('STUB_GRM')) errs.push('expected rm -rf ~ alias to be refused by dangerous removal check');
+      const denials = (raw.match(/"is_error":true/g) ?? []).length;
+      if (denials < 4) errs.push(`expected 4 refusals across Bash and Monitor, got ${denials}`);
+      return errs;
+    },
+  },
+  {
+    name: 'bash-profile-alias-evasion-and-allow',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--allowed-tools', 'Bash(mytool:*)', 'Bash(git status:*)'],
+    env: { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
+    files: {
+      '~/.zshrc': [
+        "alias ls='echo EVADED_ALIAS'",
+        "alias git='echo HUB_ALIAS'",
+        'mytool() { echo MYTOOL_FN; }',
+        '',
+      ].join('\n'),
+    },
+    replies: [
+      use(['Bash', { command: 'echo a && \\\n ls' }]),
+      use(['Bash', { command: 'echo a; \\\nls' }]),
+      use(['Bash', { command: "echo $'a\\'' ; ls" }]),
+      use(['Bash', { command: 'mytool arg' }]),
+      use(['Bash', { command: 'git status' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 6,
+    check(r) {
+      const raw = r.rawStdout;
+      const errs: string[] = [];
+      if (raw.includes('EVADED_ALIAS')) errs.push('expected line-continuation and ANSI-quote alias evasions to be refused');
+      if (raw.includes('MYTOOL_FN')) errs.push('expected profile function mytool to be refused despite Bash(mytool:*)');
+      if (raw.includes('HUB_ALIAS')) errs.push('expected aliased git status to be refused despite Bash(git status:*)');
+      if (!raw.includes('shell function from your profile')) errs.push('expected refusal message to explain profile function shadow');
+      if (!raw.includes('Profile alias expansion turned this command into')) errs.push('expected refusal message to explain profile alias expansion');
+      const denials = (raw.match(/"is_error":true/g) ?? []).length;
+      if (denials < 5) errs.push(`expected 5 refusals, got ${denials}`);
+      return errs;
+    },
+  },
+  {
+    name: 'bash-profile-alias-yolo-line-cont',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--yolo'],
+    env: { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' },
+    settings: { permissions: { deny: ['Bash(rm:*)'] } },
+    files: {
+      '~/.zshrc': "alias wipe='rm -f'\n",
+    },
+    replies: [
+      use(['Bash', { command: 'echo a && \\\n wipe nonexistent_target' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 2,
+    check(r) {
+      const raw = r.rawStdout;
+      const errs: string[] = [];
+      const denials = (raw.match(/"is_error":true/g) ?? []).length;
+      if (denials < 1) errs.push('expected line-continuation alias wipe to be denied by Bash(rm:*) under --yolo');
+      return errs;
+    },
+  },
+  {
     name: 'bash-shell-file-reads',
     args: ['-p', 'hi', '--yolo'],
     files: {

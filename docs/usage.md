@@ -59,7 +59,16 @@ WebSocket (`ws`) monitor sources are not supported.
 `Bash` and `Monitor` share a single login-shell profile snapshot (`PATH`,
 regular aliases, functions, and safe shell options from `~/.zshrc` or
 `~/.bashrc`, captured once with a 5-second timeout and non-login fallback if
-the profile fails or hangs). At most 64 background `Bash` and `Monitor`
+the profile fails or hangs). Stale zoder snapshots left behind by a killed
+process are removed on a later start without touching snapshots of live
+processes or files from qodercli. Permission checks for `Bash` and `Monitor`
+evaluate both the raw command and its alias-expanded form (taking the stricter
+decision for deny rules, path rules, sealed worktree directories, and dangerous
+removals); explicit allow rules for a raw command name do not auto-allow a
+command shadowed by a profile function or expanded by an alias to an uncovered
+command, and the approval prompt states why (allow the expanded command, prefix
+with `\` to bypass an alias, or use `command <name>` / a full path to bypass a
+function). At most 64 background `Bash` and `Monitor`
 commands may run at once: starting another fails until one is stopped with
 `TaskStop`, and a foreground `Bash` command that hits its timeout is terminated
 instead of moving to the background when all 64 slots are full. PTY mode is
