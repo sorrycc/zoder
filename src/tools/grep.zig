@@ -56,10 +56,17 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     return null;
 }
 
+fn searchRoot(host: *const Host, a: Allocator, call: *const c.ToolCall) Allocator.Error![]const u8 {
+    const path = util.trimSpace(json.str(call.input, "path"));
+    return host.absoluteNormalized(a, call.scope.cwd, if (path.len > 0) path else ".");
+}
+
 fn permissionTarget(ptr: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
     const host: *Host = @ptrCast(@alignCast(ptr));
-    const path = json.str(call.input, "path");
-    return .{ .tool = "Grep", .kind = .{ .read_path = host.absoluteNormalized(call.arena, call.scope.cwd, if (path.len > 0) path else ".") catch path } };
+    const path = util.trimSpace(json.str(call.input, "path"));
+    const fallback = if (path.len > 0) path else ".";
+    const root = searchRoot(host, call.arena, call) catch fallback;
+    return .{ .tool = "Grep", .kind = .{ .read_path = root } };
 }
 
 pub const Mode = enum { content, files_with_matches, count };
@@ -118,27 +125,28 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 
 fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     defer s.access.deinit();
-    const path = json.str(s.call.input, "path");
-    const root = try s.host.absoluteNormalized(a, s.call.scope.cwd, if (path.len > 0) path else ".");
+    const root = try searchRoot(s.host, a, s.call);
     const p = Params.from(s.call, root) catch
         return Host.failure(a, "Error during grep search operation: Search failed: ripgrep rejected the search input.\nrg: error parsing the number of context lines: value is not a valid number", false);
     var problem: []const u8 = "";
     const io = s.host.rt.io;
     const env = s.host.rt.env;
+    const timeout_s = walk.timeoutSeconds(env);
     const found = search(a, s.host.rt.gpa, io, p, .{
         .config_dir_name = s.host.config_dir_name,
         .home = s.host.home,
         .xdg_config = util.getenv(env, "XDG_CONFIG_HOME"),
         .cancel = s.call.cancel,
         .access = if (s.access.filters()) s.access else null,
+        .timeout_ms = @as(i64, timeout_s) * 1000,
     }, &problem) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.Rejected => Host.failure(a, try std.mem.concat(a, u8, &.{ rejected, problem }), false),
         error.NoSuchPath => try Host.failed(a, false, "Path does not exist: {s}", .{root}),
         error.Unreadable => try Host.failed(a, false, "Error during grep search operation: {s}: {s}", .{ root, problem }),
     };
-    if (found.outcome == .timed_out and found.files.len == 0) return Host.failure(a, "Search timed out. The search did not finish within 20 seconds. Use a narrower path, glob or type.", false);
-    return try format(a, s.call.scope, p, found);
+    if (found.outcome == .timed_out and found.files.len == 0) return try Host.failed(a, false, "Search timed out. The search did not finish within {d} seconds. Use a narrower path, glob or type.", .{timeout_s});
+    return try format(a, s.call.scope, p, found, timeout_s);
 }
 
 // ---- search -----------------------------------------------------------------
@@ -149,6 +157,7 @@ pub const Context = struct {
     xdg_config: []const u8 = "",
     cancel: *const c.Cancel,
     access: ?Engine.Access = null,
+    timeout_ms: i64 = timeout_ms,
 };
 
 pub const FileHits = struct {
@@ -811,7 +820,7 @@ pub fn search(a: Allocator, gpa: Allocator, io: Io, p: Params, x: Context, probl
         .home = x.home,
         .xdg_config = x.xdg_config,
         .cancel = x.cancel,
-        .deadline_ms = util.monoMs(io) + timeout_ms,
+        .deadline_ms = util.monoMs(io) + x.timeout_ms,
     }, .{ .ctx = &s, .file = Search.file });
     std.mem.sort(FileHits, s.out.items, p.mode == .files_with_matches, struct {
         fn lt(newest_first: bool, l: FileHits, r: FileHits) bool {
@@ -875,7 +884,7 @@ fn patternProblem(a: Allocator, pattern: []const u8, diag: regex.Diagnostic) All
 
 // ---- output -----------------------------------------------------------------
 
-fn format(a: Allocator, scope: *const c.Scope, p: Params, found: Found) Allocator.Error!c.ToolResult {
+fn format(a: Allocator, scope: *const c.Scope, p: Params, found: Found, timeout_s: u32) Allocator.Error!c.ToolResult {
     var r = switch (p.mode) {
         .files_with_matches => try formatFiles(a, scope, p, found),
         .content => try formatContent(a, scope, p, found),
@@ -883,7 +892,7 @@ fn format(a: Allocator, scope: *const c.Scope, p: Params, found: Found) Allocato
     };
     const note: ?[]const u8 = switch (found.outcome) {
         .complete, .canceled => null,
-        .timed_out => "\n\n(The search stopped after 20 seconds, so results are incomplete. Use a narrower path, glob or type.)",
+        .timed_out => try std.fmt.allocPrint(a, "\n\n(The search stopped after {d} seconds, so results are incomplete. Use a narrower path, glob or type.)", .{timeout_s}),
         .too_many => "\n\n(There are too many results to collect them all. Use a narrower pattern, path, glob or type.)",
     };
     if (note) |n| r.content = .{ .string = try std.mem.concat(a, u8, &.{ r.content.string, n }) };
@@ -1376,9 +1385,9 @@ test "grep: NUL 64 KiB boundary, EOF, BOM, and walked vs explicit across modes" 
     var scope: c.Scope = undefined;
     scope.workspace.root = root;
     const one_at = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .glob = "at.txt", .mode = .content }, x, &problem);
-    const fmt_n = try format(a, &scope, .{ .pattern = "needle", .root = root, .mode = .content, .numbers = true }, one_at);
+    const fmt_n = try format(a, &scope, .{ .pattern = "needle", .root = root, .mode = .content, .numbers = true }, one_at, walk.default_timeout_seconds);
     try std.testing.expectEqualStrings("at.txt:1:needle\nat.txt:binary file matches (found \"\\0\" byte around offset 65536)", fmt_n.content.string);
-    const fmt_no_n = try format(a, &scope, .{ .pattern = "needle", .root = root, .mode = .content, .numbers = false }, one_at);
+    const fmt_no_n = try format(a, &scope, .{ .pattern = "needle", .root = root, .mode = .content, .numbers = false }, one_at, walk.default_timeout_seconds);
     try std.testing.expectEqualStrings("at.txt:needle\nat.txt:binary file matches (found \"\\0\" byte around offset 65536)", fmt_no_n.content.string);
 
     // Explicit file with NUL before 64 KiB and UTF-8 BOM still searches the whole file and reports post-BOM offset.
@@ -1387,7 +1396,7 @@ test "grep: NUL 64 KiB boundary, EOF, BOM, and walked vs explicit across modes" 
     try std.testing.expectEqual(1, exp_content.files.len);
     try std.testing.expectEqual(2, exp_content.files[0].lines.len);
     try std.testing.expectEqual(65535, exp_content.files[0].binary_at.?);
-    const fmt_exp = try format(a, &scope, .{ .pattern = "needle", .root = exp_path, .mode = .content }, exp_content);
+    const fmt_exp = try format(a, &scope, .{ .pattern = "needle", .root = exp_path, .mode = .content }, exp_content, walk.default_timeout_seconds);
     try std.testing.expect(std.mem.endsWith(u8, fmt_exp.content.string, "\nbinary file matches (found \"\\0\" byte around offset 65535)"));
     try std.testing.expect(std.mem.find(u8, fmt_exp.content.string, "bom_before.txt:") == null);
 
@@ -1490,7 +1499,7 @@ test "grep: multiline NUL handling across walked, explicit, context, and -o" {
     try std.testing.expectEqual(3, exp_only_nul.files[0].binary_at.?);
     var scope: c.Scope = undefined;
     scope.workspace.root = root;
-    const fmt_only_nul = try format(a, &scope, .{ .pattern = "aaa.*bbb", .root = exp_path, .mode = .content, .only_matching = true, .multiline = true }, exp_only_nul);
+    const fmt_only_nul = try format(a, &scope, .{ .pattern = "aaa.*bbb", .root = exp_path, .mode = .content, .only_matching = true, .multiline = true }, exp_only_nul, walk.default_timeout_seconds);
     try std.testing.expectEqualStrings("binary file matches (found \"\\0\" byte around offset 3)", fmt_only_nul.content.string);
 
     const exp_o_clean = try search(a, std.testing.allocator, io, .{ .pattern = "bbb\\nccc", .root = exp_path, .mode = .content, .only_matching = true, .multiline = true }, x, &problem);
@@ -1582,4 +1591,70 @@ test "grep: UTF-16 large files keep working, embedded U+0000 and real binary tre
     try std.testing.expectEqual(2, found_count.files.len);
     try std.testing.expectEqualStrings("utf16_be.txt", found_count.files[0].rel);
     try std.testing.expectEqualStrings("utf16_le.txt", found_count.files[1].rel);
+}
+
+test "grep: trimmed path matches permission target and reports configured timeout seconds" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+
+    var tmp = try @import("../test_util.zig").SystemTmp.init();
+    defer tmp.deinit();
+    const root = try a.dupe(u8, tmp.path());
+    try tmp.dir.createDirPath(io, "src/tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tools/a.ts", .data = "const needle = 1;\n" });
+
+    var view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{ .session_id = "s", .cwd = root, .tools = &view });
+    defer scope.release();
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+
+    // 1. Trimmed directory and file paths align permissionTarget and work.
+    const expected_dir = try std.fs.path.join(a, &.{ root, "src/tools" });
+    var call: c.ToolCall = .{
+        .scope = scope,
+        .id = "1",
+        .name = "Grep",
+        .input = try json.object(a, .{ .pattern = "needle", .path = "  src/tools  " }),
+        .message_uuid = undefined,
+        .arena = a,
+        .cancel = &scope.cancel,
+    };
+    try std.testing.expectEqualStrings(expected_dir, permissionTarget(&host, &call).kind.read_path);
+    var st: State = .{ .host = &host, .call = &call, .access = .init(null, scope) };
+    const dir_res = (try work(&st, a)).?;
+    try std.testing.expect(!dir_res.is_error);
+    try std.testing.expect(std.mem.find(u8, dir_res.content.string, "src/tools/a.ts") != null);
+
+    // 2. Whitespace-only path defaults to cwd in both permissionTarget and work.
+    var ws_call = call;
+    ws_call.input = try json.object(a, .{ .pattern = "needle", .path = "   \t" });
+    try std.testing.expectEqualStrings(root, permissionTarget(&host, &ws_call).kind.read_path);
+    var ws_st: State = .{ .host = &host, .call = &ws_call, .access = .init(null, scope) };
+    const ws_res = (try work(&ws_st, a)).?;
+    try std.testing.expect(!ws_res.is_error);
+    try std.testing.expect(std.mem.find(u8, ws_res.content.string, "src/tools/a.ts") != null);
+
+    // 3. Partial-result timeout note uses the configured seconds value.
+    const partial_res = try format(a, scope, .{ .pattern = "needle", .root = root, .mode = .files_with_matches }, .{
+        .files = &.{.{ .rel = "src/tools/a.ts", .abs = try std.fs.path.join(a, &.{ root, "src/tools/a.ts" }) }},
+        .outcome = .timed_out,
+        .single = false,
+    }, 45);
+    try std.testing.expect(std.mem.find(u8, partial_res.content.string, "stopped after 45 seconds") != null);
+
+    // 4. Zero-result timeout immediately stops when deadline already passed.
+    var problem: []const u8 = "";
+    const cancel: c.Cancel = .{};
+    const timed = try search(a, std.testing.allocator, io, .{ .pattern = "needle", .root = root, .mode = .files_with_matches }, .{
+        .config_dir_name = ".qoder",
+        .home = root,
+        .cancel = &cancel,
+        .timeout_ms = -1000,
+    }, &problem);
+    try std.testing.expectEqual(walk.Outcome.timed_out, timed.outcome);
+    try std.testing.expectEqual(@as(usize, 0), timed.files.len);
 }

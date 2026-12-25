@@ -14,6 +14,17 @@ const max_ignore_bytes = 1 << 20;
 const max_workers = 8;
 /// More files than this are not listed.
 pub const max_files = 2_000_000;
+pub const default_timeout_seconds: u32 = 20;
+/// Upper bound matching `setTimeout` (~24.8 days) so `seconds * 1000` fits cleanly.
+pub const max_timeout_seconds: u32 = 2_147_483;
+
+/// `QODER_CLI_GLOB_TIMEOUT_SECONDS` (positive integer seconds, default 20).
+pub fn timeoutSeconds(env: *const std.process.Environ.Map) u32 {
+    const raw = util.trimSpace(util.getenv(env, "QODER_CLI_GLOB_TIMEOUT_SECONDS"));
+    const n = std.fmt.parseInt(u32, raw, 10) catch return default_timeout_seconds;
+    if (n == 0) return default_timeout_seconds;
+    return @min(n, max_timeout_seconds);
+}
 
 pub const Rule = glob.IgnoreFile.Rule;
 
@@ -426,4 +437,20 @@ test "search walk: invalid globs" {
     try std.testing.expectEqualStrings("error parsing glob '[': unclosed character class; missing ']'", why);
     for ([_][]const u8{ "{a", "a}", "a\\" }) |s| try std.testing.expectError(error.InvalidGlob, parseGlob(arena.allocator(), s, &why));
     for ([_][]const u8{ "[]a]", "{a,b}", "\\{", "**/x" }) |s| try std.testing.expect(try parseGlob(arena.allocator(), s, &why) != null);
+}
+
+test "search walk: QODER_CLI_GLOB_TIMEOUT_SECONDS parsing" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(u32, 20), timeoutSeconds(&env));
+    try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", " 45 ");
+    try std.testing.expectEqual(@as(u32, 45), timeoutSeconds(&env));
+    try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", "1");
+    try std.testing.expectEqual(@as(u32, 1), timeoutSeconds(&env));
+    for ([_][]const u8{ "", "   ", "0", "-5", "abc", "999999999999" }) |bad| {
+        try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", bad);
+        try std.testing.expectEqual(@as(u32, 20), timeoutSeconds(&env));
+    }
+    try env.put("QODER_CLI_GLOB_TIMEOUT_SECONDS", "99999999");
+    try std.testing.expectEqual(max_timeout_seconds, timeoutSeconds(&env));
 }

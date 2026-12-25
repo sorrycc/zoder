@@ -12,7 +12,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const max_results = 100;
-const default_timeout_ms = 20_000;
 
 const vtable: c.Tool.VTable = .{
     .traits = traits,
@@ -38,13 +37,68 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
 
 /// The directory to search and the pattern below it. The fixed start of an
 /// absolute pattern becomes the directory.
-fn target(host: *const Host, a: Allocator, call: *const c.ToolCall) Allocator.Error!struct { root: []const u8, pattern: []const u8 } {
-    const path = json.str(call.input, "path");
+fn target(host: *const Host, a: Allocator, call: *const c.ToolCall) Allocator.Error!struct { root: []const u8, pattern: []const u8, is_absolute: bool } {
+    const path = util.trimSpace(json.str(call.input, "path"));
     const pattern = json.str(call.input, "pattern");
-    if (pattern[0] != '/') return .{ .root = try host.absoluteNormalized(a, call.scope.cwd, if (path.len > 0) path else "."), .pattern = pattern };
+    if (pattern[0] != '/') return .{ .root = try host.absoluteNormalized(a, call.scope.cwd, if (path.len > 0) path else "."), .pattern = pattern, .is_absolute = false };
     const meta = std.mem.findAny(u8, pattern, "*?[{\\") orelse pattern.len;
     const slash = std.mem.findScalarLast(u8, pattern[0..meta], '/').?; // it starts with one
-    return .{ .root = if (slash == 0) "/" else try host.absoluteNormalized(a, call.scope.cwd, pattern[0..slash]), .pattern = pattern[slash + 1 ..] };
+    return .{ .root = if (slash == 0) "/" else try host.absoluteNormalized(a, call.scope.cwd, pattern[0..slash]), .pattern = pattern[slash + 1 ..], .is_absolute = true };
+}
+
+/// Recover a duplicated directory prefix only if it isn't a real subdirectory.
+/// Follows QC `utils/glob.ts` (`normalizeGlobPrefix`).
+fn normalizeGlobPrefix(a: Allocator, io: Io, pattern: []const u8, cwd: []const u8) Allocator.Error![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var pit = std.mem.splitScalar(u8, pattern, '/');
+    while (pit.next()) |p| try parts.append(a, p);
+    if (parts.items.len <= 1) return pattern;
+
+    var count: usize = 0;
+    while (count < parts.items.len - 1 and
+        parts.items[count].len > 0 and
+        std.mem.findAny(u8, parts.items[count], "*?[]{}!") == null)
+    {
+        count += 1;
+    }
+    if (count == 0) return pattern;
+
+    var dirs: std.ArrayList([]const u8) = .empty;
+    var dit = std.mem.tokenizeAny(u8, cwd, "/\\");
+    while (dit.next()) |d| try dirs.append(a, d);
+
+    var length = count;
+    while (length > 0) : (length -= 1) {
+        if (dirs.items.len < length) continue;
+        const prefix = parts.items[0..length];
+        const tail = dirs.items[dirs.items.len - length ..];
+        var same = true;
+        for (prefix, tail) |p, d| {
+            if (!std.mem.eql(u8, p, d)) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) continue;
+
+        var nested: []const u8 = cwd;
+        var exists = true;
+        for (prefix) |part| {
+            nested = try std.fs.path.join(a, &.{ nested, part });
+            const st = Io.Dir.cwd().statFile(io, nested, .{ .follow_symlinks = false }) catch {
+                exists = false;
+                break;
+            };
+            if (st.kind != .directory) {
+                exists = false;
+                break;
+            }
+        }
+        if (exists) return pattern;
+        const rest = try std.mem.join(a, "/", parts.items[length..]);
+        return try std.fmt.allocPrint(a, "/{s}", .{rest});
+    }
+    return pattern;
 }
 
 fn permissionTarget(ptr: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -87,12 +141,6 @@ fn enabled(env: *const std.process.Environ.Map, name: []const u8) bool {
     return false;
 }
 
-/// `QODER_CLI_GLOB_TIMEOUT_SECONDS`
-fn timeoutMs(env: *const std.process.Environ.Map) i64 {
-    const n = std.fmt.parseInt(u16, util.trimSpace(util.getenv(env, "QODER_CLI_GLOB_TIMEOUT_SECONDS")), 10) catch 0;
-    return if (n > 0) @as(i64, n) * 1000 else default_timeout_ms;
-}
-
 fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
     defer s.access.deinit();
     const io = s.host.rt.io;
@@ -102,11 +150,13 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         return try Host.failed(a, false, "Error during glob search operation: Search path does not exist: {s}", .{t.root});
     if (st.kind != .directory) return try Host.failed(a, false, "Error during glob search operation: Search path is not a directory: {s}", .{t.root});
 
+    const pattern = if (t.is_absolute) t.pattern else try normalizeGlobPrefix(a, io, t.pattern, t.root);
     var problem: []const u8 = "";
-    const rule = walk.parseGlob(a, t.pattern, &problem) catch |e| switch (e) {
+    const rule = walk.parseGlob(a, pattern, &problem) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidGlob => return try Host.failed(a, false, "Search failed — ripgrep rejected the pattern, glob, or file type without searching:\nrg: {s}", .{problem}),
     };
+    const timeout_s = walk.timeoutSeconds(env);
     var found: Collect = .{ .io = io, .root = t.root, .access = if (s.access.filters()) s.access else null };
     const outcome = try walk.walk(a, io, t.root, .{
         .ignore_files = !enabled(env, "QODER_CLI_GLOB_NO_IGNORE"),
@@ -116,10 +166,10 @@ fn work(s: *State, a: Allocator) Allocator.Error!?c.ToolResult {
         .home = s.host.home,
         .xdg_config = util.getenv(env, "XDG_CONFIG_HOME"),
         .cancel = s.call.cancel,
-        .deadline_ms = util.monoMs(io) + timeoutMs(env),
+        .deadline_ms = util.monoMs(io) + @as(i64, timeout_s) * 1000,
     }, .{ .ctx = &found, .file = Collect.file });
     const files = found.out.items;
-    if (outcome == .timed_out and files.len == 0) return Host.failure(a, "Search timed out. The search did not finish within 20 seconds. Use a narrower path or pattern.", false);
+    if (outcome == .timed_out and files.len == 0) return try Host.failed(a, false, "Search timed out. The search did not finish within {d} seconds. Use a narrower path or pattern.", .{timeout_s});
     std.mem.sort(File, files, {}, struct {
         fn lt(_: void, l: File, r: File) bool {
             if (l.mtime_ns != r.mtime_ns) return l.mtime_ns < r.mtime_ns;
@@ -212,4 +262,116 @@ test "glob and grep: hide Unicode NFC/NFD Read-denied files while listing allowe
     }, &problem);
     try std.testing.expectEqual(1, found.files.len);
     try std.testing.expectEqualStrings("visible.txt", found.files[0].rel);
+}
+
+test "glob: normalizeGlobPrefix and trimmed path" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+
+    var tmp = try @import("../test_util.zig").SystemTmp.init();
+    defer tmp.deinit();
+    const root = try a.dupe(u8, tmp.path());
+    try tmp.dir.createDirPath(io, "src/tools/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tools/a.ts", .data = "a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tools/sub/b.ts", .data = "b\n" });
+
+    var view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{ .session_id = "s", .cwd = root, .tools = &view });
+    defer scope.release();
+    var host: Host = .{ .rt = t.rt, .data = .{ .root = root, .project = root }, .home = root, .config_dir_name = ".qoder" };
+
+    // 1. Repeated directory prefix stripped and anchored to direct children.
+    {
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "1",
+            .name = "Glob",
+            .input = try json.object(a, .{ .pattern = "src/tools/*.ts", .path = "src/tools" }),
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &scope.cancel,
+        };
+        var st: State = .{ .host = &host, .call = &call, .access = .init(null, scope), .started_ms = 0 };
+        const res = (try work(&st, a)).?;
+        try std.testing.expect(!res.is_error);
+        try std.testing.expectEqualStrings("src/tools/a.ts", res.content.string);
+    }
+
+    // 2. Recursive suffix after repeated prefix finds nested files too.
+    {
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "2",
+            .name = "Glob",
+            .input = try json.object(a, .{ .pattern = "src/tools/**/*.ts", .path = "src/tools" }),
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &scope.cancel,
+        };
+        var st: State = .{ .host = &host, .call = &call, .access = .init(null, scope), .started_ms = 0 };
+        const res = (try work(&st, a)).?;
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.find(u8, res.content.string, "src/tools/a.ts") != null);
+        try std.testing.expect(std.mem.find(u8, res.content.string, "src/tools/sub/b.ts") != null);
+    }
+
+    // 3. Trimmed path matches same path in both execution and permissionTarget; whitespace-only defaults to cwd.
+    {
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "3",
+            .name = "Glob",
+            .input = try json.object(a, .{ .pattern = "*.ts", .path = "  src/tools  " }),
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &scope.cancel,
+        };
+        const expected_root = try std.fs.path.join(a, &.{ root, "src/tools" });
+        const pt = permissionTarget(&host, &call);
+        try std.testing.expectEqualStrings(expected_root, pt.kind.read_path);
+        var st: State = .{ .host = &host, .call = &call, .access = .init(null, scope), .started_ms = 0 };
+        const res = (try work(&st, a)).?;
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.find(u8, res.content.string, "src/tools/a.ts") != null);
+
+        var ws_call = call;
+        ws_call.input = try json.object(a, .{ .pattern = "src/tools/a.ts", .path = "   \t " });
+        try std.testing.expectEqualStrings(root, permissionTarget(&host, &ws_call).kind.read_path);
+        var ws_st: State = .{ .host = &host, .call = &ws_call, .access = .init(null, scope), .started_ms = 0 };
+        const ws_res = (try work(&ws_st, a)).?;
+        try std.testing.expect(!ws_res.is_error);
+        try std.testing.expectEqualStrings("src/tools/a.ts", ws_res.content.string);
+    }
+
+    // 4. Symlink subdirectory does NOT suppress prefix stripping (walk does not follow symlinks).
+    try tmp.dir.createDirPath(io, "link_target");
+    try tmp.dir.writeFile(io, .{ .sub_path = "link_target/x.ts", .data = "x\n" });
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ root, "link_target" }), "src/tools/tools", .{ .is_directory = true });
+    {
+        const tools_dir = try std.fs.path.join(a, &.{ root, "src/tools" });
+        try std.testing.expectEqualStrings("/*.ts", try normalizeGlobPrefix(a, io, "tools/*.ts", tools_dir));
+    }
+
+    // 5. Real subdirectory of the repeated name wins over stripping.
+    try tmp.dir.createDirPath(io, "src/tools/src/tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/tools/src/tools/nested.ts", .data = "n\n" });
+    {
+        var call: c.ToolCall = .{
+            .scope = scope,
+            .id = "5",
+            .name = "Glob",
+            .input = try json.object(a, .{ .pattern = "src/tools/*.ts", .path = "src/tools" }),
+            .message_uuid = undefined,
+            .arena = a,
+            .cancel = &scope.cancel,
+        };
+        var st: State = .{ .host = &host, .call = &call, .access = .init(null, scope), .started_ms = 0 };
+        const res = (try work(&st, a)).?;
+        try std.testing.expect(!res.is_error);
+        try std.testing.expectEqualStrings("src/tools/src/tools/nested.ts", res.content.string);
+    }
 }

@@ -7,7 +7,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const schema = @import("../tools/schema.zig");
-const url_mod = @import("../mcp/url.zig");
+const web_url = @import("../base/web_url.zig");
 const Catalog = @import("../skills/Catalog.zig");
 const Allocator = std.mem.Allocator;
 
@@ -49,7 +49,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
         },
         .Monitor => return json.str(in, "description"),
         .Glob, .Grep => {
-            const path = json.str(in, "path");
+            const path = util.trimSpace(json.str(in, "path"));
             const dir = try absolute(a, o, scope, if (path.len > 0) path else scope.cwd);
             const glob = if (std.mem.eql(u8, tool.spec.name, "Grep")) json.str(in, "glob") else "";
             return try std.fmt.allocPrint(a, "'{s}'{s}{s} within {s}", .{
@@ -75,7 +75,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
         .SendMessage => return try std.fmt.allocPrint(a, "Send message to {s}", .{json.str(in, "to")}),
         .Agent => return util.truncateUtf16(json.str(in, "description"), max_description_chars),
         .WebFetch => {
-            if (try url_mod.parse(a, json.str(in, "url"))) |p| return try std.fmt.allocPrint(a, "Fetching content from {s}", .{p.host});
+            if (try web_url.parse(a, json.str(in, "url"))) |p| return try std.fmt.allocPrint(a, "Fetching content from {s}", .{p.host});
             return "Fetching content from URL";
         },
         .CronCreate => return try std.fmt.allocPrint(a, "Scheduling cron job: \"{s}\" — {s}", .{ json.str(in, "cron"), json.str(in, "prompt") }),

@@ -88,6 +88,7 @@ migrated from there.
 | `QODER_BASH_DEFAULT_TIMEOUT_MS` | Overrides the default foreground Bash timeout in milliseconds (default `120000`, positive integer up to `2147483647`) |
 | `QODER_BASH_MAX_TIMEOUT_MS` | Overrides the maximum foreground Bash timeout in milliseconds (default `600000`, at least the foreground default) |
 | `QODER_BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` | Overrides the default background Bash timeout in milliseconds (default `600000` in single-shot `-p`, `1800000` in `stream-json` and SDK sessions; bounded by the mode/foreground floor and background max) |
+| `QODER_CLI_GLOB_TIMEOUT_SECONDS` | Overrides the search timeout in seconds for `Glob` and `Grep` (default `20`, positive integer) |
 | `QODER_SHELL_PREFIX` / `CLAUDE_CODE_SHELL_PREFIX` | Wraps Bash commands, embedded skill shell commands, POSIX shell command hooks, and stdio MCP servers (`CLAUDE_CODE_SHELL_PREFIX` is used when `QODER_SHELL_PREFIX` is unset). Project `.qoder/.env` and `settings.json` `env` cannot set or override either variable |
 | `QODER_FORCE_ENCRYPTED_FILE_STORAGE` | When set to `true` (qodercli's encrypted credential storage mode), `zoder` refuses to read or write MCP OAuth credentials |
 | `QODER_AGENT_TEAMS` | Set to `1` to enable the `SendMessage` tool for subagents |

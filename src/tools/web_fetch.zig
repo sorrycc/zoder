@@ -14,7 +14,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const fetch = @import("../model/fetch.zig");
 const net_guard = @import("../model/net_guard.zig");
-const url_mod = @import("../mcp/url.zig");
+const web_url = @import("../base/web_url.zig");
 const Host = @import("Host.zig");
 const model_errors = @import("model_errors.zig");
 const spill = @import("spill.zig");
@@ -76,41 +76,36 @@ fn validate(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     if (util.trimSpace(url).len == 0) return "The 'url' parameter is required.";
     const prompt = json.str(call.input, "prompt");
     if (util.trimSpace(prompt).len == 0) return "The 'prompt' parameter is required.";
-    const uri = std.Uri.parse(url) catch
-        return std.fmt.allocPrint(call.arena, "Invalid URL: \"{s}\"", .{url}) catch "Invalid URL.";
-    if (uri.scheme.len == 0)
-        return std.fmt.allocPrint(call.arena, "Invalid URL: \"{s}\"", .{url}) catch "Invalid URL.";
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
-        const lower = std.ascii.allocLowerString(call.arena, uri.scheme) catch uri.scheme;
-        return std.fmt.allocPrint(call.arena, "Unsupported protocol: \"{s}:\". Only http and https are supported.", .{lower}) catch "Unsupported protocol.";
-    }
-    if (uri.host == null or uri.host.?.isEmpty())
-        return std.fmt.allocPrint(call.arena, "Invalid URL: \"{s}\"", .{url}) catch "Invalid URL.";
-    return null;
+    const parsed = web_url.parseDetailed(call.arena, url) catch return "Invalid URL.";
+    return switch (parsed) {
+        .ok => null,
+        .unsupported_scheme => |scheme| std.fmt.allocPrint(call.arena, "Unsupported protocol: \"{s}:\". Only http and https are supported.", .{scheme}) catch "Unsupported protocol.",
+        .invalid => std.fmt.allocPrint(call.arena, "Invalid URL: \"{s}\"", .{url}) catch "Invalid URL.",
+    };
 }
 
 fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.ValidationDetail) Allocator.Error!?[]const u8 {
     const a = call.arena;
     if (detail.issue != null) return model_errors.formatSchemaValidationError(a, "WebFetch", call.input, detail);
     const url = json.str(call.input, "url");
-    const parsed = std.Uri.parse(url) catch null;
-    const valid_url = if (parsed) |u| u.scheme.len > 0 and u.host != null and !u.host.?.isEmpty() else false;
-    if (!valid_url) {
-        var path_arr = json.emptyArray(a);
-        try json.push(&path_arr, .{ .string = "url" });
-        const issue = try json.object(a, .{
-            .code = "invalid_format",
-            .format = "url",
-            .path = path_arr,
-            .message = "Invalid URL",
-        });
-        return try model_errors.formatStructuredInputError(a, issue);
-    }
-    const scheme = try std.ascii.allocLowerString(a, parsed.?.scheme);
-    if (util.trimSpace(json.str(call.input, "prompt")).len > 0 and !std.mem.eql(u8, scheme, "http") and !std.mem.eql(u8, scheme, "https")) {
-        return try std.fmt.allocPrint(a, "Unsupported protocol {s}:", .{scheme});
-    }
-    return try model_errors.toolUseError(a, detail.message);
+    return switch (try web_url.parseDetailed(a, url)) {
+        .invalid => blk: {
+            var path_arr = json.emptyArray(a);
+            try json.push(&path_arr, .{ .string = "url" });
+            const issue = try json.object(a, .{
+                .code = "invalid_format",
+                .format = "url",
+                .path = path_arr,
+                .message = "Invalid URL",
+            });
+            break :blk try model_errors.formatStructuredInputError(a, issue);
+        },
+        .unsupported_scheme => |scheme| if (util.trimSpace(json.str(call.input, "prompt")).len > 0)
+            try std.fmt.allocPrint(a, "Unsupported protocol {s}:", .{scheme})
+        else
+            try model_errors.toolUseError(a, detail.message),
+        .ok => try model_errors.toolUseError(a, detail.message),
+    };
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
@@ -361,7 +356,7 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
         const now = util.monoMs(io);
         if (now >= overall_deadline) return .overall_timeout;
 
-        const at = try url_mod.parse(a, current_url) orelse
+        const at = try web_url.parse(a, current_url) orelse
             return .{ .failed = try std.fmt.allocPrint(a, "Invalid URL: {s}", .{current_url}) };
 
         const places = switch (try wf.resolveTarget(a, at)) {
@@ -404,7 +399,7 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
                 if (status == 301 or status == 302 or status == 303 or status == 307 or status == 308) {
                     const location = resp.head.get("location") orelse "";
                     if (util.trimSpace(location).len == 0) return .{ .failed = "Redirect missing Location header" };
-                    const next_url = try url_mod.resolve(a, current_url, util.trimSpace(location)) orelse
+                    const next_url = try web_url.resolve(a, current_url, util.trimSpace(location)) orelse
                         return .{ .failed = "Redirect target URL is not valid" };
                     if (next_url.len > max_url_length) return .{ .failed = "Redirect target URL is not valid" };
                     redirect_count += 1;
@@ -419,10 +414,11 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
                 }
 
                 if (!resp.head.ok()) {
+                    const now_ms = Io.Clock.real.now(io).toMilliseconds();
                     return .{ .http_error = .{
                         .status_code = status,
                         .code_text = statusText(status, resp.head.reason),
-                        .retry_after_s = parseRetryAfterSeconds(resp.head.get("retry-after")),
+                        .retry_after_s = parseRetryAfterSeconds(resp.head.get("retry-after"), now_ms),
                         .url = upgraded_url,
                     } };
                 }
@@ -454,7 +450,7 @@ fn fetchPage(wf: *WebFetch, a: Allocator, raw_url: []const u8, overall_deadline:
     }
 }
 
-fn resolveTarget(wf: *WebFetch, a: Allocator, at: url_mod.Parts) Allocator.Error!net_guard.PublicTarget {
+fn resolveTarget(wf: *WebFetch, a: Allocator, at: web_url.Parts) Allocator.Error!net_guard.PublicTarget {
     return net_guard.resolvePublicWith(wf.client, a, at.scheme, at.host, at.port, .{
         .allow_loopback = wf.allow_loopback,
         .allow_dns_fake_ip = true,
@@ -462,11 +458,12 @@ fn resolveTarget(wf: *WebFetch, a: Allocator, at: url_mod.Parts) Allocator.Error
     });
 }
 
-/// Validates URL length, absence of credentials, dotted host, and upgrades
-/// `http://` to `https://` (except loopback when `allow_loopback` is set).
+/// Validates URL length, absence of credentials, dotted host, normalizes
+/// spaces/non-ASCII/IDNA, and upgrades `http://` to `https://` (except loopback
+/// when `allow_loopback` is set).
 pub fn validateAndUpgradeUrl(a: Allocator, url: []const u8, allow_loopback: bool) Allocator.Error!?[]const u8 {
     if (url.len == 0 or url.len > max_url_length) return null;
-    const p = try url_mod.parse(a, url) orelse return null;
+    const p = try web_url.parse(a, url) orelse return null;
     const bare = p.hostName();
     if (std.mem.findScalar(u8, bare, '.') == null) {
         if (!(allow_loopback and net_guard.isLocalName(bare))) return null;
@@ -483,10 +480,10 @@ pub fn validateAndUpgradeUrl(a: Allocator, url: []const u8, allow_loopback: bool
     return try std.fmt.allocPrint(a, "{s}://{s}{s}{s}{s}", .{ scheme, p.host, port_part, p.path, p.query });
 }
 
-/// Same protocol, same port, no credentials, and same hostname ignoring `www.`.
+/// Same protocol, same port, no credentials, and same normalized hostname ignoring `www.`.
 pub fn isSameOriginRedirect(a: Allocator, from_url: []const u8, to_url: []const u8) Allocator.Error!bool {
-    const from_parts = try url_mod.parse(a, from_url) orelse return false;
-    const to_parts = try url_mod.parse(a, to_url) orelse return false;
+    const from_parts = try web_url.parse(a, from_url) orelse return false;
+    const to_parts = try web_url.parse(a, to_url) orelse return false;
     if (!std.mem.eql(u8, from_parts.scheme, to_parts.scheme)) return false;
     if (from_parts.port != to_parts.port) return false;
     const h1 = stripWww(from_parts.host);
@@ -498,11 +495,27 @@ fn stripWww(host: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, host, "www.")) host[4..] else host;
 }
 
-fn parseRetryAfterSeconds(raw: ?[]const u8) ?u64 {
+/// Parses delta-seconds or an RFC 9110 HTTP-date from `Retry-After` into whole
+/// seconds relative to `now_ms`, matching QC `utils/retry-after.ts`.
+pub fn parseRetryAfterSeconds(raw: ?[]const u8, now_ms: i64) ?u64 {
     const text = util.trimSpace(raw orelse return null);
     if (text.len == 0) return null;
-    const secs = std.fmt.parseInt(u64, text, 10) catch return null;
-    return if (secs > 0) secs else null;
+    var all_digits = true;
+    for (text) |ch| {
+        if (!std.ascii.isDigit(ch)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        const secs = std.fmt.parseInt(u64, text, 10) catch return null;
+        _ = std.math.mul(u64, secs, 1000) catch return null;
+        return secs;
+    }
+    const retry_at_ms = time.parseHttpDate(text) orelse return null;
+    if (retry_at_ms <= now_ms) return 0;
+    const diff_ms: u64 = @intCast(retry_at_ms - now_ms);
+    return (diff_ms + 999) / 1000;
 }
 
 fn redirectStatusText(code: u16) []const u8 {
@@ -993,7 +1006,7 @@ test "web_fetch: fake-IP literals, non-public DNS names, DNS error hints, and re
         var dns: FakeWebFetchDns = .{ .ips = &.{"198.18.12.6"} };
         strict.wf.resolver = dns.resolver();
 
-        const target = try strict.wf.resolveTarget(a, (try url_mod.parse(a, "https://example.com/")).?);
+        const target = try strict.wf.resolveTarget(a, (try web_url.parse(a, "https://example.com/")).?);
         try testing.expectEqual(@as(usize, 1), dns.calls);
         try testing.expect(target == .places and target.places.len == 1);
         try testing.expectEqualStrings("198.18.12.6", target.places[0].?);
@@ -1075,5 +1088,126 @@ test "web_fetch: fake-IP literals, non-public DNS names, DNS error hints, and re
             try testing.expect(std.mem.find(u8, res.content.string, hop_ip) != null);
             try testing.expect(std.mem.find(u8, res.content.string, "HTTPS_PROXY") != null);
         }
+    }
+}
+
+test "web_fetch: URL normalization, look-alike blocking, 303 redirects, and Retry-After dates" {
+    // 1. URL normalization, punycode, same-origin vs homograph redirects, and Retry-After parsing.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        try testing.expectEqualStrings(
+            "https://xn--r8jz45g.jp/%E8%B7%AF%E5%BE%84%20a?q=%E6%B5%8B%E8%AF%95%201",
+            (try validateAndUpgradeUrl(a, "http://例え.jp/路径 a?q=测试 1", false)).?,
+        );
+        try testing.expectEqualStrings(
+            "https://xn--mller-kva.de/a%20b",
+            (try validateAndUpgradeUrl(a, "https://MÜLLER.de/a b", false)).?,
+        );
+        try testing.expectEqualStrings(
+            "https://example.com/a%20b/%20c",
+            (try validateAndUpgradeUrl(a, "https://example.com/a b/%20c", false)).?,
+        );
+        // Same-origin matches Unicode <-> punycode (with/without www.); Cyrillic homograph is cross-origin.
+        try testing.expect(try isSameOriginRedirect(a, "https://例え.jp/a", "https://www.xn--r8jz45g.jp/b"));
+        try testing.expect(try isSameOriginRedirect(a, "https://MÜLLER.de/a", "https://xn--mller-kva.de/b"));
+        try testing.expect(!try isSameOriginRedirect(a, "https://example.com/a", "https://\u{0435}xample.com/b"));
+
+        // Retry-After delta-seconds and HTTP-dates.
+        const now_ms: i64 = 1_700_000_000_000; // Tue, 14 Nov 2023 22:13:20 GMT
+        try testing.expectEqual(@as(?u64, 30), parseRetryAfterSeconds("30", now_ms));
+        try testing.expectEqual(@as(?u64, 0), parseRetryAfterSeconds("0", now_ms));
+        try testing.expectEqual(@as(?u64, 45), parseRetryAfterSeconds("Tue, 14 Nov 2023 22:14:05 GMT", now_ms));
+        try testing.expectEqual(@as(?u64, 45), parseRetryAfterSeconds("Tuesday, 14-Nov-23 22:14:05 GMT", now_ms));
+        try testing.expectEqual(@as(?u64, 45), parseRetryAfterSeconds("Tue Nov 14 22:14:05 2023", now_ms));
+        // Ceiling rounding when now_ms has sub-second remainder.
+        try testing.expectEqual(@as(?u64, 1), parseRetryAfterSeconds("Tue, 14 Nov 2023 22:13:21 GMT", now_ms + 1));
+        // Past date clamps to 0; invalid values return null.
+        try testing.expectEqual(@as(?u64, 0), parseRetryAfterSeconds("Wed, 21 Oct 2015 07:28:00 GMT", now_ms));
+        try testing.expectEqual(@as(?u64, null), parseRetryAfterSeconds("not-a-date", now_ms));
+        try testing.expectEqual(@as(?u64, null), parseRetryAfterSeconds("-5", now_ms));
+    }
+
+    // 2. Look-alike and mixed-form private/loopback/reserved hosts stay blocked before DNS and proxy.
+    {
+        const strict = try Harness.init(false);
+        defer strict.deinit();
+        var dns: FakeWebFetchDns = .{ .ips = &.{"93.184.216.34"} };
+        strict.wf.resolver = dns.resolver();
+        const never: c.Cancel = .{};
+
+        for ([_][]const u8{
+            "https://127\u{3002}0\u{3002}0\u{3002}1/",
+            "https://\u{FF11}\u{FF12}\u{FF17}.\u{FF10}.\u{FF10}.\u{FF11}/",
+            "https://%31%32%37.0.0.1/",
+            "https://\u{FF11}\u{FF19}\u{FF18}.\u{FF11}\u{FF18}.\u{FF10}.\u{FF11}/",
+            "https://\u{FF11}\u{FF10}.\u{FF10}.\u{FF10}.\u{FF11}/",
+            "https://localhost\u{3002}/",
+            "https://\u{24DB}\u{24DE}\u{24D2}\u{24D0}\u{24DB}\u{24D7}\u{24DE}\u{24E2}\u{24E3}\u{3002}/",
+            "https://local\u{00AD}host\u{3002}/",
+            "https://%6c%6f%63%61%6c%68%6f%73%74./",
+        }) |u| {
+            const res = try strict.call(u, "read", &never);
+            try testing.expect(res.is_error);
+            try testing.expect(std.mem.find(u8, res.content.string, "blocked") != null);
+        }
+        try testing.expectEqual(@as(usize, 0), dns.calls);
+    }
+
+    // 3. End-to-end: spaces & UTF-8 sent percent-encoded, 303 same-origin & cross-origin,
+    // redirect to look-alike private host blocked, and HTTP-date Retry-After hint emitted.
+    {
+        const h = try Harness.init(true);
+        defer h.deinit();
+        const a = h.arena.allocator();
+        const never: c.Cancel = .{};
+
+        var srv: fetch.TestServer = try .init(h.threaded.io(), &.{
+            "HTTP/1.1 303 See Other\r\nLocation: /final page?q=测试\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 303 See Other\r\nLocation: https://例え.jp/路径\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Thu, 31 Dec 2099 23:59:59 GMT\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: http://\u{FF11}\u{FF10}.\u{FF10}.\u{FF10}.\u{FF11}/secret\r\nContent-Length: 0\r\n\r\n",
+        });
+        defer srv.deinit();
+        try srv.start();
+
+        // Same-origin 303 with spaces and UTF-8 in both original URL and Location.
+        const url_a = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/hello world?k=文档", .{srv.port()});
+        const r1 = try h.call(url_a, "read", &never);
+        try testing.expect(!r1.is_error);
+        try testing.expect(std.mem.find(u8, r1.content.string, "ok") != null);
+        try testing.expect(std.mem.find(u8, srv.seen.items, "GET /hello%20world?k=%E6%96%87%E6%A1%A3 HTTP/1.1") != null);
+        try testing.expect(std.mem.find(u8, srv.seen.items, "GET /final%20page?q=%E6%B5%8B%E8%AF%95 HTTP/1.1") != null);
+
+        // Cross-origin 303 to Unicode host reports normalized punycode redirect URL.
+        const url_b = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/cross-303", .{srv.port()});
+        const r2 = try h.call(url_b, "read", &never);
+        try testing.expect(!r2.is_error);
+        try testing.expect(std.mem.find(u8, r2.content.string, "REDIRECT DETECTED") != null);
+        try testing.expect(std.mem.find(u8, r2.content.string, "303 See Other") != null);
+        try testing.expect(std.mem.find(u8, r2.content.string, "https://xn--r8jz45g.jp/%E8%B7%AF%E5%BE%84") != null);
+
+        // Future HTTP-date Retry-After produces a positive retry hint.
+        const url_c = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/rate-future", .{srv.port()});
+        const r3 = try h.call(url_c, "read", &never);
+        try testing.expect(!r3.is_error);
+        try testing.expect(std.mem.find(u8, r3.content.string, "The server asked to retry after ") != null);
+        try testing.expect(std.mem.find(u8, r3.content.string, "retry after 0 seconds") == null);
+
+        // Past HTTP-date Retry-After clamps to 0 seconds.
+        const url_d = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/rate-past", .{srv.port()});
+        const r4 = try h.call(url_d, "read", &never);
+        try testing.expect(!r4.is_error);
+        try testing.expect(std.mem.find(u8, r4.content.string, "The server asked to retry after 0 seconds.") != null);
+
+        // Cross-origin redirect to fullwidth private IP normalizes host to 10.0.0.1 (not bypassed).
+        const url_e = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-priv", .{srv.port()});
+        const r5 = try h.call(url_e, "read", &never);
+        try testing.expect(!r5.is_error);
+        try testing.expect(std.mem.find(u8, r5.content.string, "http://10.0.0.1/secret") != null);
     }
 }
