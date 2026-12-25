@@ -222,6 +222,11 @@ pub const workflow_args = @import("workflow/args.zig");
 pub const workflow_notification = @import("workflow/notification.zig");
 pub const workflow_structured_output = @import("workflow/structured_output.zig");
 pub const workflow_agent_adapter = @import("workflow/agent_adapter.zig");
+pub const workflow_builtins = @import("workflow/builtins.zig");
+pub const workflow_cache = @import("workflow/cache.zig");
+pub const workflow_registry = @import("workflow/registry.zig");
+pub const workflow_skills = @import("workflow/skills.zig");
+pub const workflow_ultracode = @import("workflow/ultracode.zig");
 pub const workflow_tool = @import("workflow/tool.zig");
 
 test {

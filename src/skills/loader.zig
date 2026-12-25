@@ -7,6 +7,7 @@ const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const providers = @import("../config/providers.zig");
 const frontmatter = @import("frontmatter.zig");
+const workflow_registry = @import("../workflow/registry.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -18,7 +19,7 @@ const max_file_bytes = 1 << 20;
 
 pub const Source = enum { builtin, project, user };
 
-pub const DynamicKind = enum { loop };
+pub const DynamicKind = enum { loop, workflow_authoring, workflow };
 
 pub const Skill = struct {
     /// Of its directory; what everybody calls it.
@@ -51,6 +52,8 @@ pub const Skill = struct {
     source: Source,
     /// Programmatic built-in skill whose body is generated per invocation.
     dynamic: ?DynamicKind = null,
+    /// Backing workflow metadata when `dynamic == .workflow`.
+    workflow: ?workflow_registry.Entry = null,
 };
 
 pub const Scan = struct {

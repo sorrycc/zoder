@@ -372,10 +372,10 @@ async function tools() {
   Object.assign(monitorPrint, monitorTool(monitorPrint));
   const taskStop = findTool(sent, 'TaskStop', 'default');
   Object.assign(taskStop, taskStopTool(taskStop));
-  // Use the full authoring reference until part D adds the workflow-authoring skill.
+  // Default `Workflow` uses the short description (pointing at `workflow-authoring`);
+  // `Workflow full` carries the inline authoring reference when that skill is unavailable.
   const workflowFull = findTool(workflowOnly, 'Workflow', 'workflowOnly');
-  const workflowSent = findTool(sent, 'Workflow', 'default');
-  Object.assign(workflowSent, workflowFull);
+  sent.push({ ...workflowFull, name: 'Workflow full' });
   const monitorStream = findTool(streamSent, 'Monitor', 'stream');
   sent.push(monitorTool(monitorStream, 'Monitor stream'));
   sent.push(sendMessage(findTool(teamSent, 'SendMessage', 'team')));
@@ -668,6 +668,7 @@ async function tools() {
     'WebFetch',
     'WebFetch lean',
     'Workflow',
+    'Workflow full',
     'Write',
     'Write lean',
   ];
@@ -1126,6 +1127,29 @@ function builtinSkills() {
   }
 }
 
+// ---- built-in workflows & authoring reference ---------------------------------
+
+async function builtinWorkflows() {
+  const builtins = await import(join(qcDir, 'packages/core/src/workflows/workflow-builtins.ts'));
+  const prompts = await import(join(qcDir, 'packages/core/src/workflows/workflow-prompts.ts'));
+  const prevModel = process.env.QODER_SUBAGENT_MODEL;
+  delete process.env.QODER_SUBAGENT_MODEL;
+  try {
+    const script: string = builtins.DEEP_RESEARCH_WORKFLOW_SCRIPT;
+    if (!script || !script.includes('name: "deep-research"')) {
+      throw new Error('builtinWorkflows: unexpected DEEP_RESEARCH_WORKFLOW_SCRIPT');
+    }
+    const authoringRef: string = prompts.getWorkflowAuthoringReference();
+    if (!authoringRef || !authoringRef.startsWith('# Workflow authoring reference')) {
+      throw new Error('builtinWorkflows: unexpected workflow authoring reference');
+    }
+    save('workflow/builtin/deep-research.js', script);
+    save('workflow/builtin/authoring-reference.md', authoringRef);
+  } finally {
+    if (prevModel !== undefined) process.env.QODER_SUBAGENT_MODEL = prevModel;
+  }
+}
+
 // ---- built-in agents ----------------------------------------------------------
 
 /** The prompts depend on which of these tools an agent has: bit 0 is the first. */
@@ -1303,7 +1327,7 @@ process.stdout.write(JSON.stringify({ defs, root }) + '\\n');
   save('config/settings_schema.json', proc.stdout.toString());
 }
 
-for (const dir of ['config', 'tools/search', 'permission/shell', 'skills/builtin']) mkdirSync(join(src, dir), { recursive: true });
-const parts = { fileTypes, unicodeRanges, unicodeNfc, unicodeIdna, tools, readOnlyFlags, compactPrompt, builtinSkills, builtinAgents, settingsSchema };
+for (const dir of ['config', 'tools/search', 'permission/shell', 'skills/builtin', 'workflow/builtin']) mkdirSync(join(src, dir), { recursive: true });
+const parts = { fileTypes, unicodeRanges, unicodeNfc, unicodeIdna, tools, readOnlyFlags, compactPrompt, builtinSkills, builtinWorkflows, builtinAgents, settingsSchema };
 for (const [name, make] of Object.entries(parts)) if (process.argv.length < 3 || process.argv.includes(name)) await make();
 process.exit(0);

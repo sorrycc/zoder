@@ -6,6 +6,7 @@ const std = @import("std");
 const util = @import("../base/util.zig");
 const Catalog = @import("Catalog.zig");
 const loop_skill = @import("loop.zig");
+const workflow_builtins = @import("../workflow/builtins.zig");
 const Skill = Catalog.Skill;
 const Allocator = std.mem.Allocator;
 
@@ -19,7 +20,7 @@ const missing = [_][]const u8{
     "about",       "release-notes", "agents",  "btw",        "branch",       "subtask",        "clear", "new",      "commands", "copy",   "corgi",
     "editor",      "effort",        "export",  "help",       "shortcuts",    "hooks",          "diff",  "insights", "init",     "mcp",    "memory",
     "model",       "marketplace",   "plugins", "crontab",    "profile",      "quit",           "rewind", "continue", "rename",  "resume",
-    "permissions", "usage",         "status",  "add-dir",    "context",      "theme",          "tools", "skills",   "settings", "tasks",  "workflows",
+    "permissions", "usage",         "status",  "add-dir",    "context",      "theme",          "tools", "skills",   "settings", "tasks",  "workflows", "workflow-tasks",
     "vim",         "auth",          "logout",  "statusline", "output-style", "context-window",
 };
 
@@ -54,6 +55,12 @@ pub fn parse(a: Allocator, io: std.Io, catalog: *const Catalog, prompt: []const 
     for (skills) |x| if (std.mem.eql(u8, x.name, name)) return .{ .skill = .{ .skill = x, .args = args } };
     if (!catalog.scheduling_enabled and std.mem.eql(u8, name, loop_skill.skill_name) and catalog.get(loop_skill.skill_name) == null) {
         return .{ .rejected = loop_skill.plain_print_refusal };
+    }
+    if (catalog.deep_research_wanted and !catalog.web_search_available and
+        std.mem.eql(u8, name, workflow_builtins.deep_research_name) and
+        catalog.get(workflow_builtins.deep_research_name) == null)
+    {
+        return .{ .rejected = workflow_builtins.deep_research_no_websearch_msg };
     }
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "_-:", ch) == null) return .none;
     for (missing) |s| if (std.mem.eql(u8, s, name)) return .{ .rejected = try std.fmt.allocPrint(a, "/{s} is not supported by headless qodercli", .{name}) };
@@ -128,8 +135,11 @@ test "skills slash" {
     const x = (try parse(a, io, catalog, "/skill-creator make\nit")).skill;
     try testing.expectEqualStrings("make\nit", x.args);
     try testing.expectEqualStrings("/clear is not supported by headless qodercli", (try parse(a, io, catalog, "/clear")).rejected);
+    try testing.expectEqualStrings("/workflows is not supported by headless qodercli", (try parse(a, io, catalog, "/workflows")).rejected);
+    try testing.expectEqualStrings("/workflow-tasks is not supported by headless qodercli", (try parse(a, io, catalog, "/workflow-tasks")).rejected);
+    try testing.expectEqualStrings(workflow_builtins.deep_research_no_websearch_msg, (try parse(a, io, catalog, "/deep-research ai")).rejected);
     const text = (try parse(a, io, catalog, "/skil-creator x")).unknown;
-    try testing.expect(std.mem.find(u8, text, "The closest available command is /skill-creator. Ask the user before running it. Slash commands available in this session: /agent-creator, /hook-config, /skill-creator, and 2 more. Treat") != null);
+    try testing.expect(std.mem.find(u8, text, "The closest available command is /skill-creator. Ask the user before running it. Slash commands available in this session: /agent-creator, /hook-config, /skill-creator, /workflow-authoring, and 2 more. Treat") != null);
     try testing.expectEqualStrings("<command-message>a</command-message>\n<command-name>/a</command-name>\n<command-args>b</command-args>", try metadata(a, "a", "b"));
     const mp = (try parse(a, io, catalog, "/mcp__t__hi --x=\"1 2\"")).mcp_prompt;
     try testing.expectEqualStrings("mcp__t__hi", mp.name);

@@ -38,12 +38,15 @@ pub const WorktreeState = struct {
 };
 
 pub const PlanEvent = c.PlanAttachmentEvent;
+pub const UltraEffortEvent = c.UltraEffortAttachmentEvent;
 
 pub const Loaded = struct {
     /// Oldest first; each is the parent of the next.
     entries: []const c.Entry = &.{},
     /// Non-forked QC plan attachments along the active chain, oldest first.
     plan_events: []const PlanEvent = &.{},
+    /// Non-forked QC ultra_effort attachments along the active chain, oldest first.
+    ultra_effort_events: []const UltraEffortEvent = &.{},
     /// Of the last `runtime-config` record.
     model: ?[]const u8 = null,
     /// Of the last `custom-title` record.
@@ -186,23 +189,36 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     std.mem.reverse(transcript.Record, chain.items);
     std.mem.reverse(transcript.Record, full_chain.items);
     var plan_events: std.ArrayList(PlanEvent) = .empty;
+    var ultra_effort_events: std.ArrayList(UltraEffortEvent) = .empty;
     var last_entry_uuid: ?c.Uuid = null;
     for (full_chain.items) |r| {
         if (!r.link) {
             last_entry_uuid = r.uuid;
-        } else if (!r.forked) if (r.plan_attachment) |att| {
-            try plan_events.append(a, .{
-                .kind = switch (att.kind) {
-                    .exit => .exit,
-                    .active => .active,
-                    .reentry => .reentry,
-                },
-                .plan_file_path = att.plan_file_path,
-                .after_uuid = last_entry_uuid,
-            });
-        };
+        } else if (!r.forked) {
+            if (r.plan_attachment) |att| {
+                try plan_events.append(a, .{
+                    .kind = switch (att.kind) {
+                        .exit => .exit,
+                        .active => .active,
+                        .reentry => .reentry,
+                    },
+                    .plan_file_path = att.plan_file_path,
+                    .after_uuid = last_entry_uuid,
+                });
+            }
+            if (r.ultra_effort_attachment) |ue| {
+                try ultra_effort_events.append(a, .{
+                    .kind = switch (ue) {
+                        .enter => .enter,
+                        .exit => .exit,
+                    },
+                    .after_uuid = last_entry_uuid,
+                });
+            }
+        }
     }
     out.plan_events = plan_events.items;
+    out.ultra_effort_events = ultra_effort_events.items;
     out.entries = try join(a, try withSiblings(a, records.items, chain.items, &seen));
     if (out.broken_chain and out.entries.len > 0 and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
     if (out.recovery.strip_images_through) |through| {

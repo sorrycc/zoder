@@ -10,10 +10,10 @@ qodercli's source is available in [Qwen Code](https://github.com/QwenLM/qwen-cod
 ## Features
 
 - Agent loop, configuration, four model protocols (`openai`, `openai-responses`, `anthropic`, `gemini`), and all output formats
-- Built-in file, search, shell, web, task, goal, scheduling, skill, subagent, worktree (`EnterWorktree`/`ExitWorktree`), and plan-mode tools
+- Built-in file, search, shell, web, task, goal, scheduling, skill, subagent, workflow (`Workflow`), worktree (`EnterWorktree`/`ExitWorktree`), and plan-mode tools
 - Permission rules and modes, including `plan` mode
 - Saved sessions shared with qodercli and context compaction
-- Agent SDK control protocol, MCP servers with OAuth, hooks, skills, instruction files, output styles, and subagents (background runs and git worktrees)
+- Agent SDK control protocol, MCP servers with OAuth, hooks, skills, named workflows, instruction files, output styles, and subagents (background runs and git worktrees)
 
 Flags that require unimplemented features fail with a message.
 
@@ -90,7 +90,7 @@ Measured from a `zig build -Doptimize=small` release build on an Apple silicon M
 
 ## Documentation
 
-- [docs/usage.md](docs/usage.md): CLI options, plan mode, data directories, environment variables, PDF and images, MCP and OAuth, hooks, skills, instruction files, output styles, subagents, worktrees, and SDK details
+- [docs/usage.md](docs/usage.md): CLI options, plan mode, data directories, environment variables, PDF and images, MCP and OAuth, hooks, skills, workflows, instruction files, output styles, subagents, worktrees, and SDK details
 - [docs/development.md](docs/development.md): build and test commands, parity suite, test environment variables, and source layout
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): code taken from other projects
 

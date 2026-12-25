@@ -1,8 +1,8 @@
 # Usage reference
 
 This document covers CLI options, permissions, shared data directories,
-environment variables, media handling, MCP servers, hooks, skills, instruction
-files, subagents, worktrees, and Agent SDK integration.
+environment variables, media handling, MCP servers, hooks, skills, workflows,
+instruction files, subagents, worktrees, and Agent SDK integration.
 
 ## CLI examples and tools
 
@@ -188,11 +188,109 @@ blocking events instead of letting guarded calls through.
 ## Skills
 
 Skills are loaded from `SKILL.md` files in `.qoder/skills`, matching qodercli.
-Built-in skills include `agent-creator`, `skill-creator`, `hook-config`, and
-(in `--input-format stream-json` and Agent SDK sessions) `loop`.
+Built-in skills include `agent-creator`, `skill-creator`, `hook-config`,
+`workflow-authoring` (when workflows are enabled), and (in `--input-format
+stream-json` and Agent SDK sessions) `loop`.
 
 A skill with `context: fork` runs in an agent of its own, and only its answer
 comes back. When you start it with `/name`, that answer is the result.
+
+## Workflows
+
+The `Workflow` tool runs plain JavaScript orchestration scripts in an embedded
+QuickJS runtime (`agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`,
+`workflow()`, `args`, `budget`). Workflows always run in the background and
+deliver a `<task-notification>` when they finish.
+
+### Example workflow
+
+Save a named workflow in `.qoder/workflows/audit.js` (project) or
+`~/.qoder/workflows/audit.js` (user):
+
+```js
+export const meta = {
+  name: "audit",
+  description: "Inspect a directory and summarize findings",
+  phases: [{ title: "Scan" }],
+  inputSchema: {
+    type: "object",
+    required: ["target"],
+    properties: {
+      target: { type: "string", description: "Directory to inspect" },
+    },
+  },
+};
+
+phase("Scan");
+const summary = await agent(`Inspect ${args.target} and list any issues.`, {
+  label: "scan",
+  phase: "Scan",
+});
+return { target: args.target, summary };
+```
+
+`export const meta = { ... }` must be the first statement and a pure literal
+(no variables, calls, or template interpolation). Scripts are plain JavaScript,
+not TypeScript.
+
+### Where workflow files live and precedence
+
+Named workflows are discovered from:
+
+1. Project: `<project>/.qoder/workflows/` (`*.js`, or `<dir>/workflow.js` then `<dir>/index.js`)
+2. User: `~/.qoder/workflows/` (`$QODER_CONFIG_DIR/workflows/` when overridden)
+
+Dot-prefixed entries are ignored. Higher-priority sources win (project overrides
+user, and `workflow.js` overrides `index.js` inside a directory); `--setting-sources`
+controls whether `project` and `user` directories are read. In the skill/command
+catalog, file-based skills (`SKILL.md` / `commands/`) take precedence over a
+same-named workflow.
+
+Invoke a named workflow in any of four ways:
+
+- Slash command: `zoder -p '/audit {"target":"src"}' -m my/some-model --yolo`
+- `Skill` tool: `Skill({ skill: "audit", args: "{\"target\":\"src\"}" })`
+- `Workflow` tool: `Workflow({ name: "audit", args: { target: "src" } })`
+- Inside another workflow script: `await workflow("audit", { target: "src" })`
+
+When `meta.inputSchema` is declared, `Workflow` validates `args` before launch
+(parsing a JSON-encoded object/array string automatically and defaulting omitted
+args to `{}`). The built-in `workflow-authoring` skill provides the full script
+reference on demand so the `Workflow` tool description stays short whenever that
+skill is available. The built-in `deep-research` workflow requires `WebSearch`
+and is withheld unless `WebSearch` is available to the session. `/workflows`
+requires a terminal UI and is rejected in headless mode.
+
+### Resuming
+
+Every workflow run writes its script, `manifest.json`, `journal.jsonl`,
+`output.json`, and `snapshot.json` under
+`<project>/.qoder/sessions/<sessionId>/workflows/`. Completed `agent()` calls
+are flushed to `journal.jsonl` immediately. To resume after stopping or editing
+the script, call `Workflow({ scriptPath, resumeFromRunId })` (or
+`Workflow({ resumeFromRunId })` to reuse the saved script and args): unchanged
+`agent()` calls replay from the journal immediately, and new or edited calls run
+live. `Date.now()`, argless `new Date()`, and `Math.random()` throw inside
+scripts so journal keys stay deterministic.
+
+### Ultracode
+
+Pass `--reasoning-effort ultracode` or set `"ultracode": true` in settings to
+enable standing ultracode reminders on models that support `xhigh` reasoning
+effort (when `Workflow` is available and no explicit ordinary effort or stored
+model effort overrides `settings.ultracode`).
+
+### Limits and turning workflows off
+
+- Script size: 512 KiB maximum; synchronous JS slice timeout: 2,000 ms
+- Child `workflow()` nesting: 1 level deep (a child cannot call `workflow()`)
+- Concurrency: `min(16, max(2, cpus - 2))` agents per workflow, 1,000 total
+  agents per run, and 4,096 items per `parallel()`/`pipeline()` call
+- Single-shot `-p` idle wait ceiling: 10 minutes by default
+  (`QODERCLI_PRINT_BG_WAIT_CEILING_MS`, `0` waits indefinitely)
+- Turn workflows off with `QODER_FEATURE_WORKFLOWS_DISABLE=1` (removes the
+  `Workflow` tool, `workflow-authoring`, and named workflow commands), or hide
+  only the tool with `--disallowed-tools Workflow` / `tools.exclude`.
 
 ## Instruction files and output styles
 

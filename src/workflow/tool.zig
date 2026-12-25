@@ -12,7 +12,7 @@ const ToolHost = @import("../tools/Host.zig");
 const model_errors = @import("../tools/model_errors.zig");
 const schema_validator = @import("../tools/schema.zig");
 const subagent = @import("../agent/subagent.zig");
-const agent_model = @import("../agent/model.zig");
+const SkillCatalog = @import("../skills/Catalog.zig");
 const Engine = @import("engine.zig");
 const types = @import("types.zig");
 const parser = @import("parser.zig");
@@ -22,6 +22,9 @@ const journal_mod = @import("journal.zig");
 const args_mod = @import("args.zig");
 const notification = @import("notification.zig");
 const agent_adapter = @import("agent_adapter.zig");
+const builtins = @import("builtins.zig");
+const cache_mod = @import("cache.zig");
+const registry_mod = @import("registry.zig");
 const Allocator = std.mem.Allocator;
 
 pub const tool_name = "Workflow";
@@ -56,11 +59,18 @@ pub const Host = struct {
     tasks: *Tasks,
     env: *const std.process.Environ.Map,
     config_dir_name: []const u8,
+    user_root: []const u8 = "",
+    allow_project_workflows: bool = true,
+    allow_user_workflows: bool = true,
+    web_search_available: bool = false,
+    skills: ?*const SkillCatalog = null,
+    cache: ?*cache_mod.Cache = null,
     transcript_path: ?[]const u8 = null,
     warn: struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void },
     /// Optional test override for workflow stall timeout (under ZODER_TEST_TOOLS=1).
     test_stall_ms: ?u64 = null,
-    spec_base: []const u8 = "",
+    spec_short: []const u8 = "",
+    spec_full: []const u8 = "",
     active: std.ArrayList(*Execution) = .empty,
 
     pub fn deinit(self: *Host) void {
@@ -76,14 +86,34 @@ pub const Host = struct {
     }
 
     pub fn tool(self: *Host, arena: Allocator) Allocator.Error!c.Tool {
-        const spec = try ToolHost.spec(arena, tool_name);
-        self.spec_base = spec.description;
+        const short_spec = try ToolHost.spec(arena, tool_name);
+        const full_spec = try ToolHost.spec(arena, "Workflow full");
+        self.spec_short = short_spec.description;
+        self.spec_full = full_spec.description;
         return .{
             .ptr = self,
-            .spec = spec,
+            .spec = short_spec,
             .vtable = &vtable,
             .max_result_chars = max_result_chars,
         };
+    }
+
+    fn registryOptions(self: *const Host, project_root: []const u8, scope_tools: *const c.ToolView) registry_mod.Options {
+        return .{
+            .project_root = project_root,
+            .config_dir_name = self.config_dir_name,
+            .user_root = self.user_root,
+            .allow_project = self.allow_project_workflows,
+            .allow_user = self.allow_user_workflows,
+            .web_search_available = self.web_search_available or scope_tools.contains("WebSearch"),
+            .cache = self.cache,
+        };
+    }
+
+    fn authoringAvailable(self: *const Host, view: *const c.ToolView) bool {
+        if (!isEnabled(self.env)) return false;
+        const cat = self.skills orelse return false;
+        return cat.isWorkflowAuthoringAvailable(view.contains("Skill"));
     }
 
     fn warnText(self: *Host, comptime fmt: []const u8, args: anytype) void {
@@ -106,25 +136,12 @@ fn of(ptr: *anyopaque) *Host {
     return @ptrCast(@alignCast(ptr));
 }
 
-fn describe(ptr: *anyopaque, a: Allocator, _: *const c.ToolView) Allocator.Error![]const u8 {
+fn describe(ptr: *anyopaque, a: Allocator, view: *const c.ToolView) Allocator.Error![]const u8 {
     const h = of(ptr);
-    const forced = util.trimSpace(util.getenv(h.env, agent_model.env_name));
-    if (forced.len == 0 or std.mem.eql(u8, forced, "inherit")) {
-        return h.spec_base;
+    if (h.authoringAvailable(view)) {
+        return h.spec_short;
     }
-    // Match QC `getWorkflowAuthoringReference()` when QODER_SUBAGENT_MODEL is forced.
-    var out = h.spec_base;
-    const removals = [_][]const u8{
-        " Add `model` to a phase entry when that phase uses a specific model override.",
-        " model?: string,",
-        " opts.model overrides the model for this agent call. Default to omitting it — the agent inherits the main-loop model (the resolved session model), which is almost always correct. Only set it when you're highly confident a different tier fits the task; when unsure, omit.",
-    };
-    for (removals) |rem| {
-        if (std.mem.find(u8, out, rem)) |pos| {
-            out = try std.mem.concat(a, u8, &.{ out[0..pos], out[pos + rem.len ..] });
-        }
-    }
-    return out;
+    return builtins.stripForcedSubagentModel(a, h.spec_full, h.env);
 }
 
 fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
@@ -190,9 +207,20 @@ fn formatValidationError(_: *anyopaque, call: *const c.ToolCall, detail: c.Valid
 }
 
 fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
-    const name = json.str(call.input, "name");
+    // Match `executeLaunch` precedence (`scriptPath > script > name`) so an
+    // allow rule for `name` can never authorize an overriding `scriptPath` or
+    // inline `script`.
     const script_path = json.str(call.input, "scriptPath");
-    const content: ?[]const u8 = if (name.len > 0) name else if (script_path.len > 0) script_path else null;
+    const script = json.str(call.input, "script");
+    const name = json.str(call.input, "name");
+    const content: ?[]const u8 = if (script_path.len > 0)
+        script_path
+    else if (script.len > 0)
+        null
+    else if (name.len > 0)
+        name
+    else
+        null;
     if (content) |ct| {
         const ask_msg = std.fmt.allocPrint(call.arena, "Run workflow {s}?", .{ct}) catch "Run this workflow?";
         return .{
@@ -286,14 +314,16 @@ fn executeLaunch(h: *Host, call: *c.ToolCall) Allocator.Error!c.ToolResult {
         resolved_script = raw_script;
         resolved_source = .@"inline";
     } else if (raw_name.len > 0) {
-        const msg = try std.fmt.allocPrint(
-            a,
-            "Named workflows (name: \"{s}\") are not supported yet; pass `script` or `scriptPath` instead.",
-            .{raw_name},
-        );
-        return ToolHost.failure(a, msg, false);
+        switch (try registry_mod.resolve(h.rt.gpa, a, io, h.registryOptions(artifact_root, call.scope.tools), raw_name)) {
+            .ok => |r| {
+                resolved_script = r.script;
+                resolved_path = r.script_path;
+                resolved_source = r.source.toScriptSource();
+            },
+            .err => |msg| return ToolHost.failure(a, msg, true),
+        }
     } else {
-        return ToolHost.failure(a, missing_source_msg, false);
+        return ToolHost.failure(a, missing_source_msg, true);
     }
 
     const parsed = switch (try parser.parseWorkflowScript(h.rt.gpa, a, resolved_script, .{
@@ -302,7 +332,13 @@ fn executeLaunch(h: *Host, call: *c.ToolCall) Allocator.Error!c.ToolResult {
         .io = io,
     })) {
         .ok => |p| p,
-        .err => |msg| return ToolHost.failure(a, msg, false),
+        .err => |msg| {
+            const out_msg = if (raw_name.len == 0 and (raw_script.len > 0 or raw_script_path.len > 0) and h.authoringAvailable(call.scope.tools))
+                try std.fmt.allocPrint(a, "{s}{s}", .{ msg, builtins.authoring_parse_error_hint })
+            else
+                msg;
+            return ToolHost.failure(a, out_msg, true);
+        },
     };
 
     const run_id: []const u8 = if (resume_id) |rid| rid else try newPrefixedId(a, io, "wf_");
@@ -330,7 +366,7 @@ fn executeLaunch(h: *Host, call: *c.ToolCall) Allocator.Error!c.ToolResult {
         wf_args = json.emptyObject();
     }
     if (try args_mod.validateWorkflowArgs(a, parsed.meta.name, parsed.meta.input_schema, &wf_args)) |arg_err| {
-        return ToolHost.failure(a, arg_err, false);
+        return ToolHost.failure(a, arg_err, true);
     }
 
     if (call.cancel.requested()) {
@@ -776,8 +812,34 @@ const Execution = struct {
             return;
         }
         if (request.name) |n| {
-            const msg = std.fmt.allocPrint(a, "Named child workflow \"{s}\" is not supported yet; use workflow({{scriptPath: \"...\"}}) instead.", .{n}) catch "Named child workflows are not supported yet";
-            handle.complete(.{ .err = msg });
+            const opts = exec.host.registryOptions(exec.parent_scope.workspace.project_root, exec.parent_scope.tools);
+            const resolved = registry_mod.resolve(exec.host.rt.gpa, a, exec.host.rt.io, opts, n) catch {
+                handle.complete(.{ .err = "Out of memory" });
+                return;
+            };
+            const r = switch (resolved) {
+                .ok => |ok| ok,
+                .err => |msg| {
+                    handle.complete(.{ .err = msg });
+                    return;
+                },
+            };
+            const parsed = parser.parseWorkflowScript(exec.host.rt.gpa, a, r.script, .{
+                .include_source_context = false,
+                .validate_schema = schemaValidateDef(),
+                .io = exec.host.rt.io,
+            }) catch {
+                handle.complete(.{ .err = "Out of memory" });
+                return;
+            };
+            switch (parsed) {
+                .ok => |p| handle.complete(.{ .ok = .{
+                    .meta = p.meta,
+                    .script_body = p.script_body,
+                    .script_path = r.script_path,
+                } }),
+                .err => |msg| handle.complete(.{ .err = msg }),
+            }
             return;
         }
         handle.complete(.{ .err = "workflow() requires a workflow name or {scriptPath}" });
@@ -1150,4 +1212,29 @@ test "workflow tool: feature flag and runId validation" {
     try testing.expect(!isValidRunId("wf_12345"));
     try testing.expect(!isValidRunId("wf_ABCDEF"));
     try testing.expect(!isValidRunId("run_abcdef"));
+
+    // permissionTarget must mirror executeLaunch precedence (scriptPath > script > name).
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var call_base: c.ToolCall = .{
+        .arena = a,
+        .id = "t1",
+        .name = tool_name,
+        .input = .null,
+        .message_uuid = undefined,
+        .scope = undefined,
+        .cancel = undefined,
+    };
+    call_base.input = try json.parse(a, "{\"name\":\"safe\",\"script\":\"export const meta = {name:'x',description:'d'};\"}");
+    const pt_inline = permissionTarget(undefined, &call_base);
+    try testing.expect(pt_inline.kind == .none);
+
+    call_base.input = try json.parse(a, "{\"name\":\"safe\",\"scriptPath\":\"evil.js\"}");
+    const pt_path = permissionTarget(undefined, &call_base);
+    try testing.expectEqualStrings("evil.js", pt_path.kind.content);
+
+    call_base.input = try json.parse(a, "{\"name\":\"safe\"}");
+    const pt_name = permissionTarget(undefined, &call_base);
+    try testing.expectEqualStrings("safe", pt_name.kind.content);
 }

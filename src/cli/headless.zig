@@ -4,6 +4,9 @@
 const std = @import("std");
 const c = @import("../runtime/contracts.zig");
 const providers = @import("../config/providers.zig");
+const select_mod = @import("../model/select.zig");
+const ultracode_mod = @import("../workflow/ultracode.zig");
+const workflow_tool = @import("../workflow/tool.zig");
 const types = @import("../model/types.zig");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
@@ -82,6 +85,14 @@ pub const Options = struct {
     env: *const std.process.Environ.Map,
     /// Configured provider catalog, used to check model vision capability for `@` PDF attachments.
     catalog: providers.Catalog = .{},
+    /// Optional model selector used to evaluate active model/effort for ultracode.
+    selector: ?*const select_mod.Selector = null,
+    /// Session-level ultracode request (`--reasoning-effort ultracode` or `settings.ultracode`).
+    ultracode_enabled: bool = false,
+    /// `settings.workflowKeywordTriggerEnabled !== false`.
+    workflow_keyword_trigger_enabled: bool = true,
+    /// Session ultracode reminder state (tracks enter/maintenance/exit cadence).
+    ultracode: ?*ultracode_mod.SessionState = null,
     user_root: []const u8,
     home: []const u8 = "",
     /// Name of the project configuration directory (usually `.qoder`).
@@ -636,6 +647,7 @@ pub const Session = struct {
         s.o.agents.registry.forget(null);
         s.o.mcp.forget(null);
         s.o.skills.forget(null);
+        if (s.o.ultracode) |uc| uc.onCompact();
         const log = s.o.store.log();
         const surviving = try log.vtable.messages(log.ptr, a, null);
         const jit_text = try s.jit_rules.reconcileAfterCompact(a, surviving);
@@ -684,6 +696,47 @@ pub const Session = struct {
             .has_plan_tools = s.scope.tools.contains("ExitPlanMode"),
             .agent_available = false,
         });
+    }
+
+    /// Evaluates whether session UltraCode is currently active for `model_override` / `effort_override`
+    /// and returns the enter/maintenance/exit reminder (if any) for an ordinary user prompt.
+    fn ultracodeReminder(
+        s: *Session,
+        a: Allocator,
+        model_override: ?[]const u8,
+        effort_override: ?[]const u8,
+    ) Allocator.Error!?[]const u8 {
+        const uc = s.o.ultracode orelse return null;
+        const sel: ?c.Selection = if (s.o.selector) |selector|
+            selector.choose(a, .{
+                .purpose = .main,
+                .session_id = s.scope.session_id,
+                .agent_id = null,
+                .turn_index = 0,
+                .main_key = s.scope.modelKey(),
+                .requested_key = model_override,
+                .effort = effort_override,
+            }) catch null
+        else if (s.scope.selection) |ptr|
+            ptr.*
+        else
+            null;
+        const active = if (sel) |chosen|
+            ultracode_mod.isActive(
+                s.o.ultracode_enabled,
+                workflow_tool.isEnabled(s.o.env),
+                s.scope.tools,
+                chosen.model,
+                chosen.params.effort,
+                chosen.params.thinkingDisabled(),
+            )
+        else
+            false;
+        const log = s.o.store.log();
+        const history = try log.vtable.messages(log.ptr, a, null);
+        const rem = uc.reminder(active, history);
+        uc.noteTurnCompleted(rem);
+        return rem;
     }
 
     // ---- one submission -----------------------------------------------------
@@ -881,6 +934,19 @@ pub const Session = struct {
         }
         if (has_bypass) try blocks.append(a, about[before_bypass]);
         for (try s.planReminders(a, true)) |text| try blocks.append(a, .{ .text = .{ .text = text } });
+        const effort_override = if (started) |x| x.skill.effort else null;
+        if (try s.ultracodeReminder(a, model_override, effort_override)) |text| {
+            try blocks.append(a, .{ .text = .{ .text = text } });
+        }
+        // Keyword opt-in reminder: gated on `is_tui_prompt` (false in headless `-p`/SDK),
+        // matching QC `input/processor.ts` and `get-attachments.ts`.
+        if (ultracode_mod.keywordReminder(firstText(user), .{
+            .is_tui_prompt = false,
+            .trigger_enabled = s.o.workflow_keyword_trigger_enabled,
+            .workflow_declared = s.scope.tools.contains("Workflow"),
+        })) |text| {
+            try blocks.append(a, .{ .text = .{ .text = text } });
+        }
         if (started) |x|
             try blocks.append(a, .{ .text = .{ .text = x.metadata } })
         else if (started_goal) |x|

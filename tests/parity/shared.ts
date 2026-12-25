@@ -308,6 +308,45 @@ try {
   r = await runAt(gitWs, zoder, '-p', 'after-disappeared', '--resume', qWtSess, '--yolo');
   is('zoder handles disappeared worktree on resume', r.code === 0 && r.err.includes('no longer exists') && said('chat').join('\n').includes(gitWs), [r, said('chat')]);
 
+  // ---- named workflows: both programs in the same directory list the same workflows
+  const wfProjectDir = join(ws, '.qoder/workflows');
+  const wfUserDir = join(config, 'workflows');
+  mkdirSync(wfProjectDir, { recursive: true });
+  mkdirSync(wfUserDir, { recursive: true });
+  writeFileSync(join(wfProjectDir, 'shared-proj.js'), `export const meta = { name: 'shared-proj', description: 'Project shared workflow' };\nreturn 'p';\n`);
+  writeFileSync(join(wfProjectDir, 'override-me.js'), `export const meta = { name: 'override-me', description: 'Project wins over user' };\nreturn 'proj';\n`);
+  writeFileSync(join(wfUserDir, 'override-me.js'), `export const meta = { name: 'override-me', description: 'User loses to project' };\nreturn 'user';\n`);
+  writeFileSync(join(wfUserDir, 'shared-user.js'), `export const meta = { name: 'shared-user', description: 'User shared workflow' };\nreturn 'u';\n`);
+  writeFileSync(join(wfProjectDir, 'broken-wf.js'), `const broken = true;\n`);
+
+  mock.register('chat', [say('listed-qc'), say('listed-zoder')]);
+  const rQcWf = await run(qc, '-p', 'list workflows', '-o', 'stream-json');
+  const rZoderWf = await run(zoder, '-p', 'list workflows', '-o', 'stream-json');
+  const qcOnlySkills = new Set(['simplify', 'review', 'debug', 'quest', 'batch', 'mcp-config', 'loop', 'run', 'verify', 'run-skill-generator', 'deep-research']);
+  const extractSkills = (out: string) => {
+    const init = out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((f) => f?.type === 'system' && f?.subtype === 'init');
+    return ((init?.skills ?? []) as string[]).filter((s) => !qcOnlySkills.has(s)).sort();
+  };
+  const qcWfSkills = extractSkills(rQcWf.out);
+  const zoderWfSkills = extractSkills(rZoderWf.out);
+  const wfReqPair = mock.requests('chat').slice(-2).map((req) => JSON.stringify(req.body.messages));
+  is(
+    'both programs list the same workflows in the same directory',
+    rQcWf.code === 0 &&
+      rZoderWf.code === 0 &&
+      JSON.stringify(qcWfSkills) === JSON.stringify(zoderWfSkills) &&
+      zoderWfSkills.includes('shared-proj') &&
+      zoderWfSkills.includes('shared-user') &&
+      zoderWfSkills.includes('override-me') &&
+      zoderWfSkills.includes('workflow-authoring') &&
+      !zoderWfSkills.includes('broken-wf') &&
+      !zoderWfSkills.includes('deep-research') &&
+      wfReqPair.every((m) => m.includes('- override-me: Project wins over user') && m.includes('- shared-proj: Project shared workflow') && m.includes('- shared-user: User shared workflow')),
+    { qcWfSkills, zoderWfSkills, rQcWf: rQcWf.code, rZoderWf: rZoderWf.code },
+  );
+  rmSync(wfProjectDir, { recursive: true, force: true });
+  rmSync(wfUserDir, { recursive: true, force: true });
+
   // ---- rules
   const local = join(ws, '.qoder/settings.local.json');
   const text = readFileSync(join(config, 'settings.json'), 'utf8');

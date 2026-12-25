@@ -5683,4 +5683,287 @@ return await agent('clamped-worker', {
     },
     exit: 0,
   },
+  // ---- Workflow part D: named workflows, skills, slash commands, ultracode --
+  {
+    name: 'workflow-named-list-and-run',
+    unordered: true,
+    compareTools: ['Workflow'],
+    args: ['-p', 'run named workflow', '--yolo'],
+    files: {
+      '.qoder/workflows/proj-flow.js': `export const meta = {
+  name: 'proj-flow',
+  description: 'Project workflow summary',
+  whenToUse: 'Use for project checks',
+  phases: [{ title: 'Check', detail: 'Run one check' }],
+};
+return { ok: true, arg: args };`,
+      '~/.qoder/workflows/user-flow.js': `export const meta = {
+  name: 'user-flow',
+  description: 'User workflow summary',
+};
+return { user: true };`,
+    },
+    replies: [
+      use(['Workflow', { name: 'proj-flow', args: { tag: 'p1' } }]),
+      say('launched-named'),
+      say('named-finished'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-precedence-shadowing',
+    unordered: true,
+    differs: ['stderr'],
+    args: ['-p', 'check precedence', '--yolo'],
+    files: {
+      '.qoder/workflows/shared.js': `export const meta = { name: 'shared', description: 'Project wins' };
+return 'from-project';`,
+      '~/.qoder/workflows/shared.js': `export const meta = { name: 'shared', description: 'User loses' };
+return 'from-user';`,
+      '.qoder/workflows/dir-wf/workflow.js': `export const meta = { name: 'dir-wf', description: 'workflow.js wins' };
+return 'from-workflow-js';`,
+      '.qoder/workflows/dir-wf/index.js': `export const meta = { name: 'dir-wf', description: 'index.js loses' };
+return 'from-index-js';`,
+      '.qoder/workflows/skill-wins.js': `export const meta = { name: 'skill-wins', description: 'Workflow shadowed by skill' };
+return 'from-workflow';`,
+      '.qoder/skills/skill-wins/SKILL.md': `---
+description: Skill wins over workflow
+---
+Skill body wins.`,
+    },
+    replies: [
+      use(['Workflow', { name: 'shared' }]),
+      say('launched-shared'),
+      use(['Workflow', { name: 'dir-wf' }]),
+      say('launched-dir'),
+      say('precedence-done'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-setting-sources-user-only',
+    unordered: true,
+    args: ['-p', 'run user source only', '--setting-sources', 'user', '--yolo'],
+    files: {
+      '.qoder/workflows/shared.js': `export const meta = { name: 'shared', description: 'Project excluded' };
+return 'from-project';`,
+      '~/.qoder/workflows/shared.js': `export const meta = { name: 'shared', description: 'User selected' };
+return 'from-user';`,
+    },
+    replies: [
+      use(['Workflow', { name: 'shared' }]),
+      say('launched-user'),
+      say('user-source-done'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-invalid-files',
+    unordered: true,
+    args: ['-p', 'check invalid workflow files', '--yolo'],
+    differs: ['stderr'],
+    files: {
+      '.qoder/workflows/broken.js': `const notMeta = 1;`,
+      '.qoder/workflows/fallback.js': `export const meta = { name: 'fallback', description: 'Bad schema', inputSchema: ['bad'] };`,
+      '~/.qoder/workflows/fallback.js': `export const meta = { name: 'fallback', description: 'Valid user fallback' };
+return 'fallback-ok';`,
+    },
+    replies: [
+      use(['Workflow', { name: 'fallback' }]),
+      say('launched-fallback'),
+      use(['Workflow', { name: 'does-not-exist' }]),
+      say('invalid-done'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-name-not-found-and-invalid',
+    args: ['-p', 'check missing and invalid workflow names', '--yolo'],
+    replies: [
+      use(['Workflow', { name: 'no-such-workflow' }]),
+      use(['Workflow', { name: 'bad name!' }]),
+      say('errors-checked'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-deep-research-no-websearch',
+    args: ['-p', 'try deep research', '--yolo'],
+    differs: ['stdout', 'request'],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (!text.includes('requires the WebSearch tool')) {
+        errs.push(`Expected missing WebSearch error in stdout, got: ${text}`);
+      }
+      return errs;
+    },
+    replies: [
+      use(['Workflow', { name: 'deep-research', args: 'zig 0.17' }]),
+      say('no-websearch'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-args-schema-mismatch',
+    unordered: true,
+    args: ['-p', 'validate workflow args', '--yolo'],
+    files: {
+      '.qoder/workflows/typed.js': `export const meta = {
+  name: 'typed',
+  description: 'Typed args workflow',
+  inputSchema: {
+    type: 'object',
+    required: ['target'],
+    properties: {
+      target: { type: 'string', description: 'Target dir' },
+      mode: { type: 'string', enum: ['fast', 'full'] },
+    },
+  },
+};
+return { target: args.target, mode: args.mode ?? 'fast' };`,
+    },
+    replies: [
+      use(['Workflow', { name: 'typed' }]),
+      use(['Workflow', { name: 'typed', args: { target: 'src', mode: 'bogus' } }]),
+      use(['Workflow', { name: 'typed', args: '{"target":"src","mode":"full"}' }]),
+      say('launched-typed'),
+      say('typed-done'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-nesting-and-limit',
+    unordered: true,
+    args: ['-p', 'test workflow nesting', '--yolo'],
+    files: {
+      '.qoder/workflows/parent.js': `export const meta = { name: 'parent', description: 'Calls child workflow' };
+const ok = await workflow('child', { n: 21 });
+let limitErr = '';
+try {
+  await workflow('child-nested');
+} catch (err) {
+  limitErr = err && err.message ? err.message : String(err);
+}
+return { ok, limitErr };`,
+      '.qoder/workflows/child.js': `export const meta = { name: 'child', description: 'Child workflow' };
+return args.n * 2;`,
+      '.qoder/workflows/child-nested.js': `export const meta = { name: 'child-nested', description: 'Tries grandchild' };
+return await workflow('child', { n: 1 });`,
+    },
+    replies: [
+      use(['Workflow', { name: 'parent' }]),
+      say('launched-parent'),
+      say('nesting-done'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-slash-command',
+    unordered: true,
+    args: ['-p', '/greet world', '--yolo'],
+    files: {
+      '.qoder/workflows/greet.js': `export const meta = {
+  name: 'greet',
+  description: 'Greet someone',
+  whenToUse: 'When asked to greet',
+  phases: [{ title: 'Say', detail: 'Return greeting' }],
+};
+return 'hello ' + String(args);`,
+    },
+    replies: [
+      use(['Workflow', { name: 'greet', args: 'world' }]),
+      say('launched-greet'),
+      say('greeted'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-slash-workflows-unavailable',
+    args: ['-p', '/workflows'],
+    differs: ['exit', 'opening', 'stdout', 'stderr', 'request'],
+    zigExit: 1,
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (!text.includes('/workflows is not supported by <cli>')) {
+        errs.push(`Expected /workflows refusal in stdout, got: ${text}`);
+      }
+      if (zig.requests.length !== 0) {
+        errs.push(`Expected 0 model requests, got ${zig.requests.length}`);
+      }
+      return errs;
+    },
+    replies: [hello],
+    exit: 0,
+  },
+  {
+    name: 'workflow-skill-and-authoring',
+    compareTools: ['Workflow'],
+    args: ['-p', 'load workflow skills', '--yolo'],
+    files: {
+      '.qoder/workflows/greet.js': `export const meta = {
+  name: 'greet',
+  description: 'Greet someone',
+  inputSchema: { type: 'object', properties: { who: { type: 'string' } } },
+};
+return args;`,
+    },
+    replies: [
+      use(['Skill', { skill: 'greet', args: '{"who":"ada"}' }]),
+      use(['Skill', { skill: 'workflow-authoring' }]),
+      say('skills-loaded'),
+    ],
+    exit: 0,
+  },
+  {
+    name: 'workflow-desc-full-without-skill',
+    compareTools: ['Workflow'],
+    args: ['-p', 'hi', '--tools', 'Workflow'],
+    omitted: [' - Prefer dedicated tools over Bash'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-ultracode-on-flag',
+    provider: gpt,
+    args: ['-p', 'inspect repo', '--reasoning-effort', 'ultracode'],
+    replies: [helloResponses],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-ultracode-on-settings',
+    provider: gpt,
+    settings: { ultracode: true },
+    args: ['-p', 'inspect repo'],
+    replies: [helloResponses],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-ultracode-off-overrides',
+    provider: gpt,
+    settings: { ultracode: true },
+    args: ['-p', 'inspect repo', '--reasoning-effort', 'high'],
+    replies: [helloResponses],
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'workflow-ultracode-off-resume',
+    provider: gpt,
+    args: ['-p', 'turn one', '--reasoning-effort', 'ultracode', '--session-id', sessionId],
+    then: [['-p', 'turn two', '--resume', sessionId]],
+    replies: [helloResponses, helloResponses],
+    exit: 0,
+  },
+  {
+    name: 'workflow-ultracode-keyword-headless',
+    args: ['-p', 'ultracode audit this repo'],
+    replies: [hello],
+    exit: 0,
+    requests: 1,
+  },
 ];

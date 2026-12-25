@@ -199,6 +199,8 @@ pub const PlanAttachment = struct {
     plan_file_path: []const u8 = "",
 };
 
+pub const UltraEffortAttachment = enum { enter, exit };
+
 /// One line that is part of the conversation.
 pub const Record = struct {
     uuid: Uuid,
@@ -212,6 +214,8 @@ pub const Record = struct {
     forked: bool = false,
     /// Plan lifecycle attachment from a QC transcript (never re-sent to the model).
     plan_attachment: ?PlanAttachment = null,
+    /// UltraCode session lifecycle attachment from a QC transcript.
+    ultra_effort_attachment: ?UltraEffortAttachment = null,
     /// Something of QC between two messages: only its place counts.
     link: bool = false,
 };
@@ -240,12 +244,19 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
         }
         break :blk null;
     } else null;
+    const ultra_effort_attachment: ?UltraEffortAttachment = if (queued) |q| blk: {
+        const att_type = json.str(q, "type");
+        if (std.mem.eql(u8, att_type, "ultra_effort_enter")) break :blk .enter;
+        if (std.mem.eql(u8, att_type, "ultra_effort_exit")) break :blk .exit;
+        break :blk null;
+    } else null;
     if (link) return .{
         .uuid = uuid,
         .parent = parent,
         .entry = .{ .uuid = uuid, .parent = parent, .timestamp_ms = 0, .message = .{ .role = .user, .blocks = &.{} } },
         .forked = forked,
         .plan_attachment = plan_attachment,
+        .ultra_effort_attachment = ultra_effort_attachment,
         .link = true,
     };
     const message = json.get(v, "message") orelse .null;

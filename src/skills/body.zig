@@ -12,7 +12,10 @@ const bash = @import("../tools/bash.zig");
 const Process = @import("../tools/shell/process.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Skill = @import("loader.zig").Skill;
+const Catalog = @import("Catalog.zig");
 const loop_skill = @import("loop.zig");
+const workflow_builtins = @import("../workflow/builtins.zig");
+const workflow_skills = @import("../workflow/skills.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -36,6 +39,10 @@ pub const Host = struct {
     user_root: []const u8,
     /// Hard deadline passed to Monitor in dynamic `/loop` prompts.
     monitor_timeout_ms: u64 = 1_800_000,
+    /// Session skill catalog, used to check `workflow-authoring` availability.
+    catalog: ?*const Catalog = null,
+    /// Session environment (for `QODER_SUBAGENT_MODEL` in `workflow-authoring`).
+    env: ?*const std.process.Environ.Map = null,
 };
 
 /// The text is valid during the call.
@@ -58,6 +65,20 @@ pub fn render(h: *const Host, scope: *c.Scope, skill: *const Skill, args: ?[]con
         .loop => switch (try loop_skill.render(a, h.rt.io, scope.cwd, h.config_dir_name, h.monitor_timeout_ms, args orelse "")) {
             .ok => |text| r.text = text,
             .failed => |why| r.failed = why,
+        },
+        .workflow_authoring => {
+            r.text = if (h.env) |env|
+                try workflow_builtins.stripForcedSubagentModel(a, workflow_builtins.authoring_reference, env)
+            else
+                workflow_builtins.authoring_reference;
+        },
+        .workflow => {
+            const entry = &(skill.workflow.?);
+            const authoring_avail = if (h.catalog) |cat|
+                cat.isWorkflowAuthoringAvailable(scope.tools.contains("Skill"))
+            else
+                false;
+            r.text = try workflow_skills.buildWorkflowCommandPrompt(a, entry, args orelse "", authoring_avail);
         },
     } else {
         r.text = try substitute(a, skill, args orelse "", .{ .session_id = scope.session_id, .config_dir_name = h.config_dir_name, .user_root = h.user_root });
@@ -134,7 +155,7 @@ const Render = struct {
 
 /// Tells the model where files of the skill are.
 fn prompt(a: Allocator, skill: *const Skill, text: []const u8) Allocator.Error![]const u8 {
-    return if (skill.source == .builtin) text else std.fmt.allocPrint(a, "Base directory for this skill: {s}\n\n{s}", .{ skill.root, text });
+    return if (skill.source == .builtin or skill.dynamic == .workflow) text else std.fmt.allocPrint(a, "Base directory for this skill: {s}\n\n{s}", .{ skill.root, text });
 }
 
 const Command = struct {

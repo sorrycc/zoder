@@ -12,6 +12,7 @@ const model_errors = @import("../tools/model_errors.zig");
 const body = @import("body.zig");
 const listing = @import("listing.zig");
 const loop_skill = @import("loop.zig");
+const workflow_builtins = @import("../workflow/builtins.zig");
 const Catalog = @import("Catalog.zig");
 const Skill = Catalog.Skill;
 const Allocator = std.mem.Allocator;
@@ -109,6 +110,9 @@ fn check(s: *SkillTool, call: *c.ToolCall) Allocator.Error!?c.ToolResult {
         const trimmed = std.mem.trimStart(u8, util.trimSpace(name), "/");
         if (!s.catalog.scheduling_enabled and std.ascii.eqlIgnoreCase(trimmed, loop_skill.skill_name)) {
             return failure(call, loop_skill.plain_print_refusal, false);
+        }
+        if (s.catalog.deep_research_wanted and !s.catalog.web_search_available and std.ascii.eqlIgnoreCase(trimmed, workflow_builtins.deep_research_name)) {
+            return failure(call, workflow_builtins.deep_research_no_websearch_msg, false);
         }
         const raw = try s.catalog.notFound(a, name, isMain(call));
         const requested = try listing.oneLine(a, util.trimSpace(name));

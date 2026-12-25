@@ -6,7 +6,7 @@ const TIME_KEYS = new Set(['timestamp', 'checked_at']);
 /** init lists whose contents depend on features of later phases. */
 const TYPE_ONLY = new Set(['tools', 'slash_commands', 'agents']);
 /** Skills that QC generates in code. */
-const QC_SKILLS = new Set(['simplify', 'review', 'debug', 'quest', 'batch', 'mcp-config', 'loop', 'run', 'verify', 'run-skill-generator', 'workflow-authoring', 'deep-research']);
+const QC_SKILLS = new Set(['simplify', 'review', 'debug', 'quest', 'batch', 'mcp-config', 'loop', 'run', 'verify', 'run-skill-generator', 'deep-research']);
 /** Frames that ALLOWED_DIFFS.md says one side does not send. */
 const SKIPPED_FRAMES = new Set(['artifacts_update', 'agents_md_size_warning']);
 const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);

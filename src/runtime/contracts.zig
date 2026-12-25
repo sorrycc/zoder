@@ -889,6 +889,12 @@ pub const PlanAttachmentEvent = struct {
     after_uuid: ?Uuid = null,
 };
 
+pub const UltraEffortAttachmentEvent = struct {
+    kind: enum { enter, exit },
+    /// UUID of the nearest preceding non-link entry on the active chain, or null.
+    after_uuid: ?Uuid = null,
+};
+
 pub const Entry = struct {
     uuid: Uuid,
     parent: ?Uuid,

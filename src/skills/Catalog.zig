@@ -13,6 +13,9 @@ const tokens = @import("../model/tokens.zig");
 const loader = @import("loader.zig");
 const loop_skill = @import("loop.zig");
 const listing = @import("listing.zig");
+const workflow_builtins = @import("../workflow/builtins.zig");
+const workflow_cache = @import("../workflow/cache.zig");
+const workflow_registry = @import("../workflow/registry.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -38,6 +41,14 @@ pub const LoadOptions = struct {
     builtin: ?[]const []const u8 = null,
     /// True in long-lived sessions (`stream-json` / SDK) where `/loop` timers can fire.
     scheduling_enabled: bool = false,
+    /// True unless `QODER_FEATURE_WORKFLOWS_DISABLE` turns workflows off.
+    workflows_enabled: bool = true,
+    /// Built-in `deep-research` is only offered when `WebSearch` is available.
+    web_search_available: bool = false,
+    /// Original project root for `.qoder/workflows` (defaults to `cwd`).
+    workflow_project_root: ?[]const u8 = null,
+    /// Optional shared cache for workflow file reads and `meta` parses.
+    workflow_cache: ?*workflow_cache.Cache = null,
     /// `skillOverrides` and `skills.disabled` of the settings files, from the
     /// strongest to the weakest.
     overrides: []const Layer = &.{},
@@ -79,6 +90,8 @@ arena: std.heap.ArenaAllocator,
 /// In the order of the listing.
 skills: []const Skill = &.{},
 states: []Override = &.{},
+/// Settings overrides before folding frontmatter `disable-model-invocation`.
+raw_states: []Override = &.{},
 /// For stderr.
 warnings: []const []const u8 = &.{},
 /// Skills that lost to another of the same name; for `--debug`.
@@ -93,6 +106,12 @@ main: Memory = .{},
 agents: std.StringArrayHashMapUnmanaged(Memory) = .empty,
 /// True when the session can fire scheduled timers (`stream-json` / SDK).
 scheduling_enabled: bool = false,
+/// True when workflows and `workflow-authoring` are enabled.
+workflows_enabled: bool = false,
+/// True when `WebSearch` is available (enabling built-in `deep-research`).
+web_search_available: bool = false,
+/// True when built-in `deep-research` would be loaded if `WebSearch` existed.
+deep_research_wanted: bool = false,
 
 const builtin_files = [_][2][]const u8{
     .{ "agent-creator", @embedFile("builtin/agent-creator.md") },
@@ -102,12 +121,20 @@ const builtin_files = [_][2][]const u8{
 
 pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
     const c = try gpa.create(Catalog);
-    c.* = .{ .gpa = gpa, .arena = .init(gpa), .scheduling_enabled = o.scheduling_enabled };
+    c.* = .{
+        .gpa = gpa,
+        .arena = .init(gpa),
+        .scheduling_enabled = o.scheduling_enabled,
+        .workflows_enabled = o.workflows_enabled,
+        .web_search_available = o.web_search_available,
+        .deep_research_wanted = o.workflows_enabled and wanted(o.builtin, workflow_builtins.deep_research_name),
+    };
     errdefer c.destroy();
     const a = c.arena.allocator();
     var s: loader.Scan = .{ .a = a, .io = io };
+    var extra_replaced: std.ArrayList([]const u8) = .empty;
 
-    // Later ones win.
+    // Later ones win: built-ins < workflows < file skills (matching QC `skillManager.ts`).
     for (builtin_files) |f| if (wanted(o.builtin, f[0])) {
         var skill = (try loader.parse(&s, f[1], f[0])).?; // checked by a test
         skill.name = f[0];
@@ -118,6 +145,19 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
     if (o.scheduling_enabled and wanted(o.builtin, loop_skill.skill_name)) {
         try s.skills.append(a, loop_skill.builtinSkill());
     }
+    if (o.workflows_enabled and wanted(o.builtin, workflow_builtins.authoring_skill_name)) {
+        try s.skills.append(a, .{
+            .name = workflow_builtins.authoring_skill_name,
+            .description = workflow_builtins.authoring_skill_description,
+            .user_invocable = true,
+            .body = "",
+            .location = "bundled",
+            .root = "",
+            .real_path = workflow_builtins.authoring_skill_name,
+            .source = .builtin,
+            .dynamic = .workflow_authoring,
+        });
+    }
     if (o.builtin) |list| for (list) |name| {
         if (std.mem.eql(u8, name, loop_skill.skill_name)) {
             if (!o.scheduling_enabled) {
@@ -125,10 +165,69 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
             }
             continue;
         }
+        if (std.mem.eql(u8, name, workflow_builtins.authoring_skill_name)) {
+            if (!o.workflows_enabled) {
+                try s.warnings.append(a, "Built-in skill \"workflow-authoring\" is unavailable because workflows are disabled.");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, name, workflow_builtins.deep_research_name)) {
+            if (!o.workflows_enabled) {
+                try s.warnings.append(a, "Built-in workflow \"deep-research\" is unavailable because workflows are disabled.");
+            } else if (!o.web_search_available) {
+                try s.warnings.append(a, workflow_builtins.deep_research_no_websearch_msg);
+            }
+            continue;
+        }
         for (builtin_files) |f| {
             if (std.mem.eql(u8, f[0], name)) break;
         } else try s.warnings.append(a, try std.fmt.allocPrint(a, "There is no built-in skill \"{s}\" in this program.", .{name}));
     };
+
+    // Named workflows override built-in/bundled skills, while file skills win.
+    if (o.workflows_enabled) {
+        const wf_root = o.workflow_project_root orelse o.cwd;
+        const listed = try workflow_registry.listAvailable(gpa, a, io, .{
+            .project_root = wf_root,
+            .config_dir_name = o.config_dir_name,
+            .user_root = o.user_root,
+            .allow_project = o.project,
+            .allow_user = o.user,
+            .web_search_available = o.web_search_available,
+            .cache = o.workflow_cache,
+        });
+        for (listed.entries) |entry| {
+            if (entry.source == .@"built-in" and !wanted(o.builtin, entry.name)) continue;
+            const loc = entry.script_path orelse try std.fmt.allocPrint(a, "workflow:{s}", .{entry.name});
+            try s.skills.append(a, .{
+                .name = entry.name,
+                .description = entry.description,
+                .when_to_use = entry.when_to_use orelse "",
+                .argument_hint = if (entry.input_schema != null) "<args>" else "[args]",
+                .disable_model_invocation = entry.disable_model_invocation,
+                .user_invocable = true,
+                .body = "",
+                .location = loc,
+                .root = wf_root,
+                .real_path = loc,
+                .source = switch (entry.source) {
+                    .@"built-in" => .builtin,
+                    .project => .project,
+                    .user, .plugin => .user,
+                },
+                .dynamic = .workflow,
+                .workflow = entry,
+            });
+        }
+        for (listed.diagnostics) |d| {
+            const label = d.script_path orelse d.name orelse d.source.wireName();
+            switch (d.kind) {
+                .invalid => try s.warnings.append(a, try std.fmt.allocPrint(a, "Invalid workflow {s}: {s}", .{ label, d.message })),
+                .shadowed => try extra_replaced.append(a, d.message),
+            }
+        }
+    }
+
     if (o.project) {
         try directories(&s, try std.fs.path.join(a, &.{ o.cwd, o.config_dir_name }), if (o.agents_dir) o.cwd else null, .project);
         for (o.add_dirs) |dir| try directories(&s, try std.fs.path.join(a, &.{ dir, o.config_dir_name }), if (o.agents_dir) dir else null, .project);
@@ -138,6 +237,7 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
     var files: std.StringHashMapUnmanaged(void) = .empty;
     var by_name: std.StringArrayHashMapUnmanaged(Skill) = .empty;
     var replaced: std.ArrayList([]const u8) = .empty;
+    try replaced.appendSlice(a, extra_replaced.items);
     for (s.skills.items) |x| {
         const seen = try files.getOrPut(a, x.real_path);
         if (seen.found_existing) continue;
@@ -151,8 +251,13 @@ pub fn load(gpa: Allocator, io: Io, o: LoadOptions) Allocator.Error!*Catalog {
     c.skills = all;
     c.warnings = s.warnings.items;
     c.replaced = replaced.items;
+    c.raw_states = try a.alloc(Override, all.len);
     c.states = try a.alloc(Override, all.len);
-    for (c.states, all) |*s_, *x| s_.* = stateOf(x, o.overrides);
+    for (c.raw_states, c.states, all) |*raw_, *s_, *x| {
+        const raw = rawStateOf(x, o.overrides);
+        raw_.* = raw;
+        s_.* = if (x.disable_model_invocation and raw != .off) .@"user-invocable-only" else raw;
+    }
     c.awake = try a.alloc(bool, all.len);
     @memset(c.awake, false);
     return c;
@@ -206,15 +311,23 @@ fn before(_: void, x: Skill, y: Skill) bool {
     return std.mem.lessThan(u8, x.name, y.name);
 }
 
-fn stateOf(x: *const Skill, layers: []const LoadOptions.Layer) Override {
-    const own = for (layers) |l| {
+fn rawStateOf(x: *const Skill, layers: []const LoadOptions.Layer) Override {
+    return for (layers) |l| {
         if (json.get(l.states, x.name)) |v| if (v == .string) if (std.meta.stringToEnum(Override, v.string)) |s| break s;
         const off = for (json.items(l.disabled)) |v| {
             if (v == .string and std.ascii.eqlIgnoreCase(v.string, x.name)) break true;
         } else false;
         if (off) break Override.off;
     } else .on;
-    return if (x.disable_model_invocation and own != .off) .@"user-invocable-only" else own;
+}
+
+/// Matches QC `isWorkflowAuthoringAvailable()` in `workflows/workflow-authoring.ts`.
+pub fn isWorkflowAuthoringAvailable(c: *const Catalog, skill_tool_available: bool) bool {
+    if (!c.workflows_enabled or !skill_tool_available) return false;
+    const guide = c.get(workflow_builtins.authoring_skill_name) orelse return false;
+    const raw = c.raw_states[c.index(guide)];
+    if (raw == .off or raw == .@"user-invocable-only") return false;
+    return c.allowed(guide.name);
 }
 
 // ---- who may see what -------------------------------------------------------
@@ -544,15 +657,31 @@ test "skills catalog: precedence, visibility and overrides" {
     o.builtin = null;
     const own = try load(testing.allocator, testing.io, o);
     defer own.destroy();
-    try testing.expectEqual(3, own.skills.len);
-    for (own.skills) |x| try testing.expect(x.description.len > 20 and x.allowed_tools.len == 2 and x.source == .builtin);
+    try testing.expectEqual(4, own.skills.len);
+    try testing.expect(own.get("workflow-authoring").?.dynamic == .workflow_authoring);
+    try testing.expect(own.isWorkflowAuthoringAvailable(true));
+    try testing.expect(!own.isWorkflowAuthoringAvailable(false));
+    for (own.skills) |x| {
+        try testing.expect(x.description.len > 20 and x.source == .builtin);
+        if (x.dynamic == null) try testing.expectEqual(2, x.allowed_tools.len);
+    }
 
     // Scheduling sessions add the dynamic built-in `loop` skill, which project skills can override.
     o.scheduling_enabled = true;
     const with_loop = try load(testing.allocator, testing.io, o);
     defer with_loop.destroy();
-    try testing.expectEqual(4, with_loop.skills.len);
+    try testing.expectEqual(5, with_loop.skills.len);
     try testing.expect(with_loop.get("loop").?.dynamic == .loop);
+
+    // Disabling workflows omits `workflow-authoring` and named workflows.
+    o.scheduling_enabled = false;
+    o.workflows_enabled = false;
+    const no_wf = try load(testing.allocator, testing.io, o);
+    defer no_wf.destroy();
+    try testing.expectEqual(3, no_wf.skills.len);
+    try testing.expect(no_wf.get("workflow-authoring") == null);
+    try testing.expect(!no_wf.isWorkflowAuthoringAvailable(true));
+    o.workflows_enabled = true;
 
     // Asking for built-in `loop` in plain -p warns specifically about stream-json/SDK.
     o.scheduling_enabled = false;

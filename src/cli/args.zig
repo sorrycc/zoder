@@ -51,6 +51,11 @@ pub const Args = struct {
     /// Normalized retry count from `--max-model-request-retries` (0 disables retries).
     max_model_request_retries: ?u64 = null,
     overrides: providers.Overrides = .{},
+    /// True when `--reasoning-effort ultracode` was passed on the command line.
+    ultracode_requested: bool = false,
+    /// True when an ordinary `--reasoning-effort` (other than `ultracode`) or
+    /// `--thinking` / `--thinking-budget` was passed on the command line.
+    has_explicit_ordinary_effort: bool = false,
     /// Canonical name of a mode, from the command line or the environment.
     permission_mode: ?[]const u8 = null,
     /// Entries of the tool lists, split; `tools` null means every tool.
@@ -523,17 +528,24 @@ const Parser = struct {
             const s = util.trimSpace(raw);
             if (std.ascii.eqlIgnoreCase(s, "auto")) {
                 ov.reset_effort = true;
+                p.out.has_explicit_ordinary_effort = true;
             } else if (std.ascii.eqlIgnoreCase(s, "ultracode")) {
                 prefs.effort = .xhigh;
-            } else prefs.effort = providers.parseEffort(s) orelse
-                return p.fail("Error: Invalid reasoning effort: {s}. Valid values are: auto, none, low, medium, high, xhigh, max, ultracode.", .{raw});
+                p.out.ultracode_requested = true;
+            } else {
+                prefs.effort = providers.parseEffort(s) orelse
+                    return p.fail("Error: Invalid reasoning effort: {s}. Valid values are: auto, none, low, medium, high, xhigh, max, ultracode.", .{raw});
+                p.out.has_explicit_ordinary_effort = true;
+            }
         }
         const budget: ?u32 = if (p.thinking_budget) |s| positiveInt(s) orelse
             return p.fail("Error: Invalid thinking budget: {s}. Must be a positive integer.", .{s}) else null;
+        if (budget != null) p.out.has_explicit_ordinary_effort = true;
         const raw_mode = p.thinking orelse {
             if (budget) |b| prefs.thinking = .{ .enabled = b };
             return;
         };
+        p.out.has_explicit_ordinary_effort = true;
         const mode = util.trimSpace(raw_mode);
         const Mode = enum { auto, adaptive, enabled, disabled };
         const parsed: Mode = inline for (std.enums.values(Mode)) |m| {

@@ -528,7 +528,14 @@ const App = struct {
         bash_to_clean = &bash;
         bash.applyTestOverrides(app.env, test_tools);
         var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
-        const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk, lines));
+        const session_original_cwd: []const u8 = if (choice.source == null)
+            if (loaded.worktree_session) |wt| wt.original_cwd else if (loaded.worktree_pending_exit_state) |wt| wt.original_cwd else plan.cwd
+        else
+            plan.cwd;
+        var workflow_cache = q.workflow_cache.Cache.init(app.gpa);
+        defer if (!app.leave_now) workflow_cache.deinit();
+        const workflows_enabled = q.workflow_tool.isEnabled(app.env);
+        const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk, lines, workflows_enabled, session_original_cwd, &workflow_cache));
         defer if (!app.leave_now) skills.destroy();
         for (skills.warnings) |w| app.warn("[skills] {s}", .{w});
         if (args.debug) for (skills.replaced) |w| app.warn("[skills] {s}", .{w});
@@ -541,6 +548,8 @@ const App = struct {
             .config_dir_name = plan.paths.dir_name,
             .user_root = plan.paths.user_root,
             .monitor_timeout_ms = monitor.maxTimeoutMs(),
+            .catalog = skills,
+            .env = app.env,
         };
         var hooks: q.HookEngine = .{ .rt = rt };
         defer if (!app.leave_now) hooks.deinit();
@@ -568,10 +577,6 @@ const App = struct {
         var plan_tools: q.plan_mode_tool.PlanTools = .{ .rt = rt, .engine = undefined, .plan = &plan_state, .goal = goal_mgr, .warn = .{ .ptr = app, .func = warnText } };
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
         const wt_settings: q.worktree.Settings = try .from(a, plan.settings.get(&.{"worktree"}) orelse .null);
-        const session_original_cwd: []const u8 = if (choice.source == null)
-            if (loaded.worktree_session) |wt| wt.original_cwd else if (loaded.worktree_pending_exit_state) |wt| wt.original_cwd else plan.cwd
-        else
-            plan.cwd;
         var worktree_session = try q.worktree_session.WorktreeSession.init(app.gpa, .{
             .rt = rt,
             .host = .{ .io = app.io, .env = app.env, .data_root = plan.data.root, .config_dir_name = plan.paths.dir_name },
@@ -861,12 +866,41 @@ const App = struct {
             .tasks = &tasks,
             .env = app.env,
             .config_dir_name = plan.paths.dir_name,
+            .user_root = plan.paths.user_root,
+            .allow_project_workflows = readsFrom(args.setting_sources, .project),
+            .allow_user_workflows = readsFrom(args.setting_sources, .user),
+            .skills = skills,
+            .cache = &workflow_cache,
             .transcript_path = if (args.no_session_persistence) null else try plan.data.transcript(a, choice.id),
             .warn = .{ .ptr = app, .func = warnText },
             .test_stall_ms = if (test_tools) (std.fmt.parseInt(u64, q.util.getenv(app.env, "ZODER_TEST_WORKFLOW_STALL_MS"), 10) catch null) else null,
-            .spec_base = workflow_host.spec_base,
+            .spec_short = workflow_host.spec_short,
+            .spec_full = workflow_host.spec_full,
         };
         defer if (!app.leave_now) workflow_host.deinit();
+
+        // Ultracode session state: `--reasoning-effort ultracode` enables it
+        // directly; `settings.ultracode: true` applies only when no explicit
+        // ordinary effort/thinking flag and no stored model effort exist.
+        const settings_ultracode = if (plan.settings.get(&.{"ultracode"})) |v| v == .bool and v.bool else false;
+        const kw_trigger_enabled = if (plan.settings.get(&.{"workflowKeywordTriggerEnabled"})) |v| (if (v == .bool) v.bool else true) else true;
+        var ultracode_enabled = args.ultracode_requested;
+        if (!ultracode_enabled and settings_ultracode and !args.has_explicit_ordinary_effort) {
+            const stored_prefs = try q.providers.preferencesFor(a, plan.settings, model_key);
+            if (stored_prefs.effort == null) {
+                ultracode_enabled = true;
+                if (fake == null) {
+                    custom.selector.overrides.preferences.effort = .xhigh;
+                }
+            }
+        }
+        var ultracode_state: q.workflow_ultracode.SessionState = .{};
+        if (test_tools) {
+            if (std.fmt.parseInt(usize, q.util.trimSpace(q.util.getenv(app.env, "ZODER_TEST_ULTRACODE_INTERVAL")), 10)) |n| {
+                if (n > 0) ultracode_state.maintenance_interval = n;
+            } else |_| {}
+        }
+        ultracode_state.restoreFromEntries(loaded.entries, loaded.ultra_effort_events);
         skill_tool.fork = q.fork.runner(&agents);
         background.init(&agents, scope);
         defer if (!app.leave_now) background.deinit();
@@ -903,6 +937,10 @@ const App = struct {
             .initial_prompt = initial,
             .env = app.env,
             .catalog = catalog,
+            .selector = if (fake == null) &custom.selector else null,
+            .ultracode_enabled = ultracode_enabled,
+            .workflow_keyword_trigger_enabled = kw_trigger_enabled,
+            .ultracode = &ultracode_state,
             .user_root = plan.paths.user_root,
             .home = plan.paths.home,
             .config_dir_name = plan.paths.dir_name,
@@ -1010,7 +1048,16 @@ const App = struct {
         return code;
     }
 
-    fn skillOptions(app: *App, plan: Plan, add_dirs: []const []const u8, sdk: bool, scheduling_enabled: bool) Error!q.SkillCatalog.LoadOptions {
+    fn skillOptions(
+        app: *App,
+        plan: Plan,
+        add_dirs: []const []const u8,
+        sdk: bool,
+        scheduling_enabled: bool,
+        workflows_enabled: bool,
+        workflow_project_root: []const u8,
+        workflow_cache: *q.workflow_cache.Cache,
+    ) Error!q.SkillCatalog.LoadOptions {
         const s = plan.settings;
         const Source = q.settings.Source;
         const agents = s.get(&.{ "skills", "loadFromAgentsDirectory" });
@@ -1038,6 +1085,9 @@ const App = struct {
             .agents_dir = if (agents) |v| v != .bool or v.bool else !sdk,
             .builtin = plan.args.deferred.enable_builtin_skills orelse if (plan.args.deferred.disable_builtin_skills) &.{} else null,
             .scheduling_enabled = scheduling_enabled,
+            .workflows_enabled = workflows_enabled,
+            .workflow_project_root = workflow_project_root,
+            .workflow_cache = workflow_cache,
             .overrides = layers.items,
         };
     }
