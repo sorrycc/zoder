@@ -31,6 +31,7 @@ pub const Files = struct {
 pub fn merge(a: Allocator, event: c.HookEvent, tool_name: []const u8, list: []const Effect, files: Files) Allocator.Error!Merged {
     var out: c.HookOutcome = .{};
     var reasons: std.ArrayList([]const u8) = .empty;
+    var injections: std.ArrayList([]const u8) = .empty;
     var stops: std.ArrayList([]const u8) = .empty;
     var contexts: std.ArrayList([]const u8) = .empty;
     var texts: std.ArrayList([]const u8) = .empty;
@@ -66,6 +67,8 @@ pub fn merge(a: Allocator, event: c.HookEvent, tool_name: []const u8, list: []co
         if (x.decision == .deny) out.permission.interrupt = out.permission.interrupt or x.permission.interrupt;
         if (x.permission.updates.len > 0) out.permission.updates = x.permission.updates;
         if (x.reason.len > 0) try reasons.append(a, x.reason);
+        if (x.model_injection.len > 0) try injections.append(a, x.model_injection);
+        if (x.goal_continuation) out.goal_continuation = true;
         if (x.stop) {
             out.stop = true;
             if (x.stop_reason.len > 0) try stops.append(a, x.stop_reason);
@@ -80,6 +83,7 @@ pub fn merge(a: Allocator, event: c.HookEvent, tool_name: []const u8, list: []co
         if (e.system_message.len > 0 and !e.suppressed) try messages.append(a, e.system_message);
     }
     out.reason = try std.mem.join(a, "\n", reasons.items);
+    out.model_injection = try std.mem.join(a, "\n", injections.items);
     out.stop_reason = try std.mem.join(a, "\n", stops.items);
     if (wt_errors.items.len > 0) out.hook_errors = try std.mem.join(a, "; ", wt_errors.items);
     if (event == .WorktreeCreate) {

@@ -3936,4 +3936,309 @@ PY`;
     exit: 0,
     requests: 2,
   },
+  // ---- goal tools -----------------------------------------------------------
+  {
+    name: 'goal-lifecycle',
+    args: ['-p', 'create and finish a goal', '--session-id', sessionId],
+    replies: [
+      use(['GetGoal', {}]),
+      use(['CreateGoal', { objective: 'Build feature X', max_turns: 5 }]),
+      use(['GetGoal', {}]),
+      use(['CreateGoal', { objective: 'Duplicate goal' }]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      use(['GetGoal', {}]),
+      say('all done'),
+      use(['GetGoal', {}]),
+      say('verified empty'),
+    ],
+    then: [['-p', 'check goal after completion', '--resume', sessionId]],
+    exit: 0,
+    requests: 9,
+  },
+  {
+    name: 'goal-validation-and-errors',
+    args: ['-p', 'test goal errors'],
+    replies: [
+      use(['UpdateGoal', { status: 'complete' }]),
+      use(['CreateGoal', { objective: '   ' }]),
+      use(['CreateGoal', { objective: 'bad turns', max_turns: 0 }]),
+      use(['CreateGoal', { objective: 'bad turns 2', max_turns: -2 }]),
+      use(['CreateGoal', { objective: 'extra param', nope: true }]),
+      use(['UpdateGoal', { status: 'paused' }]),
+      use(['CreateGoal', { objective: 'Real goal', max_turns: 4 }]),
+      use(['UpdateGoal', { status: 'blocked' }]),
+      use(['UpdateGoal', { status: 'blocked' }]),
+      use(['CreateGoal', { objective: 'While blocked' }]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      use(['CreateGoal', { objective: 'Recreated goal', max_turns: -1 }]),
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('done'),
+    ],
+    exit: 0,
+    requests: 15,
+  },
+  {
+    name: 'goal-continuation-cadence',
+    args: ['-p', 'work until paused', '--session-id', sessionId],
+    replies: [
+      use(['CreateGoal', { objective: 'Ship <v1> & docs', max_turns: 7 }]),
+      say('step 1'),
+      say('step 2'),
+      say('step 3'),
+      say('step 4'),
+      say('step 5'),
+      say('step 6'),
+      say('step 7'),
+      use(['GetGoal', {}]),
+      say('checked paused'),
+    ],
+    then: [['-p', 'inspect paused goal', '--resume', sessionId]],
+    exit: 0,
+    requests: 10,
+  },
+  {
+    name: 'goal-unlimited-max-turns',
+    args: ['-p', 'unlimited goal bounded by max-turns', '--max-turns', '3', '--session-id', sessionId],
+    replies: [
+      use(['CreateGoal', { objective: 'Never ending', max_turns: -1 }]),
+      say('step 1'),
+      say('step 2'),
+    ],
+    exit: 1,
+    requests: 3,
+  },
+  {
+    name: 'goal-unlimited-no-max-turns',
+    differs: ['exit', 'stdout', 'stderr', 'request'],
+    zigExit: 0,
+    args: ['-p', 'unlimited goal with max-turns 0', '--max-turns', '0', '--session-id', sessionId],
+    env: { ZODER_TEST_TOOLS: '1', ZODER_TEST_GOAL_CONTINUATION_CAP: '3' },
+    replies: [
+      use(['CreateGoal', { objective: 'Runaway', max_turns: -1 }]),
+      say('step 1'),
+      say('step 2'),
+      say('step 3'),
+      say('step 4'),
+      httpError(400, { message: 'mock exhausted' }),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      if (zig.requests.length !== 5) errs.push(`expected 5 requests, got ${zig.requests.length}`);
+      if (!zig.stderr.includes('safety limit')) errs.push(`expected safety limit note on stderr, got ${JSON.stringify(zig.stderr)}`);
+      return errs;
+    },
+    exit: 1,
+  },
+  {
+    name: 'goal-stop-hook-blocks',
+    differs: ['stderr'],
+    args: ['-p', 'goal plus blocking stop hook'],
+    settings: hooks({
+      Stop: [
+        sh(
+          'if [ ! -f .hook_once ]; then touch .hook_once; echo \'{"decision":"block","reason":"user stop hook says keep going"}\'; fi',
+        ),
+      ],
+    }),
+    replies: [
+      use(['CreateGoal', { objective: 'Short goal', max_turns: 2 }]),
+      say('turn 1'),
+      say('turn 2'),
+      say('after user hook'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'goal-stop-hook-stops',
+    differs: ['stderr'],
+    args: ['-p', 'goal plus continue false stop hook'],
+    settings: hooks({
+      Stop: [sh('echo \'{"continue":false,"stopReason":"halt goal now"}\'')],
+    }),
+    replies: [
+      use(['CreateGoal', { objective: 'Should halt', max_turns: 5 }]),
+      say('stopping'),
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'goal-disable-all-hooks',
+    args: ['-p', 'goal with hooks disabled'],
+    settings: { disableAllHooks: true },
+    replies: [
+      use(['CreateGoal', { objective: 'No stop hook', max_turns: 5 }]),
+      say('done after one turn'),
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'goal-permissions-and-exclude',
+    args: ['-p', 'test goal permissions', '--disallowed-tools', 'UpdateGoal'],
+    settings: {
+      permissions: { deny: ['CreateGoal'] },
+      tools: { exclude: ['GetGoalTool'] },
+    },
+    replies: [
+      use(['CreateGoal', { objective: 'denied' }], ['GetGoal', {}], ['UpdateGoal', { status: 'complete' }]),
+      say('all refused'),
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'goal-tools-flag',
+    args: ['-p', 'only goal tools', '--tools', 'GetGoal,CreateGoal,UpdateGoal'],
+    omitted: [' - Prefer dedicated tools over Bash'],
+    replies: [
+      use(['CreateGoal', { objective: 'Focused', max_turns: 3 }]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('finished'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'goal-plan-mode',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'goal in plan mode', '--permission-mode', 'plan'],
+    replies: [
+      use(['CreateGoal', { objective: 'Plan goal', max_turns: 3 }]),
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('planned'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      if (zig.requests.length !== 4) errs.push(`expected 4 requests, got ${zig.requests.length}`);
+      const init = zig.stdout.find((f: any) => f.type === 'system' && f.subtype === 'init');
+      if (init?.permissionMode !== 'plan') errs.push(`expected plan permissionMode, got ${init?.permissionMode}`);
+      const results = JSON.stringify(zig.stdout);
+      if (!results.includes('Plan goal') || !results.includes('Goal achieved.')) errs.push('goal tools did not succeed in plan mode');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'goal-subagents',
+    args: ['-p', 'subagents cannot touch goal', '--yolo'],
+    files: {
+      '.qoder/agents/goaltry.md': md('name: goaltry\ndescription: Tries goal tools\ntools: Read, CreateGoal, GetGoal, UpdateGoal', 'Try calling GetGoal.'),
+    },
+    replies: [
+      use(['CreateGoal', { objective: 'Main only', max_turns: 4 }]),
+      use(agent('run sub', { subagent_type: 'goaltry' })),
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('main done'),
+    ],
+    agents: {
+      'run sub': [use(['GetGoal', {}]), say('no goal tool')],
+    },
+    exit: 0,
+    requests: 7,
+  },
+  {
+    name: 'goal-resume-continue-fork',
+    args: ['-p', 'start goal', '--max-turns', '2', '--session-id', sessionId],
+    replies: [
+      // Run 1: creates goal and hits --max-turns 2 (goal active, turns_used=1)
+      use(['CreateGoal', { objective: 'Multi-run goal', max_turns: 4 }]),
+      say('partial'),
+      // Run 2 (--fork-session): sees no goal
+      use(['GetGoal', {}]),
+      say('fork has no goal'),
+      // Run 3 (--continue on original? use explicit --resume sessionId): sees goal and completes it
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('completed on resume'),
+    ],
+    then: [
+      ['-p', 'check fork', '--resume', sessionId, '--fork-session', '--session-id', otherId],
+      ['-p', 'finish original', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 7,
+  },
+  {
+    name: 'goal-compact',
+    unordered: true,
+    provider: small,
+    files: { b1: 'one\n', b2: 'two\n' },
+    args: ['-p', 'goal survives auto-compact', '--yolo'],
+    replies: [
+      use(['CreateGoal', { objective: 'Survives compact', max_turns: 4 }]),
+      sized(use(['Read', { file_path: '<ws>/b1' }]), 45_000),
+      say('<analysis>a</analysis>\n<summary>\nCompacted mid-goal.\n</summary>'),
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('done after compact'),
+    ],
+    differs: counts(5),
+    exit: 0,
+    requests: 6,
+  },
+  {
+    name: 'goal-background-wait',
+    unordered: true,
+    args: ['-p', 'goal with background command', '--yolo'],
+    replies: [
+      use(['CreateGoal', { objective: 'Wait for bg', max_turns: 3 }]),
+      use(['Bash', { command: 'sleep 1; echo bg-done', run_in_background: true, description: 'bg job' }]),
+      say('waiting for bg'),
+      // Triggered by background command notification; goal still active with 0 turns used so far!
+      use(['GetGoal', {}]),
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('bg finished and goal complete'),
+    ],
+    exit: 0,
+    requests: 6,
+  },
+  {
+    name: 'goal-interrupt',
+    args: ['-p', 'interrupt active goal', '--session-id', sessionId],
+    setup:
+      `python3 -c "import json, os, re, pathlib; cwd = os.getcwd(); enc = re.sub(r'[^A-Za-z0-9]', '-', cwd); p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / 'goals'; p.mkdir(parents=True, exist_ok=True); (p / '${sessionId}.json').write_text(json.dumps({'id':'1700000000000-abcdef','objective':'Interrupted work','status':'active','maxTurns':10,'turnsUsed':0,'timeUsedSeconds':0,'createdAt':1700000000000,'updatedAt':1700000000000}))"`,
+    signal: 'SIGINT',
+    replies: [{ body: chat.text('partial'), hang: true }],
+    exit: 130,
+  },
+  {
+    name: 'goal-checkin-idle',
+    unordered: true,
+    differs: ['stdout', 'request'],
+    args: ['-p', 'goal idle checkin', '--yolo'],
+    env: {
+      ZODER_TEST_TOOLS: '1',
+      ZODER_TEST_GOAL_CHECKIN_MS: '300',
+      ZODER_TEST_GOAL_BUSY_MS: '50',
+      QODERCLI_PRINT_BG_WAIT_CEILING_MS: '10000',
+    },
+    replies: [
+      use(['CreateGoal', { objective: 'Wait for slow bg', max_turns: 3 }]),
+      use(['Bash', { command: 'sleep 1.2; echo slow-done', run_in_background: true, description: 'slow job' }]),
+      say('waiting for slow job'),
+      // Triggered by idle check-in before slow job finishes
+      say('still waiting after checkin'),
+      // Triggered by background task completion notification
+      use(['UpdateGoal', { status: 'complete' }]),
+      say('slow job done and goal complete'),
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const reqText = JSON.stringify(zig.requests);
+      if (!reqText.includes('Goal check-in: background work still running')) {
+        errs.push('expected idle Goal check-in notification in requests');
+      }
+      if (!JSON.stringify(zig.stdout).includes('Goal achieved.')) {
+        errs.push('expected goal completion after background job finished');
+      }
+      return errs;
+    },
+    exit: 0,
+  },
 ];

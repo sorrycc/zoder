@@ -269,6 +269,9 @@ const CallRun = struct {
         const n = tool.spec.name;
         if (std.mem.eql(u8, n, "EnterWorktree")) return "Enter Worktree";
         if (std.mem.eql(u8, n, "ExitWorktree")) return "Exit Worktree";
+        if (std.mem.eql(u8, n, "CreateGoal")) return "Create Goal";
+        if (std.mem.eql(u8, n, "GetGoal")) return "Get Goal";
+        if (std.mem.eql(u8, n, "UpdateGoal")) return "Update Goal";
         if (std.mem.eql(u8, n, "TaskStop")) return "Stop Task";
         if (std.mem.eql(u8, n, "TaskCreate")) return "Create Task";
         if (std.mem.eql(u8, n, "TaskGet")) return "Get Task";

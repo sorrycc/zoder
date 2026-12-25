@@ -164,6 +164,39 @@ try {
   r = await run(zoder, '--delete-session', third);
   is('zoder does not delete what QC may have open', r.code === 1 && r.err.includes('may still be open') && (await run(zoder, '--list-sessions')).out.includes(third), r);
 
+  // ---- goals, shared in both directions
+  const goalFromQc = '81111111-2222-4333-8444-555555555555';
+  mock.register('chat', [
+    call('CreateGoal', { objective: 'Shared from QC', max_turns: 5 }),
+    say('qc-turn-1'),
+    call('GetGoal', {}),
+    call('UpdateGoal', { status: 'complete' }),
+    say('zoder-finished'),
+    call('GetGoal', {}),
+    say('qc-sees-empty'),
+  ]);
+  r = await run(qc, '-p', 'start goal', '--max-turns', '2', '--session-id', goalFromQc);
+  is('QC creates a persisted goal', r.code === 1 && existsSync(join(config, 'projects', ws.replace(/[^A-Za-z0-9]/g, '-'), 'goals', `${goalFromQc}.json`)), r);
+  r = await run(zoder, '-p', 'resume goal', '--resume', goalFromQc);
+  const zoderGetReq = JSON.stringify(mock.requests('chat').at(-3)?.body.messages ?? []);
+  is('zoder resumes QC goal and completes it', r.code === 0 && zoderGetReq.includes('Shared from QC') && !existsSync(join(config, 'projects', ws.replace(/[^A-Za-z0-9]/g, '-'), 'goals', `${goalFromQc}.json`)), [r, zoderGetReq]);
+  r = await run(qc, '-p', 'verify cleared', '--resume', goalFromQc);
+  is('QC sees completed goal cleared by zoder', r.code === 0 && JSON.stringify(mock.requests('chat').at(-1)?.body.messages ?? []).includes('No active goal.'), r);
+
+  const goalFromZoder = '91111111-2222-4333-8444-555555555555';
+  mock.register('chat', [
+    call('CreateGoal', { objective: 'Shared from zoder', max_turns: 5 }),
+    say('zoder-turn-1'),
+    call('GetGoal', {}),
+    call('UpdateGoal', { status: 'complete' }),
+    say('qc-finished'),
+  ]);
+  r = await run(zoder, '-p', 'start zoder goal', '--max-turns', '2', '--session-id', goalFromZoder);
+  is('zoder creates a persisted goal', r.code === 1 && existsSync(join(config, 'projects', ws.replace(/[^A-Za-z0-9]/g, '-'), 'goals', `${goalFromZoder}.json`)), r);
+  r = await run(qc, '-p', 'resume zoder goal', '--resume', goalFromZoder);
+  const qcGetReq = JSON.stringify(mock.requests('chat').at(-2)?.body.messages ?? []);
+  is('QC resumes zoder goal and completes it', r.code === 0 && qcGetReq.includes('Shared from zoder') && !existsSync(join(config, 'projects', ws.replace(/[^A-Za-z0-9]/g, '-'), 'goals', `${goalFromZoder}.json`)), [r, qcGetReq]);
+
   // ---- tasks, by both at once
   const { TaskStore } = await import(join(qcDir, 'packages/core/src/tasks/task-store.ts'));
   const store = new TaskStore(join(config, 'tasks'), 'both');

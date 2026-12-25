@@ -147,6 +147,15 @@ pub const DataPaths = struct {
     pub fn plansDir(p: DataPaths, a: Allocator) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(a, "{s}/plans", .{p.root});
     }
+
+    /// Session-scoped goal file (`<project>/goals/<sanitized_session_id>.json`).
+    pub fn goalFile(p: DataPaths, a: Allocator, session_id: []const u8) Allocator.Error![]const u8 {
+        const sanitized = try a.alloc(u8, session_id.len);
+        for (session_id, 0..) |ch, i| {
+            sanitized[i] = if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-') ch else '_';
+        }
+        return std.fmt.allocPrint(a, "{s}/goals/{s}.json", .{ p.project, sanitized });
+    }
 };
 
 const max_encoded_len = 200;

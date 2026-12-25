@@ -25,6 +25,7 @@ const compact = @import("../agent/compact.zig");
 const Compactor = compact.Compactor;
 const prompt = @import("../agent/prompt.zig");
 const plan_mod = @import("../agent/plan.zig");
+const GoalManager = @import("../goal/Manager.zig").Manager;
 const attachments = @import("../agent/attachments.zig");
 const agent_registry = @import("../agent/registry.zig");
 const InputQueue = @import("../protocol/InputQueue.zig");
@@ -93,6 +94,7 @@ pub const Options = struct {
     stderr: *Io.Writer,
     engine: *Engine,
     plan: ?*plan_mod.PlanState = null,
+    goal: ?*GoalManager = null,
     /// Holds the conversation so far when a session is resumed.
     store: *Store,
     /// Main-session worktree state (EnterWorktree / ExitWorktree), if wired.
@@ -256,7 +258,15 @@ pub const Session = struct {
         s.before_request = .{s.compactor.beforeRequest()};
         s.compactor.project_messages = .{ .ptr = s, .func = projectMessages };
         s.compactor.retell = .{ .ptr = s, .func = retell };
-        if (o.plan != null) o.engine.on_mode_change = .{ .ptr = s, .func = onModeChange };
+        if (o.plan != null or o.goal != null) o.engine.on_mode_change = .{ .ptr = s, .func = onModeChange };
+        if (o.goal) |g| g.bindCheckinRuntime(.{
+            .ptr = s,
+            .is_busy = checkinIsBusy,
+            .has_pending_input = checkinHasPendingInput,
+            .has_pending_notification = checkinHasPendingNotification,
+            .get_tasks = checkinGetTasks,
+            .enqueue = checkinEnqueue,
+        });
         o.tasks.main_input = s.queue.mainInput();
         if (o.cron) |cm| {
             cm.is_busy = .{ .ptr = s, .func = cronBusy };
@@ -274,6 +284,7 @@ pub const Session = struct {
             cm.is_busy = null;
             cm.deliver = null;
         }
+        if (s.o.goal) |g| g.dispose();
         s.o.engine.on_mode_change = null;
         s.o.tasks.main_input = null;
         s.o.agents.used = null;
@@ -312,6 +323,7 @@ pub const Session = struct {
         } else if (s.o.args.input_format == .@"stream-json") try s.runLines() else try s.runText();
         if (s.o.cron) |cm| cm.stop();
         try s.windDown();
+        if (s.o.goal) |g| g.dispose();
         s.o.hooks.endBackground();
         try s.flushStore();
         try s.end();
@@ -604,6 +616,7 @@ pub const Session = struct {
 
     fn onModeChange(ptr: *anyopaque, mode: c.PermissionMode) void {
         const s: *Session = @ptrCast(@alignCast(ptr));
+        if (s.o.goal) |g| g.syncPlanState(mode == .plan);
         const ps = s.o.plan orelse return;
         if (mode == .plan) {
             if (!ps.active) {
@@ -821,6 +834,7 @@ pub const Session = struct {
             try messages.append(a, .{ .message = .{ .role = .user, .blocks = meta_blocks }, .synthetic = true });
         }
         if (started) |x| s.o.skill_tool.consumed(null, x.skill, x.text);
+        if (s.o.goal) |g| g.noteHumanInput();
         try s.runTurn(messages.items, if (started) |x| SkillTool.overlay(x.skill) else null);
     }
 
@@ -1278,6 +1292,20 @@ pub const Session = struct {
         main.push(main.ptr, .{ .target_agent_id = null, .text = text, .origin = .cron }) catch {};
     }
 
+    fn goalContinuationCap(s: *const Session) u32 {
+        if (std.mem.eql(u8, util.getenv(s.o.env, "ZODER_TEST_TOOLS"), "1")) {
+            if (std.fmt.parseInt(u32, util.trimSpace(util.getenv(s.o.env, "ZODER_TEST_GOAL_CONTINUATION_CAP")), 10)) |n| {
+                if (n > 0) return n;
+            } else |_| {}
+        }
+        return Turn.default_max_goal_continuations;
+    }
+
+    fn onGoalCap(ptr: *anyopaque) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        if (s.o.goal) |g| _ = g.pauseForSafetyLimit();
+    }
+
     fn runTurn(s: *Session, messages: []const c.PendingInput, overlay: ?c.QueryOverlay) error{OutOfMemory}!void {
         s.turn_running = true;
         defer {
@@ -1297,6 +1325,8 @@ pub const Session = struct {
             .on_overflow = s.compactor.onOverflow(),
             .overlay = overlay,
             .disable_malformed_tool_use_retry = Turn.malformedRetryDisabled(s.o.env),
+            .max_goal_continuations = s.goalContinuationCap(),
+            .on_goal_cap = .{ .ptr = s, .func = onGoalCap },
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => unreachable, // submissions run one after another
@@ -1465,6 +1495,7 @@ pub const Session = struct {
         try extra.appendSlice(a, try s.o.hooks.drainAsync(a));
         try extra.appendSlice(a, try s.news(a));
         try extra.appendSlice(a, try s.planReminders(a, false));
+        if (s.o.goal) |g| if (try g.stateReminder(a)) |text| try extra.append(a, text);
         if (try s.taskReminder(a)) |text| try extra.append(a, text);
         if (extra.items.len == 0) return queued;
         const blocks = try a.alloc(Block, extra.items.len);
@@ -1510,6 +1541,37 @@ pub const Session = struct {
         const messages = try a.alloc(c.PendingInput, texts.len);
         for (messages, texts) |*m, text| m.* = try s.admit(a, text, item.input.origin.?, .{});
         try s.runTurn(messages, null);
+    }
+
+    fn checkinIsBusy(ptr: *anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        return s.turn_running or s.scope.busy;
+    }
+
+    fn checkinHasPendingInput(ptr: *anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        if (s.driver) |d| return d.waiting(d.ptr);
+        for (s.queue.items.items) |i| if (i.input.origin == null) return true;
+        return false;
+    }
+
+    fn checkinHasPendingNotification(ptr: *anyopaque) bool {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        if (s.o.tasks.hasUndelivered()) return true;
+        if (s.driver) |d| return d.waiting(d.ptr);
+        for (s.queue.items.items) |i| if (i.input.origin != null) return true;
+        return false;
+    }
+
+    fn checkinGetTasks(ptr: *anyopaque) *const Tasks {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        return s.o.tasks;
+    }
+
+    fn checkinEnqueue(ptr: *anyopaque, text: []const u8) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        const main = s.o.tasks.main_input orelse return;
+        main.push(main.ptr, .{ .target_agent_id = null, .text = text, .origin = .hook }) catch {};
     }
 
     /// After the last input: answers what background tasks report until none

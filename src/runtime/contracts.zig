@@ -767,6 +767,11 @@ pub const HookOutcome = struct {
     ran: bool = false,
     decision: enum { none, allow, ask, deny } = .none,
     reason: []const u8 = "",
+    /// Explicit prompt injected by a runtime hook (e.g. goal-loop-stop), taking
+    /// precedence over `reason` when blocking a Stop event.
+    model_injection: []const u8 = "",
+    /// Set when the built-in goal-loop Stop hook requested continuation.
+    goal_continuation: bool = false,
     hook_name: []const u8 = "",
     hook_command: []const u8 = "",
     stop: bool = false,

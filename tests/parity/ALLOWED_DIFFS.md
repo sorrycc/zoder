@@ -31,7 +31,7 @@ request; anything not listed here is a failure.
 | `no-model` | Last line says to use `-m` | There is no `/model` command |
 | `subagent-mcp` | The main conversation does not get the tool, and stderr names a missing server | See "Agents" |
 | `agents-flag-bad` | Wording on stderr | Different JSON parser |
-| `hooks_*`, `task-list-hooks`, `mcp_*`, `skills*`, `shell-prefix-hooks-missing`, `shell-prefix-mcp-missing`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
+| `hooks_*`, `goal-stop-hook-blocks`, `goal-stop-hook-stops`, `task-list-hooks`, `mcp_*`, `skills*`, `shell-prefix-hooks-missing`, `shell-prefix-mcp-missing`, `subagent-foreground-refused`, `subagent-foreground-failed` | `stderr` | Failures of hooks and servers, and what a project starts by itself, are reported there in other words |
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
@@ -48,15 +48,15 @@ request; anything not listed here is a failure.
 | `proxy-env-bad` | `opening`, `stdout` and `stderr` | Invalid proxy environment variables fail per request when they apply and are not bypassed by `NO_PROXY`, rather than failing eagerly at startup |
 | `bad-cwd` | Wording | QC repeats the text of Node.js |
 | `bad-settings-json` | Parser wording | Different JSON parser |
-| `tools-flag`, `tools-exclude-yolo`, `tools-exclude-allow-rule`, `tools-exclude-layers`, `tools-exclude-aliases`, `tools-exclude-combine`, `tools-exclude-subagent` | The prompt does not mention Bash | `--tools` or `tools.exclude` left it out |
+| `tools-flag`, `goal-tools-flag`, `tools-exclude-yolo`, `tools-exclude-allow-rule`, `tools-exclude-layers`, `tools-exclude-aliases`, `tools-exclude-combine`, `tools-exclude-subagent` | The prompt does not mention Bash | `--tools` or `tools.exclude` left it out |
 | `tools-exclude-content-and-agent` | `stderr` | Non-`Agent` parenthesized entries such as `Bash(rm *)`, `Read()`, and `Write(*)` in `tools.exclude` print a warning on stderr directing the user to `permissions.deny`; QC silently ignores them |
 | `tools-exclude-mcp-patterns`, `tools-exclude-mcp-bare` | Direct calls to MCP tools excluded by `mcp__<server>__*`, `mcp__<server>`, or `mcp__*` are refused (`Tool "..." not found.`) | QC's `RootToolRegistry.getTool()` checks `getExcludeTools()` against its own empty tool map, so wildcard and server-level MCP exclusions hide tools from declarations yet still execute direct calls; here the restriction holds and users see the call refused |
 | `tools-exclude-mcp-lazy` | Excluded MCP tools are omitted from lazy catalog reminders and `mcp_list`, and refused by `mcp_get` and `mcp_call` | QC's lazy MCP meta-tools do not consult `tools.exclude`, so excluded MCP tools remain listed and callable via `mcp_call`; here they stay hidden and refused |
 | `enter-exit-worktree-deny-preserved` | `stdout` and `request`: project-anchored `Read`/`Edit` deny rules remain enforced on worktree paths and writes to the original checkout are not auto-allowed | Mirrors worktree paths back to `project_root` for deny/ask rules so entering a worktree never weakens restrictions |
 | `enter-exit-worktree-plan-mode` | `stdout` and `request` (`permissionMode: "plan"`) | Same as other `plan-mode-*` scenarios: plan mode stays active in `-p` while allowing `EnterWorktree`/`ExitWorktree` and refusing repo writes |
-| `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `agents-md-auto-compact-refresh`, `agents-md-overflow-compact-refresh`, `agents-md-manual-compact-refresh`, `agents-md-manual-compact-resume`, `image-resume-and-compact`, `image-limit-compact`, `task-list-compact`, `thinking-recovery-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
+| `auto-compact`, `goal-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `agents-md-auto-compact-refresh`, `agents-md-overflow-compact-refresh`, `agents-md-manual-compact-refresh`, `agents-md-manual-compact-resume`, `image-resume-and-compact`, `image-limit-compact`, `task-list-compact`, `thinking-recovery-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
-| `plan-mode-readonly`, `plan-mode-settings`, `plan-mode-resume-compact` | `stdout` and `request` (`permissionMode: "plan"`, plan reminders, and strict read-only denials) | In plain `-p`, QC disables plan mode and falls back to `default`; here plan mode stays active, emits plan reminders, and refuses writes and non-read-only commands even with `--allowed-tools` |
+| `plan-mode-readonly`, `plan-mode-settings`, `plan-mode-resume-compact`, `goal-plan-mode` | `stdout` and `request` (`permissionMode: "plan"`, plan reminders, and strict read-only denials) | In plain `-p`, QC disables plan mode and falls back to `default`; here plan mode stays active, emits plan reminders, and refuses writes and non-read-only commands even with `--allowed-tools` |
 | `overflow-truncate` | Context blocks stay in front when the oldest rounds are left out | QC moves them behind the last tool result |
 | `output-style-unknown` | `stderr` | An unknown output style prints a warning on stderr before falling back to `default`; QC only logs it to its run log file |
 | `at-edit-after-mention` | No extra changed-file note after the agent's own `Edit` | QC's `getChangedFiles` watcher flags `Edit` of an `@`-attached file as modified since read; there is no file-change watcher here |
@@ -81,6 +81,8 @@ request; anything not listed here is a failure.
 | `cron-plan-mode` | `stdout` and `request` | As `plan-mode-readonly`: plan mode stays active in headless `stream-json` while allowing session-only scheduling tools |
 | `monitor-ws-refused` | `stdout` and `request` | The `Monitor` WebSocket source (`ws`) is not implemented (no WebSocket client in `zoder`); calling `Monitor` with `ws` is refused immediately with an unsupported-feature error and the `ws` parameter/section is omitted from the declared tool schema |
 | `monitor-plan-mode` | `stdout` and `request` | As `plan-mode-readonly`: plan mode stays active in plain `-p` and enforces read-only shell analysis on `Monitor` commands |
+| `goal-unlimited-no-max-turns` | `exit`, `stdout`, `stderr`, and `request` | With `--max-turns 0` and an unlimited goal (`max_turns: -1`), `zoder` stops and auto-pauses the goal after its safety cap (1000 goal continuations, lowered via `ZODER_TEST_GOAL_CONTINUATION_CAP` under `ZODER_TEST_TOOLS=1`) so `-p` always ends; QC loops indefinitely |
+| `goal-checkin-idle` | `stdout` and `request` | Uses `ZODER_TEST_GOAL_CHECKIN_MS` under `ZODER_TEST_TOOLS=1` to trigger idle goal check-ins in milliseconds instead of waiting 30 minutes |
 
 ## Not covered by a scenario
 
@@ -138,6 +140,8 @@ request; anything not listed here is a failure.
 | In plain `-p` mode (`--input-format text`), `CronCreate` and `ScheduleWakeup` (other than `stop: true`) return an error instead of promising a timer | Plain `-p` exits when the turn finishes and does not wait for timers (matching QC's exit rule); refusing up front prevents the model from claiming a job or wakeup was scheduled when nothing will fire, and points to `--input-format stream-json` |
 | Agent Teams integration and subagent task-list sharing are omitted from `TaskCreate`/`TaskUpdate` (no automatic teammate `owner` claiming on `in_progress`, no teammate assignment notifications, no `teammate_name`/`team_name` fields in `TaskCreated`/`TaskCompleted` hook inputs, no `QODER_AGENT_TEAMS` team-derived list ID, and no task list directory injected into subagent prompts) | Agent Teams and sharing the task list with subagents are out of scope |
 | `Monitor` supports only shell `command` sources, not `ws` (WebSocket) sources; `ws` is omitted from the tool schema and description, and calls passing `ws` fail immediately with an explicit error | No WebSocket client in `zoder`; users see an error pointing them to `command` instead of opening a socket |
+| An unlimited goal (`max_turns: -1`) under `--max-turns 0` stops and auto-pauses after 1000 goal continuations | Guarantees `-p` runs end instead of looping indefinitely; users who pass both `--max-turns 0` and `max_turns: -1` see a safety-limit note on stderr and a paused goal instead of an unbounded loop |
+| Under `--no-session-persistence`, goal state is kept in memory only instead of writing `<project>/goals/<sessionId>.json` | Avoids writing session files to `~/.qoder` when persistence is disabled; QC writes the goal file even with `--no-session-persistence` |
 
 ## Hooks
 
@@ -150,7 +154,7 @@ request; anything not listed here is a failure.
 | Hook failures are on stderr only with text output | The frames have them |
 | Hooks that cannot be loaded print the event, layer/file, and reason on stderr without `--debug` | QC prints only a count and points to `/hooks`, which does not exist in headless mode; `hook_diagnostics` frames are still emitted |
 | `type: "agent"` hooks are not executed yet; when hooks are enabled, matching synchronous hooks fail closed on `PreToolUse`, `UserPromptSubmit`, `PreCompact`, `TaskCreated`, `TaskCompleted`, `PermissionRequest`, `Stop`, `SubagentStop` (failing the turn once instead of looping), and report blocking feedback on `PostToolUse` and `PostToolUseFailure` | Running an agent hook is separate work; silently dropping a guarding hook would let blocked calls through, whereas QC runs a verification subagent (and QC's `PermissionRequest` bridge ignores top-level `decision: 'deny'`) |
-| At most 50 continuations in a row by Stop hooks | A hook that always refuses would never end |
+| At most 50 continuations in a row by user Stop hooks | A user Stop hook that always refuses would never end; bounded goal-loop turns follow `max_turns` |
 | HTTP hooks do not follow redirects | The list of allowed addresses would be worth nothing |
 | At most 4 MiB of output per hook | Memory |
 | The number of hooks and servers that project settings start is on stderr | They run without a question |

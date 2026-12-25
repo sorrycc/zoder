@@ -42,6 +42,10 @@ pub const Options = struct {
     transcript_path: []const u8 = "",
     /// Honour `QODER_DISABLE_MALFORMED_TOOL_USE_RETRY`.
     disable_malformed_tool_use_retry: bool = false,
+    /// Safety ceiling for goal-loop continuations (e.g. unlimited goal with `--max-turns 0`).
+    max_goal_continuations: u32 = default_max_goal_continuations,
+    /// Called when the safety ceiling halts a runaway goal loop.
+    on_goal_cap: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque) void } = null,
 };
 
 pub const malformed_retry_disable_env = "QODER_DISABLE_MALFORMED_TOOL_USE_RETRY";
@@ -60,6 +64,8 @@ const max_restarts = 3;
 const max_stream_recoveries = 2;
 /// QC lets Stop hooks go on for ever.
 const max_stop_continuations = 50;
+/// Safety cap for unlimited goal continuations when `--max-turns 0` is set.
+pub const default_max_goal_continuations: u32 = 1000;
 const max_raised_output_tokens = 128_000;
 const synthetic_model = "<synthetic>";
 
@@ -107,8 +113,12 @@ context_usage_ratio: ?f64 = null,
 denials: std.ArrayList(json.Value) = .empty,
 /// Set by tool results, and gone with the Turn.
 overlay: ?c.QueryOverlay = null,
-/// How often Stop hooks made the model go on.
+/// How often Stop hooks made the model go on (for `stop_hook_active`).
 continuations: u32 = 0,
+/// Consecutive continuations driven by user Stop hooks (capped at 50).
+user_stop_continuations: u32 = 0,
+/// Continuations driven by the built-in goal loop.
+goal_continuations: u32 = 0,
 /// The text of the latest answer, for hooks.
 last_answer: std.ArrayList(u8) = .empty,
 /// Entry tip captured when building the current request (watermark for recovery).
@@ -510,9 +520,19 @@ fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
     }
     if (o.stop) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .terminal = "hook_stopped" });
     if (o.decision != .deny or t.canceled()) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason });
-    if (t.continuations >= max_stop_continuations) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .note = "Stop hooks asked for more too often; the session went on without them." });
+    if (o.goal_continuation) {
+        if (t.goal_continuations >= t.opts.max_goal_continuations) {
+            if (t.opts.on_goal_cap) |cb| cb.func(cb.ptr);
+            return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .note = "Goal continuation reached the safety limit; the session ended." });
+        }
+        t.goal_continuations += 1;
+    } else {
+        if (t.user_stop_continuations >= max_stop_continuations) return t.finish(.{ .outcome = .end_turn, .stop_reason = reason, .note = "Stop hooks asked for more too often; the session went on without them." });
+        t.user_stop_continuations += 1;
+    }
     t.continuations += 1;
-    try t.addSyntheticUser(if (o.reason.len > 0) o.reason else "A Stop hook asked to continue.", true);
+    const inject = if (o.model_injection.len > 0) o.model_injection else if (o.reason.len > 0) o.reason else "A Stop hook asked to continue.";
+    try t.addSyntheticUser(inject, true);
     t.goto(prepare);
 }
 

@@ -8,6 +8,7 @@ const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const Engine = @import("../permission/Engine.zig");
 const plan_mod = @import("../agent/plan.zig");
+const GoalManager = @import("../goal/Manager.zig").Manager;
 const Host = @import("Host.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -26,6 +27,7 @@ pub const PlanTools = struct {
     rt: *c.Runtime,
     engine: *Engine,
     plan: *plan_mod.PlanState,
+    goal: ?*GoalManager = null,
 
     pub fn enterTool(t: *PlanTools, arena: Allocator) Allocator.Error!c.Tool {
         return .{
@@ -249,6 +251,13 @@ fn exitExecute(t: *PlanTools, call: *c.ToolCall) Allocator.Error!c.ToolResult {
         // exit plan mode cleanly back to the prior mode (or default if restricted).
         t.engine.exitPlanMode(null) catch unreachable;
     };
+
+    if (json.boolean(call.input, "startGoal")) {
+        if (t.goal) |mgr| {
+            const obj = try std.fmt.allocPrint(a, "Execute the approved plan from {s}", .{plan_path});
+            _ = try mgr.setGoal(a, .{ .objective = obj, .status = .active });
+        }
+    }
 
     const edited = json.boolean(call.input, "planWasEdited");
     if (plan_content.len == 0) {

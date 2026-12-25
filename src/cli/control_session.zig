@@ -447,6 +447,7 @@ pub const ControlSession = struct {
         const with_user = for (items) |i| {
             if (i.input.origin == null) break true;
         } else false;
+        if (with_user) if (s.session.o.goal) |g| g.noteHumanInput();
         for (items) |i| {
             const m = &i.input;
             if (m.origin) |from_| {

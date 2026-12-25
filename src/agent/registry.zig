@@ -462,4 +462,10 @@ test "agent definition: the list for the model" {
     try testing.expectEqualStrings("Agent type 'Zeta' is disabled via disallowedTools configuration.", (try refusal(a, r.get("Zeta").?, &denied, .{})).?);
     try testing.expectEqualStrings("Agent type 'Plan' is not allowed by current permission settings.", (try refusal(a, r.get("Plan").?, &denied, .{ .all = true })).?);
     try testing.expect(try refusal(a, r.get("Plan").?, &denied, .{}) == null);
+
+    // Goal tools are excluded from Explore and Plan in the Agent reminder.
+    r.forget(null);
+    const with_goals: c.ToolView = .{ .names = &.{ "Agent", "Bash", "CreateGoal", "Edit", "GetGoal", "Read", "UpdateGoal", "Write" } };
+    const goal_text = (try r.reminder(a, null, &with_goals, .{})).?;
+    try testing.expect(std.mem.find(u8, goal_text, "(Tools: All tools except CreateGoal, UpdateGoal, GetGoal, Edit, Write, Agent)") != null);
 }

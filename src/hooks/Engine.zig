@@ -72,6 +72,12 @@ pub const Session = struct {
 /// Takes texts for people and for the model.
 pub const Say = struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void };
 
+/// First-party runtime Stop hook (e.g. goal-loop-stop) evaluated for the main agent.
+pub const SystemStopHook = struct {
+    ptr: *anyopaque,
+    run: *const fn (*anyopaque, Allocator) Allocator.Error!output.Effect,
+};
+
 rt: *c.Runtime,
 session: Session = .{},
 caller: ?Caller = null,
@@ -97,6 +103,8 @@ warn: ?Say = null,
 talk: bool = false,
 /// Starts a Turn with the text. Without it such hooks run in the foreground.
 rewake: ?Say = null,
+/// First-party Stop hook for the main conversation (goal-loop-stop).
+system_stop: ?SystemStopHook = null,
 
 /// Owns the registered hooks.
 arena: ?std.heap.ArenaAllocator = null,
@@ -339,7 +347,17 @@ const Run = struct {
 
     fn settle(run: *Run) Allocator.Error!void {
         const a = run.arena.allocator();
-        run.merged = try merge.merge(a, run.event, run.tool_name, run.effects, .{ .ptr = run.e, .newPath = overflowPath });
+        var effects = run.effects;
+        if (run.e.enabled and run.event == .Stop and run.scope.agent_id == null and !run.scope.cancel.requested()) {
+            if (run.e.system_stop) |sys| {
+                const eff = try sys.run(sys.ptr, a);
+                var combined = try a.alloc(output.Effect, effects.len + 1);
+                @memcpy(combined[0..effects.len], effects);
+                combined[effects.len] = eff;
+                effects = combined;
+            }
+        }
+        run.merged = try merge.merge(a, run.event, run.tool_name, effects, .{ .ptr = run.e, .newPath = overflowPath });
         if (run.e.talk and run.merged.system_message.len > 0) try run.e.tell("{s}", .{run.merged.system_message});
         if (run.merged.overflow.len == 0) return run.e.rt.post(&run.node);
         try run.e.rt.spawn(.{ .ctx = run, .func = saved }, save, run);

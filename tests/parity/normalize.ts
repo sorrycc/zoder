@@ -14,7 +14,7 @@ const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
 const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
 /** Tools that both sides have; the list of agents names those one must not use. */
-const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'Glob', 'Grep', 'Monitor', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write']);
+const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CreateGoal', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterWorktree', 'ExitWorktree', 'GetGoal', 'Glob', 'Grep', 'Monitor', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'UpdateGoal', 'WebFetch', 'Write']);
 
 export interface Paths {
   cwd: string;
@@ -48,6 +48,14 @@ const OWN_FILES: [RegExp, string][] = [
   [/(^|\n)[0-9a-f]{8}( — )/g, '$1<cron-id>$2'],
   [/(Next wakeup scheduled for )\d{2}:\d{2}:\d{2}\b/g, '$1<hms>'],
   [/\[Running scheduled task \([^)]+\)\]/g, '[Running scheduled task (<ts>)]'],
+  // Goal IDs and wall-clock timestamps / seconds vary per run.
+  [/\b\d{13}-[0-9a-f]{6}\b/g, '<goal-id>'],
+  [/"current_time":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z"/g, '"current_time":"<time>"'],
+  [/current time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, 'current time: <time>'],
+  [/"time_used_seconds":\d+/g, '"time_used_seconds":0'],
+  [/time used: \d+s/g, 'time used: 0s'],
+  [/Time spent pursuing goal: \d+ seconds/g, 'Time spent pursuing goal: 0 seconds'],
+  [/; time used: \d+ seconds/g, ''],
 ];
 /** Ids of background commands. */
 const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|,|\)| \(|$)/g;

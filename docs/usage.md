@@ -23,9 +23,9 @@ unimplemented features fail with a message.
 
 Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
 `Bash`, `Monitor`, `WebFetch`, `Skill`, `TaskCreate`, `TaskGet`, `TaskList`,
-`TaskUpdate`, `TaskStop`, `CronCreate`, `CronDelete`, `CronList`,
-`ScheduleWakeup`, `Agent`, and (with an SDK or `--permission-prompt-tool`)
-`EnterPlanMode` and `ExitPlanMode`.
+`TaskUpdate`, `TaskStop`, `CreateGoal`, `GetGoal`, `UpdateGoal`, `CronCreate`,
+`CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`, and (with an SDK or
+`--permission-prompt-tool`) `EnterPlanMode` and `ExitPlanMode`.
 
 `CronCreate`, `CronDelete`, `CronList`, and `ScheduleWakeup` run session-only
 timers in long-lived `--input-format stream-json` and Agent SDK sessions,

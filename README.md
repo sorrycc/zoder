@@ -10,7 +10,7 @@ qodercli's source is available in [Qwen Code](https://github.com/QwenLM/qwen-cod
 ## Features
 
 - Agent loop, configuration, four model protocols (`openai`, `openai-responses`, `anthropic`, `gemini`), and all output formats
-- Built-in file, search, shell, web, task, scheduling, skill, subagent, worktree (`EnterWorktree`/`ExitWorktree`), and plan-mode tools
+- Built-in file, search, shell, web, task, goal, scheduling, skill, subagent, worktree (`EnterWorktree`/`ExitWorktree`), and plan-mode tools
 - Permission rules and modes, including `plan` mode
 - Saved sessions shared with qodercli and context compaction
 - Agent SDK control protocol, MCP servers with OAuth, hooks, skills, instruction files, output styles, and subagents (background runs and git worktrees)

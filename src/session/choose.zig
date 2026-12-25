@@ -223,6 +223,7 @@ pub fn deleteSessionWithEnv(a: Allocator, io: Io, env: ?*const Environ.Map, data
         try target_data.sessionDir(a, chosen.id),
         try target_data.tmpDir(a, chosen.id),
         try target_data.sessionEnvDir(a, chosen.id),
+        try target_data.goalFile(a, chosen.id),
     };
     var first_err: ?anyerror = null;
     for (extra_paths) |p| {

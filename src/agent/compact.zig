@@ -18,6 +18,7 @@ const tokens = @import("../model/tokens.zig");
 const attachments = @import("attachments.zig");
 const instructions_mod = @import("instructions.zig");
 const jit_instructions = @import("jit_instructions.zig");
+const goal_templates = @import("../goal/templates.zig");
 const providers = @import("../config/providers.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
@@ -96,6 +97,16 @@ fn hasResult(m: Message) bool {
     return false;
 }
 
+fn isGoalReminderMessage(m: Message) bool {
+    if (m.role != .user or m.blocks.len == 0) return false;
+    var has_goal = false;
+    for (m.blocks) |b| {
+        if (b != .text or !std.mem.startsWith(u8, b.text.text, "<system-reminder>")) return false;
+        if (std.mem.startsWith(u8, b.text.text, goal_templates.goal_state_reminder_prefix)) has_goal = true;
+    }
+    return has_goal;
+}
+
 const Split = struct {
     /// Goes into the summary.
     old: []const Message,
@@ -110,7 +121,7 @@ fn split(messages: []const Message, trigger: Trigger) Split {
     var cut = messages.len;
     if (trigger != .manual) {
         cut = last + 1;
-        while (cut < messages.len and hasResult(messages[cut])) cut += 1;
+        while (cut < messages.len and (hasResult(messages[cut]) or isGoalReminderMessage(messages[cut]))) cut += 1;
     }
     // Without an earlier answer everything is summarized.
     const start = if (lastAnswer(messages[0..last]) != null) last else cut;
@@ -326,6 +337,7 @@ fn contextBlocks(a: Allocator, messages: []const Message, keep_startup: bool) Al
             continue;
         }
         if (std.mem.startsWith(u8, text, jit_instructions.memory_reminder_prefix)) continue;
+        if (std.mem.startsWith(u8, text, goal_templates.goal_state_reminder_prefix)) continue;
         if (std.mem.startsWith(u8, text, attachments.invalid_image_prefix)) continue;
         if (attachments.isPdfReference(text)) continue;
         if (!std.mem.startsWith(u8, text, "<system-reminder>")) break;
@@ -1218,4 +1230,37 @@ test "compact: inline images are stripped for the summary request" {
     const items = got[1].blocks[0].tool_result.content.array.items;
     try expectEqualStrings("ok", json.str(items[0], "text"));
     try expectEqualStrings(image_placeholder, json.str(items[1], "text"));
+}
+
+test "compact: split keeps combined goal_state and sibling system reminders in tail" {
+    const tool_result = Message{ .role = .user, .blocks = &.{.{ .tool_result = .{ .tool_use_id = "t1", .content = .{ .string = "ok" } } }} };
+    const combined_reminder = Message{ .role = .user, .blocks = &.{
+        .{ .text = .{ .text = "<system-reminder>\nPlan mode is active.\n</system-reminder>\n" } },
+        .{ .text = .{ .text = goal_templates.goal_state_reminder_prefix ++ " — do NOT create it again.\n</system-reminder>\n" } },
+    } };
+    const msgs = [_]Message{
+        say(.user, "start"),
+        say(.assistant, "step 1"),
+        say(.user, "next"),
+        say(.assistant, "calling tool"),
+        tool_result,
+        combined_reminder,
+    };
+    const parts = split(&msgs, .auto);
+    try expectEqual(@as(usize, 0), parts.unanswered.len);
+    try expectEqual(@as(usize, 3), parts.tail.len);
+
+    // A genuine user message appended after the reminders still stays in unanswered.
+    const msgs_with_user = [_]Message{
+        say(.user, "start"),
+        say(.assistant, "step 1"),
+        say(.user, "next"),
+        say(.assistant, "calling tool"),
+        tool_result,
+        combined_reminder,
+        say(.user, "real follow-up"),
+    };
+    const parts2 = split(&msgs_with_user, .auto);
+    try expectEqual(@as(usize, 1), parts2.unanswered.len);
+    try expectEqual(@as(usize, 3), parts2.tail.len);
 }

@@ -486,10 +486,14 @@ const App = struct {
             try q.task_store.TaskStore.init(app.gpa, app.io, plan.data, app.env, choice.id)
         else
             null;
+        const goal_path: ?[]const u8 = if (args.no_session_persistence) null else try plan.data.goalFile(a, choice.id);
+        const goal_mgr = try q.goal_manager.Manager.init(app.gpa, rt, choice.id, goal_path);
+        goal_mgr.applyTestOverrides(app.env);
         // Runs before `rt.deinit`: jobs must end while their client and cache exist.
         defer if (!app.leave_now) {
             rt.root_cancel.set();
             while (rt.inflight > 0) rt.pumpOnce();
+            goal_mgr.deinit();
             if (task_store_inst) |ts| ts.deinit();
             web_fetch.deinit(app.gpa);
             if (fake == null) custom.deinit();
@@ -529,6 +533,9 @@ const App = struct {
         var cron_manager = q.cron_manager.Manager.init(rt, plan.cwd, plan.paths.dir_name, lines);
         defer if (!app.leave_now) cron_manager.deinit();
         var cron_tools: q.cron_tool.CronTools = .{ .manager = &cron_manager };
+        var goal_tools: q.goal_tools.GoalTools = .{ .rt = rt, .manager = goal_mgr };
+        var goal_stop_ctx: GoalStopCtx = .{ .manager = goal_mgr, .tasks = &tasks };
+        hooks.system_stop = .{ .ptr = &goal_stop_ctx, .run = GoalStopCtx.run };
         var plan_state = try q.plan.PlanState.init(app.gpa, try plan.data.plansDir(a), q.plan.Phase4Variant.fromEnv(app.env));
         defer if (!app.leave_now) plan_state.deinit();
         try plan_state.restoreFromEntries(a, app.io, loaded.entries, choice.source != null);
@@ -574,6 +581,9 @@ const App = struct {
             try cron_tools.deleteTool(a),
             try cron_tools.listTool(a),
             try cron_tools.wakeupTool(a),
+            try goal_tools.getTool(a),
+            try goal_tools.createTool(a),
+            try goal_tools.updateTool(a),
             try q.edit_tool.tool(a, &host),
             try q.enter_worktree_tool.tool(a, &worktree_session),
             try q.exit_worktree_tool.tool(a, &worktree_session),
@@ -617,7 +627,7 @@ const App = struct {
             .local = try app.alwaysAllowed(servers),
         });
         defer if (!app.leave_now) engine.deinit();
-        plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state };
+        plan_tools = .{ .rt = rt, .engine = engine, .plan = &plan_state, .goal = goal_mgr };
         host.engine = engine;
         skill_body.engine = engine;
         if (test_tools) engine.test_recheck_ms = std.fmt.parseInt(u32, q.util.getenv(app.env, "ZODER_TEST_RECHECK_MS"), 10) catch 0;
@@ -858,6 +868,7 @@ const App = struct {
             .stderr = app.stderr,
             .engine = engine,
             .plan = &plan_state,
+            .goal = goal_mgr,
             .store = &store,
             .worktree_session = &worktree_session,
             .tasks = &tasks,
@@ -1269,6 +1280,25 @@ fn resolveAllowedHttpHookUrls(a: Allocator, s: q.settings.Settings) Allocator.Er
     for (v.array.items) |x| if (x == .string) try out.append(a, x.string);
     return .{ .urls = out.items, .warnings = warns.items };
 }
+
+const GoalStopCtx = struct {
+    manager: *q.goal_manager.Manager,
+    tasks: *const q.tasks,
+
+    fn run(ptr: *anyopaque, a: Allocator) Allocator.Error!q.hook_output.Effect {
+        const ctx: *GoalStopCtx = @ptrCast(@alignCast(ptr));
+        const d = try ctx.manager.goalLoopStopHook(a, ctx.tasks);
+        return .{
+            .outcome = .{
+                .ran = true,
+                .decision = if (d.allow) .allow else .deny,
+                .reason = d.reason,
+                .model_injection = d.model_injection,
+                .goal_continuation = d.from_goal,
+            },
+        };
+    }
+};
 
 test "allowedHttpHookUrls resolution matches QC allowlist semantics" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
