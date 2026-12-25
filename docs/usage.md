@@ -1,0 +1,231 @@
+# Usage reference
+
+This document covers CLI options, permissions, shared data directories,
+environment variables, media handling, MCP servers, hooks, skills, instruction
+files, subagents, worktrees, and Agent SDK integration.
+
+## CLI examples and tools
+
+Additional examples beyond [README.md](../README.md):
+
+```sh
+zoder -p --input-format stream-json -o stream-json -m my/some-model
+zoder -p "plan how to fix src/sum.js" --permission-mode plan
+zoder -p "now commit it" --continue --yolo -n "release prep"
+zoder --list-sessions
+zoder --delete-session 1
+```
+
+`--help` lists all options, including `--list-models`,
+`--max-model-request-retries <count>` (or `general.maxAttempts` in settings),
+`-n`/`--name <name>`, and `--delete-session <index>`. Flags that require
+unimplemented features fail with a message.
+
+Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
+`Bash`, `WebFetch`, `Skill`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`,
+`TaskStop`, `Agent`, and (with an SDK or `--permission-prompt-tool`)
+`EnterPlanMode` and `ExitPlanMode`.
+
+## Plan mode
+
+With `--permission-mode plan` (or `general.defaultPermissionMode: "plan"`),
+project files cannot be modified, and non-read-only commands, non-read-only MCP
+tools and `Agent` are refused even when allow rules or `--allowed-tools` name
+them. Only the session plan file below `~/.qoder/plans/` may be written.
+`--yolo` overrides `--permission-mode plan`.
+
+## Data directories
+
+Sessions, task lists, plan files, saved rules and credentials for MCP servers
+live in `~/.qoder` (`QODER_CONFIG_DIR` or `--config-dir` moves it), where
+qodercli stores them as well:
+
+- Either program lists and resumes the sessions of the other. `--continue` takes
+  the latest one, whoever wrote it. Do not use one session in both at the same
+  time: qodercli does not look at the lock that keeps two `zoder` processes
+  apart.
+- `--delete-session` also deletes sessions of qodercli. It refuses while a
+  session is registered as open there, and for five minutes after a change to a
+  session that `zoder` never opened.
+- A session that used a model from a Qoder account continues with the model in
+  settings, because Qoder account models are not available here.
+- Rules that an SDK host saves go to `permissions` in `~/.qoder/settings.json`,
+  or in `.qoder/settings.json` and `.qoder/settings.local.json` of the project.
+  The rest of the file stays as it is, including comments. Rules targeting a
+  file that the run does not read last only until the run ends (for example, in
+  a project in the home directory, or with `--setting-sources`).
+
+Earlier versions called `qodercli-zig` kept this data in `~/.qodercli-zig`. That
+directory and the `QODERCLI_ZIG_*` variables are no longer used, and nothing is
+migrated from there.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `QODER_CONFIG_DIR` | Overrides the `~/.qoder` configuration and state directory (same as `--config-dir`) |
+| `QODER_SHELL_PREFIX` / `CLAUDE_CODE_SHELL_PREFIX` | Wraps Bash commands, embedded skill shell commands, POSIX shell command hooks, and stdio MCP servers (`CLAUDE_CODE_SHELL_PREFIX` is used when `QODER_SHELL_PREFIX` is unset). Project `.qoder/.env` and `settings.json` `env` cannot set or override either variable |
+| `QODER_FORCE_ENCRYPTED_FILE_STORAGE` | When set to `true` (qodercli's encrypted credential storage mode), `zoder` refuses to read or write MCP OAuth credentials |
+| `QODER_AGENT_TEAMS` | Set to `1` to enable the `SendMessage` tool for subagents |
+| `QODERCLI_PRINT_BG_WAIT_CEILING_MS` | Overrides the 10-minute wait limit for background agents and commands after the last turn (`0` waits indefinitely) |
+| `QODER_ENABLE_AGENT_SESSIONS` | Set to `0` to keep every subagent in the foreground |
+| `QODER_CLI_MAX_CONCURRENT_SUBAGENTS` | Maximum number of concurrent subagents (default `20`) |
+| `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` | Allows subagents to spawn nested subagents when greater than `1` |
+
+## PDF and image handling
+
+Reading `.pdf` files uses Poppler (`pdfinfo`, plus `pdftoppm` for vision models
+and `pdftotext` otherwise) when installed.
+
+PNG images over 2000 px or 3.75 MiB (up to a 64 MiB source) are scaled with a
+box filter and sent as baseline JPEG (within ~150 KB for MCP tool results).
+JPEG, WebP, GIF, and interlaced or over-8000x8000 PNGs are sent unchanged within
+3.75 MiB and refused above it, except oversized animated GIF, WebP or APNG files
+whose first frame fits.
+
+## MCP servers and OAuth
+
+MCP servers are configured the same way as in qodercli, using `mcpServers` in
+settings, `.mcp.json`, and `--mcp-config`.
+
+Tools of MCP servers are listed by name only, and the model requests details for
+the ones it needs. Setting `"mcp": {"lazyLoad": false}` declares all of them at
+once. Prompts from servers that declare the `prompts` capability run as
+`/mcp__<server>__<prompt>` slash commands.
+
+A server that requires OAuth shows up as `needs-auth`. Sign in once from a
+terminal:
+
+```sh
+zoder mcp login tracker     # opens the browser, or takes a pasted address
+zoder mcp status
+zoder mcp logout tracker
+```
+
+Tokens are stored in `~/.qoder/mcp-oauth-tokens.json`, readable only by you, and
+refreshed when needed. Signing in or signing out applies to qodercli as well.
+Credentials that qodercli encrypts (`QODER_FORCE_ENCRYPTED_FILE_STORAGE`) cannot
+be used. In CI, set an `Authorization` header with `headers`, or provide a
+configuration directory that is already signed in.
+
+## Hooks
+
+Hooks are configured under `hooks` in settings, matching qodercli.
+
+Hooks run for these events: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`,
+`Notification`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`,
+`SubagentStart`, `SubagentStop`, `TaskCreated`, and `TaskCompleted`.
+
+A hook can be a command, an HTTP request, a prompt, or (in an SDK program) a
+callback. Hooks of `type: "agent"` are not implemented yet: every unloadable
+hook is reported on stderr with its event, layer or file, and reason, and while
+hooks are enabled a matching synchronous `type: "agent"` hook fails closed on
+blocking events instead of letting guarded calls through.
+
+## Skills
+
+Skills are loaded from `SKILL.md` files in `.qoder/skills`, matching qodercli.
+
+A skill with `context: fork` runs in an agent of its own, and only its answer
+comes back. When you start it with `/name`, that answer is the result.
+
+## Instruction files and output styles
+
+`zoder` reads the same instruction files and output styles as qodercli:
+
+- `AGENTS.md` and `AGENTS.local.md` in the working directory, additional
+  directories from `--add-dir` and `permissions.additionalDirectories`, and
+  subdirectories loaded on demand when reading or `@`-mentioning files there
+- Instruction rules in `~/.qoder/rules` and `.qoder/rules`
+- Output style Markdown files in `~/.qoder/output-styles` and
+  `.qoder/output-styles`, selected with `--output-style`, `outputStyle`, or
+  `general.outputStyle`, plus the built-in `default`, `Explanatory` and
+  `Learning` styles
+
+## Subagents
+
+The model can start `general-purpose`, `Explore` and `Plan`, as well as custom
+agents defined in Markdown files in `~/.qoder/agents` and `.qoder/agents`:
+
+```markdown
+---
+name: reviewer
+description: Reviews a change and lists what is wrong with it
+tools: Read, Grep, Glob, Bash
+maxTurns: 30
+---
+You review code. Report only what you are sure of.
+```
+
+`model`, `effort`, `disallowedTools`, `permissionMode`, `timeoutMins`,
+`temperature`, `background` and `isolation` are supported, along with `skills`
+(the agent starts with their text), `mcpServers` (names of existing servers, or
+servers visible only to this agent) and `hooks` (`Stop` runs at the end of the
+agent).
+
+`--agents '{"name": {"description": "...", "prompt": "..."}}'` adds agent types
+for one run, and an SDK program can define its own. `--agent name`, or `agent`
+in settings, turns the main conversation into an agent of that type, using its
+prompt, tools and model.
+
+Agents run in the background unless the model asks for the result immediately,
+and the model gets a turn when one finishes. An interrupt does not stop them;
+`TaskStop` and `stop_task` do. An agent that leaves a command running continues
+by itself when that command ends. With `QODER_AGENT_TEAMS=1`, a `SendMessage`
+tool is available: it sends a message to an agent, which resumes where it left
+off, including after `--resume`.
+
+After the last turn, `zoder` waits up to ten minutes for background agents and
+commands, then stops them. `QODERCLI_PRINT_BG_WAIT_CEILING_MS` changes that
+limit, and `0` waits indefinitely. `QODER_ENABLE_AGENT_SESSIONS=0` keeps every
+agent in the foreground.
+
+At most 20 agents run at once (`QODER_CLI_MAX_CONCURRENT_SUBAGENTS`), and agents
+cannot start other agents unless `QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH` is greater
+than 1. Stream-json output includes agent calls and their results;
+`--forward-subagent-text` adds what they say and think. Agent conversations are
+saved next to the session transcript, in `subagents/`.
+
+### Worktrees
+
+With `isolation: worktree`, in the agent definition or in the tool call, an
+agent gets its own git worktree and branch in `.qoder/worktrees` of the main
+checkout, matching qodercli. It starts from the default branch of `origin`, or
+from `HEAD` when `"worktree": {"baseRef": "head"}` is set in settings.
+Uncommitted changes are not included.
+
+When the agent leaves no changes behind, the worktree and branch are removed.
+Otherwise they stay, and the result names them: merge the branch, then run
+`git worktree remove <path>`. A worktree with changes, or one that cannot be
+checked, is never deleted, and qodercli's or your own worktrees are never
+touched. Add `.qoder/worktrees/` to `.gitignore`; `zoder` does not do that for
+you.
+
+Worktrees protect against mistakes and are not a sandbox: `Write` and `Edit`
+cannot leave the worktree for your checkout, but a command in `Bash` or an MCP
+server can. MCP servers are shared with the session and run in the original
+directory.
+
+## Agent SDKs
+
+An SDK starts one `zoder` process per session and talks to it over stdin and
+stdout. Turns, interrupts, permission callbacks, hooks, skills, agents, MCP
+servers with their sign-in (including servers inside the SDK program), and
+`resolve_model` work.
+
+Models come from `providers` in `~/.qoder/settings.json` or from
+`resolve_model`. The Qoder account that the SDKs ask for is not used, so
+`qodercli_auth()` is enough.
+
+| SDK | Configuration |
+|---|---|
+| Python, up to v1.0.17 | `QoderAgentOptions(cli_path=".../zoder")` |
+| Python, v1.0.18 and later | [`adapters/python`](../adapters/python/zoder_transport.py), a transport of a few lines |
+| TypeScript | [`adapters/typescript`](../adapters/typescript/zoder-transport.ts), a transport |
+
+Requests and options that are not supported fail immediately with a message.
+
+Without an SDK, `--permission-prompt-tool stdio` opens the same channel for
+permission questions. Plain `--input-format stream-json` stays line-oriented,
+with nobody to answer permission prompts.
