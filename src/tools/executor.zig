@@ -196,8 +196,10 @@ const BatchRun = struct {
             }
         }
         // A copy: MCP servers come and go while calls run.
+        const found = run.e.registry.find(canonical) orelse return null;
+        if (found.vtable.available) |avail| if (!avail(found.ptr)) return null;
         const own = run.batch.arena.create(c.Tool) catch return null;
-        own.* = (run.e.registry.find(canonical) orelse return null).*;
+        own.* = found.*;
         return own;
     }
 
@@ -388,6 +390,7 @@ const CallRun = struct {
             x.call.input_modified_by_hook = true;
             if (x.problem()) |p| return x.failProblem(p);
         }
+        if (x.tool.?.vtable.available) |avail| if (!avail(x.tool.?.ptr)) return x.notFound();
         x.preflight();
     }
 
@@ -410,6 +413,7 @@ const CallRun = struct {
         const call = x.call;
         const tool = x.tool.?;
         if (call.cancel.requested()) return x.fail(canceled_text);
+        if (tool.vtable.available) |avail| if (!avail(tool.ptr)) return x.notFound();
         const engine = x.run.e.engine orelse {
             if (tool.vtable.traits(tool.ptr, call).read_only) return x.execute();
             return x.denied(no_surface_text, "other", no_surface_text, null, null);
@@ -590,6 +594,7 @@ const CallRun = struct {
         x.call.input_modified_by_permission = true;
         if (by_hook) x.call.input_modified_by_hook = true;
         if (x.problem()) |p| return x.failProblem(p);
+        if (x.tool.?.vtable.available) |avail| if (!avail(x.tool.?.ptr)) return x.notFound();
         x.preflight();
     }
 
@@ -674,6 +679,7 @@ const CallRun = struct {
 
     fn execute(x: *CallRun) void {
         if (x.call.cancel.requested()) return x.fail(canceled_text);
+        if (x.tool.?.vtable.available) |avail| if (!avail(x.tool.?.ptr)) return x.notFound();
         if (x.ordered() and x.follows()) {
             x.waits = true;
             return;
@@ -930,8 +936,9 @@ const CallRun = struct {
 
     fn notFound(x: *CallRun) void {
         const a = x.call.arena;
+        x.approval = null;
         var names: [3][]const u8 = undefined;
-        const near = x.run.e.registry.suggest(x.run.batch.view, x.call.name, &names);
+        const near = x.run.e.registry.suggestWithExtra(x.run.batch.view, x.call.scope.extra_tools, x.call.name, &names);
         var out: std.ArrayList(u8) = .empty;
         write(a, &out, x.call.name, near) catch return x.fail("Error: Tool not found.");
         x.finish(.{ .content = .{ .string = out.items }, .is_error = true, .structured = softFailure(a) });

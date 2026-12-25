@@ -160,6 +160,7 @@ class Fake:
         if method == "ping":
             return ok({})
         if method == "tools/list":
+            time.sleep(float(self.on.get("slow-list", 0)))
             return ok(self.page(params.get("cursor")))
         if method == "prompts/list":
             if "prompt-method-not-found" in self.on:

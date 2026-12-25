@@ -339,6 +339,14 @@ pub fn usable(x: *const Client) bool {
     };
 }
 
+/// Current live tool with registry name `name`, or null if the client is
+/// closed, unusable, or no longer offers that tool.
+pub fn findTool(x: *const Client, name: []const u8) ?*const Tool {
+    if (x.closed or !x.usable()) return null;
+    for (x.tools) |*t| if (std.mem.eql(u8, t.name, name)) return t;
+    return null;
+}
+
 fn timeLeft(x: *Client) u64 {
     return @intCast(@max(1, x.deadline_ms - util.monoMs(x.env.rt.io)));
 }
@@ -507,7 +515,7 @@ fn page(x: *Client, cursor: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
     defer arena.deinit();
     const params = json.object(arena.allocator(), .{ .cursor = @as(?[]const u8, if (cursor.len > 0) cursor else null) }) catch return x.listed("Out of memory");
-    x.ask("tools/list", params, if (x.status == .connecting) x.handshakeMs() else x.requestMs(), onPage);
+    x.ask("tools/list", params, x.requestMs(), onPage);
 }
 
 fn onPage(x: *Client, r: Answer) Allocator.Error!void {
@@ -668,7 +676,7 @@ fn promptPage(x: *Client, cursor: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);
     defer arena.deinit();
     const params = json.object(arena.allocator(), .{ .cursor = @as(?[]const u8, if (cursor.len > 0) cursor else null) }) catch return x.promptsListed("Out of memory");
-    x.ask("prompts/list", params, if (x.status == .connecting) x.handshakeMs() else x.requestMs(), onPromptPage);
+    x.ask("prompts/list", params, x.requestMs(), onPromptPage);
 }
 
 fn onPromptPage(x: *Client, r: Answer) Allocator.Error!void {
@@ -1054,8 +1062,9 @@ const Call = struct {
     original: []const u8,
     args: json.Value,
     cont: CallCont,
-    /// For `mcp_call`: verify the refreshed tool contract after a reconnect.
+    /// Verify the refreshed tool contract after a reconnect or session renewal.
     verify_tool: ?*const Tool = null,
+    verify_lazy: bool = true,
     reconnected: bool = false,
     /// Deadline while waiting in `x.queue` for connection recovery.
     wait_deadline_ms: i64 = 0,
@@ -1096,7 +1105,10 @@ const Call = struct {
             return std.fmt.allocPrint(a, "MCP tool '{s}' is no longer available after recovery.", .{expected.qualified}) catch "MCP tool is no longer available after recovery.";
         };
         if (current != expected and !contractEql(expected, current)) {
-            return std.fmt.allocPrint(a, "MCP tool '{s}' changed during recovery. Call mcp_get and request the tool again.", .{expected.qualified}) catch "MCP tool changed during recovery. Call mcp_get and request the tool again.";
+            if (k.verify_lazy) {
+                return std.fmt.allocPrint(a, "MCP tool '{s}' changed during recovery. Call mcp_get and request the tool again.", .{expected.qualified}) catch "MCP tool changed during recovery. Call mcp_get and request the tool again.";
+            }
+            return std.fmt.allocPrint(a, "MCP tool '{s}' changed during recovery. Wait for the updated tool definition and request it again.", .{expected.qualified}) catch "MCP tool changed during recovery. Wait for the updated tool definition and request it again.";
         }
         return null;
     }
@@ -1193,8 +1205,14 @@ pub fn callTool(x: *Client, call: *c.ToolCall, original: []const u8, args: json.
 /// sending, refuses the call if `expected` disappeared or its definition
 /// changed during recovery.
 pub fn callToolVerified(x: *Client, call: *c.ToolCall, expected: *const Tool, args: json.Value, cont: CallCont) void {
+    x.callToolVerifiedMode(call, expected, args, true, cont);
+}
+
+/// Like `callToolVerified`, distinguishing lazy (`mcp_call`) and direct eager
+/// invocations for recovery error wording.
+pub fn callToolVerifiedMode(x: *Client, call: *c.ToolCall, expected: *const Tool, args: json.Value, is_lazy: bool, cont: CallCont) void {
     const k = call.arena.create(Call) catch return cont.func(cont.ctx, x.env.rt, .{ .failed = .{ .kind = .transport, .text = "Out of memory" } });
-    k.* = .{ .x = x, .call = call, .original = expected.original, .args = args, .cont = cont, .verify_tool = expected };
+    k.* = .{ .x = x, .call = call, .original = expected.original, .args = args, .cont = cont, .verify_tool = expected, .verify_lazy = is_lazy };
     k.start();
 }
 
@@ -1526,6 +1544,118 @@ test "mcp client: callToolVerified checks contract after reconnect and honors MC
     // 6. Huge MCP_TIMEOUT is clamped safely without i64 cast/addition overflow.
     try t.env.put("MCP_TIMEOUT", "18446744073709551615");
     try testing.expectEqual(max_tool_ms, x.requestMs());
+}
+
+test "mcp client: handshake and initial tools/list each get full MCP_TIMEOUT" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    try t.env.put("MCP_TIMEOUT", "220");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Delayed = struct {
+        const Self = @This();
+        client: *Client = undefined,
+        a: Allocator,
+        init_delay_ms: u64 = 140,
+        list_delay_ms: u64 = 140,
+        timer: ?c.Runtime.TimerId = null,
+
+        const Reply = struct { self: *Self, msg: json.Value };
+
+        fn send(ptr: *anyopaque, m: transport.Outgoing) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const id = m.id orelse return;
+            const delay: u64 = if (std.mem.eql(u8, m.method, "initialize"))
+                self.init_delay_ms
+            else if (std.mem.eql(u8, m.method, "tools/list"))
+                self.list_delay_ms
+            else
+                return;
+            const body = if (std.mem.eql(u8, m.method, "initialize"))
+                std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}}}}}}", .{id}) catch return
+            else
+                std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"tools\":[{{\"name\":\"echo\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}", .{id}) catch return;
+            const r = self.a.create(Reply) catch return;
+            r.* = .{ .self = self, .msg = json.parseOrNull(self.a, body).? };
+            self.timer = self.client.env.rt.after(delay, .{
+                .ctx = r,
+                .func = struct {
+                    fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+                        const rep: *Reply = @ptrCast(@alignCast(ctx.?));
+                        rep.self.timer = null;
+                        rep.self.client.deliver(rep.msg);
+                    }
+                }.on,
+            }) catch null;
+        }
+        fn cancelPending(self: *@This()) void {
+            if (self.timer) |tid| {
+                self.client.env.rt.cancelTimer(tid);
+                self.timer = null;
+            }
+        }
+        fn abort(ptr: *anyopaque, _: i64) void {
+            @as(*@This(), @ptrCast(@alignCast(ptr))).cancelPending();
+        }
+        fn close(ptr: *anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(ptr))).cancelPending();
+        }
+        fn changed(_: *anyopaque, _: *Client) void {}
+        fn needsAuth(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
+    };
+
+    var d: Delayed = .{ .a = a };
+    const env: Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    const x = try create(&env, &.{ .name = "slow", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &d, .changed = Delayed.changed, .needs_auth = Delayed.needsAuth });
+    defer x.destroy();
+    d.client = x;
+    x.link = .{ .ptr = &d, .vtable = &.{ .send = Delayed.send, .abort = Delayed.abort, .close = Delayed.close } };
+    x.status = .connecting;
+    x.deadline_ms = util.monoMs(t.rt.io) + @as(i64, @intCast(x.requestMs()));
+    var settled_ok = false;
+    try x.waiters.append(t.rt.gpa, .{
+        .ctx = &settled_ok,
+        .func = struct {
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+                @as(*bool, @ptrCast(@alignCast(ctx.?))).* = true;
+            }
+        }.on,
+    });
+    x.initialize();
+    t.rt.pumpUntil(&settled_ok);
+
+    // 140ms initialize + 140ms tools/list = 280ms > 220ms, yet each phase is under 220ms:
+    // client must settle connected WITH its tools.
+    try testing.expectEqual(.connected, x.status);
+    try testing.expectEqualStrings("", x.problem);
+    try testing.expectEqual(1, x.tools.len);
+    try testing.expectEqualStrings("echo", x.tools[0].original);
+
+    // Nearest failing case: tools/list alone exceeding MCP_TIMEOUT still times out cleanly.
+    var d_slow: Delayed = .{ .a = a, .init_delay_ms = 20, .list_delay_ms = 350 };
+    const x2 = try create(&env, &.{ .name = "too-slow-list", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &d_slow, .changed = Delayed.changed, .needs_auth = Delayed.needsAuth });
+    defer x2.destroy();
+    d_slow.client = x2;
+    x2.link = .{ .ptr = &d_slow, .vtable = &.{ .send = Delayed.send, .abort = Delayed.abort, .close = Delayed.close } };
+    x2.status = .connecting;
+    x2.deadline_ms = util.monoMs(t.rt.io) + @as(i64, @intCast(x2.requestMs()));
+    var settled_slow = false;
+    try x2.waiters.append(t.rt.gpa, .{
+        .ctx = &settled_slow,
+        .func = struct {
+            fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+                @as(*bool, @ptrCast(@alignCast(ctx.?))).* = true;
+            }
+        }.on,
+    });
+    x2.initialize();
+    t.rt.pumpUntil(&settled_slow);
+    try testing.expectEqual(.connected, x2.status);
+    try testing.expect(std.mem.find(u8, x2.problem, "timed out") != null);
+    try testing.expectEqual(0, x2.tools.len);
 }
 
 test "fuzz mcp messages" {

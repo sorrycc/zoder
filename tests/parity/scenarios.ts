@@ -910,6 +910,58 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     hello], exit: 0, requests: 5 },
   { name: 'mcp_visibility-eager', args: ['-p', 'hi', '--yolo'], settings: { ...eager, permissions: { allow: ['mcp__fake__app_only', 'mcp__fake__bad_vis'] }, mcpServers: { fake: fake('visibility', 'names=echo,app_only,bad_vis,model_both') } }, replies: [
     use(['mcp__fake__app_only', {}], ['mcp__fake__bad_vis', {}], ['mcp__fake__model_both', {}]), hello], exit: 0, requests: 2 },
+  { name: 'mcp_visibility-same-reply-lazy', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: fake('visibility', 'names=echo,model_both,vis_toggle') } }, replies: [
+    use(['mcp_call', { toolName: 'mcp__fake__vis_toggle', arguments: {} }], ['mcp_list', {}], ['mcp_get', { toolName: 'mcp__fake__model_both' }], ['mcp_call', { toolName: 'mcp__fake__model_both', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__echo', arguments: { text: 'ok' } }]),
+    hello], exit: 0, requests: 2 },
+  { name: 'mcp_visibility-same-reply-eager', differs: ['stdout[5].message.content[0].content', 'stdout[5].message.content[0].is_error', 'stdout[5].tool_use_result', 'request[1].body.messages[4].content'], args: ['-p', 'hi', '--yolo'], settings: { ...eager, mcpServers: { fake: fake('visibility', 'names=echo,model_both,vis_toggle') } }, replies: [
+    use(['mcp__fake__vis_toggle', {}], ['mcp__fake__model_both', {}], ['mcp__fake__echo', { text: 'ok' }]),
+    hello], exit: 0, requests: 2,
+    zigCheck: (zig) => {
+      const out: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (text.includes('called model_both')) out.push('hidden eager tool still executed in same reply');
+      if (!text.includes('Tool \\"mcp__fake__model_both\\" not found.')) out.push('missing not-found error for hidden eager tool');
+      if (!text.includes('"ok"')) out.push('sibling visible tool did not execute');
+      return out;
+    } },
+  { name: 'mcp_visibility-subagent-fg', differs: ['stdout[5].description', 'stdout[8].description', 'stdout[10].description', 'stdout[12].description', 'stdout[14].description', 'request[2].body.messages[1].content', 'request[3].body.messages[1].content', 'request[3].body.messages[3].content', 'request[4].body.messages[1].content', 'request[4].body.messages[3].content'], args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: fake('visibility', 'names=echo,model_both,vis_toggle') } }, replies: [
+    use(agent('work')), hello], agents: { work: [
+    use(['mcp_call', { toolName: 'mcp__fake__vis_toggle', arguments: {} }]),
+    use(['mcp_list', {}], ['mcp_get', { toolName: 'mcp__fake__model_both' }], ['mcp_call', { toolName: 'mcp__fake__model_both', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__echo', arguments: { text: 'ok' } }]),
+    say('done')] }, exit: 0, requests: 5,
+    zigCheck: (zig) => {
+      const out: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (text.includes('called model_both')) out.push('hidden tool executed inside foreground subagent');
+      if (!text.includes('MCP tool \\"mcp__fake__model_both\\" not found.')) out.push('mcp_get did not report hidden tool not found');
+      if (!text.includes('No connected MCP server offers a tool named mcp__fake__model_both.')) out.push('mcp_call did not refuse hidden tool');
+      return out;
+    } },
+  { name: 'mcp_visibility-subagent-bg', unordered: true, differs: ['stdout[20]', 'stdout[21].description', 'stdout[22].description', 'stdout[23]', 'stdout[24]', 'stdout[25]', 'request[2].body.messages[5].content', 'request[3].body.messages[1].content', 'request[4].body.messages[1].content', 'request[4].body.messages[3].content', 'request[5].body.messages[1].content', 'request[5].body.messages[3].content'], args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: fake('visibility', 'names=echo,model_both,vis_toggle') } }, replies: [
+    use(later('work')), hello, say('seen')], agents: { work: [
+    { ...use(['mcp_call', { toolName: 'mcp__fake__vis_toggle', arguments: {} }]), delay: 400 },
+    use(['mcp_list', {}], ['mcp_get', { toolName: 'mcp__fake__model_both' }], ['mcp_call', { toolName: 'mcp__fake__model_both', arguments: {} }], ['mcp_call', { toolName: 'mcp__fake__echo', arguments: { text: 'ok' } }]),
+    say('done')] }, exit: 0, requests: 6,
+    zigCheck: (zig) => {
+      const out: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (text.includes('called model_both')) out.push('hidden tool executed inside background subagent');
+      if (!text.includes('MCP tool \\"mcp__fake__model_both\\" not found.')) out.push('mcp_get did not report hidden tool not found');
+      if (!text.includes('No connected MCP server offers a tool named mcp__fake__model_both.')) out.push('mcp_call did not refuse hidden tool');
+      return out;
+    } },
+  { name: 'mcp_visibility-subagent-own', differs: ['stderr', 'stdout[7].description', 'stdout[11].message.content[0].content', 'stdout[11].message.content[0].is_error', 'stdout[11].tool_use_result', 'request[1].body.mcp_tools', 'request[3].body.messages[4].content', 'request[4].body.messages[4].content'], args: ['-p', 'hi', '--yolo'], settings: eager, files: { '.qoder/agents/own.md': md('name: own\ndescription: Own\ntools: Read\nmcpServers:\n  - own:\n      command: python3\n      args: ["<fixtures>/mcp/server.py", "visibility", "names=echo,model_both,vis_toggle"]', 'You are own.') },
+    replies: [use(agent('work', { subagent_type: 'own' })), hello], agents: { work: [
+      use(['mcp__own__vis_toggle', {}], ['mcp__own__model_both', {}], ['mcp__own__echo', { text: 'ok' }]),
+      use(['mcp__own__model_both', {}]),
+      say('done')] }, exit: 0, requests: 5,
+    zigCheck: (zig) => {
+      const out: string[] = [];
+      const text = JSON.stringify(zig.stdout);
+      if (text.includes('called model_both')) out.push('hidden tool of agent own server executed');
+      if (!text.includes('Tool \\"mcp__own__model_both\\" not found.')) out.push('missing not-found error for hidden tool of agent own server');
+      return out;
+    } },
   { name: 'mcp_lazy-unicode-search', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: fake('unicode', 'names=echo,résumé_lookup') } }, replies: [
     use(['mcp_list', { keyword: 'RÉSUMÉ' }], ['mcp_list', { keyword: 'ÜBERBLICK' }], ['mcp_list', { keyword: 'ПРИВЕТ' }]), hello], exit: 0, requests: 2 },
   { name: 'mcp_call-hidden-no-leak', args: ['-p', 'hi'], differs: ['stderr', 'stdout', 'request[0].body.messages[1].content', 'request[1].body.messages'], settings: { tools: { exclude: ['mcp__fake__echo'] }, permissions: { deny: ['mcp__fake__add'] }, mcpServers: { fake: fake('names=echo,add,fail') } }, replies: [

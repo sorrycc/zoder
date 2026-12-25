@@ -100,6 +100,10 @@ closed: bool = false,
 holds: usize = 0,
 /// Tools that were replaced in the meantime.
 replaced: std.ArrayList(std.heap.ArenaAllocator) = .empty,
+/// True when the registry changed outside `sync` (for example an immediate
+/// publish for a shared server or a server removal) so the next `sync` still
+/// reports a change to the session.
+changed_since_sync: bool = false,
 
 /// Until `letGo`, nothing that the registry had is freed.
 pub fn hold(m: *Manager) void {
@@ -110,9 +114,18 @@ pub fn letGo(m: *Manager) void {
     m.holds -= 1;
 }
 
+fn holdPtr(ptr: *anyopaque) void {
+    @as(*Manager, @ptrCast(@alignCast(ptr))).hold();
+}
+
+fn letGoPtr(ptr: *anyopaque) void {
+    @as(*Manager, @ptrCast(@alignCast(ptr))).letGo();
+}
+
 pub fn init(rt: *Runtime, o: Options) Allocator.Error!*Manager {
     const m = try rt.gpa.create(Manager);
     m.* = .{ .rt = rt, .o = o, .meta_arena = .init(rt.gpa) };
+    if (m.o.host.hold == null) m.o.host.hold = .{ .ptr = m, .acquire = holdPtr, .release = letGoPtr };
     return m;
 }
 
@@ -120,7 +133,7 @@ pub fn init(rt: *Runtime, o: Options) Allocator.Error!*Manager {
 pub fn close(m: *Manager) void {
     if (m.closed) return;
     m.closed = true;
-    for (m.entries.items) |e| e.client.disconnect(.disconnected);
+    for (m.entries.items) |e| e.client.disconnect(.disabled);
 }
 
 /// Whether a server that was started has not ended yet.
@@ -298,7 +311,10 @@ fn onChanged(ptr: *anyopaque, x: *Client) void {
         if (failed and !m.closed) m.tell("[mcp] \"{s}\" failed: {s}", .{ e.name(), x.problem });
         e.dirty = true;
         // Agents wait for their own servers, not for the next request.
-        if (e.owners.items.len > 0) m.publish(e) catch {};
+        if (e.owners.items.len > 0) {
+            m.publish(e, true) catch {};
+            m.changed_since_sync = true;
+        }
     };
 }
 
@@ -326,18 +342,13 @@ fn onNeedsAuth(ptr: *anyopaque, x: *Client, scope: bool, challenge: []const u8) 
 /// Brings the registry up to date. Only while no call is running in the main
 /// conversation. True when something changed.
 pub fn sync(m: *Manager) Allocator.Error!bool {
-    var changed = false;
+    var changed = m.changed_since_sync;
+    m.changed_since_sync = false;
     for (m.entries.items) |e| if (e.dirty) {
-        try m.publish(e);
+        try m.publish(e, false);
         changed = true;
     };
-    if (m.holds == 0) {
-        for (m.entries.items) |e| if (e.owners.items.len == 0) e.client.dropRetired();
-        for (m.graveyard.items) |e| m.destroyEntry(e);
-        m.graveyard.clearRetainingCapacity();
-        for (m.replaced.items) |*x| x.deinit();
-        m.replaced.clearRetainingCapacity();
-    }
+    m.reclaim();
 
     var any = false;
     for (m.o.registry.entries.items) |*x| any = any or (x.tool.deferred and tools.bound(&x.tool) != null);
@@ -354,8 +365,20 @@ pub fn sync(m: *Manager) Allocator.Error!bool {
     return changed;
 }
 
-/// Puts the tools of one server into the registry.
-fn publish(m: *Manager, e: *Entry) Allocator.Error!void {
+/// Frees retired client catalogs, removed servers, and replaced registry
+/// entries when nothing holds references to them.
+pub fn reclaim(m: *Manager) void {
+    if (m.holds != 0) return;
+    for (m.entries.items) |e| if (e.owners.items.len == 0) e.client.dropRetired();
+    for (m.graveyard.items) |e| m.destroyEntry(e);
+    m.graveyard.clearRetainingCapacity();
+    for (m.replaced.items) |*x| x.deinit();
+    m.replaced.clearRetainingCapacity();
+}
+
+/// Puts the tools of one server into the registry. When `retain_old` is true,
+/// the previous arena is kept in `replaced` until `reclaim` runs with no holds.
+fn publish(m: *Manager, e: *Entry, retain_old: bool) Allocator.Error!void {
     e.dirty = false;
     const x = e.client;
     try m.replaced.ensureUnusedCapacity(m.rt.gpa, 1);
@@ -387,7 +410,7 @@ fn publish(m: *Manager, e: *Entry) Allocator.Error!void {
             return;
         },
     };
-    if (m.holds > 0) m.replaced.appendAssumeCapacity(e.listed) else e.listed.deinit();
+    if (m.holds > 0 or retain_old) m.replaced.appendAssumeCapacity(e.listed) else e.listed.deinit();
     e.listed = fresh;
 }
 
@@ -399,11 +422,12 @@ fn remove(m: *Manager, e: *Entry) Allocator.Error!void {
     }
     try m.graveyard.ensureUnusedCapacity(m.rt.gpa, 1);
     m.o.registry.setOwned(.{ .mcp = e.key }, &.{}) catch return error.OutOfMemory;
+    m.changed_since_sync = true;
     for (m.entries.items, 0..) |x, i| if (x == e) {
         _ = m.entries.orderedRemove(i);
         break;
     };
-    e.client.disconnect(.disconnected);
+    e.client.disconnect(.disabled);
     m.graveyard.appendAssumeCapacity(e);
 }
 
@@ -550,7 +574,10 @@ const Acquire = struct {
             const e = x.wanted.items[i];
             const why: []const u8 = switch (e.client.status) {
                 .connected => {
-                    if (e.dirty) try x.m.publish(e);
+                    if (e.dirty) {
+                        try x.m.publish(e, true);
+                        x.m.changed_since_sync = true;
+                    }
                     i += 1;
                     continue;
                 },

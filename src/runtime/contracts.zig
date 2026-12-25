@@ -411,6 +411,9 @@ pub const Tool = struct {
     align_model_validation_errors: bool = true,
 
     pub const VTable = struct {
+        /// Optional live availability check (e.g. MCP tool still exposed by client).
+        /// When false, the tool is treated as unknown.
+        available: ?*const fn (*anyopaque) bool = null,
         /// Repairs the input before it is checked against the schema.
         normalize: ?*const fn (*anyopaque, *ToolCall) void = null,
         traits: *const fn (*anyopaque, *const ToolCall) Traits,

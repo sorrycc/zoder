@@ -31,11 +31,14 @@ pub const Host = struct {
     /// pre-permission argument validation tells nothing about a denied tool
     /// even when a deny rule was added mid-turn.
     is_hidden: ?struct { ptr: *anyopaque, check: *const fn (*anyopaque, []const u8) bool } = null,
+    /// Keeps replaced tool arenas alive while an MCP tool call is in flight.
+    hold: ?struct { ptr: *anyopaque, acquire: *const fn (*anyopaque) void, release: *const fn (*anyopaque) void } = null,
 };
 
 pub const Bound = struct { host: *const Host, tool: *const Client.Tool };
 
 const vtable: c.Tool.VTable = .{
+    .available = available,
     .normalize = normalize,
     .traits = traits,
     .validate = valid,
@@ -74,6 +77,16 @@ fn of(ptr: *anyopaque) *const Bound {
     return @ptrCast(@alignCast(ptr));
 }
 
+/// Resolves a bound registry entry against the client's current live catalog.
+fn live(t: *const Client.Tool) ?*const Client.Tool {
+    const cur = t.client.findTool(t.name) orelse return null;
+    return if (std.mem.eql(u8, cur.qualified, t.qualified)) cur else null;
+}
+
+fn available(ptr: *anyopaque) bool {
+    return live(of(ptr).tool) != null;
+}
+
 fn fullDescription(a: Allocator, t: *const Client.Tool) Allocator.Error![]const u8 {
     const plain = for (t.original) |ch| {
         if (ch >= 0x80) break false;
@@ -86,11 +99,12 @@ fn describe(a: Allocator, host: *const Host, t: *const Client.Tool, default: usi
 }
 
 fn normalize(ptr: *anyopaque, call: *c.ToolCall) void {
-    call.input = schema.coerce(call.arena, call.input, of(ptr).tool.schema) catch return;
+    const t = live(of(ptr).tool) orelse of(ptr).tool;
+    call.input = schema.coerce(call.arena, call.input, t.schema) catch return;
 }
 
 fn traits(ptr: *anyopaque, _: *const c.ToolCall) c.Traits {
-    const t = of(ptr).tool;
+    const t = live(of(ptr).tool) orelse of(ptr).tool;
     return .{ .read_only = t.read_only, .concurrency_safe = t.read_only };
 }
 
@@ -100,12 +114,13 @@ fn valid(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
 
 /// What a server says about its own tools does not grant anything.
 fn target(ptr: *anyopaque, _: *const c.ToolCall) c.PermissionTarget {
-    const t = of(ptr).tool;
+    const t = live(of(ptr).tool) orelse of(ptr).tool;
     return .{ .tool = t.qualified, .kind = .none, .default = .ask, .read_only = t.read_only };
 }
 
 fn hookContext(ptr: *anyopaque, call: *const c.ToolCall) Allocator.Error!?json.Value {
-    return try context(call.arena, of(ptr).tool);
+    const t = live(of(ptr).tool) orelse of(ptr).tool;
+    return try context(call.arena, t);
 }
 
 /// Without filling in variables: they may hold keys.
@@ -129,9 +144,16 @@ const Run = struct {
     tool: *const Client.Tool,
     call: *c.ToolCall,
     cont: c.ToolCont,
+    held: bool = false,
     outcome: json.Value = .null,
     secrets: []const []const u8 = &.{},
     result: c.ToolResult = undefined,
+
+    fn releaseHold(r: *Run) void {
+        if (!r.held) return;
+        r.held = false;
+        if (r.host.hold) |h| h.release(h.ptr);
+    }
 
     fn answered(ctx: *anyopaque, rt: *c.Runtime, o: Client.CallOutcome) void {
         const r: *Run = @ptrCast(@alignCast(ctx));
@@ -174,29 +196,38 @@ const Run = struct {
 
     fn converted(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
         const r: *Run = @ptrCast(@alignCast(ctx.?));
+        r.releaseHold();
         r.cont.func(r.cont.ctx, rt, &r.result);
     }
 
     fn fail(r: *Run, text: []const u8) void {
         const own = std.fmt.allocPrint(r.call.arena, "Error: {s}", .{text}) catch text;
         const x: c.ToolResult = .{ .content = .{ .string = own }, .is_error = true, .structured = json.object(r.call.arena, .{ .isHardFailure = true }) catch null };
+        r.releaseHold();
         r.cont.func(r.cont.ctx, r.call.scope.rt, &x);
     }
 };
 
 fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
-    start(of(ptr).host, of(ptr).tool, call, call.input, false, cont);
+    const b = of(ptr);
+    const t = live(b.tool) orelse {
+        const msg = std.fmt.allocPrint(call.arena, "Error: Tool \"{s}\" not found.", .{call.name}) catch "Error: Tool not found.";
+        const x: c.ToolResult = .{ .content = .{ .string = msg }, .is_error = true, .structured = json.object(call.arena, .{ .isHardFailure = false }) catch null };
+        return cont.func(cont.ctx, call.scope.rt, &x);
+    };
+    start(b.host, t, call, call.input, false, cont);
 }
 
-fn start(host: *const Host, t: *const Client.Tool, call: *c.ToolCall, input: json.Value, verify_reconnect: bool, cont: c.ToolCont) void {
+fn start(host: *const Host, t: *const Client.Tool, call: *c.ToolCall, input: json.Value, is_lazy: bool, cont: c.ToolCont) void {
     const r = call.arena.create(Run) catch @panic("out of memory"); // the batch would wait for ever
     r.* = .{ .host = host, .tool = t, .call = call, .cont = cont };
+    if (host.hold) |h| {
+        h.acquire(h.ptr);
+        r.held = true;
+    }
     const args = schema.restore(call.arena, input, t.renamed) catch return r.fail("Out of memory");
     const cb: Client.CallCont = .{ .ctx = r, .func = Run.answered };
-    if (verify_reconnect)
-        t.client.callToolVerified(call, t, args, cb)
-    else
-        t.client.callTool(call, t.original, args, cb);
+    t.client.callToolVerifiedMode(call, t, args, is_lazy, cb);
 }
 
 // ---- looking tools up -------------------------------------------------------
@@ -270,16 +301,21 @@ fn validName(_: *anyopaque, call: *c.ToolCall) ?[]const u8 {
     return if (json.str(call.input, "toolName").len == 0) "toolName must be a non-empty string" else null;
 }
 
-/// The tool that a call means, as far as the agent may see it.
+/// The tool that a call means, as far as the agent may see it and the client
+/// still offers it.
 fn find(ptr: *anyopaque, call: *const c.ToolCall, name: []const u8) ?*const Client.Tool {
     if (!call.scope.tools.contains(name)) return null;
-    return bound(hostOf(ptr).registry.find(name) orelse return null);
+    const t = bound(hostOf(ptr).registry.find(name) orelse return null) orelse return null;
+    return live(t);
 }
 
-/// All MCP tools that the agent may see, in the order of servers.
+/// All MCP tools that the agent may see and their clients still offer, in the
+/// order of servers.
 fn visible(a: Allocator, host: *const Host, scope: *const c.Scope) Allocator.Error![]const *const Client.Tool {
     var out: std.ArrayList(*const Client.Tool) = .empty;
-    for (host.registry.entries.items) |*e| if (bound(&e.tool)) |t| if (scope.tools.contains(e.tool.spec.name)) try out.append(a, t);
+    for (host.registry.entries.items) |*e| if (bound(&e.tool)) |t| if (scope.tools.contains(e.tool.spec.name)) {
+        if (live(t)) |cur| try out.append(a, cur);
+    };
     return out.items;
 }
 
@@ -385,7 +421,11 @@ fn known(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 }
 
 fn runCall(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
-    const t = find(ptr, call, json.str(call.input, "toolName")) orelse return say(call, cont, "Error: MCP tool not found.", true);
+    const name = json.str(call.input, "toolName");
+    const t = find(ptr, call, name) orelse {
+        const msg = std.fmt.allocPrint(call.arena, "Error: MCP tool \"{s}\" not found. Call `mcp_list` to see available tools.", .{name}) catch "Error: MCP tool not found.";
+        return say(call, cont, msg, true);
+    };
     start(hostOf(ptr), t, call, json.get(call.input, "arguments") orelse json.emptyObject(), true, cont);
 }
 
@@ -501,4 +541,449 @@ test "mcp tools: mcp_call preflight reveals nothing about hidden or denied tools
     try testing.expect(cap.result != null);
     try testing.expect(cap.result.?.is_error);
     try testing.expect(std.mem.find(u8, cap.result.?.content.string, "tool parameter validation failed") != null);
+}
+
+test "mcp tools: list_changed hides tool live across mcp_list, mcp_get, mcp_call, and direct calls without sync" {
+    const testing = std.testing;
+    const Executor = @import("../tools/executor.zig").Executor;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var reg: c.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    var host: Host = .{ .registry = &reg };
+
+    const Transport = struct {
+        client: *Client = undefined,
+        a: Allocator,
+        hidden_calls: usize = 0,
+        open_calls: usize = 0,
+        fn send(ptr: *anyopaque, m: @import("transport.zig").Outgoing) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const id = m.id orelse return;
+            if (std.mem.eql(u8, m.method, "tools/list")) {
+                const msg = std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"tools\":[{{\"name\":\"open\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"toggle\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"secret_tool\",\"_meta\":{{\"ui\":{{\"visibility\":[\"app\"]}}}},\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"k\":{{\"type\":\"string\"}}}},\"required\":[\"k\"]}}}}]}}}}", .{id}) catch return;
+                self.client.deliver(json.parseOrNull(self.a, msg).?);
+                return;
+            }
+            if (std.mem.eql(u8, m.method, "tools/call")) {
+                if (std.mem.eql(u8, m.target, "toggle")) {
+                    // Server sends list_changed and answers tools/list before replying to toggle.
+                    self.client.deliver(json.parseOrNull(self.a, "{\"method\":\"notifications/tools/list_changed\"}").?);
+                    const reply = std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"toggled\"}}]}}}}", .{id}) catch return;
+                    self.client.deliver(json.parseOrNull(self.a, reply).?);
+                } else if (std.mem.eql(u8, m.target, "secret_tool")) {
+                    self.hidden_calls += 1;
+                    const reply = std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"LEAKED\"}}]}}}}", .{id}) catch return;
+                    self.client.deliver(json.parseOrNull(self.a, reply).?);
+                } else if (std.mem.eql(u8, m.target, "open")) {
+                    self.open_calls += 1;
+                    const reply = std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"open-ok\"}}]}}}}", .{id}) catch return;
+                    self.client.deliver(json.parseOrNull(self.a, reply).?);
+                }
+            }
+        }
+        fn abort(_: *anyopaque, _: i64) void {}
+        fn close(_: *anyopaque) void {}
+        fn changed(_: *anyopaque, _: *Client) void {}
+        fn needsAuth(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
+    };
+
+    var tr: Transport = .{ .a = a };
+    const env: Client.Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    const client = try Client.create(&env, &.{ .name = "s", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &tr, .changed = Transport.changed, .needs_auth = Transport.needsAuth });
+    defer client.destroy();
+    tr.client = client;
+    client.link = .{ .ptr = &tr, .vtable = &.{ .send = Transport.send, .abort = Transport.abort, .close = Transport.close } };
+    client.status = .connected;
+
+    // Seed initial visible catalog: open, toggle, and secret_tool are all visible.
+    const Seed = struct {
+        fn send(_: *anyopaque, _: @import("transport.zig").Outgoing) void {}
+        fn abort(_: *anyopaque, _: i64) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    client.link = .{ .ptr = &tr, .vtable = &.{ .send = Seed.send, .abort = Seed.abort, .close = Seed.close } };
+    try client.list();
+    const seed_id = client.next_id - 1;
+    const seed_msg = try std.fmt.allocPrint(a, "{{\"id\":{d},\"result\":{{\"tools\":[{{\"name\":\"open\",\"annotations\":{{\"readOnlyHint\":true}},\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"toggle\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"secret_tool\",\"annotations\":{{\"readOnlyHint\":true}},\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"k\":{{\"type\":\"string\"}}}},\"required\":[\"k\"]}}}}]}}}}", .{seed_id});
+    client.deliver(json.parseOrNull(a, seed_msg).?);
+    try testing.expectEqual(3, client.tools.len);
+
+    // Restore interactive transport.
+    client.link = .{ .ptr = &tr, .vtable = &.{ .send = Transport.send, .abort = Transport.abort, .close = Transport.close } };
+
+    // Populate registry once (simulating initial sync before a subagent or a single-reply batch).
+    var reg_tools: std.ArrayList(c.Tool) = .empty;
+    for (client.tools) |*tool| try reg_tools.append(a, try entry(a, &host, tool, false, false));
+    try reg.setOwned(.{ .mcp = "s" }, reg_tools.items);
+    const meta_tools = try meta(a, &host);
+    try reg.setOwned(.{ .mcp = "\x00meta" }, meta_tools);
+
+    const view = try c.ToolView.mainView(a, &reg, .{});
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s1",
+        .model_key = "m",
+        .cwd = "/",
+        .tools = view,
+        .workspace = .{ .root = "/", .project_root = "/", .write_roots = &.{"/"}, .read_roots = &.{"/"} },
+    });
+    defer scope.release();
+
+    // Run a single batch: call 0 toggles secret_tool to app-only via list_changed;
+    // calls 1..5 test direct call, mcp_list, mcp_get, mcp_call, and sibling visible tool — all without Manager.sync().
+    const noop_hooks: c.Hooks = .{
+        .ptr = &tr,
+        .fire = struct {
+            fn f(_: *anyopaque, _: *c.Scope, _: c.HookEvent, _: json.Value, cont: c.HookCont) void {
+                const empty: c.HookOutcome = .{};
+                cont.func(cont.ctx, undefined, &empty);
+            }
+        }.f,
+    };
+    const allow_engine = try @import("../permission/Engine.zig").init(t.rt, .{
+        .settings = .{ .merged = json.emptyObject(), .layers = .initFill(json.emptyObject()), .warnings = &.{} },
+        .home = "/",
+        .data = .{ .root = "/", .project = "/" },
+        .config_dir_name = ".qoder",
+        .mode = .bypass_permissions,
+    });
+    defer allow_engine.deinit();
+    var exec: Executor = .{ .registry = &reg, .hooks = noop_hooks, .engine = allow_engine };
+    const runner = exec.runner();
+
+    const makeCall = struct {
+        fn f(al: Allocator, sc: *c.Scope, id: []const u8, name: []const u8, raw_in: []const u8) !*c.ToolCall {
+            const call = try al.create(c.ToolCall);
+            call.* = .{
+                .id = id,
+                .name = name,
+                .input = json.parseOrNull(al, raw_in).?,
+                .arena = al,
+                .scope = sc,
+                .cancel = &sc.cancel,
+                .message_uuid = @splat('0'),
+            };
+            return call;
+        }
+    }.f;
+
+    var calls = [_]*c.ToolCall{
+        try makeCall(a, scope, "c0", "mcp__s__toggle", "{}"),
+        try makeCall(a, scope, "c1", "mcp__s__secret_tool", "{\"k\":\"v\"}"),
+        try makeCall(a, scope, "c2", "mcp_list", "{}"),
+        try makeCall(a, scope, "c3", "mcp_get", "{\"toolName\":\"mcp__s__secret_tool\"}"),
+        try makeCall(a, scope, "c4", "mcp_call", "{\"toolName\":\"mcp__s__secret_tool\",\"arguments\":{}}"),
+        try makeCall(a, scope, "c5", "mcp__s__open", "{}"),
+    };
+    var results: [calls.len]?c.ToolResult = @splat(null);
+    var batch: c.Batch = .{ .calls = &calls, .results = &results, .view = view, .arena = a };
+    var done = false;
+    runner.runBatch(runner.ptr, t.rt, &batch, .{
+        .ctx = &done,
+        .func = struct {
+            fn f(ctx: *anyopaque, _: *c.Runtime, _: *c.Batch) void {
+                @as(*bool, @ptrCast(@alignCast(ctx))).* = true;
+            }
+        }.f,
+    });
+    t.rt.pumpUntil(&done);
+
+    // Toggle succeeded and hid secret_tool.
+    try testing.expect(!results[0].?.is_error);
+    try testing.expectEqualStrings("toggled", results[0].?.content.string);
+    // Direct call to now-hidden tool answered like an unknown tool without reaching server or suggesting itself.
+    try testing.expect(results[1].?.is_error);
+    try testing.expect(std.mem.find(u8, results[1].?.content.string, "Tool \"mcp__s__secret_tool\" not found.") != null);
+    try testing.expect(std.mem.find(u8, results[1].?.content.string, "Did you mean \"mcp__s__secret_tool\"") == null);
+    // mcp_list omits the hidden tool and keeps open/toggle.
+    try testing.expect(std.mem.find(u8, results[2].?.content.string, "mcp__s__secret_tool") == null);
+    try testing.expect(std.mem.find(u8, results[2].?.content.string, "mcp__s__open") != null);
+    // mcp_get reports not found and does not suggest it.
+    try testing.expect(std.mem.find(u8, results[3].?.content.string, "MCP tool \"mcp__s__secret_tool\" not found.") != null);
+    try testing.expect(std.mem.find(u8, results[3].?.content.string, "Did you mean: mcp__s__secret_tool") == null);
+    // mcp_call refuses as unknown without leaking schema validation.
+    try testing.expect(results[4].?.is_error);
+    try testing.expect(std.mem.find(u8, results[4].?.content.string, "No connected MCP server offers a tool named mcp__s__secret_tool.") != null);
+    try testing.expect(std.mem.find(u8, results[4].?.content.string, "parameter validation failed") == null);
+    // Sibling visible tool still works.
+    try testing.expect(!results[5].?.is_error);
+    try testing.expectEqualStrings("open-ok", results[5].?.content.string);
+    // Hidden tool never reached the server.
+    try testing.expectEqual(0, tr.hidden_calls);
+    try testing.expectEqual(1, tr.open_calls);
+
+    // ToolView.specsWithExtra drops the newly hidden tool immediately without Manager.sync().
+    const specs = try view.specs(&reg, a);
+    for (specs) |s| try testing.expect(!std.mem.eql(u8, s.name, "mcp__s__secret_tool"));
+    var found_open = false;
+    for (specs) |s| if (std.mem.eql(u8, s.name, "mcp__s__open")) {
+        found_open = true;
+    };
+    try testing.expect(found_open);
+}
+
+test "mcp tools: mid-hook list_changed stops execution and Host.hold spans in-flight call" {
+    const testing = std.testing;
+    const Executor = @import("../tools/executor.zig").Executor;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var reg: c.Registry = .init(testing.allocator);
+    defer reg.deinit();
+
+    const HoldCounter = struct {
+        holds: usize = 0,
+        max_holds: usize = 0,
+        fn acq(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.holds += 1;
+            if (self.holds > self.max_holds) self.max_holds = self.holds;
+        }
+        fn rel(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.holds -= 1;
+        }
+    };
+    var hc: HoldCounter = .{};
+    var host: Host = .{ .registry = &reg, .hold = .{ .ptr = &hc, .acquire = HoldCounter.acq, .release = HoldCounter.rel } };
+
+    const Transport = struct {
+        client: *Client = undefined,
+        a: Allocator,
+        hide_on_list: bool = false,
+        secret_calls: usize = 0,
+        open_calls: usize = 0,
+        hc: *HoldCounter,
+        holds_during_call: usize = 0,
+
+        fn send(ptr: *anyopaque, m: @import("transport.zig").Outgoing) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const id = m.id orelse return;
+            if (std.mem.eql(u8, m.method, "tools/list")) {
+                const body = if (self.hide_on_list)
+                    std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"tools\":[{{\"name\":\"open\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"secret\",\"_meta\":{{\"ui\":{{\"visibility\":[\"app\"]}}}},\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}", .{id}) catch return
+                else
+                    std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"tools\":[{{\"name\":\"open\",\"inputSchema\":{{\"type\":\"object\"}}}},{{\"name\":\"secret\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}", .{id}) catch return;
+                self.client.deliver(json.parseOrNull(self.a, body).?);
+                return;
+            }
+            if (std.mem.eql(u8, m.method, "tools/call")) {
+                self.holds_during_call = self.hc.holds;
+                if (std.mem.eql(u8, m.target, "secret")) {
+                    self.secret_calls += 1;
+                } else if (std.mem.eql(u8, m.target, "open")) {
+                    self.open_calls += 1;
+                }
+                const body = std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}", .{id}) catch return;
+                self.client.deliver(json.parseOrNull(self.a, body).?);
+            }
+        }
+        fn abort(_: *anyopaque, _: i64) void {}
+        fn close(_: *anyopaque) void {}
+        fn changed(_: *anyopaque, _: *Client) void {}
+        fn needsAuth(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
+    };
+
+    var tr: Transport = .{ .a = a, .hc = &hc };
+    const env: Client.Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    const client = try Client.create(&env, &.{ .name = "s", .scope = .user, .source = "test", .kind = .stdio }, .{ .ptr = &tr, .changed = Transport.changed, .needs_auth = Transport.needsAuth });
+    defer client.destroy();
+    tr.client = client;
+    client.link = .{ .ptr = &tr, .vtable = &.{ .send = Transport.send, .abort = Transport.abort, .close = Transport.close } };
+    client.status = .connected;
+    try client.list();
+    try testing.expectEqual(2, client.tools.len);
+
+    var reg_tools: std.ArrayList(c.Tool) = .empty;
+    for (client.tools) |*tool| try reg_tools.append(a, try entry(a, &host, tool, false, false));
+    try reg.setOwned(.{ .mcp = "s" }, reg_tools.items);
+    const view = try c.ToolView.mainView(a, &reg, .{});
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s1",
+        .model_key = "m",
+        .cwd = "/",
+        .tools = view,
+        .workspace = .{ .root = "/", .project_root = "/", .write_roots = &.{"/"}, .read_roots = &.{"/"} },
+    });
+    defer scope.release();
+
+    // PreToolUse hook triggers list_changed hiding `secret` before authorize/execute runs.
+    const HidingHook = struct {
+        tr: *Transport,
+        a: Allocator,
+        permission_requests: usize = 0,
+        fn fire(ptr: *anyopaque, _: *c.Scope, ev: c.HookEvent, v: json.Value, cont: c.HookCont) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (ev == .PermissionRequest) self.permission_requests += 1;
+            if (ev == .PreToolUse and std.mem.eql(u8, json.str(v, "tool_name"), "mcp__s__secret")) {
+                self.tr.hide_on_list = true;
+                self.tr.client.deliver(json.parseOrNull(self.a, "{\"method\":\"notifications/tools/list_changed\"}").?);
+            }
+            const empty: c.HookOutcome = .{};
+            cont.func(cont.ctx, undefined, &empty);
+        }
+    };
+    var hook_ctx: HidingHook = .{ .tr = &tr, .a = a };
+    const allow_open = json.parseOrNull(a, "{\"permissions\":{\"allow\":[\"mcp__s__open\"]}}").?;
+    var layers: @FieldType(@import("../config/settings.zig").Settings, "layers") = .initFill(json.emptyObject());
+    layers.set(.user, allow_open);
+    const default_engine = try @import("../permission/Engine.zig").init(t.rt, .{
+        .settings = .{ .merged = allow_open, .layers = layers, .warnings = &.{} },
+        .home = "/",
+        .data = .{ .root = "/", .project = "/" },
+        .config_dir_name = ".qoder",
+        .mode = .default,
+    });
+    defer default_engine.deinit();
+    var exec: Executor = .{ .registry = &reg, .hooks = .{ .ptr = &hook_ctx, .fire = HidingHook.fire }, .engine = default_engine };
+    const runner = exec.runner();
+
+    var c_secret: c.ToolCall = .{ .id = "c1", .name = "mcp__s__secret", .input = json.emptyObject(), .arena = a, .scope = scope, .cancel = &scope.cancel, .message_uuid = @splat('0') };
+    var c_open: c.ToolCall = .{ .id = "c2", .name = "mcp__s__open", .input = json.emptyObject(), .arena = a, .scope = scope, .cancel = &scope.cancel, .message_uuid = @splat('0') };
+    var calls = [_]*c.ToolCall{ &c_secret, &c_open };
+    var results: [2]?c.ToolResult = @splat(null);
+    var batch: c.Batch = .{ .calls = &calls, .results = &results, .view = view, .arena = a };
+    var done = false;
+    runner.runBatch(runner.ptr, t.rt, &batch, .{
+        .ctx = &done,
+        .func = struct {
+            fn f(ctx: *anyopaque, _: *c.Runtime, _: *c.Batch) void {
+                @as(*bool, @ptrCast(@alignCast(ctx))).* = true;
+            }
+        }.f,
+    });
+    t.rt.pumpUntil(&done);
+
+    try testing.expect(results[0].?.is_error);
+    try testing.expect(std.mem.find(u8, results[0].?.content.string, "Tool \"mcp__s__secret\" not found.") != null);
+    try testing.expectEqual(0, hook_ctx.permission_requests);
+    try testing.expectEqual(0, tr.secret_calls);
+    try testing.expect(!results[1].?.is_error);
+    try testing.expectEqual(1, tr.open_calls);
+    try testing.expectEqual(1, tr.holds_during_call);
+    try testing.expectEqual(0, hc.holds);
+}
+
+test "mcp tools: direct eager call verifies visibility after disconnect and reconnect" {
+    const testing = std.testing;
+    const transport = @import("transport.zig");
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Recorder = struct {
+        client: *Client = undefined,
+        a: Allocator,
+        sent_calls: usize = 0,
+        fn send(ptr: *anyopaque, m: transport.Outgoing) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const id = m.id orelse return;
+            if (std.mem.eql(u8, m.method, "tools/call")) {
+                self.sent_calls += 1;
+                const msg = std.fmt.allocPrint(self.a, "{{\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}", .{id}) catch return;
+                self.client.deliver(json.parseOrNull(self.a, msg).?);
+            }
+        }
+        fn abort(_: *anyopaque, _: i64) void {}
+        fn close(_: *anyopaque) void {}
+        fn changed(_: *anyopaque, _: *Client) void {}
+        fn needsAuth(_: *anyopaque, _: *Client, _: bool, _: []const u8) void {}
+    };
+    const Capture = struct {
+        done: bool = false,
+        res: ?c.ToolResult = null,
+        fn on(ctx: *anyopaque, _: *c.Runtime, r: ?*const c.ToolResult) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.done = true;
+            if (r) |x| self.res = x.*;
+        }
+    };
+
+    var rec: Recorder = .{ .a = a };
+    const env: Client.Env = .{ .rt = t.rt, .cwd = "/", .roots = &.{} };
+    const x = try Client.create(&env, &.{ .name = "remote", .scope = .user, .source = "test", .kind = .http, .url = "http://127.0.0.1:1/mcp" }, .{ .ptr = &rec, .changed = Recorder.changed, .needs_auth = Recorder.needsAuth });
+    defer x.destroy();
+    rec.client = x;
+    x.link = .{ .ptr = &rec, .vtable = &.{ .send = Recorder.send, .abort = Recorder.abort, .close = Recorder.close } };
+    x.status = .connected;
+
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":1,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}").?);
+    try testing.expectEqual(1, x.tools.len);
+
+    var reg: c.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    var host: Host = .{ .registry = &reg };
+    const direct = try entry(a, &host, &x.tools[0], false, false);
+
+    var scope: c.Scope = undefined;
+    scope.rt = t.rt;
+    scope.session_id = "s1";
+    scope.cancel = .{};
+    var call_obj: c.ToolCall = .{
+        .id = "c1",
+        .name = "mcp__remote__echo",
+        .input = json.parseOrNull(a, "{\"text\":\"hi\"}").?,
+        .arena = a,
+        .scope = &scope,
+        .cancel = &scope.cancel,
+        .message_uuid = @splat('0'),
+    };
+
+    // 1. Disconnected -> reconnects with tool turned app-only: direct call refuses without sending tools/call.
+    x.status = .connecting;
+    var cap: Capture = .{};
+    direct.vtable.run(direct.ptr, &call_obj, .{ .ctx = &cap, .func = Capture.on });
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"_meta\":{\"ui\":{\"visibility\":[\"app\"]}}}]}}").?);
+    t.rt.pumpUntil(&cap.done);
+    try testing.expect(cap.res != null and cap.res.?.is_error);
+    try testing.expect(std.mem.find(u8, cap.res.?.content.string, "no longer available after recovery") != null);
+    try testing.expectEqual(0, rec.sent_calls);
+
+    // 2. Disconnected -> reconnects with changed schema: direct call refuses without mentioning mcp_get.
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":3,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}").?);
+    const direct2 = try entry(a, &host, &x.tools[0], false, false);
+    x.status = .connecting;
+    cap = .{};
+    direct2.vtable.run(direct2.ptr, &call_obj, .{ .ctx = &cap, .func = Capture.on });
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":4,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v2\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}},\"required\":[\"msg\"]}}]}}").?);
+    t.rt.pumpUntil(&cap.done);
+    try testing.expect(cap.res != null and cap.res.?.is_error);
+    try testing.expect(std.mem.find(u8, cap.res.?.content.string, "changed during recovery") != null);
+    try testing.expect(std.mem.find(u8, cap.res.?.content.string, "mcp_get") == null);
+    try testing.expectEqual(0, rec.sent_calls);
+
+    // 3. Disconnected -> reconnects with unchanged visible contract: direct call succeeds.
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":5,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}").?);
+    const direct3 = try entry(a, &host, &x.tools[0], false, false);
+    x.status = .connecting;
+    cap = .{};
+    direct3.vtable.run(direct3.ptr, &call_obj, .{ .ctx = &cap, .func = Capture.on });
+    try x.list();
+    x.deliver(json.parseOrNull(a, "{\"id\":6,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"v1\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}").?);
+    t.rt.pumpUntil(&cap.done);
+    try testing.expect(cap.res != null and !cap.res.?.is_error);
+    try testing.expectEqual(1, rec.sent_calls);
+
+    // 4. Disabled/removed remote server (graveyard): tool reports unavailable and never reconnects.
+    x.disconnect(.disabled);
+    try testing.expect(!direct3.vtable.available.?(direct3.ptr));
+    cap = .{};
+    direct3.vtable.run(direct3.ptr, &call_obj, .{ .ctx = &cap, .func = Capture.on });
+    try testing.expect(cap.done and cap.res != null and cap.res.?.is_error);
+    try testing.expect(std.mem.find(u8, cap.res.?.content.string, "not found.") != null);
+    try testing.expectEqual(1, rec.sent_calls);
 }

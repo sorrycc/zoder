@@ -94,10 +94,22 @@ pub fn Registry(comptime Tool: type) type {
         /// Up to three visible tools to offer for an unknown name, the most
         /// similar first.
         pub fn suggest(r: *const Self, view: *const ToolView, name: []const u8, out: *[3][]const u8) [][]const u8 {
-            _ = r;
+            const Empty: []const struct { spec: types.ToolSpec } = &.{};
+            return r.suggestWithExtra(view, Empty, name, out);
+        }
+
+        pub fn suggestWithExtra(r: *const Self, view: *const ToolView, extra_tools: anytype, name: []const u8, out: *[3][]const u8) [][]const u8 {
             var distances: [3]usize = undefined;
             var n: usize = 0;
             for (view.names) |candidate| {
+                if (r.find(candidate)) |t| {
+                    if (!isAvailable(t)) continue;
+                } else if (r.entries.items.len > 0) {
+                    const in_extra = for (extra_tools) |*et| {
+                        if (std.mem.eql(u8, et.spec.name, candidate) and isAvailable(et)) break true;
+                    } else false;
+                    if (!in_extra) continue;
+                }
                 const d = editDistance(name, candidate);
                 var at = n;
                 while (at > 0 and distances[at - 1] > d) at -= 1;
@@ -220,12 +232,12 @@ pub const ToolView = struct {
         var declared_names: std.ArrayList([]const u8) = .empty;
         for (v.names) |name| {
             if (registry.find(name)) |t| {
-                if (!t.deferred) try declared_names.append(arena, name);
+                if (!t.deferred and isAvailable(t)) try declared_names.append(arena, name);
                 continue;
             }
             for (extra_tools) |*et| {
                 if (std.mem.eql(u8, et.spec.name, name)) {
-                    if (!et.deferred) try declared_names.append(arena, name);
+                    if (!et.deferred and isAvailable(et)) try declared_names.append(arena, name);
                     break;
                 }
             }
@@ -264,6 +276,17 @@ pub const ToolView = struct {
         return out.items;
     }
 };
+
+fn isAvailable(t: anytype) bool {
+    const T = @TypeOf(t.*);
+    if (@hasField(T, "vtable")) {
+        const V = @typeInfo(@FieldType(T, "vtable")).pointer.child;
+        if (@hasField(V, "available")) {
+            if (t.vtable.available) |f| return f(t.ptr);
+        }
+    }
+    return true;
+}
 
 fn listed(list: []const []const u8, name: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, name)) return true;

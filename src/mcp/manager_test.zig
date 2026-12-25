@@ -292,3 +292,30 @@ test "mcp manager: giving up while waiting" {
     try testing.expectEqual(0, try w.alive());
     try w.deinit();
 }
+
+test "mcp manager: shared server list_changed still marks sync dirty" {
+    var w: World = undefined;
+    try w.init();
+    errdefer w.deinit() catch {};
+    const db = try w.server("db", "0", "query");
+    try w.m.configure(&.{db});
+    var ready = false;
+    try w.m.start(5000, .{ .ctx = &ready, .func = struct {
+        fn on(ctx: ?*anyopaque, _: *c.Runtime, _: c.Runtime.Result) void {
+            @as(*bool, @ptrCast(ctx.?)).* = true;
+        }
+    }.on });
+    w.t.rt.pumpUntil(&ready);
+    try testing.expect(try w.m.sync());
+
+    var agent: Agent = .{ .w = &w };
+    try agent.acquire("a1", &.{db});
+    w.t.rt.pumpUntil(&agent.done);
+    // Server is now shared by session and agent a1; onChanged publishes immediately,
+    // and sync() must still report a change so Session.refresh() rebuilds scope.tools.
+    const entry = w.m.find("db").?;
+    entry.client.events.changed(entry.client.events.ptr, entry.client);
+    try testing.expect(try w.m.sync());
+    w.m.release("a1");
+    try w.deinit();
+}

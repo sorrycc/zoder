@@ -545,8 +545,14 @@ pub const Session = struct {
 
     /// Makes the tools that servers offer now visible. No tool may be running.
     pub fn refresh(s: *Session) error{OutOfMemory}!void {
-        const synced = try s.o.mcp.sync();
-        if (synced or s.o.engine.changes != s.engine_changes) try s.chooseTools();
+        // Hold retired/replaced tool arenas until `chooseTools` replaces `s.scope.tools`.
+        s.o.mcp.hold();
+        {
+            defer s.o.mcp.letGo();
+            const synced = try s.o.mcp.sync();
+            if (synced or s.o.engine.changes != s.engine_changes) try s.chooseTools();
+        }
+        s.o.mcp.reclaim();
     }
 
     /// The main conversation is an agent of this type from now on: it has the

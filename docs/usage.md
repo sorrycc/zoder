@@ -135,10 +135,13 @@ settings, `.mcp.json`, and `--mcp-config`.
 
 Tools of MCP servers are listed by name only, and the model requests details for
 the ones it needs. Setting `"mcp": {"lazyLoad": false}` declares all of them at
-once. Tools marked app-only via `_meta.ui.visibility` are hidden from the model.
+once. Tools marked app-only via `_meta.ui.visibility` are hidden from the model;
+visibility and contract updates from `list_changed` or across reconnects and
+session renewals take effect immediately for both lazy and eager calls,
+including inside running subagents and later calls in the same reply.
 Prompts from servers that declare the `prompts` capability run as
 `/mcp__<server>__<prompt>` slash commands. `MCP_TIMEOUT` overrides the 30-second
-MCP handshake and reconnection timeout.
+MCP handshake, tool/prompt listing, and reconnection timeout.
 
 A server that requires OAuth shows up as `needs-auth`. Sign in once from a
 terminal:

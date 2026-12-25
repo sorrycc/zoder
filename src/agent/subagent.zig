@@ -1097,7 +1097,7 @@ const Child = struct {
             if (ev) |v| s.svc.output.emit(s.svc.output.ptr, x.parent, .{ .system = v });
         }
         if (x.home) |home| try home.follow(x.scope.?);
-        if (x.background) x.keepTools();
+        if (x.background or !x.register_task) x.keepTools();
         x.shared_has_instructions = s.has_instructions;
         x.shared_instructions = s.shared_instructions;
         try s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x);
