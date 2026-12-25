@@ -1,0 +1,923 @@
+//! Main-session worktree lifecycle: EnterWorktree (create/attach), ExitWorktree
+//! (keep/remove/inspect), resume restoration, disappeared-worktree handling, and
+//! clean shutdown ownership deactivation. Follows QC
+//! `services/worktreeSessionService.ts` and `config/worktreeRuntime.ts`.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const util = @import("../base/util.zig");
+const time = @import("../base/time.zig");
+const c = @import("../runtime/contracts.zig");
+const worktree = @import("../agent/worktree.zig");
+const instructions = @import("../agent/instructions.zig");
+const permission_paths = @import("../permission/paths.zig");
+const HookEngine = @import("../hooks/Engine.zig");
+const McpManager = @import("../mcp/Manager.zig");
+const Store = @import("store.zig").Store;
+const resume_session = @import("resume.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const Active = struct {
+    name: []const u8,
+    path: []const u8,
+    worktree_cwd: []const u8,
+    original_cwd: []const u8,
+    worktree_branch: ?[]const u8 = null,
+    original_branch: ?[]const u8 = null,
+    original_head_commit: ?[]const u8 = null,
+    session_id: []const u8,
+    lifecycle: worktree.Lifecycle = .owner,
+    hook_based: bool = false,
+    entered_existing: bool = false,
+};
+
+pub const Warn = struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void };
+
+pub const Options = struct {
+    rt: *c.Runtime,
+    scope: ?*c.Scope = null,
+    store: ?*Store = null,
+    mcp: ?*McpManager = null,
+    hooks: ?*HookEngine = null,
+    host: worktree.Host,
+    settings: worktree.Settings = .{},
+    original_cwd: []const u8,
+    add_dirs: []const []const u8 = &.{},
+    persist_enabled: bool = true,
+    warn: ?Warn = null,
+};
+
+pub const WorktreeSession = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    rt: *c.Runtime,
+    scope: *c.Scope,
+    store: *Store,
+    mcp: ?*McpManager,
+    hooks: ?*HookEngine,
+    host: worktree.Host,
+    settings: worktree.Settings,
+    original_cwd: []const u8,
+    base_add_dirs: []const []const u8,
+    persist_enabled: bool,
+    warn: ?Warn,
+    active: ?Active = null,
+
+    pub fn init(gpa: Allocator, o: Options) Allocator.Error!WorktreeSession {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const orig = try a.dupe(u8, o.original_cwd);
+        const dirs = try a.alloc([]const u8, o.add_dirs.len);
+        for (dirs, o.add_dirs) |*d, s| d.* = try a.dupe(u8, s);
+        return .{
+            .gpa = gpa,
+            .arena = arena,
+            .rt = o.rt,
+            .scope = o.scope orelse undefined,
+            .store = o.store orelse undefined,
+            .mcp = o.mcp,
+            .hooks = o.hooks,
+            .host = o.host,
+            .settings = o.settings,
+            .original_cwd = orig,
+            .base_add_dirs = dirs,
+            .persist_enabled = o.persist_enabled,
+            .warn = o.warn,
+        };
+    }
+
+    pub fn bind(ws: *WorktreeSession, scope: *c.Scope, store: *Store, mcp: ?*McpManager, hooks: ?*HookEngine) void {
+        ws.scope = scope;
+        ws.store = store;
+        ws.mcp = mcp;
+        ws.hooks = hooks;
+    }
+
+    pub fn deinit(ws: *WorktreeSession) void {
+        ws.arena.deinit();
+    }
+
+    pub fn activeState(ws: *const WorktreeSession) ?Active {
+        return ws.active;
+    }
+
+    fn say(ws: *const WorktreeSession, comptime fmt: []const u8, args: anytype) void {
+        const w = ws.warn orelse return;
+        const text = std.fmt.allocPrint(ws.gpa, fmt, args) catch return;
+        defer ws.gpa.free(text);
+        w.func(w.ptr, text);
+    }
+
+    /// Maps a path inside the active worktree back to the matching relative path
+    /// in `original_cwd`, following QC `resolveWorktreeResourcePath`.
+    pub fn resolveResourcePath(ws: *const WorktreeSession, a: Allocator, file_path: []const u8) Allocator.Error![]const u8 {
+        const act = ws.active orelse return file_path;
+        if (permission_paths.below(act.path, file_path) == null) return file_path;
+        const rel = permission_paths.below(act.worktree_cwd, file_path) orelse return file_path;
+        if (rel.len == 0) return a.dupe(u8, act.original_cwd);
+        return std.fs.path.join(a, &.{ act.original_cwd, rel });
+    }
+
+    /// Updates `scope.cwd`, `scope.workspace`, `store.header`, and MCP roots.
+    /// Strings live in `ws.arena` for the session's lifetime so background workers
+    /// holding a snapshot never observe freed memory.
+    pub fn applyRuntimeSwitch(ws: *WorktreeSession, new_cwd: []const u8, git_branch: ?[]const u8, in_worktree: bool) Allocator.Error!void {
+        const a = ws.arena.allocator();
+        const cwd = try a.dupe(u8, new_cwd);
+        const branch = if (git_branch) |b| (if (b.len > 0) try a.dupe(u8, b) else null) else null;
+
+        var roots: std.ArrayList([]const u8) = .empty;
+        try roots.append(a, cwd);
+        for (ws.base_add_dirs) |dir| {
+            if (!permission_paths.same(dir, cwd)) try roots.append(a, dir);
+        }
+        const slice = roots.items;
+        ws.scope.cwd = cwd;
+        ws.scope.workspace = .{
+            .root = cwd,
+            .project_root = ws.original_cwd,
+            .write_roots = slice,
+            .read_roots = slice,
+            .sealed = &.{},
+            .clean_git_env = in_worktree,
+        };
+        ws.store.setLocation(cwd, branch);
+        if (ws.mcp) |m| m.setRoots(slice, cwd);
+    }
+
+    fn dupeActive(ws: *WorktreeSession, info: worktree.MainWorktreeInfo) Allocator.Error!Active {
+        const a = ws.arena.allocator();
+        return .{
+            .name = try a.dupe(u8, info.name),
+            .path = try a.dupe(u8, info.path),
+            .worktree_cwd = try a.dupe(u8, info.worktree_cwd),
+            .original_cwd = try a.dupe(u8, info.original_cwd),
+            .worktree_branch = if (info.worktree_branch) |b| try a.dupe(u8, b) else null,
+            .original_branch = if (info.original_branch) |b| try a.dupe(u8, b) else null,
+            .original_head_commit = if (info.original_head_commit) |h| try a.dupe(u8, h) else null,
+            .session_id = try a.dupe(u8, ws.scope.session_id),
+            .lifecycle = info.lifecycle,
+            .hook_based = info.hook_based,
+            .entered_existing = info.entered_existing,
+        };
+    }
+
+    /// Writes a QC-compatible `worktree-state` transcript line.
+    pub fn recordState(ws: *WorktreeSession, act: ?Active, pending_exit: bool) error{ OutOfMemory, NoPersistence }!void {
+        if (!ws.persist_enabled) return error.NoPersistence;
+        if (ws.store.writer == null) return error.NoPersistence;
+        var scratch: std.heap.ArenaAllocator = .init(ws.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const ts = try time.iso(a, Io.Clock.real.now(ws.rt.io).toMilliseconds());
+        if (act) |st| {
+            var obj = try json.object(a, .{
+                .originalCwd = st.original_cwd,
+                .worktreePath = st.path,
+                .worktreeCwd = st.worktree_cwd,
+                .worktreeName = st.name,
+                .sessionId = st.session_id,
+                .lifecycle = @as([]const u8, @tagName(st.lifecycle)),
+                .hookBased = st.hook_based,
+                .enteredExisting = st.entered_existing,
+            });
+            if (st.worktree_branch) |b| try json.put(a, &obj, "worktreeBranch", .{ .string = b });
+            if (st.original_branch) |b| try json.put(a, &obj, "originalBranch", .{ .string = b });
+            if (st.original_head_commit) |h| try json.put(a, &obj, "originalHeadCommit", .{ .string = h });
+            try ws.store.note(.{
+                .type = "worktree-state",
+                .sessionId = ws.scope.session_id,
+                .worktreeSession = obj,
+                .timestamp = ts,
+            });
+        } else if (pending_exit) {
+            try ws.store.note(.{
+                .type = "worktree-state",
+                .sessionId = ws.scope.session_id,
+                .worktreeSession = @as(json.Value, .null),
+                .pendingExit = true,
+                .timestamp = ts,
+            });
+        } else {
+            try ws.store.note(.{
+                .type = "worktree-state",
+                .sessionId = ws.scope.session_id,
+                .worktreeSession = @as(json.Value, .null),
+                .timestamp = ts,
+            });
+        }
+    }
+
+    // ---- resume & shutdown --------------------------------------------------
+
+    /// Restores a persisted `worktree-state` on `--resume` / `--continue`.
+    /// If the worktree disappeared, warns, records `worktreeSession: null` with
+    /// `pendingExit: true`, and stays in `original_cwd`.
+    pub fn restoreOnResume(ws: *WorktreeSession, state: resume_session.WorktreeState) Allocator.Error!void {
+        var scratch: std.heap.ArenaAllocator = .init(ws.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const io = ws.rt.io;
+
+        const wt_ok = blk: {
+            const st1 = Io.Dir.cwd().statFile(io, state.worktree_path, .{}) catch break :blk false;
+            if (st1.kind != .directory) break :blk false;
+            const st2 = Io.Dir.cwd().statFile(io, state.worktree_cwd, .{}) catch break :blk false;
+            if (st2.kind != .directory) break :blk false;
+            if (!state.hook_based) {
+                // Verify the linked worktree registration is still intact, not just a stale `.git` file.
+                if (!try worktree.isLinkedWorktree(a, ws.host, state.worktree_path)) break :blk false;
+            }
+            break :blk true;
+        };
+
+        if (!wt_ok) {
+            ws.say("Warning: worktree at {s} no longer exists; continuing in {s}.", .{ state.worktree_path, state.original_cwd });
+            ws.active = null;
+            ws.recordState(null, true) catch {};
+            return;
+        }
+
+        var lifecycle: worktree.Lifecycle = switch (state.lifecycle) {
+            .owner => .owner,
+            .attached => .attached,
+        };
+        if (lifecycle == .owner) {
+            const claimed = try worktree.claimMainOwner(a, ws.host, state.worktree_path, ws.scope.session_id, state.hook_based, state.original_cwd);
+            if (claimed != .owned) {
+                ws.say("Warning: worktree at {s} is no longer owned by this session; continuing in attached mode.", .{state.worktree_path});
+                lifecycle = .attached;
+            }
+        }
+
+        const has_git = !state.hook_based or util.exists(io, try std.fs.path.join(a, &.{ state.worktree_path, ".git" }));
+        const raw_live = if (has_git) (instructions.gitBranch(a, io, state.worktree_cwd) catch null) else null;
+        const live_branch = if (raw_live) |b| (if (b.len > 0 and !std.mem.eql(u8, b, "HEAD")) b else state.worktree_branch) else state.worktree_branch;
+        const info: worktree.MainWorktreeInfo = .{
+            .name = state.worktree_name,
+            .path = state.worktree_path,
+            .worktree_cwd = state.worktree_cwd,
+            .original_cwd = state.original_cwd,
+            .worktree_branch = live_branch,
+            .original_branch = state.original_branch,
+            .original_head_commit = state.original_head_commit,
+            .lifecycle = lifecycle,
+            .created = false,
+            .entered_existing = state.entered_existing,
+            .hook_based = state.hook_based,
+        };
+        ws.active = try ws.dupeActive(info);
+        try ws.applyRuntimeSwitch(ws.active.?.worktree_cwd, ws.active.?.worktree_branch, true);
+    }
+
+    /// Deactivates live PID ownership (`ownerPid: 0`) on process shutdown so
+    /// the worktree stays on disk and can be resumed later.
+    pub fn releaseOnShutdown(ws: *WorktreeSession) void {
+        const act = ws.active orelse return;
+        if (act.lifecycle != .owner) return;
+        var scratch: std.heap.ArenaAllocator = .init(ws.gpa);
+        defer scratch.deinit();
+        worktree.deactivateMainOwner(scratch.allocator(), ws.host, act.path, act.session_id, act.hook_based);
+    }
+
+    // ---- EnterWorktree (async) ----------------------------------------------
+
+    pub const EnterRequest = union(enum) {
+        create: []const u8, // slug
+        attach: []const u8, // path
+    };
+
+    pub const EnterOutcome = union(enum) {
+        ok: struct {
+            active: Active,
+            created: bool,
+            before_cwd: []const u8,
+            was_in_worktree: bool,
+            previous_path: ?[]const u8 = null,
+            warning: ?[]const u8 = null,
+        },
+        err: []const u8,
+    };
+
+    pub const EnterCont = struct {
+        ctx: *anyopaque,
+        func: *const fn (*anyopaque, *c.Runtime, EnterOutcome) void,
+    };
+
+    pub fn enter(ws: *WorktreeSession, req: EnterRequest, cancel: *const c.Cancel, cont: EnterCont) Allocator.Error!void {
+        if (!ws.persist_enabled or ws.store.writer == null) {
+            return ws.finishEnterSoon(cont, .{ .err = "Worktree entry requires session persistence. Enable session persistence and retry." });
+        }
+
+        // Hook-based creation when a WorktreeCreate hook is configured.
+        if (req == .create) {
+            if (ws.hooks) |he| if (he.hasEvent(.WorktreeCreate)) {
+                return ws.enterViaHook(req.create, cont);
+            };
+        }
+
+        const job = try ws.gpa.create(EnterJob);
+        errdefer ws.gpa.destroy(job);
+        job.* = .{
+            .ws = ws,
+            .arena = .init(ws.gpa),
+            .req = undefined,
+            .cancel = cancel,
+            .cont = cont,
+            .prev_active = ws.active,
+            .current_cwd = "",
+            .session_id = "",
+        };
+        errdefer job.arena.deinit();
+        const a = job.arena.allocator();
+        job.current_cwd = try a.dupe(u8, ws.scope.cwd);
+        job.session_id = try a.dupe(u8, ws.scope.session_id);
+        job.req = switch (req) {
+            .create => |s| .{ .create = try a.dupe(u8, s) },
+            .attach => |p| .{ .attach = try a.dupe(u8, p) },
+        };
+        try ws.rt.spawn(.{ .ctx = job, .func = EnterJob.done }, EnterJob.work, job);
+    }
+
+    const EnterJob = struct {
+        ws: *WorktreeSession,
+        arena: std.heap.ArenaAllocator,
+        req: EnterRequest,
+        cancel: *const c.Cancel,
+        cont: EnterCont,
+        prev_active: ?Active,
+        current_cwd: []const u8,
+        session_id: []const u8,
+        info: ?worktree.MainWorktreeInfo = null,
+        diag: []const u8 = "",
+
+        fn work(_: Allocator, j: *EnterJob) c.Runtime.Result {
+            const a = j.arena.allocator();
+            const ws = j.ws;
+            j.info = switch (j.req) {
+                .create => |slug| worktree.createMain(a, ws.host, .{
+                    .slug = slug,
+                    .session_id = j.session_id,
+                    .original_cwd = ws.original_cwd,
+                    .settings = ws.settings,
+                }, j.cancel, &j.diag) catch null,
+                .attach => |target| worktree.attachMain(a, ws.host, .{
+                    .target_path = target,
+                    .current_cwd = j.current_cwd,
+                    .original_cwd = ws.original_cwd,
+                    .session_id = j.session_id,
+                    .active_worktree_path = if (j.prev_active) |p| p.path else null,
+                }, j.cancel, &j.diag) catch null,
+            };
+            return .{};
+        }
+
+        fn done(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+            const j: *EnterJob = @ptrCast(@alignCast(ctx.?));
+            const ws = j.ws;
+            const cont = j.cont;
+            const info = j.info orelse {
+                const msg = if (j.diag.len > 0) j.diag else "Failed to create or enter worktree.";
+                cont.func(cont.ctx, rt, .{ .err = msg });
+                j.arena.deinit();
+                ws.gpa.destroy(j);
+                return;
+            };
+            for (info.warnings) |w| ws.say("{s}", .{w});
+            const act = ws.dupeActive(info) catch {
+                if (info.created) worktree.compensateMain(j.arena.allocator(), ws.host, info.path, info.worktree_branch, ws.original_cwd);
+                cont.func(cont.ctx, rt, .{ .err = "Out of memory" });
+                j.arena.deinit();
+                ws.gpa.destroy(j);
+                return;
+            };
+            const prev_cwd = ws.scope.cwd;
+            const prev_ws = ws.scope.workspace;
+            const prev_hdr = ws.store.header;
+            const prev_act = ws.active;
+
+            ws.applyRuntimeSwitch(act.worktree_cwd, act.worktree_branch, true) catch {
+                if (info.created) worktree.compensateMain(j.arena.allocator(), ws.host, info.path, info.worktree_branch, ws.original_cwd);
+                cont.func(cont.ctx, rt, .{ .err = "Out of memory" });
+                j.arena.deinit();
+                ws.gpa.destroy(j);
+                return;
+            };
+            ws.recordState(act, false) catch {
+                // Roll back runtime state and compensate newly created worktree.
+                ws.scope.cwd = prev_cwd;
+                ws.scope.workspace = prev_ws;
+                ws.store.header = prev_hdr;
+                ws.active = prev_act;
+                if (ws.mcp) |m| m.setRoots(prev_ws.write_roots, prev_cwd);
+                if (info.created) worktree.compensateMain(j.arena.allocator(), ws.host, info.path, info.worktree_branch, ws.original_cwd);
+                cont.func(cont.ctx, rt, .{ .err = "Worktree state requires an active transcript writer and session persistence." });
+                j.arena.deinit();
+                ws.gpa.destroy(j);
+                return;
+            };
+            // Only deactivate the previous owned worktree after the new state is persisted.
+            if (j.prev_active) |prev| if (prev.lifecycle == .owner) {
+                worktree.deactivateMainOwner(j.arena.allocator(), ws.host, prev.path, prev.session_id, prev.hook_based);
+            };
+            ws.active = act;
+            const warning = if (info.warnings.len > 0) std.mem.join(j.arena.allocator(), " ", info.warnings) catch null else null;
+            cont.func(cont.ctx, rt, .{ .ok = .{
+                .active = act,
+                .created = info.created,
+                .before_cwd = prev_cwd,
+                .was_in_worktree = prev_act != null,
+                .previous_path = if (j.prev_active) |p| p.path else null,
+                .warning = warning,
+            } });
+            j.arena.deinit();
+            ws.gpa.destroy(j);
+        }
+    };
+
+    const HookEnter = struct {
+        ws: *WorktreeSession,
+        arena: std.heap.ArenaAllocator,
+        slug: []const u8,
+        cont: EnterCont,
+
+        fn onHook(ctx: ?*anyopaque, rt: *c.Runtime, o: *const c.HookOutcome) void {
+            const h: *HookEnter = @ptrCast(@alignCast(ctx.?));
+            defer {
+                h.arena.deinit();
+                h.ws.gpa.destroy(h);
+            }
+            const a = h.arena.allocator();
+            const ws = h.ws;
+            if (!o.ran) {
+                const why = if (o.hook_errors.len > 0) o.hook_errors else "no successful output";
+                const msg = std.fmt.allocPrint(a, "WorktreeCreate hook failed: {s}", .{why}) catch "WorktreeCreate hook failed";
+                return h.cont.func(h.cont.ctx, rt, .{ .err = msg });
+            }
+            const candidate = util.trimSpace(o.worktree_path);
+            if (candidate.len == 0) {
+                return h.cont.func(h.cont.ctx, rt, .{ .err = "WorktreeCreate hook succeeded but returned no worktree path" });
+            }
+            if (!std.fs.path.isAbsolute(candidate)) {
+                const msg = std.fmt.allocPrint(a, "WorktreeCreate hook must return an absolute path; received \"{s}\".", .{o.worktree_path}) catch "WorktreeCreate hook must return an absolute path";
+                return h.cont.func(h.cont.ctx, rt, .{ .err = msg });
+            }
+            const real = Io.Dir.cwd().realPathFileAlloc(ws.rt.io, candidate, a) catch |e| {
+                const msg = std.fmt.allocPrint(a, "WorktreeCreate hook returned an invalid worktree path \"{s}\": {t}", .{ o.worktree_path, e }) catch "WorktreeCreate hook returned an invalid worktree path";
+                return h.cont.func(h.cont.ctx, rt, .{ .err = msg });
+            };
+            const st = Io.Dir.cwd().statFile(ws.rt.io, real, .{}) catch |e| {
+                const msg = std.fmt.allocPrint(a, "WorktreeCreate hook returned an invalid worktree path \"{s}\": {t}", .{ o.worktree_path, e }) catch "WorktreeCreate hook returned an invalid worktree path";
+                return h.cont.func(h.cont.ctx, rt, .{ .err = msg });
+            };
+            if (st.kind != .directory) {
+                const msg = std.fmt.allocPrint(a, "WorktreeCreate hook returned an invalid worktree path \"{s}\": not a directory", .{o.worktree_path}) catch "WorktreeCreate hook returned an invalid worktree path";
+                return h.cont.func(h.cont.ctx, rt, .{ .err = msg });
+            }
+            const claimed = worktree.claimMainOwner(a, ws.host, real, ws.scope.session_id, true, ws.original_cwd) catch .unavailable;
+            const lc: worktree.Lifecycle = if (claimed == .owned) .owner else .attached;
+            const dot_git = std.fs.path.join(a, &.{ real, ".git" }) catch "";
+            const has_git = dot_git.len > 0 and util.exists(ws.rt.io, dot_git);
+            const raw_branch = if (has_git) (instructions.gitBranch(a, ws.rt.io, real) catch null) else null;
+            const branch = if (raw_branch) |b| (if (b.len > 0 and !std.mem.eql(u8, b, "HEAD")) b else null) else null;
+            const orig_branch = instructions.gitBranch(a, ws.rt.io, ws.original_cwd) catch null;
+            const info: worktree.MainWorktreeInfo = .{
+                .name = h.slug,
+                .path = real,
+                .worktree_cwd = real,
+                .original_cwd = ws.original_cwd,
+                .worktree_branch = branch,
+                .original_branch = orig_branch,
+                .lifecycle = lc,
+                .created = true,
+                .entered_existing = false,
+                .hook_based = true,
+            };
+            const prev_cwd = ws.scope.cwd;
+            const prev_ws = ws.scope.workspace;
+            const prev_hdr = ws.store.header;
+            const prev_act = ws.active;
+            const was_in_wt = prev_act != null;
+            const act = ws.dupeActive(info) catch return h.cont.func(h.cont.ctx, rt, .{ .err = "Out of memory" });
+            ws.applyRuntimeSwitch(act.worktree_cwd, act.worktree_branch, true) catch return h.cont.func(h.cont.ctx, rt, .{ .err = "Out of memory" });
+            ws.recordState(act, false) catch {
+                // Roll back runtime state so the session is never stranded in the hook worktree.
+                ws.scope.cwd = prev_cwd;
+                ws.scope.workspace = prev_ws;
+                ws.store.header = prev_hdr;
+                ws.active = prev_act;
+                if (ws.mcp) |m| m.setRoots(prev_ws.write_roots, prev_cwd);
+                worktree.deactivateMainOwner(a, ws.host, act.path, act.session_id, true);
+                if (ws.hooks) |he| if (he.hasEvent(.WorktreeRemove)) {
+                    if (json.object(a, .{ .worktree_path = act.path })) |payload| {
+                        const hi = he.hooks();
+                        hi.fire(hi.ptr, ws.scope, .WorktreeRemove, payload, .{ .ctx = null, .func = ignoreHookOutcome });
+                    } else |_| {}
+                };
+                return h.cont.func(h.cont.ctx, rt, .{ .err = "Worktree state requires an active transcript writer and session persistence." });
+            };
+            ws.active = act;
+            h.cont.func(h.cont.ctx, rt, .{ .ok = .{
+                .active = act,
+                .created = true,
+                .before_cwd = prev_cwd,
+                .was_in_worktree = was_in_wt,
+            } });
+        }
+    };
+
+    fn enterViaHook(ws: *WorktreeSession, slug: []const u8, cont: EnterCont) Allocator.Error!void {
+        const h = try ws.gpa.create(HookEnter);
+        errdefer ws.gpa.destroy(h);
+        h.* = .{ .ws = ws, .arena = .init(ws.gpa), .slug = "", .cont = cont };
+        errdefer h.arena.deinit();
+        const a = h.arena.allocator();
+        h.slug = try a.dupe(u8, slug);
+        const he = ws.hooks.?;
+        const payload = try json.object(a, .{ .name = h.slug });
+        const hooks_iface = he.hooks();
+        hooks_iface.fire(hooks_iface.ptr, ws.scope, .WorktreeCreate, payload, .{ .ctx = h, .func = HookEnter.onHook });
+    }
+
+    fn finishEnterSoon(ws: *WorktreeSession, cont: EnterCont, out: EnterOutcome) Allocator.Error!void {
+        const Box = struct {
+            gpa: Allocator,
+            cont: EnterCont,
+            out: EnterOutcome,
+            fn on(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+                const b: *@This() = @ptrCast(@alignCast(ctx.?));
+                b.cont.func(b.cont.ctx, rt, b.out);
+                b.gpa.destroy(b);
+            }
+        };
+        const b = try ws.gpa.create(Box);
+        b.* = .{ .gpa = ws.gpa, .cont = cont, .out = out };
+        ws.rt.complete(.{ .ctx = b, .func = Box.on }, .{});
+    }
+
+    // ---- ExitWorktree (async) -----------------------------------------------
+
+    pub const ExitAction = enum { keep, remove };
+
+    pub const ExitOutcome = union(enum) {
+        kept: struct { worktree_path: []const u8, original_cwd: []const u8, before_cwd: []const u8, branch: ?[]const u8 },
+        removed: struct { worktree_path: []const u8, original_cwd: []const u8, before_cwd: []const u8, branch: ?[]const u8 },
+        partial: struct { action: ExitAction, worktree_path: []const u8, original_cwd: []const u8, before_cwd: []const u8, branch: ?[]const u8, message: []const u8 },
+        /// Non-error refusal (changes present, unverified, not in worktree, not owner).
+        refused: []const u8,
+        /// Hard failure (session stays in worktree).
+        failed: []const u8,
+    };
+
+    pub const ExitCont = struct {
+        ctx: *anyopaque,
+        func: *const fn (*anyopaque, *c.Runtime, ExitOutcome) void,
+    };
+
+    pub fn exit(ws: *WorktreeSession, action: ExitAction, discard_changes: bool, cont: ExitCont) Allocator.Error!void {
+        const act = ws.active orelse return ws.finishExitSoon(cont, .{
+            .refused = "No active worktree session to exit. This tool only operates on worktrees created by EnterWorktree or --worktree in the current session.",
+        });
+        if (act.original_cwd.len == 0) return ws.finishExitSoon(cont, .{
+            .refused = "No restorable worktree session is active. The current worktree does not record the directory used before entering it, so ExitWorktree will not guess a destination or change session state.",
+        });
+        if (action == .remove and (act.lifecycle != .owner or !std.mem.eql(u8, act.session_id, ws.scope.session_id))) {
+            const msg = try std.fmt.allocPrint(ws.arena.allocator(), "This session does not own the worktree at {s}, so ExitWorktree will not remove it. Use action \"keep\" to return to {s}, then remove it manually if appropriate.", .{ act.path, act.original_cwd });
+            return ws.finishExitSoon(cont, .{ .refused = msg });
+        }
+
+        // Hook-based removal with discard_changes: run WorktreeRemove hook directly.
+        // Without discard_changes, inspect on a worker thread first via ExitJob (never block main thread).
+        if (action == .remove and act.hook_based and discard_changes) {
+            return ws.exitHookRemove(act, cont);
+        }
+
+        const job = try ws.gpa.create(ExitJob);
+        errdefer ws.gpa.destroy(job);
+        job.* = .{
+            .ws = ws,
+            .arena = .init(ws.gpa),
+            .act = act,
+            .action = action,
+            .discard_changes = discard_changes,
+            .cont = cont,
+        };
+        try ws.rt.spawn(.{ .ctx = job, .func = ExitJob.done }, ExitJob.work, job);
+    }
+
+    const ExitJob = struct {
+        ws: *WorktreeSession,
+        arena: std.heap.ArenaAllocator,
+        act: Active,
+        action: ExitAction,
+        discard_changes: bool,
+        cont: ExitCont,
+        refused: ?[]const u8 = null,
+        partial_msg: ?[]const u8 = null,
+        not_owner: bool = false,
+        run_hook_remove: bool = false,
+        orig_branch: ?[]const u8 = null,
+
+        fn work(_: Allocator, j: *ExitJob) c.Runtime.Result {
+            const a = j.arena.allocator();
+            const ws = j.ws;
+            const act = j.act;
+            j.orig_branch = instructions.gitBranch(a, ws.rt.io, act.original_cwd) catch null;
+
+            if (j.action == .keep) {
+                if (act.lifecycle == .owner) {
+                    worktree.deactivateMainOwner(a, ws.host, act.path, act.session_id, act.hook_based);
+                }
+                return .{};
+            }
+
+            // action == .remove (inspect first unless discard_changes is true)
+            if (!j.discard_changes) {
+                const insp: worktree.MainInspection = worktree.inspectMain(a, ws.host, act.path, act.original_head_commit, ws.settings.symlink_directories) catch .{};
+                if (insp.changed_files == null or insp.commits == null) {
+                    j.refused = std.fmt.allocPrint(a, "Could not verify worktree state at {s}. Refusing to remove without explicit confirmation. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{act.path}) catch "Could not verify worktree state.";
+                    return .{};
+                }
+                const cf = insp.changed_files.?;
+                const cm = insp.commits.?;
+                if (cf > 0 or cm > 0) {
+                    const summary = if (cf > 0 and cm > 0)
+                        std.fmt.allocPrint(a, "{d} uncommitted file(s) and {d} unpushed commit(s)", .{ cf, cm }) catch "changes"
+                    else if (cf > 0)
+                        std.fmt.allocPrint(a, "{d} uncommitted file(s)", .{cf}) catch "uncommitted files"
+                    else
+                        std.fmt.allocPrint(a, "{d} unpushed commit(s)", .{cm}) catch "unpushed commits";
+                    j.refused = std.fmt.allocPrint(a, "Worktree at {s} has {s}. Removing will discard this work permanently. Re-invoke with discard_changes: true to proceed — or use action: \"keep\" to preserve the worktree.", .{ act.path, summary }) catch "Worktree has changes.";
+                    return .{};
+                }
+            }
+
+            if (act.hook_based) {
+                j.run_hook_remove = true;
+                return .{};
+            }
+
+            const rm: worktree.MainRemoveResult = worktree.removeMain(a, ws.host, act.path, act.worktree_branch, act.original_cwd, act.session_id, j.discard_changes, ws.settings.symlink_directories) catch .{ .partial = "Out of memory" };
+            switch (rm) {
+                .removed => {},
+                .not_owner => j.not_owner = true,
+                .partial => |msg| {
+                    // Release live PID so an abandoned worktree does not stay locked by this process.
+                    worktree.deactivateMainOwner(a, ws.host, act.path, act.session_id, false);
+                    j.partial_msg = msg;
+                },
+            }
+            return .{};
+        }
+
+        fn done(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+            const j: *ExitJob = @ptrCast(@alignCast(ctx.?));
+            const ws = j.ws;
+            const act = j.act;
+            const cont = j.cont;
+            if (j.run_hook_remove) {
+                j.arena.deinit();
+                ws.gpa.destroy(j);
+                ws.exitHookRemove(act, cont) catch {
+                    cont.func(cont.ctx, rt, .{ .failed = "Out of memory" });
+                };
+                return;
+            }
+            defer {
+                j.arena.deinit();
+                ws.gpa.destroy(j);
+            }
+            if (j.refused) |msg| {
+                return j.cont.func(j.cont.ctx, rt, .{ .refused = msg });
+            }
+            if (j.not_owner) {
+                const msg = std.fmt.allocPrint(j.arena.allocator(), "This session does not own the worktree at {s}, so ExitWorktree will not remove it. Use action \"keep\" to return to {s}, then remove it manually if appropriate.", .{ act.path, act.original_cwd }) catch "This session does not own the worktree.";
+                return j.cont.func(j.cont.ctx, rt, .{ .refused = msg });
+            }
+
+            const before_cwd = ws.scope.cwd;
+            ws.applyRuntimeSwitch(act.original_cwd, j.orig_branch, false) catch {
+                return j.cont.func(j.cont.ctx, rt, .{ .failed = "Out of memory" });
+            };
+            ws.recordState(null, false) catch {};
+            ws.active = null;
+
+            if (j.partial_msg) |msg| {
+                return j.cont.func(j.cont.ctx, rt, .{ .partial = .{
+                    .action = j.action,
+                    .worktree_path = act.path,
+                    .original_cwd = act.original_cwd,
+                    .before_cwd = before_cwd,
+                    .branch = act.worktree_branch,
+                    .message = msg,
+                } });
+            }
+            if (j.action == .keep) {
+                return j.cont.func(j.cont.ctx, rt, .{ .kept = .{
+                    .worktree_path = act.path,
+                    .original_cwd = act.original_cwd,
+                    .before_cwd = before_cwd,
+                    .branch = act.worktree_branch,
+                } });
+            }
+            return j.cont.func(j.cont.ctx, rt, .{ .removed = .{
+                .worktree_path = act.path,
+                .original_cwd = act.original_cwd,
+                .before_cwd = before_cwd,
+                .branch = act.worktree_branch,
+            } });
+        }
+    };
+
+    const HookExit = struct {
+        ws: *WorktreeSession,
+        arena: std.heap.ArenaAllocator,
+        act: Active,
+        cont: ExitCont,
+
+        fn onHook(ctx: ?*anyopaque, rt: *c.Runtime, o: *const c.HookOutcome) void {
+            const h: *HookExit = @ptrCast(@alignCast(ctx.?));
+            const ws = h.ws;
+            const act = h.act;
+            defer {
+                h.arena.deinit();
+                ws.gpa.destroy(h);
+            }
+            const a = h.arena.allocator();
+            const status = o.worktree_remove_status orelse .retained;
+            const before_cwd = ws.scope.cwd;
+            const orig_branch = instructions.gitBranch(a, ws.rt.io, act.original_cwd) catch null;
+            ws.applyRuntimeSwitch(act.original_cwd, orig_branch, false) catch {
+                return h.cont.func(h.cont.ctx, rt, .{ .failed = "Out of memory" });
+            };
+            ws.recordState(null, false) catch {};
+            ws.active = null;
+            if (status == .removed) {
+                return h.cont.func(h.cont.ctx, rt, .{ .removed = .{
+                    .worktree_path = act.path,
+                    .original_cwd = act.original_cwd,
+                    .before_cwd = before_cwd,
+                    .branch = act.worktree_branch,
+                } });
+            }
+            const msg: []const u8 = if (status == .unknown)
+                "WorktreeRemove hook did not confirm whether the worktree was removed."
+            else
+                "WorktreeRemove hook retained the worktree.";
+            worktree.deactivateMainOwner(a, ws.host, act.path, act.session_id, true);
+            return h.cont.func(h.cont.ctx, rt, .{ .partial = .{
+                .action = .remove,
+                .worktree_path = act.path,
+                .original_cwd = act.original_cwd,
+                .before_cwd = before_cwd,
+                .branch = act.worktree_branch,
+                .message = msg,
+            } });
+        }
+    };
+
+    fn ignoreHookOutcome(_: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {}
+
+    fn exitHookRemove(ws: *WorktreeSession, act: Active, cont: ExitCont) Allocator.Error!void {
+        const he = ws.hooks;
+        if (he == null or !he.?.hasEvent(.WorktreeRemove)) {
+            var scratch: std.heap.ArenaAllocator = .init(ws.gpa);
+            defer scratch.deinit();
+            const before_cwd = ws.scope.cwd;
+            const orig_branch = instructions.gitBranch(scratch.allocator(), ws.rt.io, act.original_cwd) catch null;
+            worktree.deactivateMainOwner(scratch.allocator(), ws.host, act.path, act.session_id, true);
+            try ws.applyRuntimeSwitch(act.original_cwd, orig_branch, false);
+            ws.recordState(null, false) catch {};
+            ws.active = null;
+            return ws.finishExitSoon(cont, .{ .partial = .{
+                .action = .remove,
+                .worktree_path = act.path,
+                .original_cwd = act.original_cwd,
+                .before_cwd = before_cwd,
+                .branch = act.worktree_branch,
+                .message = "WorktreeRemove hook retained the worktree.",
+            } });
+        }
+        const h = try ws.gpa.create(HookExit);
+        errdefer ws.gpa.destroy(h);
+        h.* = .{ .ws = ws, .arena = .init(ws.gpa), .act = act, .cont = cont };
+        const a = h.arena.allocator();
+        const payload = try json.object(a, .{ .worktree_path = act.path });
+        const hooks_iface = he.?.hooks();
+        hooks_iface.fire(hooks_iface.ptr, ws.scope, .WorktreeRemove, payload, .{ .ctx = h, .func = HookExit.onHook });
+    }
+
+    fn finishExitSoon(ws: *WorktreeSession, cont: ExitCont, out: ExitOutcome) Allocator.Error!void {
+        const Box = struct {
+            gpa: Allocator,
+            cont: ExitCont,
+            out: ExitOutcome,
+            fn on(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+                const b: *@This() = @ptrCast(@alignCast(ctx.?));
+                b.cont.func(b.cont.ctx, rt, b.out);
+                b.gpa.destroy(b);
+            }
+        };
+        const b = try ws.gpa.create(Box);
+        b.* = .{ .gpa = ws.gpa, .cont = cont, .out = out };
+        ws.rt.complete(.{ .ctx = b, .func = Box.on }, .{});
+    }
+};
+
+// ---- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "worktree session: resolveResourcePath maps worktree paths back to originalCwd" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s1",
+        .model_key = "m",
+        .cwd = "/repo/sub",
+        .tools = &empty_view,
+    });
+    defer scope.release();
+    var store: Store = undefined;
+    store.init(t.rt, .{ .header = .{ .session_id = "s1", .cwd = "/repo/sub", .version = "0" } });
+    defer store.deinit();
+    var env = std.process.Environ.Map.init(a);
+    var ws = try WorktreeSession.init(testing.allocator, .{
+        .rt = t.rt,
+        .scope = scope,
+        .store = &store,
+        .host = .{ .io = t.rt.io, .env = &env, .data_root = "/tmp/d", .config_dir_name = ".qoder" },
+        .original_cwd = "/repo/sub",
+        .persist_enabled = false,
+    });
+    defer ws.deinit();
+    // Inactive -> returns unchanged.
+    try testing.expectEqualStrings("/repo/sub/a.zig", try ws.resolveResourcePath(a, "/repo/sub/a.zig"));
+    // Active -> maps inside worktree back to originalCwd, leaves outside paths alone.
+    ws.active = .{
+        .name = "feat",
+        .path = "/repo/.qoder/worktrees/feat",
+        .worktree_cwd = "/repo/.qoder/worktrees/feat/sub",
+        .original_cwd = "/repo/sub",
+        .session_id = "s1",
+    };
+    try testing.expectEqualStrings("/repo/sub/pkg/a.zig", try ws.resolveResourcePath(a, "/repo/.qoder/worktrees/feat/sub/pkg/a.zig"));
+    try testing.expectEqualStrings("/other/dir/b.zig", try ws.resolveResourcePath(a, "/other/dir/b.zig"));
+}
+
+test "worktree session: restoreOnResume handles missing worktree with pendingExit" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const transcript_path = try std.fs.path.join(a, &.{ root, "s1.jsonl" });
+
+    var empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s1",
+        .model_key = "m",
+        .cwd = root,
+        .tools = &empty_view,
+    });
+    defer scope.release();
+    var store: Store = undefined;
+    store.init(t.rt, .{ .header = .{ .session_id = "s1", .cwd = root, .version = "0" }, .path = transcript_path });
+    var env = std.process.Environ.Map.init(a);
+    var ws = try WorktreeSession.init(testing.allocator, .{
+        .rt = t.rt,
+        .scope = scope,
+        .store = &store,
+        .host = .{ .io = io, .env = &env, .data_root = root, .config_dir_name = ".qoder" },
+        .original_cwd = root,
+        .persist_enabled = true,
+    });
+    defer ws.deinit();
+
+    const gone_path = try std.fs.path.join(a, &.{ root, ".qoder", "worktrees", "gone" });
+    try ws.restoreOnResume(.{
+        .original_cwd = root,
+        .worktree_path = gone_path,
+        .worktree_cwd = gone_path,
+        .worktree_name = "gone",
+        .session_id = "s1",
+        .lifecycle = .owner,
+    });
+    try testing.expect(ws.activeState() == null);
+    try testing.expectEqualStrings(root, scope.cwd);
+    store.deinit();
+    const raw = util.readFile(a, io, transcript_path, 64 << 10).?;
+    try testing.expect(std.mem.find(u8, raw, "\"worktree-state\"") != null);
+    try testing.expect(std.mem.find(u8, raw, "\"worktreeSession\":null") != null);
+    try testing.expect(std.mem.find(u8, raw, "\"pendingExit\":true") != null);
+}

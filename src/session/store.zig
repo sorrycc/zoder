@@ -313,6 +313,14 @@ pub const Store = struct {
         const w = s.writer orelse return null;
         return if (w.broken == null) w.path else null;
     }
+
+    /// Updates the working directory and git branch stamped on subsequent
+    /// transcript entries (for example after EnterWorktree/ExitWorktree).
+    /// Strings must outlive the store.
+    pub fn setLocation(s: *Store, cwd: []const u8, git_branch: ?[]const u8) void {
+        s.header.cwd = cwd;
+        s.header.git_branch = git_branch;
+    }
 };
 
 // ---- child agents -----------------------------------------------------------

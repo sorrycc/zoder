@@ -112,7 +112,7 @@ const App = struct {
         const data: q.paths.DataPaths = try .init(a, paths, cwd);
         if (args.proxy) |url| for ([_][]const u8{ "http_proxy", "https_proxy" }) |name| try app.env.put(name, url);
         if (app.mcp) |o| return app.runMcp(.{ .args = args, .settings = settings, .format = .text, .cwd = cwd, .paths = paths, .data = data }, o);
-        if (args.list_sessions) return app.writeStdout(try q.choose.listing(a, app.io, data, cwd));
+        if (args.list_sessions) return app.writeStdout(try q.choose.listingWithEnv(a, app.io, app.env, data, cwd));
         if (args.list_models) {
             var warnings: std.ArrayList([]const u8) = .empty;
             const catalog = try q.providers.load(a, app.env, &app.trusted_env, settings, &warnings);
@@ -123,7 +123,7 @@ const App = struct {
         }
         if (args.delete_session) |wanted| {
             if (wanted.len == 0) return app.fail(exit_code.input, "Error: --delete-session requires a session identifier.\n", .{});
-            switch (try q.choose.deleteSession(a, app.io, data, cwd, wanted)) {
+            switch (try q.choose.deleteSessionWithEnv(a, app.io, app.env, data, cwd, wanted)) {
                 .deleted => |msg| return app.writeStdout(msg),
                 .not_found => |msg| {
                     app.stderr.writeAll(msg) catch {};
@@ -377,7 +377,8 @@ const App = struct {
         return q.mcp_command.run(&command);
     }
 
-    fn runSession(app: *App, plan: Plan) Error!u8 {
+    fn runSession(app: *App, initial_plan: Plan) Error!u8 {
+        var plan = initial_plan;
         const a = app.arena;
         const args = plan.args;
         const attachments = switch (try q.attachment.prepareCli(a, args.attachments, plan.cwd, plan.paths.home)) {
@@ -395,10 +396,12 @@ const App = struct {
             .wanted = args.resume_id,
             .fork = args.fork_session,
             .persist = !args.no_session_persistence,
+            .env = app.env,
         })) {
             .ok => |x| x,
             .fail => |message| return app.fail(exit_code.input, "{s}\n", .{message}),
         };
+        if (choice.project_dir) |pdir| plan.data.project = pdir;
         const stdio_prompts = if (args.deferred.permission_prompt_tool) |t| std.ascii.eqlIgnoreCase(t, "stdio") else false;
         const sdk = q.util.getenv(app.env, "QODER_AGENT_SDK_ENTRYPOINT").len > 0;
         const lines = args.input_format == .@"stream-json";
@@ -537,6 +540,25 @@ const App = struct {
         const has_plan_surface = controlled or prompt_tool != null;
         var plan_tools: q.plan_mode_tool.PlanTools = undefined;
         var skill_tool: q.skill_tool.SkillTool = .{ .catalog = skills, .body = &skill_body, .hooks = &hooks };
+        const wt_settings: q.worktree.Settings = try .from(a, plan.settings.get(&.{"worktree"}) orelse .null);
+        const session_original_cwd: []const u8 = if (choice.source == null and loaded.worktree_session != null)
+            loaded.worktree_session.?.original_cwd
+        else
+            plan.cwd;
+        var worktree_session = try q.worktree_session.WorktreeSession.init(app.gpa, .{
+            .rt = rt,
+            .host = .{ .io = app.io, .env = app.env, .data_root = plan.data.root, .config_dir_name = plan.paths.dir_name },
+            .settings = wt_settings,
+            .original_cwd = session_original_cwd,
+            .add_dirs = add_dirs,
+            .persist_enabled = !args.no_session_persistence,
+            .warn = .{ .ptr = app, .func = warnText },
+        });
+        defer {
+            worktree_session.releaseOnShutdown();
+            if (!app.leave_now) worktree_session.deinit();
+        }
+
         // The rest follows when everything it needs exists.
         var agents: q.subagent.Agents = undefined;
         agents.sessions = !std.mem.eql(u8, q.util.getenv(app.env, q.subagent.sessions_env), "0");
@@ -553,6 +575,8 @@ const App = struct {
             try cron_tools.listTool(a),
             try cron_tools.wakeupTool(a),
             try q.edit_tool.tool(a, &host),
+            try q.enter_worktree_tool.tool(a, &worktree_session),
+            try q.exit_worktree_tool.tool(a, &worktree_session),
             try q.glob_tool.tool(a, &host),
             try q.grep_tool.tool(a, &host),
             try monitor.tool(a),
@@ -722,6 +746,10 @@ const App = struct {
         sign_in.manager = mcp;
         mcp.on_scope = .{ .ptr = &sign_in, .func = q.oauth_flow.SignIn.missingRights };
         try mcp.configure(servers);
+        worktree_session.bind(scope, &store, mcp, &hooks);
+        if (choice.source == null) if (loaded.worktree_session) |wt_state| {
+            try worktree_session.restoreOnResume(wt_state);
+        };
 
         const definitions = try app.loadAgents(plan, catalog);
         defer if (!app.leave_now) definitions.destroy();
@@ -775,7 +803,7 @@ const App = struct {
             .messages = agents.messages,
             .instruction_files = .{
                 .user_root = plan.paths.user_root,
-                .cwd = plan.cwd,
+                .cwd = session_original_cwd,
                 .config_dir_name = plan.paths.dir_name,
                 .user = readsFrom(args.setting_sources, .user),
                 .project = readsFrom(args.setting_sources, .project),
@@ -822,7 +850,7 @@ const App = struct {
             .user_root = plan.paths.user_root,
             .home = plan.paths.home,
             .config_dir_name = plan.paths.dir_name,
-            .cwd = plan.cwd,
+            .cwd = session_original_cwd,
             .model_display = display,
             .model_wire = wire_model,
             .output_style = style_name,
@@ -831,6 +859,7 @@ const App = struct {
             .engine = engine,
             .plan = &plan_state,
             .store = &store,
+            .worktree_session = &worktree_session,
             .tasks = &tasks,
             .task_store = task_store_inst,
             .cron = &cron_manager,
@@ -886,6 +915,7 @@ const App = struct {
             .prompt = system,
         });
         const code = try session.run();
+        worktree_session.releaseOnShutdown();
         q.process.killLingering(app.io);
         q.pdf_tool.cleanupActive(app.io);
         sign_in.close();

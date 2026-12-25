@@ -755,11 +755,13 @@ pub const HookEvent = enum {
     /// Whether anything in this program raises the event yet.
     pub fn fired(e: HookEvent) bool {
         return switch (e) {
-            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted => true,
+            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted, .WorktreeCreate, .WorktreeRemove => true,
             else => false,
         };
     }
 };
+
+pub const WorktreeRemoveStatus = enum { removed, retained, unknown };
 
 pub const HookOutcome = struct {
     ran: bool = false,
@@ -774,6 +776,12 @@ pub const HookOutcome = struct {
     updated_input: ?json.Value = null,
     updated_output: ?json.Value = null,
     updated_mcp_output: ?json.Value = null,
+    /// WorktreeCreate only: worktree path returned via hookSpecificOutput or stdout.
+    worktree_path: []const u8 = "",
+    /// WorktreeRemove only: aggregated cleanup confirmation status.
+    worktree_remove_status: ?WorktreeRemoveStatus = null,
+    /// Joined failure messages from hooks that errored (for WorktreeCreate/WorktreeRemove).
+    hook_errors: []const u8 = "",
     /// PermissionRequest only.
     permission: PermissionVerdict = .{},
     /// Ready to append as system reminders, in order.

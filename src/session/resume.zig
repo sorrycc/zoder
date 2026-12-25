@@ -10,6 +10,8 @@ const types = @import("../model/types.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const transcript = @import("transcript.zig");
 const text_file = @import("../tools/text_file.zig");
+const worktree_discovery = @import("worktree_discovery.zig");
+const permission_paths = @import("../permission/paths.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -17,6 +19,23 @@ pub const max_file_bytes = 512 << 20;
 const probe_bytes = 64 << 10;
 const missing_text = "[The start of this session could not be read.]";
 const interrupted_text = "Error: tool execution was interrupted (stream truncated)";
+
+pub const WorktreeLifecycle = enum { owner, attached };
+
+/// Persisted `worktree-state` payload matching QC `TranscriptWorktreeSession`.
+pub const WorktreeState = struct {
+    original_cwd: []const u8,
+    worktree_path: []const u8,
+    worktree_cwd: []const u8,
+    worktree_name: []const u8,
+    worktree_branch: ?[]const u8 = null,
+    original_branch: ?[]const u8 = null,
+    original_head_commit: ?[]const u8 = null,
+    session_id: []const u8 = "",
+    lifecycle: WorktreeLifecycle = .owner,
+    hook_based: bool = false,
+    entered_existing: bool = false,
+};
 
 pub const Loaded = struct {
     /// Oldest first; each is the parent of the next.
@@ -31,6 +50,10 @@ pub const Loaded = struct {
     broken_chain: bool = false,
     /// Persisted request-recovery watermarks active on the loaded chain.
     recovery: c.RequestRecovery = .{},
+    /// Last active `worktree-state` entry, or null if not in a worktree.
+    worktree_session: ?WorktreeState = null,
+    /// True if the last `worktree-state` cleared a disappeared worktree with `pendingExit: true`.
+    worktree_pending_exit: bool = false,
     /// For whoever adds to the file.
     names: []const transcript.Name = &.{},
 };
@@ -94,6 +117,19 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
             const id = json.str(v, "throughUuid");
             if (std.mem.eql(u8, rec_kind, "strip_images") and ids.isUuid(id)) {
                 out.recovery.strip_images_through = id[0..36].*;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "worktree-state")) {
+            const ws_val = json.get(v, "worktreeSession") orelse .null;
+            if (ws_val == .null) {
+                out.worktree_session = null;
+                out.worktree_pending_exit = json.boolean(v, "pendingExit");
+            } else if (ws_val == .object) {
+                if (parseWorktreeState(ws_val, json.str(v, "sessionId"))) |st| {
+                    out.worktree_session = st;
+                    out.worktree_pending_exit = false;
+                }
             }
             continue;
         }
@@ -358,24 +394,83 @@ fn resultOf(entries: []const c.Entry, id: []const u8) ?struct { block: @FieldTyp
 
 // ---- finding sessions -------------------------------------------------------
 
-pub const Session = struct { id: []const u8, title: []const u8, mtime_ms: i64 };
+fn parseWorktreeState(v: json.Value, outer_session_id: []const u8) ?WorktreeState {
+    const orig = json.str(v, "originalCwd");
+    const wt_path = json.str(v, "worktreePath");
+    if (orig.len == 0 or orig[0] != '/' or wt_path.len == 0 or wt_path[0] != '/') return null;
+    const raw_cwd = json.str(v, "worktreeCwd");
+    const wt_cwd = if (raw_cwd.len > 0 and raw_cwd[0] == '/') raw_cwd else wt_path;
+    const wt_name = json.str(v, "worktreeName");
+    const wt_branch = json.str(v, "worktreeBranch");
+    const orig_branch = json.str(v, "originalBranch");
+    const head = json.str(v, "originalHeadCommit");
+    const sid = json.str(v, "sessionId");
+    const lc_str = json.str(v, "lifecycle");
+    const lifecycle: WorktreeLifecycle = if (std.mem.eql(u8, lc_str, "attached")) .attached else .owner;
+    return .{
+        .original_cwd = orig,
+        .worktree_path = wt_path,
+        .worktree_cwd = wt_cwd,
+        .worktree_name = if (wt_name.len > 0) wt_name else std.fs.path.basename(wt_path),
+        .worktree_branch = if (wt_branch.len > 0) wt_branch else null,
+        .original_branch = if (orig_branch.len > 0) orig_branch else null,
+        .original_head_commit = if (head.len > 0) head else null,
+        .session_id = if (sid.len > 0) sid else outer_session_id,
+        .lifecycle = lifecycle,
+        .hook_based = json.boolean(v, "hookBased"),
+        .entered_existing = json.boolean(v, "enteredExisting"),
+    };
+}
+
+pub const Session = struct {
+    id: []const u8,
+    title: []const u8,
+    mtime_ms: i64,
+    /// Project bucket directory where `<id>.jsonl` lives.
+    project_dir: []const u8 = "",
+    /// Project working directory corresponding to `project_dir`.
+    project_cwd: []const u8 = "",
+};
 
 /// The sessions of this working directory that can be resumed, newest first.
 /// Reads only the start and the end of each file.
 pub fn list(a: Allocator, io: Io, data: DataPaths, cwd: []const u8) Allocator.Error![]const Session {
+    const single = [_]worktree_discovery.Bucket{.{ .project_dir = data.project, .cwd = cwd, .is_current = true }};
+    return listBuckets(a, io, &single);
+}
+
+/// Lists sessions across the current project bucket and any sibling worktree
+/// buckets in the same repository, deduplicated by session id, newest first.
+pub fn listBuckets(a: Allocator, io: Io, bucket_list: []const worktree_discovery.Bucket) Allocator.Error![]const Session {
     var out: std.ArrayList(Session) = .empty;
-    var dir = Io.Dir.cwd().openDir(io, data.project, .{ .iterate = true }) catch return &.{};
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch null) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".jsonl")) continue;
-        const id = e.name[0 .. e.name.len - ".jsonl".len];
-        if (!ids.isUuid(id)) continue;
-        const file = dir.openFile(io, e.name, .{}) catch continue;
-        defer file.close(io);
-        const st = file.stat(io) catch continue;
-        const title = try titleOf(a, io, file, st.size, cwd, id) orelse continue;
-        try out.append(a, .{ .id = try a.dupe(u8, id), .title = title, .mtime_ms = st.mtime.toMilliseconds() });
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    for (bucket_list) |b| {
+        var dir = Io.Dir.cwd().openDir(io, b.project_dir, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |e| {
+            if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".jsonl")) continue;
+            const id = e.name[0 .. e.name.len - ".jsonl".len];
+            if (!ids.isUuid(id)) continue;
+            const file = dir.openFile(io, e.name, .{}) catch continue;
+            defer file.close(io);
+            const st = file.stat(io) catch continue;
+            const title = try titleOf(a, io, file, st.size, b.cwd, id) orelse continue;
+            const mtime_ms = st.mtime.toMilliseconds();
+            const entry: Session = .{
+                .id = try a.dupe(u8, id),
+                .title = title,
+                .mtime_ms = mtime_ms,
+                .project_dir = try a.dupe(u8, b.project_dir),
+                .project_cwd = try a.dupe(u8, b.cwd),
+            };
+            if (seen.get(id)) |idx| {
+                if (mtime_ms > out.items[idx].mtime_ms) out.items[idx] = entry;
+            } else {
+                try seen.put(a, entry.id, out.items.len);
+                try out.append(a, entry);
+            }
+        }
     }
     std.mem.sort(Session, out.items, {}, struct {
         fn lt(_: void, x: Session, y: Session) bool {
@@ -396,6 +491,7 @@ fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8, sess
     var last_prompt: ?[]const u8 = null;
     var usable = false;
     var placed = false;
+    var matched_cwd = false;
     for ([_]u64{ 0, size -| probe_bytes }, 0..) |from, round| {
         if (round == 1 and from == 0) break; // seen already
         const n = file.readPositionalAll(io, buf, from) catch return null;
@@ -422,15 +518,32 @@ fn titleOf(a: Allocator, io: Io, file: Io.File, size: u64, cwd: []const u8, sess
                 last_prompt = try a.dupe(u8, json.str(v, "lastPrompt"));
                 continue;
             }
+            if (std.mem.eql(u8, kind, "worktree-state")) {
+                if (json.get(v, "worktreeSession")) |ws| if (ws == .object) {
+                    const orig = json.str(ws, "originalCwd");
+                    const wt_cwd = json.str(ws, "worktreeCwd");
+                    const wt_path = json.str(ws, "worktreePath");
+                    if ((orig.len > 0 and permission_paths.same(orig, cwd)) or
+                        (wt_cwd.len > 0 and permission_paths.same(wt_cwd, cwd)) or
+                        (wt_path.len > 0 and permission_paths.same(wt_path, cwd)))
+                    {
+                        matched_cwd = true;
+                    }
+                };
+                continue;
+            }
             if (!std.mem.eql(u8, kind, "user") and !std.mem.eql(u8, kind, "assistant")) continue;
             // Names of directories can collide, so the file has the last word.
             // The first one: QC records where a command went to later.
-            if (json.boolean(v, "isSidechain") or (!placed and !std.mem.eql(u8, json.str(v, "cwd"), cwd))) return null;
-            placed = true;
+            if (json.boolean(v, "isSidechain")) return null;
+            if (!placed) {
+                placed = true;
+                if (permission_paths.same(json.str(v, "cwd"), cwd)) matched_cwd = true;
+            }
             if (!json.boolean(v, "isMeta")) usable = true;
         }
     }
-    if (!usable) return null;
+    if (!usable or (placed and !matched_cwd)) return null;
     return custom_title orelse ai_title orelse last_prompt orelse "(no prompt)";
 }
 
@@ -477,9 +590,15 @@ fn normalizeLabel(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
 
 /// A session id, or a number from the list.
 pub fn find(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wanted: []const u8) Allocator.Error!?[]const u8 {
-    const sessions = try list(a, io, data, cwd);
-    if (std.fmt.parseInt(usize, wanted, 10)) |n| return if (n > 0 and n <= sessions.len) sessions[n - 1].id else null else |_| {}
-    for (sessions) |s| if (std.ascii.eqlIgnoreCase(s.id, wanted)) return s.id;
+    const single = [_]worktree_discovery.Bucket{.{ .project_dir = data.project, .cwd = cwd, .is_current = true }};
+    return if (try findInBuckets(a, io, &single, wanted)) |s| s.id else null;
+}
+
+/// Finds a session by 1-based index or UUID across `bucket_list`.
+pub fn findInBuckets(a: Allocator, io: Io, bucket_list: []const worktree_discovery.Bucket, wanted: []const u8) Allocator.Error!?Session {
+    const sessions = try listBuckets(a, io, bucket_list);
+    if (std.fmt.parseInt(usize, wanted, 10)) |n| return if (n > 0 and n <= sessions.len) sessions[n - 1] else null else |_| {}
+    for (sessions) |s| if (std.ascii.eqlIgnoreCase(s.id, wanted)) return s;
     return null;
 }
 
@@ -802,4 +921,26 @@ test "resume: old session with invalid tool name preserves transcript and saniti
     try std.testing.expectEqualStrings("functions_my_tool_vme3lz", outbound[1].blocks[0].tool_use.name);
     // Loaded transcript entry keeps the original unsanitized name.
     try std.testing.expectEqualStrings("functions.my tool", loaded.entries[1].message.blocks[0].tool_use.name);
+}
+
+test "resume: worktree-state entries parse enter, exit, and pendingExit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entered =
+        \\{"type":"user","uuid":"31111111-2222-4333-8444-555555555555","cwd":"/repo","message":{"content":"hi"}}
+        \\{"type":"worktree-state","sessionId":"s1","worktreeSession":{"originalCwd":"/repo","worktreePath":"/repo/.qoder/worktrees/f","worktreeCwd":"/repo/.qoder/worktrees/f","worktreeName":"f","worktreeBranch":"worktree-f","lifecycle":"owner","hookBased":false,"enteredExisting":false},"timestamp":"2026-01-01T00:00:00.000Z"}
+        \\
+    ;
+    const l1 = try parse(a, entered);
+    try std.testing.expect(l1.worktree_session != null);
+    try std.testing.expectEqualStrings("/repo", l1.worktree_session.?.original_cwd);
+    try std.testing.expectEqualStrings("/repo/.qoder/worktrees/f", l1.worktree_session.?.worktree_path);
+    try std.testing.expectEqual(WorktreeLifecycle.owner, l1.worktree_session.?.lifecycle);
+    try std.testing.expect(!l1.worktree_pending_exit);
+
+    const exited = entered ++ "{\"type\":\"worktree-state\",\"sessionId\":\"s1\",\"worktreeSession\":null,\"pendingExit\":true,\"timestamp\":\"2026-01-01T00:01:00.000Z\"}\n";
+    const l2 = try parse(a, exited);
+    try std.testing.expect(l2.worktree_session == null);
+    try std.testing.expect(l2.worktree_pending_exit);
 }

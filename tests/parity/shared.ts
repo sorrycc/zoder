@@ -195,6 +195,85 @@ try {
   is('and goes on after that', ((await update!) as number) > released && (await store.getTask('1')).status === 'completed');
   delete env.QODER_TASK_LIST_ID;
 
+  // ---- worktrees (zoder <-> QC bidirectional resume & ownership)
+  const gitWs = join(root, 'git-ws');
+  mkdirSync(gitWs);
+  const runAt = async (dir: string, cmd: string[], ...args: string[]) => {
+    const child = Bun.spawn([...cmd, ...args], { cwd: dir, env: cmd === qc ? { ...env, ...brand } : env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
+    const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    await child.exited;
+    clearTimeout(timer);
+    return { code: child.exitCode, out, err };
+  };
+  for (const argv of [
+    ['git', 'init', '-q', '.'],
+    ['git', 'config', 'user.name', 't'],
+    ['git', 'config', 'user.email', 't@e'],
+  ]) Bun.spawnSync(argv, { cwd: gitWs, env });
+  writeFileSync(join(gitWs, 'base.txt'), 'hello\n');
+  writeFileSync(join(gitWs, '.gitignore'), '.qoder/\n');
+  Bun.spawnSync(['git', 'add', '.'], { cwd: gitWs, env });
+  Bun.spawnSync(['git', 'commit', '-qm', 'init'], { cwd: gitWs, env });
+
+  // 1. zoder enters a worktree and exits process -> worktree stays on disk, ownerPid=0;
+  //    QC resumes it from main checkout, sees the worktree cwd, and can exit cleanly.
+  const zWtSess = '81111111-2222-4333-8444-555555555555';
+  mock.register('chat', [
+    call('EnterWorktree', { name: 'shared-z' }),
+    say('entered-by-zoder'),
+    call('Bash', { command: 'pwd -P' }),
+    say('resumed-by-qc'),
+  ]);
+  r = await runAt(gitWs, zoder, '-p', 'enter-wt', '--session-id', zWtSess, '--yolo');
+  const zWtPath = join(gitWs, '.qoder/worktrees/shared-z');
+  const zOwnerPath = join(gitWs, '.git/worktrees/shared-z/qoder-worktree.json');
+  const zOwner = existsSync(zOwnerPath) ? JSON.parse(readFileSync(zOwnerPath, 'utf8')) : null;
+  is('zoder enters worktree and releases PID on -p exit', r.code === 0 && existsSync(zWtPath) && zOwner?.ownerSessionId === zWtSess && zOwner?.ownerPid === 0, [r, zOwner]);
+
+  // Another session (QC) cannot remove zoder's worktree!
+  const otherSess = '82111111-2222-4333-8444-555555555555';
+  mock.register('chat', [
+    call('EnterWorktree', { path: zWtPath }),
+    call('ExitWorktree', { action: 'remove', discard_changes: true }),
+    say('could-not-remove'),
+  ]);
+  r = await runAt(gitWs, qc, '-p', 'try-steal', '--session-id', otherSess, '--yolo');
+  is('QC other session cannot remove zoder worktree', r.code === 0 && existsSync(zWtPath), [r]);
+
+  // QC resumes zoder's worktree session from INSIDE the worktree!
+  mock.register('chat', [call('Bash', { command: 'pwd -P' }), say('qc-in-wt')]);
+  r = await runAt(zWtPath, qc, '-p', 'check-cwd', '--resume', zWtSess, '--yolo');
+  is('QC resumes zoder worktree session from inside worktree', r.code === 0 && said('chat').join('\n').includes(zWtPath), [r, said('chat')]);
+
+  // 2. QC enters a worktree -> zoder resumes from inside AND outside, and handles disappeared worktree.
+  const qWtSess = '83111111-2222-4333-8444-555555555555';
+  mock.register('chat', [call('EnterWorktree', { name: 'shared-q' }), say('entered-by-qc')]);
+  r = await runAt(gitWs, qc, '-p', 'qc-enter', '--session-id', qWtSess, '--yolo');
+  const qWtPath = join(gitWs, '.qoder/worktrees/shared-q');
+  is('QC enters worktree', r.code === 0 && existsSync(qWtPath), r);
+
+  // zoder another session cannot remove QC's worktree.
+  const zOtherSess = '84111111-2222-4333-8444-555555555555';
+  mock.register('chat', [
+    call('EnterWorktree', { path: qWtPath }),
+    call('ExitWorktree', { action: 'remove', discard_changes: true }),
+    say('refused'),
+  ]);
+  r = await runAt(gitWs, zoder, '-p', 'steal-qc', '--session-id', zOtherSess, '--yolo');
+  is('zoder other session cannot remove QC worktree', r.code === 0 && existsSync(qWtPath) && said('chat').join('\n').includes('does not own the worktree'), [r, said('chat')]);
+
+  // zoder resumes QC's session from INSIDE qWtPath and runs Bash in qWtPath.
+  mock.register('chat', [call('Bash', { command: 'pwd -P' }), say('zoder-in-qc-wt')]);
+  r = await runAt(qWtPath, zoder, '-p', 'where-am-i', '--resume', qWtSess, '--yolo');
+  is('zoder resumes QC worktree session from inside worktree', r.code === 0 && said('chat').join('\n').includes(qWtPath), [r, said('chat')]);
+
+  // Remove qWtPath externally -> zoder resumes cleanly from main checkout, warns, and stays in gitWs.
+  Bun.spawnSync(['git', 'worktree', 'remove', '--force', qWtPath], { cwd: gitWs, env });
+  mock.register('chat', [call('Bash', { command: 'pwd -P' }), say('recovered')]);
+  r = await runAt(gitWs, zoder, '-p', 'after-disappeared', '--resume', qWtSess, '--yolo');
+  is('zoder handles disappeared worktree on resume', r.code === 0 && r.err.includes('no longer exists') && said('chat').join('\n').includes(gitWs), [r, said('chat')]);
+
   // ---- rules
   const local = join(ws, '.qoder/settings.local.json');
   const text = readFileSync(join(config, 'settings.json'), 'utf8');

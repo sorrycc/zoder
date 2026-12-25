@@ -20,6 +20,7 @@ const Turn = @import("../runtime/Turn.zig");
 const Tasks = @import("../runtime/tasks.zig");
 const Engine = @import("../permission/Engine.zig");
 const Store = @import("../session/store.zig").Store;
+const WorktreeSession = @import("../session/worktree_session.zig").WorktreeSession;
 const compact = @import("../agent/compact.zig");
 const Compactor = compact.Compactor;
 const prompt = @import("../agent/prompt.zig");
@@ -94,6 +95,8 @@ pub const Options = struct {
     plan: ?*plan_mod.PlanState = null,
     /// Holds the conversation so far when a session is resumed.
     store: *Store,
+    /// Main-session worktree state (EnterWorktree / ExitWorktree), if wired.
+    worktree_session: ?*WorktreeSession = null,
     tasks: *Tasks,
     task_store: ?*const task_store_mod.TaskStore = null,
     cron: ?*CronManager = null,
@@ -1134,8 +1137,19 @@ pub const Session = struct {
         const s: *Session = @ptrCast(@alignCast(ptr));
         var scratch: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer scratch.deinit();
-        const roots = s.effectiveWorkspaceRoots(scratch.allocator()) catch s.scope.workspace.write_roots;
-        s.jit_rules.noteAccess(path, roots) catch {};
+        const a = scratch.allocator();
+        const raw_roots = s.effectiveWorkspaceRoots(a) catch s.scope.workspace.write_roots;
+        if (s.o.worktree_session) |ws| {
+            const mapped_path = ws.resolveResourcePath(a, path) catch path;
+            const mapped_roots = a.alloc([]const u8, raw_roots.len) catch {
+                s.jit_rules.noteAccess(mapped_path, raw_roots) catch {};
+                return;
+            };
+            for (mapped_roots, raw_roots) |*dst, r| dst.* = ws.resolveResourcePath(a, r) catch r;
+            s.jit_rules.noteAccess(mapped_path, mapped_roots) catch {};
+            return;
+        }
+        s.jit_rules.noteAccess(path, raw_roots) catch {};
     }
 
     // ---- hooks --------------------------------------------------------------
@@ -1613,11 +1627,11 @@ const Context = struct {
         const sources = s.o.args.setting_sources;
         const add_dirs = if (s.scope.workspace.write_roots.len > 1) s.scope.workspace.write_roots[1..] else &.{};
         if (!s.o.introduced) {
-            if (instructions.gitRoot(a, io, s.o.cwd) catch null) |root| {
+            if (instructions.gitRoot(a, io, s.scope.cwd) catch null) |root| {
                 x.is_git = true;
                 x.is_worktree = instructions.isWorktree(a, io, root) catch false;
             }
-            var status = io.async(git_context.collect, .{ a, io, s.o.env, s.o.cwd, &s.scope.cancel });
+            var status = io.async(git_context.collect, .{ a, io, s.o.env, s.scope.cwd, &s.scope.cancel });
             x.collected = instructions.collectDetailed(a, io, .{
                 .user_root = s.o.user_root,
                 .cwd = s.o.cwd,
@@ -1650,7 +1664,7 @@ const Context = struct {
     fn wait(x: *Context, s: *Session, arena: Allocator) Allocator.Error![]const Block {
         s.rt.pumpUntil(&x.done);
         return prompt.context(arena, .{
-            .cwd = s.o.cwd,
+            .cwd = s.scope.cwd,
             .add_dirs = s.scope.workspace.write_roots[1..], // the first is `cwd`
             .is_git = x.is_git,
             .is_worktree = x.is_worktree,

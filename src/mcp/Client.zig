@@ -815,6 +815,11 @@ fn request(x: *Client, method: []const u8, params: json.Value, target: []const u
     l.vtable.send(l.ptr, .{ .message = message, .id = id, .method = method, .target = target, .version = x.version, .modern = x.modern, .owner = owner });
 }
 
+/// Tells the server that the workspace roots changed (e.g. EnterWorktree/ExitWorktree).
+pub fn notifyRootsChanged(x: *Client) void {
+    if (x.status == .connected) x.notify("notifications/roots/list_changed", null);
+}
+
 fn notify(x: *Client, method: []const u8, params: ?json.Value) void {
     const l = x.link orelse return;
     var arena: std.heap.ArenaAllocator = .init(x.env.rt.gpa);

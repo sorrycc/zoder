@@ -267,6 +267,8 @@ const CallRun = struct {
 
     fn displayNameForValidation(tool: *const c.Tool) []const u8 {
         const n = tool.spec.name;
+        if (std.mem.eql(u8, n, "EnterWorktree")) return "Enter Worktree";
+        if (std.mem.eql(u8, n, "ExitWorktree")) return "Exit Worktree";
         if (std.mem.eql(u8, n, "TaskStop")) return "Stop Task";
         if (std.mem.eql(u8, n, "TaskCreate")) return "Create Task";
         if (std.mem.eql(u8, n, "TaskGet")) return "Get Task";

@@ -35,11 +35,27 @@ pub fn merge(a: Allocator, event: c.HookEvent, tool_name: []const u8, list: []co
     var contexts: std.ArrayList([]const u8) = .empty;
     var texts: std.ArrayList([]const u8) = .empty;
     var messages: std.ArrayList([]const u8) = .empty;
+    var wt_errors: std.ArrayList([]const u8) = .empty;
+    var wt_path: []const u8 = "";
+    var wt_stdout_path: []const u8 = "";
+    var wt_status_set: std.EnumSet(c.WorktreeRemoveStatus) = .empty;
+    var wt_succeeded: usize = 0;
     var quiet = false;
     for (list) |e| {
+        if (e.failed) {
+            if (e.failure_message.len > 0) try wt_errors.append(a, e.failure_message);
+            continue;
+        }
         const x = &e.outcome;
         if (!x.ran) continue;
         out.ran = true;
+        wt_succeeded += 1;
+        if (e.worktree_path.len > 0 and wt_path.len == 0) wt_path = e.worktree_path;
+        if (event == .WorktreeCreate and wt_stdout_path.len == 0) {
+            const trimmed = util.trimSpace(e.text);
+            if (trimmed.len > 0) wt_stdout_path = trimmed;
+        }
+        if (e.worktree_remove_status) |st| wt_status_set.insert(st);
         // deny > ask > allow > none. Of several refusals the last one is named.
         const higher = @backingInt(x.decision) > @backingInt(out.decision);
         if (higher or (x.decision == out.decision and x.decision != .none and x.decision != .allow)) {
@@ -65,6 +81,22 @@ pub fn merge(a: Allocator, event: c.HookEvent, tool_name: []const u8, list: []co
     }
     out.reason = try std.mem.join(a, "\n", reasons.items);
     out.stop_reason = try std.mem.join(a, "\n", stops.items);
+    if (wt_errors.items.len > 0) out.hook_errors = try std.mem.join(a, "; ", wt_errors.items);
+    if (event == .WorktreeCreate) {
+        out.worktree_path = if (wt_path.len > 0) wt_path else wt_stdout_path;
+    } else if (event == .WorktreeRemove) {
+        const count = wt_status_set.count();
+        if (count > 1) {
+            out.worktree_remove_status = .unknown;
+        } else if (count == 1) {
+            var it = wt_status_set.iterator();
+            out.worktree_remove_status = it.next().?;
+        } else if (wt_succeeded > 0) {
+            out.worktree_remove_status = .removed;
+        } else {
+            out.worktree_remove_status = if (wt_errors.items.len > 0) .unknown else .retained;
+        }
+    }
 
     var overflow: std.ArrayList(Overflow) = .empty;
     var reminders: std.ArrayList([]const u8) = .empty;
@@ -147,4 +179,33 @@ test "hooks merge" {
     try testing.expectEqual(.deny, agent.outcome.decision);
     try testing.expect(agent.outcome.unsupported_agent);
     try testing.expectEqualStrings("agent refused", try agent.outcome.blockedBy(a));
+
+    // WorktreeCreate: hookSpecificOutput.worktreePath wins over plain stdout; stdout fallback works.
+    const wc_spec = try merge(a, .WorktreeCreate, "", &.{
+        .{ .outcome = .{ .ran = true }, .text = "/from/stdout" },
+        .{ .outcome = .{ .ran = true }, .worktree_path = "/from/specific" },
+    }, files);
+    try testing.expectEqualStrings("/from/specific", wc_spec.outcome.worktree_path);
+    const wc_stdout = try merge(a, .WorktreeCreate, "", &.{
+        .{ .outcome = .{ .ran = true }, .text = "  /from/stdout\n" },
+    }, files);
+    try testing.expectEqualStrings("/from/stdout", wc_stdout.outcome.worktree_path);
+    const wc_fail = try merge(a, .WorktreeCreate, "", &.{
+        .{ .outcome = .{}, .failed = true, .failure_message = "boom" },
+    }, files);
+    try testing.expect(!wc_fail.outcome.ran);
+    try testing.expectEqualStrings("boom", wc_fail.outcome.hook_errors);
+
+    // WorktreeRemove: explicit status, conflicting statuses -> unknown, default -> removed on success.
+    const wr_default = try merge(a, .WorktreeRemove, "", &.{.{ .outcome = .{ .ran = true } }}, files);
+    try testing.expectEqual(c.WorktreeRemoveStatus.removed, wr_default.outcome.worktree_remove_status.?);
+    const wr_retained = try merge(a, .WorktreeRemove, "", &.{.{ .outcome = .{ .ran = true }, .worktree_remove_status = .retained }}, files);
+    try testing.expectEqual(c.WorktreeRemoveStatus.retained, wr_retained.outcome.worktree_remove_status.?);
+    const wr_conflict = try merge(a, .WorktreeRemove, "", &.{
+        .{ .outcome = .{ .ran = true }, .worktree_remove_status = .removed },
+        .{ .outcome = .{ .ran = true }, .worktree_remove_status = .retained },
+    }, files);
+    try testing.expectEqual(c.WorktreeRemoveStatus.unknown, wr_conflict.outcome.worktree_remove_status.?);
+    const wr_err = try merge(a, .WorktreeRemove, "", &.{.{ .outcome = .{}, .failed = true, .failure_message = "fail" }}, files);
+    try testing.expectEqual(c.WorktreeRemoveStatus.unknown, wr_err.outcome.worktree_remove_status.?);
 }

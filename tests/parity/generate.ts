@@ -118,7 +118,7 @@ async function tools() {
   const streamSent = await sentTools({}, ['-p', '--input-format', 'stream-json', '-o', 'stream-json'], streamLine);
   const monitorStream = streamSent.find((t) => t.name === 'Monitor');
   if (monitorStream) sent.push(monitorTool(monitorStream, 'Monitor stream'));
-  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'ExitPlanMode', 'Glob', 'Grep', 'Monitor', 'Monitor stream', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
+  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'EnterWorktree', 'ExitPlanMode', 'ExitWorktree', 'Glob', 'Grep', 'Monitor', 'Monitor stream', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

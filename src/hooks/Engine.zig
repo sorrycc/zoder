@@ -128,6 +128,21 @@ pub fn hooks(e: *Engine) c.Hooks {
     return .{ .ptr = e, .fire = fire };
 }
 
+/// Whether at least one hook is registered for `event` and hooks are enabled.
+pub fn hasEvent(e: *const Engine, event: c.HookEvent) bool {
+    if (!e.enabled) return false;
+    for (e.registered.items) |h| {
+        if (h.event != event) continue;
+        if (h.action == .callback and e.caller == null) continue;
+        return true;
+    }
+    for (e.scoped.items) |*s| {
+        if (s.dropped) continue;
+        for (s.hooks, s.gone) |h, gone| if (!gone and h.event == event) return true;
+    }
+    return false;
+}
+
 pub fn deinit(e: *Engine) void {
     for (e.waiting.items) |t| e.rt.gpa.free(t);
     e.waiting.deinit(e.rt.gpa);
@@ -525,6 +540,9 @@ const Call = struct {
                 run.effects[call.index] = .{ .outcome = .{ .ran = true, .decision = if (run.event == .PreToolUse) .deny else .none, .reason = "Out of memory" } };
             };
             run.e.retire(call.chosen, x);
+        } else if (x.failure.len > 0) {
+            const msg = run.arena.allocator().dupe(u8, x.failure) catch x.failure;
+            run.effects[call.index] = .{ .outcome = .{}, .failed = true, .failure_message = msg };
         }
         run.done();
     }
@@ -544,6 +562,7 @@ const Call = struct {
         x.context = try a.dupe(u8, x.context);
         x.text = try a.dupe(u8, x.text);
         x.system_message = try a.dupe(u8, x.system_message);
+        x.worktree_path = try a.dupe(u8, x.worktree_path);
         // The host knows what it said; the names are for everybody else.
         switch (call.chosen.hook.action) {
             .callback, .agent => {},

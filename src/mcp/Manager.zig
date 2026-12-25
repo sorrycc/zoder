@@ -845,3 +845,11 @@ pub fn setEnabled(m: *Manager, name: []const u8, enabled: bool, cont: auth.AuthD
     e.dirty = true;
     m.rt.complete(later, .{});
 }
+
+/// Updates workspace roots and cwd (e.g. after EnterWorktree/ExitWorktree) and
+/// notifies all connected servers via `notifications/roots/list_changed`.
+pub fn setRoots(m: *Manager, roots: []const []const u8, cwd: []const u8) void {
+    m.o.client.roots = roots;
+    m.o.client.cwd = cwd;
+    for (m.entries.items) |e| e.client.notifyRootsChanged();
+}

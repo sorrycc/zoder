@@ -52,7 +52,8 @@ request; anything not listed here is a failure.
 | `tools-exclude-content-and-agent` | `stderr` | Non-`Agent` parenthesized entries such as `Bash(rm *)`, `Read()`, and `Write(*)` in `tools.exclude` print a warning on stderr directing the user to `permissions.deny`; QC silently ignores them |
 | `tools-exclude-mcp-patterns`, `tools-exclude-mcp-bare` | Direct calls to MCP tools excluded by `mcp__<server>__*`, `mcp__<server>`, or `mcp__*` are refused (`Tool "..." not found.`) | QC's `RootToolRegistry.getTool()` checks `getExcludeTools()` against its own empty tool map, so wildcard and server-level MCP exclusions hide tools from declarations yet still execute direct calls; here the restriction holds and users see the call refused |
 | `tools-exclude-mcp-lazy` | Excluded MCP tools are omitted from lazy catalog reminders and `mcp_list`, and refused by `mcp_get` and `mcp_call` | QC's lazy MCP meta-tools do not consult `tools.exclude`, so excluded MCP tools remain listed and callable via `mcp_call`; here they stay hidden and refused |
-| `resume-unknown`, `session-name-resume` | "Searched current project:" | Other worktrees of the repository are not searched |
+| `enter-exit-worktree-deny-preserved` | `stdout` and `request`: project-anchored `Read`/`Edit` deny rules remain enforced on worktree paths and writes to the original checkout are not auto-allowed | Mirrors worktree paths back to `project_root` for deny/ask rules so entering a worktree never weakens restrictions |
+| `enter-exit-worktree-plan-mode` | `stdout` and `request` (`permissionMode: "plan"`) | Same as other `plan-mode-*` scenarios: plan mode stays active in `-p` while allowing `EnterWorktree`/`ExitWorktree` and refusing repo writes |
 | `auto-compact`, `overflow-compact`, `manual-compact`, `rules-compact`, `agents-md-subdir-compact`, `agents-md-auto-compact-refresh`, `agents-md-overflow-compact-refresh`, `agents-md-manual-compact-refresh`, `agents-md-manual-compact-resume`, `image-resume-and-compact`, `image-limit-compact`, `task-list-compact`, `thinking-recovery-compact` | Token and message counts in `compact_metadata` (and in the result of `/compact`) | QC sends more tools and stores each context block as a message of its own |
 | `rules-compact`, `agents-md-subdir-compact` | Re-injected on-demand instructions appear in the first request after compaction | QC waits until the next attachment pass after another tool call, one request late |
 | `plan-mode-readonly`, `plan-mode-settings`, `plan-mode-resume-compact` | `stdout` and `request` (`permissionMode: "plan"`, plan reminders, and strict read-only denials) | In plain `-p`, QC disables plan mode and falls back to `default`; here plan mode stays active, emits plan reminders, and refuses writes and non-read-only commands even with `--allowed-tools` |
@@ -245,7 +246,7 @@ Tested by `tests/worktree/run.sh`, and with the source of QC by
 | Without a repository the message says what to do (`subagent-worktree-refused`) | QC repeats an error of git |
 | A relative path in a call is shown as the model wrote it (`subagent-worktree-definition`) | QC replaces it |
 | An agent whose worktree is gone or used by another process is not resumed; one that was removed without changes is made again | QC goes on in the directory of the parent |
-| WorktreeCreate and WorktreeRemove hooks do not run; stderr says so once | Only git worktrees are supported |
+| WorktreeCreate and WorktreeRemove hooks do not run for subagent `isolation: worktree`; stderr says so once | Subagent isolation uses git worktrees; main-session `EnterWorktree`/`ExitWorktree` runs `WorktreeCreate`/`WorktreeRemove` hooks |
 | Grep and Glob do not enter `.qoder/worktrees`, unless the path of the call is in there | The parent would find every file several times |
 | An existing directory or branch is never used again or reset; another name is tried once | It can belong to QC, the user or another process |
 | `core.hooksPath` is not set, and `settings.local.json` not copied | The first changes the configuration of the user, and settings come from the session |
@@ -254,6 +255,14 @@ Tested by `tests/worktree/run.sh`, and with the source of QC by
 | The agent starts in the same subdirectory as its parent | QC always starts at the top |
 | More counts as a change: commits that no branch has, files hidden with `assume-unchanged` or `skip-worktree`, an unfinished rebase, submodules, ignored files that Write wrote, also when an agent inside wrote them; when a check fails, or the process died before it noted these files, the worktree stays | Deleting it would lose work that nobody was told about |
 | Old worktrees are cleaned up only when this program made them | QC looks at names |
+
+## Main-session worktrees (`EnterWorktree` / `ExitWorktree`)
+
+| Difference | Reason |
+|---|---|
+| Calling `EnterWorktree` or `ExitWorktree` from inside a subagent is refused | Prevents a background or child subagent from mutating the main session's working directory or ownership; subagents should use `Agent` with `isolation: "worktree"` instead |
+| `ExitWorktree` with `action: "remove"` also refuses if `assume-unchanged`/`skip-worktree` files, an unfinished rebase/merge/bisect, initialized submodules, or detached reflog commits are present without `discard_changes: true` | Shares `src/agent/worktree.zig`'s fail-closed change detection so uncommitted or unmerged work is never deleted silently |
+| `--worktree` / `-w` startup CLI flag is still rejected | Out of scope for the tool-only change; fails clearly at startup |
 
 ## Control protocol
 

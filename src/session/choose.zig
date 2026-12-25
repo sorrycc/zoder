@@ -8,8 +8,10 @@ const util = @import("../base/util.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
 const resume_mod = @import("resume.zig");
 const store = @import("store.zig");
+const worktree_discovery = @import("worktree_discovery.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Environ = std.process.Environ;
 
 pub const Options = struct {
     session_id: ?[]const u8 = null,
@@ -19,6 +21,8 @@ pub const Options = struct {
     fork: bool = false,
     /// Whether this run writes the session.
     persist: bool = true,
+    /// When set, searches sibling Git worktree buckets in addition to `data.project`.
+    env: ?*const Environ.Map = null,
 };
 
 pub const Choice = struct {
@@ -29,6 +33,10 @@ pub const Choice = struct {
     source: ?[]const u8 = null,
     /// Held when an existing file is continued.
     lock: ?Io.File = null,
+    /// Project bucket where the session transcript lives (may be a sibling worktree's bucket).
+    project_dir: ?[]const u8 = null,
+    /// Working directory corresponding to `project_dir`.
+    project_cwd: ?[]const u8 = null,
 };
 
 pub const Result = union(enum) {
@@ -40,10 +48,15 @@ pub const Result = union(enum) {
 pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options) Allocator.Error!Result {
     const resuming = o.latest or o.wanted != null;
     if (o.fork and !resuming) return .{ .fail = "--fork-session must be used with --continue or --resume." };
+    const bucket_list = try worktree_discovery.buckets(a, io, o.env, data, cwd);
     if (o.session_id) |id| {
         if (resuming and !o.fork) return .{ .fail = "--session-id can only be used with --continue or --resume when --fork-session is also specified." };
         if (!ids.isUuid(id)) return .{ .fail = "Invalid session ID. Must be a valid UUID." };
-        if (util.exists(io, try data.transcript(a, id))) return .{ .fail = try std.fmt.allocPrint(a, "Session ID {s} is already in use.", .{id}) };
+        for (bucket_list) |b| {
+            var b_data = data;
+            b_data.project = b.project_dir;
+            if (util.exists(io, try b_data.transcript(a, id))) return .{ .fail = try std.fmt.allocPrint(a, "Session ID {s} is already in use.", .{id}) };
+        }
     }
     const fresh = o.session_id orelse blk: {
         const id = ids.newUuid(io);
@@ -51,37 +64,59 @@ pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options
     };
     if (!resuming) return .{ .ok = .{ .id = fresh } };
 
-    const id = if (o.latest) blk: {
-        const sessions = try resume_mod.list(a, io, data, cwd);
+    const chosen: resume_mod.Session = if (o.latest) blk: {
+        const sessions = try resume_mod.listBuckets(a, io, bucket_list);
         if (sessions.len == 0) return .{ .fail = "No conversation found to continue" };
-        break :blk sessions[0].id;
+        break :blk sessions[0];
     } else blk: {
         if (util.trimSpace(o.wanted.?).len == 0) return .{ .fail = "Error resuming session: --resume requires a session identifier outside interactive mode." };
-        break :blk try resume_mod.find(a, io, data, cwd, util.trimSpace(o.wanted.?)) orelse return unknown(a, cwd, o.wanted.?);
+        break :blk try resume_mod.findInBuckets(a, io, bucket_list, util.trimSpace(o.wanted.?)) orelse return unknown(a, bucket_list, o.wanted.?);
     };
+    var target_data = data;
+    if (chosen.project_dir.len > 0) target_data.project = chosen.project_dir;
+    const id = chosen.id;
     // A copy only reads, so another process may go on with the original.
-    const lock = if (o.fork or !o.persist) null else store.takeLock(io, try data.lock(a, id)) catch |e| switch (e) {
+    const lock = if (o.fork or !o.persist) null else store.takeLock(io, try target_data.lock(a, id)) catch |e| switch (e) {
         error.Busy => return .{ .fail = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{id}) },
         error.Failed => null,
     };
-    const loaded = resume_mod.load(a, io, try data.transcript(a, id)) catch |e| {
+    const loaded = resume_mod.load(a, io, try target_data.transcript(a, id)) catch |e| {
         if (lock) |f| f.close(io);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.NotFound => unknown(a, cwd, id),
+            error.NotFound => unknown(a, bucket_list, id),
             error.TooLarge => .{ .fail = "Error resuming session: the session is larger than 512 MiB. Start a new one instead." },
         };
     };
-    return .{ .ok = .{ .id = if (o.fork) fresh else id, .loaded = loaded, .source = if (o.fork) id else null, .lock = lock } };
+    return .{ .ok = .{
+        .id = if (o.fork) fresh else id,
+        .loaded = loaded,
+        .source = if (o.fork) id else null,
+        .lock = lock,
+        .project_dir = if (!o.fork and chosen.project_dir.len > 0) chosen.project_dir else null,
+        .project_cwd = if (!o.fork and chosen.project_cwd.len > 0) chosen.project_cwd else null,
+    } };
 }
 
-fn unknown(a: Allocator, cwd: []const u8, wanted: []const u8) Allocator.Error!Result {
-    return .{ .fail = try std.fmt.allocPrint(a, "Error resuming session: Invalid session identifier \"{s}\".\n  Searched current project:\n    - {s}\n  Use --list-sessions to see available sessions.", .{ wanted, cwd }) };
+fn unknown(a: Allocator, bucket_list: []const worktree_discovery.Bucket, wanted: []const u8) Allocator.Error!Result {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "Error resuming session: Invalid session identifier \"{s}\".\n  Searched current project:\n    - {s}\n", .{ wanted, bucket_list[0].cwd });
+    if (bucket_list.len > 1) {
+        try out.appendSlice(a, "  Searched related worktrees:\n");
+        for (bucket_list[1..]) |b| try out.print(a, "    - {s}\n", .{b.cwd});
+    }
+    try out.appendSlice(a, "  Use --list-sessions to see available sessions.");
+    return .{ .fail = out.items };
 }
 
 /// What `--list-sessions` prints.
 pub fn listing(a: Allocator, io: Io, data: DataPaths, cwd: []const u8) Allocator.Error![]const u8 {
-    const sessions = try resume_mod.list(a, io, data, cwd);
+    return listingWithEnv(a, io, null, data, cwd);
+}
+
+pub fn listingWithEnv(a: Allocator, io: Io, env: ?*const Environ.Map, data: DataPaths, cwd: []const u8) Allocator.Error![]const u8 {
+    const bucket_list = try worktree_discovery.buckets(a, io, env, data, cwd);
+    const sessions = try resume_mod.listBuckets(a, io, bucket_list);
     if (sessions.len == 0) return "No previous sessions found for this project.";
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "\nAvailable sessions for this project ({d}):\n", .{sessions.len});
@@ -109,8 +144,13 @@ pub const DeleteResult = union(enum) {
 /// everything belonging to it below `data.root` and nothing else. Refuses a
 /// session currently held by another process.
 pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wanted: []const u8) Allocator.Error!DeleteResult {
+    return deleteSessionWithEnv(a, io, null, data, cwd, wanted);
+}
+
+pub fn deleteSessionWithEnv(a: Allocator, io: Io, env: ?*const Environ.Map, data: DataPaths, cwd: []const u8, wanted: []const u8) Allocator.Error!DeleteResult {
     const trimmed = util.trimSpace(wanted);
-    const sessions = try resume_mod.list(a, io, data, cwd);
+    const bucket_list = try worktree_discovery.buckets(a, io, env, data, cwd);
+    const sessions = try resume_mod.listBuckets(a, io, bucket_list);
     if (sessions.len == 0) return .{ .not_found = "No previous sessions found for this project." };
 
     var target: ?resume_mod.Session = null;
@@ -136,17 +176,20 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
         .{ trimmed, cwd },
     ) };
 
-    if (!ids.isUuid(chosen.id) or !withinRoot(data.project, data.root)) {
+    var target_data = data;
+    if (chosen.project_dir.len > 0) target_data.project = chosen.project_dir;
+
+    if (!ids.isUuid(chosen.id) or !withinRoot(target_data.project, target_data.root)) {
         return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: invalid session path for {s}", .{chosen.id}) };
     }
 
-    const lock_path = try data.lock(a, chosen.id);
+    const lock_path = try target_data.lock(a, chosen.id);
     // Refuse a symlinked lock file so takeLock never opens or creates a target outside data.root.
     var lock_link_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (Io.Dir.cwd().readLink(io, lock_path, &lock_link_buf)) |_| {
         return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: invalid lock path for {s}", .{chosen.id}) };
     } else |_| {}
-    if (try openElsewhere(a, io, data, chosen.id)) return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{chosen.id}) };
+    if (try openElsewhere(a, io, target_data, chosen.id)) return .{ .busy = try std.fmt.allocPrint(a, "Session {s} is in use by another qodercli process.", .{chosen.id}) };
     // QC does not lock its sessions, and only some of them are registered.
     if (!util.exists(io, lock_path) and Io.Clock.real.now(io).toMilliseconds() - chosen.mtime_ms < settled_ms) return .{ .busy = try std.fmt.allocPrint(
         a,
@@ -159,7 +202,7 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
     };
     defer lock_file.close(io);
 
-    const transcript_path = try data.transcript(a, chosen.id);
+    const transcript_path = try target_data.transcript(a, chosen.id);
     if (try ownsWorktree(a, io, transcript_path)) {
         return .{ .failed = try std.fmt.allocPrint(a, "Failed to delete session: {s} still has a worktree of qodercli. Delete it with qodercli, which releases the worktree.", .{chosen.id}) };
     }
@@ -177,9 +220,9 @@ pub fn deleteSession(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, wan
     };
 
     const extra_paths = [_][]const u8{
-        try data.sessionDir(a, chosen.id),
-        try data.tmpDir(a, chosen.id),
-        try data.sessionEnvDir(a, chosen.id),
+        try target_data.sessionDir(a, chosen.id),
+        try target_data.tmpDir(a, chosen.id),
+        try target_data.sessionEnvDir(a, chosen.id),
     };
     var first_err: ?anyerror = null;
     for (extra_paths) |p| {

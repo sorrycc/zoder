@@ -29,6 +29,10 @@ pub const Effect = struct {
     system_message: []const u8 = "",
     suppressed: bool = false,
     clear_context: bool = false,
+    worktree_path: []const u8 = "",
+    worktree_remove_status: ?c.WorktreeRemoveStatus = null,
+    failed: bool = false,
+    failure_message: []const u8 = "",
 };
 
 pub const Checked = union(enum) {
@@ -187,6 +191,15 @@ fn readSpecific(x: *Issues, out: *Effect, event: c.HookEvent, v: json.Value) All
         .UserPromptSubmit => {
             _ = try x.string(v, at, "prompt");
             _ = try x.string(v, at, "sessionTitle");
+        },
+        .WorktreeCreate => {
+            const wp = try x.string(v, at, "worktreePath");
+            if (same and wp.len > 0) out.worktree_path = wp;
+        },
+        .WorktreeRemove => {
+            if (try x.option(v, at, "status", &.{ "removed", "retained", "unknown" })) |st| {
+                if (same) out.worktree_remove_status = std.meta.stringToEnum(c.WorktreeRemoveStatus, st);
+            }
         },
         else => {},
     }

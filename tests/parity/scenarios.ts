@@ -3699,4 +3699,241 @@ PY`;
     exit: 0,
     requests: 3,
   },
+  // ---- EnterWorktree / ExitWorktree (main session)
+  {
+    name: 'enter-exit-worktree-basic',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'feat-basic' }]),
+      use(['Bash', { command: 'pwd -P' }]),
+      use(['Write', { file_path: 'new-in-wt.txt', content: 'from-worktree\n' }]),
+      use(['Read', { file_path: 'new-in-wt.txt' }]),
+      use(['Glob', { pattern: '*.txt' }]),
+      use(['Grep', { pattern: 'from-worktree' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['ExitWorktree', { action: 'keep' }]),
+      use(['Bash', { command: 'pwd -P' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('.qoder/worktrees/feat-basic')) errs.push('missing worktree path in tool results');
+      if (!msgs.includes('from-worktree')) errs.push('missing file written/read/grepped in worktree');
+      if (!msgs.includes('uncommitted file(s)')) errs.push('ExitWorktree(remove) did not refuse uncommitted file');
+      if (!msgs.includes('Exited worktree. Your work is preserved')) errs.push('ExitWorktree(keep) did not report preservation');
+      return errs;
+    },
+    exit: 0,
+    requests: 10,
+  },
+  {
+    name: 'enter-exit-worktree-remove-clean-and-discard',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'clean-wt' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['EnterWorktree', { name: 'dirty-wt' }]),
+      use(['Bash', { command: 'echo c > c.txt && git add c.txt && git -c user.name=t -c user.email=t@e commit -qm wt && echo u > u.txt' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['ExitWorktree', { action: 'remove', discard_changes: true }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Exited and removed worktree at')) errs.push('clean remove failed');
+      if (!msgs.includes('1 uncommitted file(s) and 1 unpushed commit(s)')) errs.push('dirty remove refusal missing file & commit counts');
+      return errs;
+    },
+    exit: 0,
+    requests: 7,
+  },
+  {
+    name: 'enter-worktree-attach-existing',
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init && ' +
+      'git worktree add -q -b existing-branch .qoder/worktrees/pre-existing',
+    replies: [
+      use(['EnterWorktree', { path: '.qoder/worktrees/pre-existing' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['ExitWorktree', { action: 'keep' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Entered worktree at')) errs.push('attach did not enter existing worktree');
+      if (!msgs.includes('does not own the worktree')) errs.push('attach allowed remove on non-owned worktree');
+      if (!msgs.includes('Exited worktree. Your work is preserved')) errs.push('attach keep failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'enter-exit-worktree-deny-preserved',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--permission-mode', 'dontAsk'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && mkdir -p .qoder && ' +
+      'printf \'{"permissions":{"deny":["Read(/secret.txt)","Edit(/protected.txt)"]}}\' > .qoder/settings.json && ' +
+      'printf "topsecret\\n" > secret.txt && printf "orig\\n" > protected.txt && printf "ok\\n" > ok.txt && ' +
+      'printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'deny-wt' }]),
+      use(['Read', { file_path: 'secret.txt' }]),
+      use(['Edit', { file_path: 'protected.txt', old_string: 'orig', new_string: 'hacked' }]),
+      use(['Write', { file_path: '<ws>/outside.txt', content: 'escape\n' }]),
+      use(['Read', { file_path: 'ok.txt' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (msgs.includes('topsecret')) errs.push('Read deny rule was bypassed inside worktree');
+      if (!msgs.includes('denied by a projectSettings rule')) errs.push('expected projectSettings deny inside worktree');
+      if (!msgs.includes('ok\\n')) errs.push('allowed file Read inside worktree failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 7,
+  },
+  {
+    name: 'enter-exit-worktree-plan-mode',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--permission-mode', 'plan'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'plan-wt' }]),
+      use(['Write', { file_path: 'blocked.txt', content: 'no\n' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('Created worktree at')) errs.push('EnterWorktree failed in plan mode');
+      if (!msgs.includes('Exited and removed worktree')) errs.push('ExitWorktree failed in plan mode');
+      if (!msgs.includes('Plan mode is active')) errs.push('Write was not denied in plan mode inside worktree');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'enter-exit-worktree-excluded',
+    args: ['-p', 'hi', '--disallowed-tools', 'EnterWorktree,ExitWorktree'],
+    replies: [hello],
+    zigCheck: (zig) => {
+      const tools = zig.requests[0]?.body?.shared_tools ?? [];
+      const errs: string[] = [];
+      if (tools.includes('EnterWorktree') || tools.includes('ExitWorktree')) errs.push('disallowed worktree tools still declared');
+      return errs;
+    },
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'enter-exit-worktree-tools-exclude-setting',
+    args: ['-p', 'hi'],
+    settings: { tools: { exclude: ['EnterWorktreeTool', 'ExitWorktreeTool'] } },
+    replies: [hello],
+    zigCheck: (zig) => {
+      const tools = zig.requests[0]?.body?.shared_tools ?? [];
+      const errs: string[] = [];
+      if (tools.includes('EnterWorktree') || tools.includes('ExitWorktree')) errs.push('tools.exclude class aliases did not exclude worktree tools');
+      return errs;
+    },
+    exit: 0,
+    requests: 1,
+  },
+  {
+    name: 'enter-exit-worktree-hooks',
+    args: ['-p', 'hi', '--yolo'],
+    settings: {
+      hooks: {
+        WorktreeCreate: [{
+          hooks: [{
+            type: 'command',
+            command: 'd="$PWD/.hook-wt"; mkdir -p "$d"; printf \'{"hookSpecificOutput":{"hookEventName":"WorktreeCreate","worktreePath":"%s"}}\' "$d"',
+          }],
+        }],
+        WorktreeRemove: [{
+          hooks: [{
+            type: 'command',
+            command: 'python3 -c \'import json,os,shutil,sys; p=json.load(sys.stdin)["worktree_path"]; shutil.rmtree(p, ignore_errors=True); print(json.dumps({"hookSpecificOutput":{"hookEventName":"WorktreeRemove","status":"removed"}}))\'',
+          }],
+        }],
+      },
+    },
+    replies: [
+      use(['EnterWorktree', { name: 'hook-wt' }]),
+      use(['Bash', { command: 'pwd -P' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      use(['ExitWorktree', { action: 'remove', discard_changes: true }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('(hook-based)')) errs.push('WorktreeCreate hook did not create hook-based worktree');
+      if (!msgs.includes('.hook-wt')) errs.push('Bash cwd did not follow hook-based worktree');
+      if (!msgs.includes('Could not verify worktree state')) errs.push('hook-based remove did not require discard_changes when unverified');
+      if (!msgs.includes('Exited and removed worktree')) errs.push('WorktreeRemove hook did not remove worktree');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'enter-exit-worktree-errors',
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(['ExitWorktree', { action: 'keep' }]),
+      use(['EnterWorktree', { name: 'a', path: '/tmp' }]),
+      use(['EnterWorktree', { name: '../bad' }]),
+      use(['EnterWorktree', { name: 'no-repo' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('No active worktree session to exit')) errs.push('missing no-active-worktree message');
+      if (!msgs.includes('Provide at most one of name or path')) errs.push('missing mutual exclusion message');
+      if (!msgs.includes('must not contain')) errs.push('missing invalid slug message');
+      if (!msgs.includes('is not inside a Git repository')) errs.push('missing non-git message');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'enter-worktree-no-persistence',
+    args: ['-p', 'hi', '--yolo', '--no-session-persistence'],
+    setup:
+      'git init -q . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'nopersist' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      return msgs.includes('Worktree entry requires session persistence') ? [] : ['expected no-persistence refusal'];
+    },
+    exit: 0,
+    requests: 2,
+  },
 ];
