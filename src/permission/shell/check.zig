@@ -20,6 +20,8 @@ const Word = analyze.Word;
 const fold_unicode = builtin.os.tag.isDarwin();
 
 pub const Input = struct {
+    /// Tool name whose shell rules apply ("Bash" or "Monitor").
+    tool: []const u8 = "Bash",
     command: []const u8,
     cwd: []const u8,
     /// False after `cd $X`: then relative paths can be anywhere.
@@ -152,7 +154,7 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
             .message = try std.fmt.allocPrint(a, "This command mentions rm or rmdir and cannot be analyzed for dangerous removals, because {s}. This requires explicit approval and cannot be auto-allowed by permission rules.", .{why}),
             .decision_point = "shell.dangerous_removal.ask",
         }, .bypass_immune = true } };
-    if (x.incomplete) |why| if (in.s.hasContentRule(.deny, "Bash") or in.s.hasContentRule(.ask, "Bash"))
+    if (x.incomplete) |why| if (in.s.hasContentRule(.deny, in.tool) or in.s.hasContentRule(.ask, in.tool))
         return .{ .ask = .{ .reason = .{
             .kind = .safety_check,
             .message = try std.fmt.allocPrint(a, "This command cannot be compared with the deny and ask rules, because {s}.", .{why}),
@@ -164,7 +166,7 @@ pub fn check(a: Allocator, in: Input) Allocator.Error!c.Decision {
         .kind = .safety_check,
         .message = try std.fmt.allocPrint(a, "This command {s}.", .{warning}),
     } } } else null;
-    switch (try allowedBy(a, in.s, x, in.command)) {
+    switch (try allowedBy(a, in.s, in.tool, x, in.command)) {
         // The rule names the redirections as well.
         .exact => return dangerous orelse .{ .allow = .{ .explicit = true } },
         .pattern => {
@@ -193,33 +195,41 @@ fn bashAsk(a: Allocator, in: Input, x: analyze.Analysis, file: ?c.Decision) Allo
     if (file) |d| if (d == .deny or !d.ask.fillable) return d;
     return .{
         .ask = .{
-            .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow Bash to run: {s}?", .{in.command}) },
-            // A tool-level Bash allow covers unparsed syntax only when no
+            .reason = .{ .kind = .other, .message = try std.fmt.allocPrint(a, "Allow {s} to run: {s}?", .{ in.tool, in.command }) },
+            // A tool-level allow covers unparsed syntax only when no
             // content rule or worktree seal could be bypassed.
             .fillable = x.incomplete == null or canFillIncomplete(in),
-            .suggestions = try suggestions(a, in.command, x),
+            .suggestions = try suggestions(a, in.tool, in.command, x),
         },
     };
 }
 
 fn canFillIncomplete(in: Input) bool {
     if (in.w.sealed.len > 0) return false;
-    if (hasRestrictedContentRule(in.s)) return false;
+    if (hasRestrictedContentRule(in.s, in.tool)) return false;
     return true;
 }
 
-/// Content rules that an unparsed command could bypass if a tool-level Bash
-/// allow filled the ask without full AST analysis.
-fn hasRestrictedContentRule(s: *const Snapshot) bool {
+/// Content rules that an unparsed command could bypass if a tool-level allow
+/// filled the ask without full AST analysis.
+fn hasRestrictedContentRule(s: *const Snapshot, tool: []const u8) bool {
     for (s.deny) |r| {
         if (r.content == null) continue;
-        if (analyze.oneOf(&.{ "Bash", "*", "Read", "Edit", "Write" }, r.tool)) return true;
+        if (shellRuleMatches(r.tool, tool) or analyze.oneOf(&.{ "Read", "Edit", "Write" }, r.tool)) return true;
     }
     for (s.ask) |r| {
         if (r.content == null) continue;
-        if (analyze.oneOf(&.{ "Bash", "*", "Edit", "Write" }, r.tool)) return true;
+        if (shellRuleMatches(r.tool, tool) or analyze.oneOf(&.{ "Edit", "Write" }, r.tool)) return true;
     }
     return false;
+}
+
+fn shellRuleMatches(rule_tool: []const u8, tool: []const u8) bool {
+    return std.mem.eql(u8, rule_tool, tool) or std.mem.eql(u8, rule_tool, "*");
+}
+
+fn hasShellContentRule(s: *const Snapshot, behavior: c.RuleBehavior, tool: []const u8) bool {
+    return s.hasContentRule(behavior, tool) or s.hasContentRule(behavior, "*");
 }
 
 /// Conservative scan for unquoted output redirections (`>`, `>>`, `>|`, `&>`,
@@ -478,7 +488,7 @@ fn readOnly(a: Allocator, in: Input, v: readonly.Verdict) Allocator.Error!c.Deci
 /// The first deny or ask rule that covers any part of the command. Looks
 /// through assignments and wrappers as far as possible.
 fn matching(a: Allocator, in: Input, x: analyze.Analysis, behavior: c.RuleBehavior) Allocator.Error!?rules.Rule {
-    if (!in.s.hasContentRule(behavior, "Bash")) return null;
+    if (!hasShellContentRule(in.s, behavior, in.tool)) return null;
     var candidates: std.ArrayList([]const u8) = .empty;
     try candidates.append(a, std.mem.trim(u8, in.command, " \t\r\n"));
     for (x.base.segments) |seg| try candidates.append(a, seg.text);
@@ -497,7 +507,7 @@ fn matching(a: Allocator, in: Input, x: analyze.Analysis, behavior: c.RuleBehavi
     for (x.execs) |e| try candidates.append(a, try analyze.join(a, e.words));
     for (in.s.list(behavior)) |r| {
         const pattern = r.content orelse continue;
-        if (!std.mem.eql(u8, r.tool, "Bash")) continue;
+        if (!shellRuleMatches(r.tool, in.tool)) continue;
         for (candidates.items) |text| if (try matchBashContent(a, pattern, text)) return r;
     }
     return null;
@@ -515,22 +525,22 @@ const safe_variables = [_][]const u8{ "NODE_ENV", "CI", "DEBUG", "VERBOSE", "LAN
 
 const Grant = enum { none, pattern, exact };
 
-fn allowedBy(a: Allocator, s: *const Snapshot, x: analyze.Analysis, command: []const u8) Allocator.Error!Grant {
+fn allowedBy(a: Allocator, s: *const Snapshot, tool: []const u8, x: analyze.Analysis, command: []const u8) Allocator.Error!Grant {
     if (s.allow.len == 0) return .none;
     const trimmed = std.mem.trim(u8, command, " \t\r\n");
     for (s.allow) |r| {
         const pattern = r.content orelse continue;
-        if (std.mem.eql(u8, r.tool, "Bash") and rules.kind(pattern) == .exact and try matchBashContent(a, pattern, trimmed)) return .exact;
+        if (shellRuleMatches(r.tool, tool) and rules.kind(pattern) == .exact and try matchBashContent(a, pattern, trimmed)) return .exact;
     }
     if (x.incomplete != null or x.base.background or x.base.segments.len == 0 or x.base.hidden()) return .none;
     for (x.base.segments) |seg| {
         const cmd = x.base.commands[seg.command orelse return .none];
-        if (!try segmentAllowed(a, s, seg.text, cmd)) return .none;
+        if (!try segmentAllowed(a, s, tool, seg.text, cmd)) return .none;
     }
     return .pattern;
 }
 
-fn segmentAllowed(a: Allocator, s: *const Snapshot, text: []const u8, cmd: analyze.Simple) Allocator.Error!bool {
+fn segmentAllowed(a: Allocator, s: *const Snapshot, tool: []const u8, text: []const u8, cmd: analyze.Simple) Allocator.Error!bool {
     for (cmd.assigns) |w| {
         const name = std.mem.trimEnd(u8, w.raw[0..std.mem.findScalar(u8, w.raw, '=').?], "+");
         if (!w.literal() or !analyze.oneOf(&safe_variables, name)) return false;
@@ -542,7 +552,7 @@ fn segmentAllowed(a: Allocator, s: *const Snapshot, text: []const u8, cmd: analy
     const inner = if (std.mem.eql(u8, cmd.words[stripped].value, "xargs")) xargsCommand(cmd.words, stripped) else null;
     for (s.allow) |r| {
         const pattern = r.content orelse continue;
-        if (!std.mem.eql(u8, r.tool, "Bash")) continue;
+        if (!shellRuleMatches(r.tool, tool)) continue;
         if (try matchBashContent(a, pattern, text)) return true;
         if (try matchBashContent(a, pattern, from(cmd, 0)) or try matchBashContent(a, pattern, from(cmd, stripped))) return true;
         // xargs only appends arguments, which such a rule allows anyway.
@@ -681,7 +691,7 @@ const no_prefix = [_][]const u8{
     "timeout", "time", "sudo", "doas", "pkexec", "python", "python3", "node", "perl", "ruby",  "eval", "exec",
 };
 
-fn suggestions(a: Allocator, command: []const u8, x: analyze.Analysis) Allocator.Error![]const c.PermissionUpdate {
+fn suggestions(a: Allocator, tool: []const u8, command: []const u8, x: analyze.Analysis) Allocator.Error![]const c.PermissionUpdate {
     if (std.mem.findAny(u8, command, "*\n") != null) return &.{};
     var content = command;
     if (!x.compound()) {
@@ -692,7 +702,7 @@ fn suggestions(a: Allocator, command: []const u8, x: analyze.Analysis) Allocator
         }
     }
     const list = try a.alloc([]const u8, 1);
-    list[0] = try std.fmt.allocPrint(a, "Bash({s})", .{content});
+    list[0] = try std.fmt.allocPrint(a, "{s}({s})", .{ tool, content });
     const out = try a.alloc(c.PermissionUpdate, 1);
     out[0] = .{ .add_rules = .{ .rules = list, .behavior = .allow, .destination = .local } };
     return out;

@@ -355,6 +355,8 @@ pub const PermissionTarget = struct {
 pub const Tool = struct {
     ptr: *anyopaque,
     spec: types.ToolSpec,
+    /// Optional runtime schema used instead of `spec.input_schema` for validation.
+    validation_schema: ?json.Value = null,
     vtable: *const VTable,
     /// Callable, but not declared to the model.
     deferred: bool = false,
@@ -602,6 +604,8 @@ pub const Item = struct {
 
     pub const Origin = union(enum) {
         task_notification: TaskKind,
+        /// Intermediate Monitor stdout or housekeeping event; never coalesced into another turn.
+        monitor_event,
         /// A background hook wants the model to go on.
         hook,
         /// A scheduled cron task or wakeup fired.

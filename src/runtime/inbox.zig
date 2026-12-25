@@ -54,10 +54,11 @@ pub const Kind = enum {
     messages,
 
     fn matches(k: Kind, i: *const Item) bool {
+        const is_notice = i.origin == .task_notification or i.origin == .monitor_event;
         return switch (k) {
             .any => true,
-            .notices => i.origin == .task_notification,
-            .messages => i.origin != .task_notification,
+            .notices => is_notice,
+            .messages => !is_notice,
         };
     }
 };

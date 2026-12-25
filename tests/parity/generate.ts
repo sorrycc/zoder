@@ -26,12 +26,11 @@ const save = (file: string, text: string) => writeFileSync(join(src, file), text
 
 /** Lines about features that do not exist here. */
 const dropped = [
-  /use Monitor with an until-loop/,
   /agent-team teammate|agent spawned with a name/,
   /^- (To create a teammate|A session has one implicit team|Teammates form)/,
 ];
 
-async function sentTools(env: Record<string, string> = {}, extraArgs: string[] = []): Promise<any[]> {
+async function sentTools(env: Record<string, string> = {}, extraArgs: string[] = [], stdinText?: string): Promise<any[]> {
   const mock = startMock();
   mock.register('gen', [{ body: chat.text('ok') + chat.end() }]);
   const root = mkdtempSync(join(tmpdir(), 'qz-gen-'));
@@ -41,14 +40,32 @@ async function sentTools(env: Record<string, string> = {}, extraArgs: string[] =
   mkdirSync(ws);
   const providers = { gen: { baseUrl: `http://127.0.0.1:${mock.port}/gen`, apiKey: 'k', models: [{ model: 'm1' }] } };
   writeFileSync(join(home, '.qoder/settings.json'), JSON.stringify({ providers }));
-  const child = Bun.spawn(['bun', join(qcDir, 'packages/cli/bin.ts'), '-p', 'hi', '-m', 'gen/m1', ...extraArgs], {
-    cwd: ws, env: { PATH: process.env.PATH, HOME: home, ...brand, ...env }, stdin: 'ignore', stdout: 'ignore', stderr: 'inherit',
+  const promptArgs = stdinText !== undefined ? [] : ['-p', 'hi'];
+  const child = Bun.spawn(['bun', join(qcDir, 'packages/cli/bin.ts'), ...promptArgs, '-m', 'gen/m1', ...extraArgs], {
+    cwd: ws,
+    env: { PATH: process.env.PATH, HOME: home, ...brand, ...env },
+    stdin: stdinText !== undefined ? new TextEncoder().encode(stdinText) : 'ignore',
+    stdout: 'ignore',
+    stderr: 'inherit',
   });
   await child.exited;
   const sent = mock.requests('gen')[0].body.tools.map((t: any) => t.function);
   mock.stop();
   rmSync(root, { recursive: true, force: true });
   return sent;
+}
+
+/** Without the WebSocket source, which is not supported here. */
+function monitorTool(t: any, name = t.name): any {
+  const { ws: _ws, ...properties } = t.parameters.properties;
+  return {
+    name,
+    description: t.description.split('\n**ws source**')[0].trimEnd(),
+    parameters: {
+      ...t.parameters,
+      properties,
+    },
+  };
 }
 
 /** Without teammates, their protocol, and other sessions. Agents have no names here. */
@@ -94,7 +111,14 @@ async function tools() {
     const found = interactive.find((t) => t.name === planTool);
     if (found) sent.push(found);
   }
-  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'ExitPlanMode', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
+  // Monitor has a 10m cap in single-shot -p and a 30m cap in stream-json / SDK sessions.
+  const monitorPrint = sent.find((t) => t.name === 'Monitor');
+  if (monitorPrint) Object.assign(monitorPrint, monitorTool(monitorPrint));
+  const streamLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }) + '\n';
+  const streamSent = await sentTools({}, ['-p', '--input-format', 'stream-json', '-o', 'stream-json'], streamLine);
+  const monitorStream = streamSent.find((t) => t.name === 'Monitor');
+  if (monitorStream) sent.push(monitorTool(monitorStream, 'Monitor stream'));
+  const names = ['Agent', 'Agent without sessions', 'Agent with messages', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'ExitPlanMode', 'Glob', 'Grep', 'Monitor', 'Monitor stream', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write'];
   const out = names.map((name) => {
     const t = sent.find((x: any) => x.name === name);
     const description = t.description.split('\n').filter((l: string) => !dropped.some((d) => d.test(l))).join('\n');

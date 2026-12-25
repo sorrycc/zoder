@@ -3480,4 +3480,223 @@ PY`;
     exit: 0,
     requests: 5,
   },
+  // ---- Monitor tool
+  {
+    name: 'monitor-events-exit',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(['Monitor', { description: 'watch build', command: 'echo step-one; sleep 0.5; echo step-two', timeout_ms: 5000 }]),
+      hello,
+      say('got first'),
+      say('all done'),
+    ],
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'monitor-exit-quiet-and-fail',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(['Monitor', { description: 'quiet watch', command: 'sleep 0.3', timeout_ms: 5000 }]),
+      hello,
+      use(['Monitor', { description: 'failing watch', command: 'sleep 0.3; exit 3', timeout_ms: 5000 }]),
+      say('waiting fail'),
+      say('saw fail'),
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'monitor-timeout-stderr',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(['Monitor', { description: 'stderr watch', command: 'echo bad-err >&2; sleep 10', timeout_ms: 1000 }]),
+      hello,
+      say('saw expiry'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'monitor-task-stop',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(['Monitor', { description: 'long watch', command: 'echo ready; sleep 10', timeout_ms: 60000 }]),
+      use(['Bash', { command: 'sleep 0.5', description: 'Wait' }]),
+      use(['TaskStop', { task_id: '<last_task_id>' }]),
+      use(['TaskStop', { task_id: '<last_task_id>' }]),
+      hello,
+    ],
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'monitor-validation',
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(
+        ['Monitor', { command: 'echo hi' }],
+        ['Monitor', { description: 'missing cmd' }],
+        ['Monitor', { description: 'too small', command: 'echo hi', timeout_ms: 500 }],
+        ['Monitor', { description: 'too large', command: 'echo hi', timeout_ms: 4000000 }],
+        ['Monitor', { description: 'ctrl', command: 'echo \u0007' }],
+      ),
+      hello,
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'monitor-ws-refused',
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(['Monitor', { description: 'socket watch', ws: { url: 'wss://example.com/events' }, timeout_ms: 5000 }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const raw = JSON.stringify(zig.requests);
+      return raw.includes('WebSocket monitor source (ws) is not supported') ? [] : ['expected explicit ws refusal error'];
+    },
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'monitor-permissions',
+    unordered: true,
+    args: ['-p', 'hi', '--allowed-tools', 'Monitor(echo *),Monitor(sleep *)', '--disallowed-tools', 'Monitor(echo secret*)'],
+    files: { '.env': 'SECRET=1\n' },
+    settings: { permissions: { deny: ['Read(.env)'] } },
+    replies: [
+      use(
+        ['Monitor', { description: 'denied rule', command: 'echo secret-val', timeout_ms: 5000 }],
+        ['Monitor', { description: 'denied read', command: 'cat .env', timeout_ms: 5000 }],
+        ['Monitor', { description: 'unapproved mutating', command: 'touch nope', timeout_ms: 5000 }],
+        ['Monitor', { description: 'allowed echo', command: 'sleep 0.3; echo allowed-ok', timeout_ms: 5000 }],
+      ),
+      hello,
+      say('done'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'monitor-plan-mode',
+    unordered: true,
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--permission-mode', 'plan', '--allowed-tools', 'Monitor'],
+    replies: [
+      use(['Monitor', { description: 'mutating in plan', command: 'touch should-not-exist', timeout_ms: 5000 }]),
+      use(['Monitor', { description: 'readonly in plan', command: 'sleep 0.3; echo plan-ok', timeout_ms: 5000 }]),
+      hello,
+      say('plan done'),
+    ],
+    zigCheck: (zig) => {
+      const raw = JSON.stringify(zig.requests);
+      const errs: string[] = [];
+      if (!raw.includes('Plan mode is active: only read-only shell commands are allowed.')) errs.push('expected plan mode denial for mutating Monitor');
+      if (!raw.includes('plan-ok')) errs.push('expected read-only Monitor event in plan mode');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'monitor-excluded-and-sleep',
+    args: ['-p', 'hi', '--yolo', '--disallowed-tools', 'Monitor'],
+    replies: [
+      use(['Monitor', { description: 'blocked', command: 'echo hi', timeout_ms: 5000 }]),
+      use(['Bash', { command: 'sleep 30' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const firstTools = (zig.requests[0]?.body?.tools ?? []).map((t: any) => t.function?.name);
+      const errs: string[] = [];
+      if (firstTools.includes('Monitor')) errs.push('Monitor must not be declared when excluded');
+      const thirdReq = JSON.stringify(zig.requests[2] ?? {});
+      if (thirdReq.includes('use Monitor with an until-loop')) errs.push('blocked sleep must omit Monitor hint when Monitor is excluded');
+      return errs;
+    },
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'monitor-stream-json',
+    unordered: true,
+    args: [...streamIn, '--yolo'],
+    stdin: user('start watch'),
+    replies: [
+      use(['Monitor', { description: 'stream watch', command: 'sleep 0.4; echo ping', timeout_ms: 5000 }]),
+      hello,
+      say('saw ping'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'monitor-print-ceiling',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    env: ceiling,
+    replies: [
+      use(['Monitor', { description: 'ceiling watch', command: 'sleep 30', timeout_ms: 60000 }]),
+      hello,
+      say('never'),
+    ],
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'monitor-subagent-foreground',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    replies: [
+      use(agent('mon-fg')),
+      hello,
+    ],
+    agents: {
+      'mon-fg': [
+        use(['Monitor', { description: 'fg watch', command: 'sleep 10', timeout_ms: 30000 }]),
+        say('subagent done'),
+      ],
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'monitor-hooks',
+    unordered: true,
+    differs: ['stderr'],
+    args: ['-p', 'hi', '--yolo'],
+    settings: {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Monitor',
+            hooks: [
+              {
+                type: 'command',
+                if: 'Monitor(echo blocked*)',
+                command: "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"hook blocked monitor\"}}'",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    replies: [
+      use(
+        ['Monitor', { description: 'hook denied', command: 'echo blocked-cmd', timeout_ms: 5000 }],
+        ['Monitor', { description: 'hook allowed', command: 'sleep 0.3; echo passed-cmd', timeout_ms: 5000 }],
+      ),
+      hello,
+      say('after hook'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
 ];

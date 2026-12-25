@@ -312,6 +312,7 @@ test "InputQueue inbox: which notifications share a turn" {
     @memset(long, 'x');
     for ([_]T{
         .{ .text = "b1", .origin = bash },                           .{ .text = "b2", .origin = bash },
+        .{ .text = "m1", .origin = .monitor_event },                 .{ .text = "m2", .origin = .monitor_event },
         .{ .text = "a1", .origin = agent },                          .{ .text = "a2", .origin = agent },
         .{ .text = "p", .origin = .{ .peer = .{ .name = "ann" } } }, .{ .text = "b3", .origin = bash },
         .{ .text = "hi", .origin = null },                           .{ .text = "b4", .origin = bash },
@@ -322,7 +323,7 @@ test "InputQueue inbox: which notifications share a turn" {
         _ = try q.push(message(x.text, null, .next));
     };
     // The long one fits behind "b5" exactly, then nothing more does.
-    for ([_][]const u8{ "b1\nb2", "a1", "a2", "p", "b3", "hi", "b4", "h", try std.mem.concat(a, u8, &.{ "b5\n", long }), "é" }) |want| {
+    for ([_][]const u8{ "b1\nb2", "m1", "m2", "a1", "a2", "p", "b3", "hi", "b4", "h", try std.mem.concat(a, u8, &.{ "b5\n", long }), "é" }) |want| {
         const i = q.pop().?;
         defer i.destroy(q.gpa);
         if (i.input.origin) |o| {

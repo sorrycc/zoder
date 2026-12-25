@@ -1290,3 +1290,87 @@ test "shell_permission B2: parsed shell syntax enforces deny, Read deny, removal
         try w.expectBash(ask_first, "bash -c 'cd() { :; }; cd /tmp && echo hi > out.txt'");
     }
 }
+
+test "monitor permissions: tool-scoped rules, read-only, file denies, plan mode and tools.exclude" {
+    const testing = std.testing;
+    // Monitor(...) rules apply only to Monitor, not Bash, and vice versa.
+    {
+        var w: World = undefined;
+        try w.init(.{ .deny = &.{"Monitor(git push:*)"}, .allow = &.{"Monitor(npm:*)"} });
+        defer w.deinit();
+        try testing.expectEqualStrings("deny", try w.decide(.default, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "git push origin main", .cwd = w.ws } } }, .none, false));
+        try testing.expectEqualStrings("ask", try w.decide(.default, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "git push origin main", .cwd = w.ws } } }, .none, false));
+        try testing.expectEqualStrings("allow", try w.decide(.default, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "npm test", .cwd = w.ws } } }, .none, false));
+        try testing.expectEqualStrings("ask", try w.decide(.default, .{ .tool = "Bash", .kind = .{ .shell = .{ .command = "npm test", .cwd = w.ws } } }, .none, false));
+        // Read-only commands auto-allow for Monitor just like Bash.
+        try testing.expectEqualStrings("allow", try w.decide(.default, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "cat a", .cwd = w.ws } } }, .none, false));
+
+        // Suggestions use Monitor(...) rather than Bash(...).
+        const Cap = struct {
+            done: bool = false,
+            msg: []const u8 = "",
+            rule: []const u8 = "",
+            a: Allocator,
+            fn on(ctx: *anyopaque, _: *c.Runtime, d: *const c.Decision) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                s.done = true;
+                if (d.* == .ask) {
+                    s.msg = s.a.dupe(u8, d.ask.reason.message) catch "";
+                    if (d.ask.suggestions.len > 0) s.rule = s.a.dupe(u8, d.ask.suggestions[0].add_rules.rules[0]) catch "";
+                }
+            }
+        };
+        var cap: Cap = .{ .a = w.arena.allocator() };
+        var call: c.ToolCall = .{ .scope = w.scope, .id = "1", .name = "Monitor", .input = .null, .message_uuid = undefined, .arena = w.arena.allocator(), .cancel = &w.scope.cancel };
+        w.engine.check(&call, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "curl -s https://example.com", .cwd = w.ws } } }, .none, null, .{ .ctx = &cap, .func = Cap.on });
+        w.t.rt.pumpUntil(&cap.done);
+        try testing.expect(std.mem.startsWith(u8, cap.msg, "Allow Monitor to run:"));
+        try testing.expectEqualStrings("Monitor(curl:*)", cap.rule);
+    }
+
+    // Read(...) deny rules and plan mode apply to Monitor commands.
+    {
+        var w: World = undefined;
+        try w.init(.{ .deny = &.{"Read(.env)"}, .allow = &.{"Monitor"} });
+        defer w.deinit();
+        try testing.expectEqualStrings("deny", try w.decide(.default, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "cat .env", .cwd = w.ws } } }, .none, false));
+        try testing.expectEqualStrings("deny", try w.decide(.plan, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "touch x", .cwd = w.ws } } }, .none, false));
+        try testing.expectEqualStrings("allow", try w.decide(.plan, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "echo hi", .cwd = w.ws } } }, .none, false));
+    }
+
+    // tools.exclude supports both Monitor and QC's MonitorTool alias.
+    {
+        var t: c.Runtime.Testing = try .init();
+        defer t.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tmp: SystemTmp = try .init();
+        defer tmp.deinit();
+        const root = try a.dupe(u8, tmp.path());
+        const ws = try std.fs.path.join(a, &.{ root, "P" });
+        try tmp.dir.createDirPath(testing.io, "P");
+        const cfg = try json.parse(a, "{\"tools\":{\"exclude\":[\"MonitorTool\"]}}");
+        var layers: std.EnumArray(settings_mod.Layer, json.Value) = .initFill(json.emptyObject());
+        layers.set(.user, cfg);
+        const engine = try Engine.init(t.rt, .{
+            .settings = .{ .merged = cfg, .layers = layers, .expanded = layers, .warnings = &.{} },
+            .home = root,
+            .data = .{ .root = root, .project = root },
+            .config_dir_name = ".qoder",
+            .mode = .bypass_permissions,
+        });
+        defer engine.deinit();
+        const hidden = try engine.hiddenTools(a, &.{ "Bash", "Monitor" });
+        try testing.expectEqual(1, hidden.len);
+        try testing.expectEqualStrings("Monitor", hidden[0]);
+        const view: c.ToolView = .{};
+        const scope = try Scope.create(t.rt, .{ .session_id = "s", .cwd = ws, .tools = &view });
+        defer scope.release();
+        var call: c.ToolCall = .{ .scope = scope, .id = "1", .name = "Monitor", .input = .null, .message_uuid = undefined, .arena = a, .cancel = &scope.cancel };
+        var seen: World.Seen = .{ .a = a };
+        engine.check(&call, .{ .tool = "Monitor", .kind = .{ .shell = .{ .command = "echo hi", .cwd = ws } } }, .none, null, .{ .ctx = &seen, .func = World.Seen.on });
+        t.rt.pumpUntil(&seen.done);
+        try testing.expectEqualStrings("deny", seen.got);
+    }
+}

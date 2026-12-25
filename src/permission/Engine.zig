@@ -243,6 +243,7 @@ const exclude_class_aliases: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "ExitPlanModeTool", "ExitPlanMode" },
     .{ "GlobTool", "Glob" },
     .{ "GrepTool", "Grep" },
+    .{ "MonitorTool", "Monitor" },
     .{ "NotebookEditTool", "NotebookEdit" },
     .{ "ReadFileTool", "Read" },
     .{ "ScheduleWakeupTool", "ScheduleWakeup" },
@@ -739,6 +740,7 @@ fn internalDirs(a: Allocator, e: *const Engine, scope: *const c.Scope) Allocator
 
 fn bashInput(a: Allocator, x: *Check, s: *const Snapshot, command: []const u8, cwd: []const u8) Allocator.Error!bash.Input {
     return .{
+        .tool = x.target.tool,
         .command = command,
         .cwd = cwd,
         .s = s,

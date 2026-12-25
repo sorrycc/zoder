@@ -76,7 +76,7 @@ fn permissionTarget(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
 
 fn preflight(_: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
     const rt = call.scope.rt;
-    const message = blockedSleep(call.arena, json.str(call.input, "command")) catch null;
+    const message = blockedSleep(call.arena, json.str(call.input, "command"), call.scope.tools.contains("Monitor")) catch null;
     if (message == null or json.boolean(call.input, "run_in_background") or timeout(call.input, false) < long_sleep_seconds * 1000) return cont.func(cont.ctx, rt, null);
     cont.func(cont.ctx, rt, &.{
         .content = .{ .string = message.? },
@@ -86,7 +86,7 @@ fn preflight(_: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 }
 
 /// Refuses to wait in the foreground when there is a better way.
-fn blockedSleep(a: Allocator, command: []const u8) Allocator.Error!?[]const u8 {
+fn blockedSleep(a: Allocator, command: []const u8, has_monitor: bool) Allocator.Error!?[]const u8 {
     var text = std.mem.trimStart(u8, command, " \t\r\n");
     while (text.len > 0 and text[0] == '#') {
         const end = std.mem.findScalar(u8, text, '\n') orelse return null;
@@ -127,7 +127,11 @@ fn blockedSleep(a: Allocator, command: []const u8) Allocator.Error!?[]const u8 {
             else => try out.append(a, ch),
         };
     }
-    try out.appendSlice(a, ". To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_use_error>");
+    if (has_monitor) {
+        try out.appendSlice(a, ". To wait for a condition, use Monitor with an until-loop (e.g. `until &lt;check&gt;; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_use_error>");
+    } else {
+        try out.appendSlice(a, ". To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_use_error>");
+    }
     return out.items;
 }
 
@@ -303,7 +307,8 @@ fn script(r: *Run, launch_env: *const LaunchEnv) Allocator.Error![]const u8 {
 }
 
 /// For `shell -c`. `cwd_file` gets the directory where the command ended.
-pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, host_path: []const u8, effective_path: []const u8, command: []const u8, output: []const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
+/// When `output` is non-null, truncates it first to drop startup output.
+pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []const u8, host_path: []const u8, effective_path: []const u8, command: []const u8, output: ?[]const u8, cwd_file: ?[]const u8) Allocator.Error![]const u8 {
     const prefix = shell_prefix.resolve(scope.rt.env);
     var inner: std.ArrayList(u8) = .empty;
     // Without a prefix, restore PATH explicitly: `zsh -c` still sources
@@ -339,14 +344,20 @@ pub fn scriptFor(b: *const Bash, a: Allocator, scope: *const c.Scope, shell: []c
 
     if (prefix) |p| {
         const body = try shell_prefix.wrapPosixCommand(a, inner.items, p);
-        // Discard startup output (such as from `.zshenv`) and restore host PATH
-        // before resolving the prefix so neither `.zshenv` nor settings
-        // `env.PATH` can hijack a bare prefix name. Keeping `: >|` outside the
-        // prefix also preserves any startup error from the prefix.
-        return std.fmt.allocPrint(a, ": >| {s} && export PATH={s} && {s}", .{ try quoted(a, output), try quoted(a, host_path), body });
+        if (output) |out| {
+            // Discard startup output (such as from `.zshenv`) and restore host PATH
+            // before resolving the prefix so neither `.zshenv` nor settings
+            // `env.PATH` can hijack a bare prefix name. Keeping `: >|` outside the
+            // prefix also preserves any startup error from the prefix.
+            return std.fmt.allocPrint(a, ": >| {s} && export PATH={s} && {s}", .{ try quoted(a, out), try quoted(a, host_path), body });
+        }
+        return std.fmt.allocPrint(a, "export PATH={s} && {s}", .{ try quoted(a, host_path), body });
     }
-    // What startup files (such as `.zshenv`) printed is not output of the command.
-    return std.fmt.allocPrint(a, ": >| {s} && {s}", .{ try quoted(a, output), inner.items });
+    if (output) |out| {
+        // What startup files (such as `.zshenv`) printed is not output of the command.
+        return std.fmt.allocPrint(a, ": >| {s} && {s}", .{ try quoted(a, out), inner.items });
+    }
+    return inner.items;
 }
 
 fn appendPart(a: Allocator, out: *std.ArrayList(u8), part_text: []const u8) Allocator.Error!void {
@@ -595,7 +606,7 @@ fn finishTask(r: *Run) void {
 
 /// Matches QC `TaskOutput.appendExitMarker`: tells readers of a background
 /// output file how the command ended. Refuses symlinks and ignores I/O errors.
-fn appendExitMarker(io: Io, path: []const u8, exit: Process.Exit) void {
+pub fn appendExitMarker(io: Io, path: []const u8, exit: Process.Exit) void {
     if (exit.failed != null) return;
     if (path.len > std.fs.max_path_bytes) return;
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -823,11 +834,15 @@ test "bash: long sleeps are refused" {
         .{ "sleep '30s'; ls", "sleep 30 followed by: ls." },
         .{ "sleep 26 # c", "standalone sleep 26." },
     }) |x| {
-        const got = (try blockedSleep(a, x[0])).?;
-        try std.testing.expect(std.mem.startsWith(u8, got["<tool_use_error>Blocked: ".len..], x[1]));
+        const with_monitor = (try blockedSleep(a, x[0], true)).?;
+        try std.testing.expect(std.mem.startsWith(u8, with_monitor["<tool_use_error>Blocked: ".len..], x[1]));
+        try std.testing.expect(std.mem.find(u8, with_monitor, "use Monitor with an until-loop") != null);
+        const without_monitor = (try blockedSleep(a, x[0], false)).?;
+        try std.testing.expect(std.mem.startsWith(u8, without_monitor["<tool_use_error>Blocked: ".len..], x[1]));
+        try std.testing.expect(std.mem.find(u8, without_monitor, "Monitor") == null);
     }
     for ([_][]const u8{ "sleep 5", "sleep 60 &", "sleep 60 | cat", "sleep $X", "sleepy 60", "echo; sleep 60", "sleep 30 30" }) |s|
-        try std.testing.expect(try blockedSleep(a, s) == null);
+        try std.testing.expect(try blockedSleep(a, s, true) == null);
 }
 
 test "bash: exit code 1 and trimming" {

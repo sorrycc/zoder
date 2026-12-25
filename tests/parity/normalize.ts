@@ -14,7 +14,7 @@ const HOOK_FRAMES = new Set(['hook_started', 'hook_progress', 'hook_response']);
 const HOOK_EXTRAS = ['request_set_id', 'parent_request_set_id', 'parent_business_info'];
 const SKIPPED_HEADERS = new Set(['user-agent', 'accept-encoding', 'connection', 'content-length', 'host']);
 /** Tools that both sides have; the list of agents names those one must not use. */
-const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write']);
+const SHARED_TOOLS = new Set(['Agent', 'Bash', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'Glob', 'Grep', 'Monitor', 'NotebookEdit', 'Read', 'ScheduleWakeup', 'SendMessage', 'Skill', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'WebFetch', 'Write']);
 
 export interface Paths {
   cwd: string;
@@ -33,8 +33,6 @@ const OWN_FILES: [RegExp, string][] = [
   [/<home>\/\.qoder\/tmp\/[^/\s]+\/tool-outputs\/session-<uuid>\//g, '<results>/'],
   [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\.jsonl/g, '<transcript>'],
   [/<home>\/\.qoder\/projects\/[^/\s]+\/<uuid>\/subagents\//g, '<subagents>/'],
-  // The Monitor tool does not exist here.
-  [/To wait for a condition, use Monitor with [^)]*\)\. /g, ''],
   // Worktrees have the end of the agent id in their names.
   [/\bagent-([\w-]+)-[0-9a-f]{8}\b/g, 'agent-$1-<id>'],
   // What only this side tells about them; see "Worktrees of agents".
@@ -52,7 +50,7 @@ const OWN_FILES: [RegExp, string][] = [
   [/\[Running scheduled task \([^)]+\)\]/g, '[Running scheduled task (<ts>)]'],
 ];
 /** Ids of background commands. */
-const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|\)| \(|$)/g;
+const TASK = /\bb[0-9a-z]{8}\b(?=\.output|<|"|\.|,|\)| \(|$)/g;
 /** Ids of agents and of their runs. */
 const AGENT = /\ba[0-9a-f]{16}\b/g;
 

@@ -1537,7 +1537,7 @@ pub const Session = struct {
 
 fn kindOf(o: c.Item.Origin) c.InputKind {
     return switch (o) {
-        .task_notification, .hook, .cron => .@"task-notification",
+        .task_notification, .monitor_event, .hook, .cron => .@"task-notification",
         .peer => |p| .{ .peer = p },
         .coordinator => unreachable, // the main conversation does not write to itself
     };

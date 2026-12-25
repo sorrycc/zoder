@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Kind = c.TaskKind;
 pub const Status = enum { running, completed, failed, killed };
-pub const StopReason = enum { task_stop, sdk_stop, wait_ceiling, owner_exit, shutdown, time_limit };
+pub const StopReason = enum { task_stop, sdk_stop, wait_ceiling, owner_exit, shutdown, time_limit, monitor_timeout, monitor_overload };
 
 /// How long a finished command can still be looked up. Agents stay, because a
 /// message can wake them at any time.
@@ -61,6 +61,14 @@ pub const Task = struct {
     exit_code: ?i32 = null,
     /// Explains an exit code that is not a failure.
     exit_note: []const u8 = "",
+    /// True for Monitor shell tasks (same `local_bash` wire type, monitor summary/events).
+    is_monitor: bool = false,
+    /// True when a Monitor command produced any stdout bytes.
+    has_stdout: bool = false,
+    /// Final buffered Monitor output attached to its terminal notification.
+    final_event: ?[]const u8 = null,
+    /// True when the command was stopped for exceeding the output file size cap.
+    output_limit_exceeded: bool = false,
     /// Idempotent. The end arrives later through `settle`.
     stop_ctx: *anyopaque,
     stop_fn: *const fn (*anyopaque, *c.Runtime, StopReason) void,
@@ -106,6 +114,9 @@ pub const Outcome = struct {
     status: Status,
     exit_code: ?i32 = null,
     exit_note: []const u8 = "",
+    has_stdout: bool = false,
+    final_event: ?[]const u8 = null,
+    output_limit_exceeded: bool = false,
     // Of agents.
     result: ?[]const u8 = null,
     waiting_for_shell: bool = false,
@@ -246,8 +257,8 @@ pub fn register(t: *Tasks, task: Task) error{OutOfMemory}!*Task {
     if (x.silent) return x;
     if (x.kind == .local_bash) {
         t.emitList(x.scope);
-        // As in QC, the list and the result of the call have to do.
-        if (x.scope.agent_id != null and x.scope.background) return x;
+        // As in QC, subagent shells/monitors do not emit `task_started`.
+        if (x.scope.agent_id != null) return x;
     }
     t.emit(x.scope, .{
         .type = "system",
@@ -400,10 +411,11 @@ pub fn worksIn(t: *const Tasks, root: []const u8) bool {
     return false;
 }
 
-/// The latest deadline of the running shells, or null when one has none.
+/// The latest deadline of the running background Bash shells, or null when one
+/// has none. Monitors do not extend past the print wait ceiling on their own.
 pub fn lastDeadline(t: *const Tasks) ?i64 {
     var out: ?i64 = null;
-    for (t.list.items) |e| if (e.task.kind == .local_bash and e.task.status == .running) {
+    for (t.list.items) |e| if (e.task.kind == .local_bash and !e.task.is_monitor and e.task.status == .running) {
         out = @max(out orelse 0, e.task.deadline_ms orelse return null);
     };
     return out;
@@ -426,6 +438,9 @@ pub fn settle(t: *Tasks, key: []const u8, run: u64, outcome: Outcome) bool {
     x.status = outcome.status;
     x.exit_code = outcome.exit_code;
     x.exit_note = a.dupe(u8, outcome.exit_note) catch "";
+    x.has_stdout = outcome.has_stdout;
+    x.final_event = dupeOptional(a, outcome.final_event) catch null;
+    x.output_limit_exceeded = outcome.output_limit_exceeded;
     x.ended_ms = std.Io.Clock.real.now(t.rt.io).toMilliseconds();
     if (x.agent) |*g| {
         g.result = dupeOptional(a, outcome.result) catch null;
@@ -501,6 +516,56 @@ fn deliver(t: *Tasks, x: *Task) void {
     x.notified = true;
 }
 
+/// Enqueues one intermediate Monitor stdout or housekeeping event.
+/// Returns true if the event was accepted by the destination queue.
+pub fn emitMonitorEvent(t: *Tasks, owner_agent_id: ?[]const u8, task_id: []const u8, description: []const u8, event: []const u8) bool {
+    if (t.closing) return false;
+    if (owner_agent_id) |id| if (t.agentById(id)) |owner| if (owner.status != .running and !owner.agent.?.waiting_for_shell) return false;
+    var arena: std.heap.ArenaAllocator = .init(t.rt.gpa);
+    defer arena.deinit();
+    const text = buildMonitorEventNotificationXml(arena.allocator(), task_id, description, event) catch return false;
+    const item: c.Item = .{ .target_agent_id = owner_agent_id, .text = text, .origin = .monitor_event };
+    if (owner_agent_id != null) {
+        if (text.len > Inbox.max_item_bytes) return false;
+        t.inbox.push(item) catch return false;
+        if (t.changed) |cont| t.rt.complete(cont, .{});
+        return true;
+    } else if (t.main_input) |m| {
+        m.push(m.ptr, item) catch return false;
+        return true;
+    }
+    return false;
+}
+
+pub fn buildMonitorEventNotificationXml(a: Allocator, task_id: []const u8, description: []const u8, event: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "<task-notification>\n<task-id>");
+    try xml(a, &out, task_id);
+    try out.appendSlice(a, "</task-id>\n<summary>Monitor event: \"");
+    try xml(a, &out, util.cutUtf8(description, max_summary_part));
+    try out.appendSlice(a, "\"</summary>\n<event>");
+    try xml(a, &out, event);
+    try out.appendSlice(a, "</event>\n</task-notification>");
+    return out.items;
+}
+
+/// True when a Monitor task is already stopping or has exited.
+pub fn isStoppingOrExited(t: *const Tasks, key: []const u8) bool {
+    for (t.list.items) |e| if (!e.superseded and std.mem.eql(u8, e.task.key, key)) {
+        return e.settled or e.task.status != .running or e.task.stop_reason != null;
+    };
+    return true;
+}
+
+/// Stops a Monitor for expiry or overload without requiring a caller lookup.
+pub fn stopForMonitor(t: *Tasks, key: []const u8, reason: StopReason) void {
+    for (t.list.items) |e| if (!e.superseded and std.mem.eql(u8, e.task.key, key)) {
+        if (e.settled or e.task.status != .running) return;
+        t.end(e, reason);
+        return;
+    };
+}
+
 // ---- stopping ---------------------------------------------------------------
 
 pub const StopError = error{ NotFound, NotRunning, NotOwner };
@@ -509,6 +574,7 @@ pub const StopError = error{ NotFound, NotRunning, NotOwner };
 /// counts as running until it ended; an agent counts as killed at once.
 pub fn stop(t: *Tasks, id: []const u8, caller: ?[]const u8, reason: StopReason) StopError!*Task {
     const x = t.find(id) orelse return error.NotFound;
+    if (x.is_monitor and x.status == .killed) return error.NotFound;
     if (caller) |agent| if (x.owner_agent_id == null or !std.mem.eql(u8, x.owner_agent_id.?, agent)) return error.NotOwner;
     const parked = if (x.agent) |g| g.waiting_for_shell else false;
     if (x.status != .running and !parked) return error.NotRunning;
@@ -640,7 +706,12 @@ fn emitNotification(t: *Tasks, x: *const Task) void {
     defer arena.deinit();
     const a = arena.allocator();
     // These have shorter texts.
-    const plain = if (x.kind == .local_agent) x.status == .killed or !x.backgrounded else x.status == .killed and (x.stop_reason == .owner_exit or x.stop_reason == .task_stop or x.stop_reason == .sdk_stop);
+    const plain = if (x.kind == .local_agent)
+        x.status == .killed or !x.backgrounded
+    else if (x.is_monitor)
+        x.status == .killed and !x.output_limit_exceeded and x.stop_reason != null
+    else
+        x.status == .killed and (x.stop_reason == .owner_exit or x.stop_reason == .task_stop or x.stop_reason == .sdk_stop);
     const limit = if (x.agent) |g| g.max_turns else null;
     const text = if (!plain) summary(a, x) else if (limit) |n| std.fmt.allocPrint(a, "{s}: " ++ limit_text, .{ x.description, n }) else x.description;
     t.emit(x.scope, .{
@@ -658,6 +729,8 @@ fn emitNotification(t: *Tasks, x: *const Task) void {
 fn summary(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
     if (x.agent) |g| return agentSummary(a, x, g);
     const what = x.description;
+    if (x.output_limit_exceeded) return std.fmt.allocPrint(a, "Background command \"{s}\" was stopped: output file exceeded 5 GB", .{what});
+    if (x.is_monitor) return monitorSummary(a, x);
     switch (x.status) {
         .running => return "",
         .completed => {
@@ -669,6 +742,26 @@ fn summary(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
             return std.fmt.allocPrint(a, "Background command \"{s}\" failed with exit code {d}", .{ what, code });
         },
         .killed => return std.fmt.allocPrint(a, "Background command \"{s}\" was stopped{s}", .{ what, if (x.stop_reason == .time_limit) " after reaching its background time limit" else "" }),
+    }
+}
+
+fn monitorSummary(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
+    const what = x.description;
+    switch (x.status) {
+        .running => return "",
+        .completed => {
+            const has_output = x.has_stdout or (x.final_event != null and x.final_event.?.len > 0);
+            if (!has_output) {
+                const code = x.exit_code orelse return std.fmt.allocPrint(a, "Monitor \"{s}\" ended without producing output", .{what});
+                return std.fmt.allocPrint(a, "Monitor \"{s}\" ended without producing output (exit {d})", .{ what, code });
+            }
+            return std.fmt.allocPrint(a, "Monitor \"{s}\" stream ended", .{what});
+        },
+        .failed => {
+            const code = x.exit_code orelse return std.fmt.allocPrint(a, "Monitor \"{s}\" script failed", .{what});
+            return std.fmt.allocPrint(a, "Monitor \"{s}\" script failed (exit {d})", .{ what, code });
+        },
+        .killed => return std.fmt.allocPrint(a, "Monitor \"{s}\" stopped", .{what}),
     }
 }
 
@@ -711,6 +804,7 @@ fn notification(a: Allocator, x: *const Task) Allocator.Error![]const u8 {
     if (x.output_path.len > 0) try tag(a, &head, "output-file", x.output_path);
     try head.print(a, "\n<status>{t}</status>", .{x.status});
     try tag(a, &head, "summary", try summary(a, x));
+    if (x.final_event) |ev| if (ev.len > 0) try tag(a, &head, "event", ev);
     if (x.stop_reason == .time_limit) try tag(a, &head, "note", time_limit_note);
 
     var tail: std.ArrayList(u8) = .empty;
@@ -1087,5 +1181,73 @@ test "tasks: slots, shells and what is kept" {
     const id = newAgentId(testing.io);
     try testing.expect(id[0] == 'a' and id.len == 17);
     for (id[1..]) |ch| try testing.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
+    try w.deinit();
+}
+
+test "tasks: monitor events, terminal summaries, stop suppression and lastDeadline" {
+    var w: World = undefined;
+    try w.init();
+    const t = &w.t;
+
+    // Monitors do not extend lastDeadline(), while sibling background Bash shells do.
+    var mon = w.shell("bmon0001", null);
+    mon.is_monitor = true;
+    mon.description = "watch <log>";
+    mon.deadline_ms = 999_999;
+    _ = try t.register(mon);
+    try testing.expect(t.lastDeadline() == null);
+
+    var bash_task = w.shell("bbsh0001", null);
+    bash_task.deadline_ms = 500;
+    _ = try t.register(bash_task);
+    try testing.expectEqual(@as(?i64, 500), t.lastDeadline());
+
+    // Intermediate monitor event uses .monitor_event origin and escapes XML.
+    try testing.expect(t.emitMonitorEvent(null, "bmon0001", "watch <log>", "ERR & <bad>"));
+    try testing.expectEqual(1, w.got.items.len);
+    try testing.expect(w.got.items[0].origin == .monitor_event);
+    try testing.expectEqualStrings(
+        "<task-notification>\n<task-id>bmon0001</task-id>\n<summary>Monitor event: \"watch &lt;log&gt;\"</summary>\n<event>ERR &amp; &lt;bad&gt;</event>\n</task-notification>",
+        w.got.items[0].text,
+    );
+    // Queue-full drop returns false; huge subagent description is capped below Inbox.max_item_bytes.
+    w.full = true;
+    try testing.expect(!t.emitMonitorEvent(null, "bmon0001", "watch <log>", "dropped"));
+    w.full = false;
+    const huge_desc = try testing.allocator.alloc(u8, 250_000);
+    defer testing.allocator.free(huge_desc);
+    @memset(huge_desc, '&');
+    try testing.expect(t.emitMonitorEvent("a1", "bmon0001", huge_desc, "ok"));
+    try testing.expect(w.inbox.has("a1", .notices));
+    w.inbox.purge("a1");
+
+    // Natural monitor exit with final buffered event attaches <event> and uses "stream ended".
+    try testing.expect(t.settle("bmon0001", 1, .{ .status = .completed, .exit_code = 0, .has_stdout = true, .final_event = "last line" }));
+    try testing.expectEqual(2, w.got.items.len);
+    try testing.expect(std.mem.find(u8, w.got.items[1].text, "<summary>Monitor \"watch &lt;log&gt;\" stream ended</summary>") != null);
+    try testing.expect(std.mem.find(u8, w.got.items[1].text, "<event>last line</event>") != null);
+    // Completed monitor reports NotRunning on TaskStop.
+    try testing.expectError(error.NotRunning, t.stop("bmon0001", null, .task_stop));
+
+    // Monitor ending with no stdout reports "ended without producing output (exit 0)".
+    var mon2 = w.shell("bmon0002", null);
+    mon2.is_monitor = true;
+    mon2.description = "quiet";
+    _ = try t.register(mon2);
+    try testing.expect(t.settle("bmon0002", 1, .{ .status = .completed, .exit_code = 0, .has_stdout = false }));
+    try testing.expect(std.mem.find(u8, w.got.items[2].text, "Monitor \"quiet\" ended without producing output (exit 0)") != null);
+
+    // Monitor stopped for timeout suppresses terminal notification and reports NotFound afterwards.
+    var mon3 = w.shell("bmon0003", null);
+    mon3.is_monitor = true;
+    mon3.description = "timed";
+    _ = try t.register(mon3);
+    t.stopForMonitor("bmon0003", .monitor_timeout);
+    try testing.expect(t.isStoppingOrExited("bmon0003"));
+    try testing.expect(t.settle("bmon0003", 1, .{ .status = .killed, .exit_code = 143 }));
+    try testing.expectEqual(3, w.got.items.len); // no extra terminal XML
+    try testing.expectError(error.NotFound, t.stop("bmon0003", null, .task_stop));
+
+    _ = t.settle("bbsh0001", 1, .{ .status = .completed, .exit_code = 0 });
     try w.deinit();
 }

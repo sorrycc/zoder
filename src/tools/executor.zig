@@ -257,7 +257,7 @@ const CallRun = struct {
         const call = x.call;
         if (Aggregator.toolInputProblem(call.input)) |p| return p;
         if (tool.vtable.normalize) |f| f(tool.ptr, call);
-        const schema_err = schema.validate(call.arena, tool.spec.input_schema, &call.input) catch return "Out of memory";
+        const schema_err = schema.validate(call.arena, tool.validation_schema orelse tool.spec.input_schema, &call.input) catch return "Out of memory";
         const text = (if (schema_err) |se| (if (tool.vtable.steer) |sf| sf(tool.ptr, call) orelse se else se) else null) orelse
             tool.vtable.validate(tool.ptr, call) orelse return if (tool.vtable.refuse) |f| f(tool.ptr, call) else null;
         // QC shows these tools under other names.

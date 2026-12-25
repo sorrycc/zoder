@@ -22,10 +22,10 @@ zoder --delete-session 1
 unimplemented features fail with a message.
 
 Built-in tools are `Read`, `Write`, `Edit`, `NotebookEdit`, `Glob`, `Grep`,
-`Bash`, `WebFetch`, `Skill`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`,
-`TaskStop`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `Agent`,
-and (with an SDK or `--permission-prompt-tool`) `EnterPlanMode` and
-`ExitPlanMode`.
+`Bash`, `Monitor`, `WebFetch`, `Skill`, `TaskCreate`, `TaskGet`, `TaskList`,
+`TaskUpdate`, `TaskStop`, `CronCreate`, `CronDelete`, `CronList`,
+`ScheduleWakeup`, `Agent`, and (with an SDK or `--permission-prompt-tool`)
+`EnterPlanMode` and `ExitPlanMode`.
 
 `CronCreate`, `CronDelete`, `CronList`, and `ScheduleWakeup` run session-only
 timers in long-lived `--input-format stream-json` and Agent SDK sessions,
@@ -33,6 +33,11 @@ starting a turn when idle and waiting while a turn is running. In plain `-p`
 mode (which exits when the turn finishes), `CronCreate` and `ScheduleWakeup`
 (other than `stop: true`) return an error instead of promising a timer that
 cannot fire. `durable: true` and `maxCredits` are refused with an error.
+
+`Monitor` watches a long-running shell command and sends stdout lines as
+task-notification events (with batching, rate limiting, and a hard timeout cap
+of 10 minutes in single-shot `-p` or 30 minutes in `stream-json`/SDK sessions).
+WebSocket (`ws`) monitor sources are not supported.
 
 ## Plan mode
 

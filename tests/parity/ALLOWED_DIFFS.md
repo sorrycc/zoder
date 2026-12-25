@@ -18,7 +18,6 @@ request; anything not listed here is a failure.
 | Files with long or binary output of MCP tools have other paths | They are with the session, not in `/tmp` |
 | Of the request `tools` only the names of those that both sides have are compared; "Did you mean" after an unknown tool is dropped | QC has more tools. The definitions here are generated from its requests (`generate.ts`), without paragraphs about missing features |
 | Output of background commands is in `~/.qoder/tmp/<session>/tasks` | It belongs to the session and is deleted with it; QC has it in `/tmp/qwen-code-<uid>`. Everything else is where QC has it; `shared.ts` tests that both can use it |
-| No advice to use the Monitor tool when a long `sleep` is refused | There is no Monitor tool |
 | Frames about tasks and compaction are compared without their position, and those of agents that run at the same time agent by agent (`unordered`) | In QC they overtake the messages; here they come when it happens |
 | `tools` of `task_started` has only the names that both sides have, and the tasks of `background_tasks_changed` are sorted | QC has more tools, and registers agents of one message in any order |
 | `status: null` once at the end of a compaction | QC can send it twice |
@@ -79,6 +78,8 @@ request; anything not listed here is a failure.
 | `cron-durable-and-max-credits-refused` | `stdout` and `request` | `CronCreate` with `durable: true` and `CronCreate`/`ScheduleWakeup` with `maxCredits` return an error instead of accepting unsupported behavior silently; QC writes `.qoder/scheduled_tasks.json` without a cross-process lock and accepts `maxCredits` without enforcing it on custom providers |
 | `cron-hooks` | `stderr` | As `hooks_*` |
 | `cron-plan-mode` | `stdout` and `request` | As `plan-mode-readonly`: plan mode stays active in headless `stream-json` while allowing session-only scheduling tools |
+| `monitor-ws-refused` | `stdout` and `request` | The `Monitor` WebSocket source (`ws`) is not implemented (no WebSocket client in `zoder`); calling `Monitor` with `ws` is refused immediately with an unsupported-feature error and the `ws` parameter/section is omitted from the declared tool schema |
+| `monitor-plan-mode` | `stdout` and `request` | As `plan-mode-readonly`: plan mode stays active in plain `-p` and enforces read-only shell analysis on `Monitor` commands |
 
 ## Not covered by a scenario
 
@@ -135,6 +136,7 @@ request; anything not listed here is a failure.
 | `CronCreate` and `ScheduleWakeup` refuse `maxCredits` | Custom providers do not meter credits, so a credit cap could never be enforced; users see an error pointing to `maxTurns` instead of a limit that silently never triggers |
 | In plain `-p` mode (`--input-format text`), `CronCreate` and `ScheduleWakeup` (other than `stop: true`) return an error instead of promising a timer | Plain `-p` exits when the turn finishes and does not wait for timers (matching QC's exit rule); refusing up front prevents the model from claiming a job or wakeup was scheduled when nothing will fire, and points to `--input-format stream-json` |
 | Agent Teams integration and subagent task-list sharing are omitted from `TaskCreate`/`TaskUpdate` (no automatic teammate `owner` claiming on `in_progress`, no teammate assignment notifications, no `teammate_name`/`team_name` fields in `TaskCreated`/`TaskCompleted` hook inputs, no `QODER_AGENT_TEAMS` team-derived list ID, and no task list directory injected into subagent prompts) | Agent Teams and sharing the task list with subagents are out of scope |
+| `Monitor` supports only shell `command` sources, not `ws` (WebSocket) sources; `ws` is omitted from the tool schema and description, and calls passing `ws` fail immediately with an explicit error | No WebSocket client in `zoder`; users see an error pointing them to `command` instead of opening a socket |
 
 ## Hooks
 

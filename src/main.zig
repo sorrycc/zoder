@@ -505,6 +505,7 @@ const App = struct {
             .env = try app.childEnv(plan),
             .background_timeout_ms = if (args.input_format == .text) 600_000 else 1_800_000,
         };
+        var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
         const skills = try q.SkillCatalog.load(app.gpa, app.io, try app.skillOptions(plan, add_dirs, sdk));
         defer if (!app.leave_now) skills.destroy();
         for (skills.warnings) |w| app.warn("[skills] {s}", .{w});
@@ -554,6 +555,7 @@ const App = struct {
             try q.edit_tool.tool(a, &host),
             try q.glob_tool.tool(a, &host),
             try q.grep_tool.tool(a, &host),
+            try monitor.tool(a),
             try q.notebook_edit_tool.tool(a, &host),
             try q.read_tool.tool(a, &host),
             try q.task_stop.tool(a, &tasks),

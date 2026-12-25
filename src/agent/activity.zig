@@ -23,9 +23,9 @@ pub const Options = struct {
 pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.Tool, given: json.Value) Allocator.Error!?[]const u8 {
     if (given != .object) return null;
     var in = try json.clone(a, given);
-    if (try schema.validate(a, tool.spec.input_schema, &in) != null) return null;
+    if (try schema.validate(a, tool.validation_schema orelse tool.spec.input_schema, &in) != null) return null;
     if (tool.vtable.hook_context != null) return if (std.mem.startsWith(u8, tool.spec.name, "mcp__")) try json.stringifyOpts(a, in, .{ .sort_keys = false }) else null;
-    const Known = enum { Read, Write, Edit, NotebookEdit, Bash, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch, CronCreate, CronDelete, CronList, ScheduleWakeup };
+    const Known = enum { Read, Write, Edit, NotebookEdit, Bash, Monitor, Glob, Grep, Skill, TaskCreate, TaskGet, TaskList, TaskStop, TaskUpdate, Agent, SendMessage, WebFetch, CronCreate, CronDelete, CronList, ScheduleWakeup };
     const root = scope.workspace.root;
     switch (std.meta.stringToEnum(Known, tool.spec.name) orelse return null) {
         .Read, .Write => return try shorten(a, try relative(a, root, try absolute(a, o, scope, json.str(in, "file_path")))),
@@ -47,6 +47,7 @@ pub fn describe(a: Allocator, o: Options, scope: *const c.Scope, tool: *const c.
             const text = json.str(in, "description");
             return if (util.trimSpace(text).len > 0) text else json.str(in, "command");
         },
+        .Monitor => return json.str(in, "description"),
         .Glob, .Grep => {
             const path = json.str(in, "path");
             const dir = try absolute(a, o, scope, if (path.len > 0) path else scope.cwd);
