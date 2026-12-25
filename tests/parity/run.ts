@@ -3,23 +3,32 @@
 //
 //   bun tests/parity/run.ts <zoder binary> [name-filter...]
 //
-// QC_DIR points at the QC checkout. PARITY_CACHE=<file> reuses QC results from
-// an earlier run; PARITY_DUMP=<dir> writes both normalized sides.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+// QC is the commit in QC_COMMIT, see qc.ts. Its results are kept in
+// ~/.cache/zoder/parity and reused as long as QC, the scenario and this
+// harness are the same; a difference is only reported after QC ran again.
+// PARITY_CACHE=off runs QC every time, PARITY_CACHE=<dir> keeps them there.
+// PARITY_JOBS=<n> sets how many scenarios run at a time. PARITY_DUMP=<dir>
+// writes both normalized sides. Only one full run goes on at a time on a
+// computer; others wait. Runs with a filter do not.
+import { Database } from 'bun:sqlite';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { startMock } from './mock.ts';
 import { frames, opening, plain, request, type Paths } from './normalize.ts';
+import { cacheRoot, qcCheckout } from './qc.ts';
 import { scenarios, type Scenario } from './scenarios.ts';
 import type { Reply } from './sse.ts';
 
-const CONCURRENCY = 4;
+const CONCURRENCY = Number(process.env.PARITY_JOBS || Math.min(8, Math.max(4, availableParallelism() >> 1)));
+if (!Number.isInteger(CONCURRENCY) || CONCURRENCY < 1) throw new Error('PARITY_JOBS must be a positive number');
 const TIMEOUT_MS = 60_000;
 const [binaryArg, ...filters] = process.argv.slice(2);
 if (!binaryArg) throw new Error('usage: run.ts <binary> [filter...]');
 /** "-" runs QC only, to record its results. */
 const binary = binaryArg === '-' ? '-' : resolve(binaryArg);
-const qcDir = process.env.QC_DIR ?? join(homedir(), 'Projects/qodercli');
+const qcSource = qcCheckout();
+const qcDir = qcSource.dir;
 const mock = startMock();
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'qz-parity-')));
 /**
@@ -158,44 +167,122 @@ function diffSystem(qc: string[], zig: string[], path: string, out: string[], mo
 /** PARITY_EXACT=1: filters are whole names, to split the suite between processes. */
 const exact = process.env.PARITY_EXACT === '1';
 const selected = scenarios.filter((s) => filters.length === 0 || filters.some((f) => (exact ? s.name === f : s.name.includes(f))));
-const cacheFile = process.env.PARITY_CACHE;
-const cache: Record<string, Outcome> = cacheFile && existsSync(cacheFile) ? JSON.parse(readFileSync(cacheFile, 'utf8')) : {};
 const dump = process.env.PARITY_DUMP;
 if (dump) mkdirSync(dump, { recursive: true });
+
+// ---- results of QC from earlier runs ------------------------------------------
+
+const fixtures = join(import.meta.dir, '../fixtures');
+const cacheDir = openCache();
+
+/** A directory for this QC and harness, or null. */
+function openCache(): string | null {
+  if (process.env.PARITY_CACHE === 'off' || qcSource.id === null) return null;
+  const hash = new Bun.CryptoHasher('sha256');
+  hash.update(JSON.stringify([qcSource.id, Bun.version, process.platform, process.arch]));
+  const add = (file: string) => hash.update(`${file.slice(import.meta.dir.length)}\0`).update(readFileSync(file)).update('\0');
+  for (const name of ['run.ts', 'mock.ts', 'normalize.ts', 'sse.ts']) add(join(import.meta.dir, name));
+  for (const e of readdirSync(fixtures, { recursive: true, withFileTypes: true }).sort((a, b) => (join(a.parentPath, a.name) < join(b.parentPath, b.name) ? -1 : 1))) {
+    if (e.isFile() && !e.parentPath.includes('__pycache__')) add(join(e.parentPath, e.name));
+  }
+  const dir = join(process.env.PARITY_CACHE ? resolve(process.env.PARITY_CACHE) : join(cacheRoot(), 'parity'), hash.digest('hex').slice(0, 16));
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** A changed scenario needs a new run. */
+const cachePath = (s: Scenario) => join(cacheDir!, `${s.name.replace(/[^\w.-]/g, '_')}-${Bun.hash(JSON.stringify(s, (_, v) => (v === undefined ? '<undef>' : v))).toString(16)}.json`);
+
+function cached(s: Scenario): Outcome | null {
+  if (!cacheDir) return null;
+  try {
+    return JSON.parse(readFileSync(cachePath(s), 'utf8').replaceAll('<cached-fixtures>', fixtures));
+  } catch {
+    return null; // not there
+  }
+}
+
+async function runQc(s: Scenario): Promise<Outcome> {
+  const o = await runSide(s, 'qc');
+  // One that went wrong may go better next time.
+  if (cacheDir && qcProblems(s, o).length === 0) {
+    // Checkouts of this repository share the results. Runs at the same time
+    // must not see half a file.
+    const tmp = `${cachePath(s)}.${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(o).replaceAll(fixtures, '<cached-fixtures>'));
+    renameSync(tmp, cachePath(s));
+  }
+  return o;
+}
+
+/** Waits for other full runs. The lock goes away with the process, however it ends. */
+async function lockFullRun(): Promise<Database> {
+  mkdirSync(cacheRoot(), { recursive: true });
+  const db = new Database(join(cacheRoot(), 'parity-full.lock'));
+  for (let told = false; ; told = true) {
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      return db;
+    } catch (e: any) {
+      if (!String(e.code).startsWith('SQLITE_BUSY')) throw e;
+      if (!told) console.log('Waiting for another full parity run to end');
+      await Bun.sleep(1000);
+    }
+  }
+}
+
+// ---- the comparison -----------------------------------------------------------
+
+function qcProblems(s: Scenario, qc: Outcome): string[] {
+  const problems: string[] = [];
+  if (qc.exit !== s.exit) problems.push(`qc exit ${qc.exit}, scenario expects ${s.exit}`);
+  if (s.requests !== undefined && qc.requests.length !== s.requests) problems.push(`qc sent ${qc.requests.length} requests, scenario expects ${s.requests}`);
+  return problems;
+}
+
+function compare(s: Scenario, qc: Outcome, zig: Outcome | null): string[] {
+  const problems = qcProblems(s, qc);
+  if (!zig) return problems;
+  diff(qc.exit, zig.exit, 'exit', problems, s.differs);
+  if (s.zigExit !== undefined && zig.exit !== s.zigExit) problems.push(`zig exit ${zig.exit}, scenario expects ${s.zigExit}`);
+  diff(qc.opening, zig.opening, 'opening', problems, s.differs);
+  diff(qc.stdout, zig.stdout, 'stdout', problems, s.differs);
+  diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
+  const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);
+  diff(bare(qc), bare(zig), 'request', problems, s.differs);
+  if (s.zigCheck) problems.push(...s.zigCheck(zig));
+  // One line per conversation is enough.
+  const known = new Set<string>();
+  for (const [i, r] of qc.requests.entries()) {
+    const other = zig.requests[i];
+    if (!other || known.has(r.route)) continue;
+    known.add(r.route);
+    diffSystem(r.system, other.system, `system[${i}]`, problems, s.omitted);
+  }
+  return problems;
+}
+
+const lock = filters.length === 0 ? await lockFullRun() : null;
 let failed = 0;
+let reused = 0;
 const queue = [...selected].sort((a, b) => Number(b.slow ?? false) - Number(a.slow ?? false));
 const started = Date.now();
 await Promise.all(
   Array.from({ length: CONCURRENCY }, async () => {
     for (let s = queue.shift(); s; s = queue.shift()) {
-      const problems: string[] = [];
+      let problems: string[] = [];
       try {
-        // A changed scenario needs a new run.
-        const entry = `${s.name} ${Bun.hash(JSON.stringify(s, (_, v) => (v === undefined ? '<undef>' : v)))}`;
-        const qc = cache[entry] ?? (await runSide(s, 'qc'));
-        if (cacheFile) cache[entry] = qc;
-        if (dump) writeFileSync(join(dump, `${s.name}.qc.json`), JSON.stringify(qc, null, 1));
-        if (qc.exit !== s.exit) problems.push(`qc exit ${qc.exit}, scenario expects ${s.exit}`);
-        if (s.requests !== undefined && qc.requests.length !== s.requests) problems.push(`qc sent ${qc.requests.length} requests, scenario expects ${s.requests}`);
-        if (binary !== '-') {
-          const zig = await runSide(s, 'zig');
-          if (dump) writeFileSync(join(dump, `${s.name}.zig.json`), JSON.stringify(zig, null, 1));
-          diff(qc.exit, zig.exit, 'exit', problems, s.differs);
-          if (s.zigExit !== undefined && zig.exit !== s.zigExit) problems.push(`zig exit ${zig.exit}, scenario expects ${s.zigExit}`);
-          diff(qc.opening, zig.opening, 'opening', problems, s.differs);
-          diff(qc.stdout, zig.stdout, 'stdout', problems, s.differs);
-          diff(qc.stderr, zig.stderr, 'stderr', problems, s.differs);
-          const bare = (o: Outcome) => o.requests.map(({ system, ...rest }) => rest);
-          diff(bare(qc), bare(zig), 'request', problems, s.differs);
-          if (s.zigCheck) problems.push(...s.zigCheck(zig));
-          // One line per conversation is enough.
-          const known = new Set<string>();
-          for (const [i, r] of qc.requests.entries()) {
-            const other = zig.requests[i];
-            if (!other || known.has(r.route)) continue;
-            known.add(r.route);
-            diffSystem(r.system, other.system, `system[${i}]`, problems, s.omitted);
-          }
+        const old = binary === '-' ? null : cached(s);
+        let qc = old ?? (await runQc(s));
+        const zig = binary === '-' ? null : await runSide(s, 'zig');
+        problems = compare(s, qc, zig);
+        if (old && problems.length > 0) {
+          qc = await runQc(s);
+          problems = compare(s, qc, zig);
+        } else if (old) reused++;
+        if (dump) {
+          writeFileSync(join(dump, `${s.name}.qc.json`), JSON.stringify(qc, null, 1));
+          if (zig) writeFileSync(join(dump, `${s.name}.zig.json`), JSON.stringify(zig, null, 1));
         }
       } catch (e) {
         problems.push(String(e));
@@ -206,9 +293,9 @@ await Promise.all(
     }
   }),
 );
-if (cacheFile) writeFileSync(cacheFile, JSON.stringify(cache));
+lock?.close();
 mock.stop();
 // The result first: removing many files can take long on a busy machine.
-console.log(`${selected.length - failed}/${selected.length} scenarios match (${Math.round((Date.now() - started) / 1000)}s)`);
+console.log(`${selected.length - failed}/${selected.length} scenarios match (${Math.round((Date.now() - started) / 1000)}s, ${reused} with kept results of qc)`);
 rmSync(root, { recursive: true, force: true });
 process.exit(failed === 0 ? 0 : 1);

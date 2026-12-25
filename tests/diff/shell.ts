@@ -2,11 +2,11 @@
 // understood a command, it must have found every command tree-sitter finds.
 // Usage: bun tests/diff/shell.ts <diff-probe>
 import { readFileSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { qcCheckout } from '../parity/qc.ts';
 import { Probe } from './probe.ts';
 
-const qcDir = process.env.QC_DIR ?? join(homedir(), 'Projects/qodercli');
+const qcDir = qcCheckout().dir;
 const { Parser, Language } = await import(join(qcDir, 'node_modules/web-tree-sitter/tree-sitter.js'));
 await Parser.init({ locateFile: () => join(qcDir, 'node_modules/web-tree-sitter/tree-sitter.wasm') });
 const parser = new Parser();

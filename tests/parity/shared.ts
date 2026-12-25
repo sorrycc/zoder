@@ -3,11 +3,12 @@
 //
 //   bun tests/parity/shared.ts <zoder binary>
 //
-// QC_DIR points at the QC checkout, which is only read.
+// QC is the one of qc.ts, which is only read.
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { startMock } from './mock.ts';
+import { qcCheckout } from './qc.ts';
 import { chat, messages, type Reply } from './sse.ts';
 
 const binary = resolve(process.argv[2] ?? '');
@@ -21,7 +22,7 @@ if (!process.env.QZ_SHARED_ROOT) {
   const home = join(root, 'home');
   mkdirSync(home);
   const child = Bun.spawnSync([process.execPath, import.meta.path, binary], {
-    env: { ...env, ...brand, HOME: home, QODER_CONFIG_DIR: join(home, '.qoder'), QZ_SHARED_ROOT: root, QC_DIR: process.env.QC_DIR ?? join(homedir(), 'Projects/qodercli') },
+    env: { ...env, ...brand, HOME: home, QODER_CONFIG_DIR: join(home, '.qoder'), QZ_SHARED_ROOT: root, QC_DIR: qcCheckout().dir },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
   rmSync(root, { recursive: true, force: true });

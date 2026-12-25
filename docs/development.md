@@ -8,22 +8,22 @@ Requires Zig 0.17.1 on macOS or Linux.
 |---|---|
 | `zig build` | Debug build in `zig-out/bin` |
 | `zig build -Doptimize=small` | Release build |
-| `zig build test [-Dtest-filter=...]` | Unit tests |
-| `zig build test --fuzz=300K -Dtest-filter="fuzz sse"` | One fuzz target; the others are named `fuzz ...` too |
-| `zig build parity` | Comparison with qodercli; needs bun and `QC_DIR` (default `~/Projects/qodercli`) |
-| `zig build shared` | Both programs in one configuration directory: sessions, tasks and credentials; needs bun, python3 and `QC_DIR` |
+| `zig build test [-Dtest-filter=...]` | Unit tests, in several processes at a time (`-Dtest-shards=<n>`) |
+| `zig build fuzz --fuzz=300K -Dtest-filter="fuzz sse"` | One fuzz target; the others are named `fuzz ...` too |
+| `zig build parity` | Comparison with qodercli; needs bun and [qodercli](#the-qodercli-to-compare-with) |
+| `zig build shared` | Both programs in one configuration directory: sessions, tasks and credentials; needs bun, python3 and qodercli |
 | `zig build rg-diff` | Comparison of Grep and Glob with ripgrep; needs bun |
-| `zig build shell-diff` | Comparison of the command parser with the one in qodercli; needs bun and `QC_DIR` |
+| `zig build shell-diff` | Comparison of the command parser with the one in qodercli; needs bun and qodercli |
 | `zig build crash` | Kills sessions at random moments and resumes them; needs bun |
 | `zig build control` | Tests of the control protocol; needs python3 |
 | `zig build protocol` | Tests against fake MCP and OAuth servers; needs python3 |
 | `zig build stress-subagents` | Runs hundreds of agents, looks for leaks, and measures how soon a host gets answers |
 | `tests/worktree/run.sh [git...]` | Tests of worktrees and of agents in them, in throwaway repositories, with each version of git |
-| `zig build worktree-probe && bun tests/worktree/qc.ts` | Whether qodercli cleanup leaves these worktrees alone; needs `QC_DIR` |
+| `zig build worktree-probe && bun tests/worktree/qc.ts` | Whether qodercli cleanup leaves these worktrees alone; needs qodercli |
 | `tests/sdk/run-pysdk.sh v1.0.17` | Tests of the Python SDK; needs `PYSDK_DIR` (default `~/Projects/qoder-agent-sdk-python`) |
 | `tests/sdk/run-pysdk.sh v1.0.20 --transport zig` | The same through the adapter |
 | `node tests/sdk/ts-smoke.mjs` | The TypeScript SDK; needs `TSSDK_DIR` (default `~/Projects/qoder-agent-sdk-typescript`) |
-| `bun tests/parity/generate.ts` | Regenerates tool definitions and tables from qodercli; needs bun and `QC_DIR` |
+| `bun tests/parity/generate.ts` | Regenerates tool definitions and tables from qodercli; needs bun and qodercli |
 
 ## Parity suite
 
@@ -31,10 +31,38 @@ The parity suite runs both programs against the same mock provider and compares
 exit codes, output and requests. Intended differences are documented in
 [`tests/parity/ALLOWED_DIFFS.md`](../tests/parity/ALLOWED_DIFFS.md).
 
-The parity tests require a qodercli checkout specified through `QC_DIR` (default
-`~/Projects/qodercli`). They do not work against the public Qwen Code harness,
-which uses a different directory layout (`packages/harness/cli` rather than
-`packages/cli`).
+Run only some scenarios with parts of their names:
+
+```sh
+zig build && bun tests/parity/run.ts zig-out/bin/zoder hooks_ bash-timeout
+```
+
+What qodercli did is kept in `~/.cache/zoder/parity` and used again as long as
+its commit, the scenario, the fixtures and the harness are the same. When a
+kept result does not match, qodercli runs again before a difference is
+reported. Only one full run goes on at a time; a second one waits for it.
+
+| Variable | Effect |
+|---|---|
+| `PARITY_CACHE` | `off` runs qodercli every time; a path keeps the results there |
+| `PARITY_JOBS` | Scenarios at a time (default: half the CPUs, from 4 to 8) |
+| `PARITY_DUMP` | A directory for the normalized results of both sides |
+| `PARITY_EXACT` | `1` takes filters as whole names |
+
+### The qodercli to compare with
+
+[`tests/parity/QC_COMMIT`](../tests/parity/QC_COMMIT) names the commit. The
+first test that needs it copies it, with its dependencies, from `QC_REPO`
+(default `~/Projects/qodercli`) to `~/.cache/zoder/qc-<commit>`; later changes in
+that repository do not matter. To move to a newer qodercli, change `QC_COMMIT`,
+port what differs, and change the baseline in `ALLOWED_DIFFS.md`. Copies and
+kept results of older commits can be deleted at any time.
+
+`QC_DIR=<checkout>` uses that checkout as it is. With local changes in it,
+no results are kept.
+
+The tests do not work against the public Qwen Code harness, which uses a
+different directory layout (`packages/harness/cli` rather than `packages/cli`).
 
 ## Test environment variables
 

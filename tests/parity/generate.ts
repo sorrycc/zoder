@@ -2,15 +2,16 @@
 //
 //   bun tests/parity/generate.ts [part...]
 //
-// QC_DIR points at the QC checkout. Tool texts come from a request QC really
+// QC is the one of qc.ts. Tool texts come from a request QC really
 // sends, so brand names and conditional paragraphs are already resolved.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startMock } from './mock.ts';
+import { qcCheckout } from './qc.ts';
 import { chat } from './sse.ts';
 
-const qcDir = process.env.QC_DIR ?? join(homedir(), 'Projects/qodercli');
+const qcDir = qcCheckout().dir;
 const src = join(import.meta.dir, '../../src');
 const brand = {
   BRAND_NAME: 'Qoder',

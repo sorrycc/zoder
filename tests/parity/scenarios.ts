@@ -3450,7 +3450,7 @@ PY`;
       'explore-check': [say('explored')],
       'plan-check': [say('planned')],
       'gp-fg-check': [say('fg done')],
-      'gp-bg-check': [say('bg done')],
+      'gp-bg-check': [{ ...say('bg done'), delay: 1500 }], // after 'waiting'
     },
     exit: 0,
   },

@@ -3,12 +3,14 @@
 //
 //   zig build worktree-probe && bun tests/worktree/qc.ts
 //
-// QC_DIR points at the checkout, which is only read.
+// QC is the one of tests/parity/qc.ts, which is only read.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { qcCheckout } from '../parity/qc.ts';
 
+const qcDir = qcCheckout().dir;
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'qz-worktree-qc-')));
 const repo = join(base, 'repo');
 const probe = resolve(import.meta.dir, '../../zig-out/bin/worktree-probe');
@@ -59,8 +61,7 @@ try {
 
   const old = new Date(Date.now() - 72 * 3_600_000);
   for (const dir of [clean, dirty, used, theirs]) utimesSync(dir, old, old);
-  const qc = process.env.QC_DIR ?? join(homedir(), 'Projects/qodercli');
-  const { cleanupStaleAgentWorktrees } = await import(join(process.env.QC_DIR ?? qc, 'packages/core/src/services/worktreeService.ts'));
+  const { cleanupStaleAgentWorktrees } = await import(join(qcDir, 'packages/core/src/services/worktreeService.ts'));
   const removed = await cleanupStaleAgentWorktrees(new Date(Date.now() - 24 * 3_600_000), repo);
 
   is('QC removed the one without an owner, and nothing else', removed === 1 && !existsSync(theirs));

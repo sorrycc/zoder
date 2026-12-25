@@ -1128,9 +1128,9 @@ test "hooks engine: the end of the session" {
     try f.init(
         \\{"SessionEnd":[{"sequential":true,"hooks":[
         \\  {"type":"command","command":"echo '{\"systemMessage\":\"it ran\"}'"},
-        \\  {"type":"command","command":"sleep 20"},{"type":"command","command":"sleep 21"}]}]}
+        \\  {"type":"command","command":"sleep 4"},{"type":"command","command":"sleep 5"}]}]}
     );
-    defer f.deinit();
+    defer f.deinit(); // waits for the first sleep, which must outlast the limit below
     // Hooks run although everything was cancelled, but nobody waits long.
     f.scope.cancel.set();
     const before = util.monoMs(testing.io);

@@ -38,10 +38,29 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run zoder").dependOn(&run.step);
 
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib, .filters = filters })).step);
+    // Compiled once, run in parts at the same time: most tests wait, for
+    // processes or timeouts.
+    const shards = b.option(usize, "test-shards", "Processes that share the unit tests (default: half the CPUs, at most 6)") orelse
+        std.math.clamp((std.Thread.getCpuCount() catch 2) / 2, 1, 6);
+    if (shards == 0) std.debug.panic("-Dtest-shards must be at least 1", .{});
+    const lib_test = b.addTest(.{
+        .root_module = lib,
+        .filters = filters,
+        .test_runner = .{ .path = b.path("tests/test_runner.zig"), .mode = .server },
+    });
+    for (0..shards) |i| {
+        const part = b.addRunArtifact(lib_test);
+        part.addArg(b.fmt("--shard={d}/{d}", .{ i, shards }));
+        part.setName(b.fmt("run test {d}/{d}", .{ i + 1, shards }));
+        test_step.dependOn(&part.step);
+    }
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe_mod, .filters = filters })).step);
 
-    // Compares this build with QC run from source; QC_DIR points at its checkout.
+    // Fuzzing needs the test runner of the standard library.
+    b.step("fuzz", "Run fuzz targets: --fuzz=300K -Dtest-filter=\"fuzz ...\"")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lib, .filters = if (filters.len > 0) filters else &.{"fuzz "} })).step);
+
+    // Compares this build with the QC of tests/parity/QC_COMMIT, run from source.
     const parity = b.addSystemCommand(&.{ "bun", "tests/parity/run.ts" });
     parity.addArtifactArg(exe);
     parity.has_side_effects = true;
