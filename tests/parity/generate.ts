@@ -868,13 +868,23 @@ function unicodeNfc() {
 
 // ---- Unicode IDNA (UTS #46) tables --------------------------------------------
 
-/** Non-transitional UTS #46 mapping, ignored, and disallowed tables for IDNA ToASCII. */
+/** Non-transitional UTS #46 mapping, ignored, disallowed, and validity tables for IDNA ToASCII. */
 function unicodeIdna() {
+  // Probe ladder so RTL letters, AN digits, ZWNJ, and ZWJ are not misclassified
+  // as disallowed by Bidi or CONTEXTJ rules on a single `q<ch>q` wrapper.
+  const contexts: [string, string][] = [
+    ['q', 'q'],
+    ['\u05d0', '\u05d0'],
+    ['\u0628', '\u0628'],
+    ['\u0915\u094d', '\u0915'],
+  ];
+
   const single: [number, number][] = [];
   const multi: [number, number, number][] = [];
   const multiPool: number[] = [];
   const ignored: number[] = [];
   const disallowed: [number, number][] = [];
+  const validNfc: number[] = [];
   let disStart = -1;
 
   for (let cp = 0x80; cp <= 0x10ffff; cp++) {
@@ -883,7 +893,18 @@ function unicodeIdna() {
       continue;
     }
     const ch = String.fromCodePoint(cp);
-    const ascii = domainToASCII(`q${ch}q`);
+    let ascii = '';
+    let pre = '';
+    let suf = '';
+    for (const [p, s] of contexts) {
+      const candidate = domainToASCII(`${p}${ch}${s}`);
+      if (candidate) {
+        ascii = candidate;
+        pre = p;
+        suf = s;
+        break;
+      }
+    }
     if (!ascii) {
       if (disStart === -1) disStart = cp;
       continue;
@@ -892,16 +913,20 @@ function unicodeIdna() {
       disallowed.push([disStart, cp - 1]);
       disStart = -1;
     }
-    if (ascii === 'qq') {
+    const uni = ascii.includes('xn--') ? domainToUnicode(ascii) : ascii;
+    if (!uni.startsWith(pre) || !uni.endsWith(suf)) {
+      throw new Error(`unexpected UTS #46 probe mismatch for U+${cp.toString(16)}: ${ascii} -> ${uni}`);
+    }
+    const inner = uni.slice(pre.length, uni.length - suf.length);
+    if (inner === '') {
       ignored.push(cp);
       continue;
     }
-    const uni = ascii.includes('xn--') ? domainToUnicode(ascii) : ascii;
-    if (!uni.startsWith('q') || !uni.endsWith('q')) {
-      throw new Error(`unexpected UTS #46 probe mismatch for U+${cp.toString(16)}: ${ascii} -> ${uni}`);
+    const nfcCh = ch.normalize('NFC');
+    if (inner === nfcCh) {
+      if (nfcCh === ch) validNfc.push(cp);
+      continue;
     }
-    const inner = uni.slice(1, -1);
-    if (inner === ch.normalize('NFC')) continue;
     const cps = [...inner].map((c) => c.codePointAt(0)!);
     if (cps.length === 1) {
       single.push([cp, cps[0]]);
@@ -913,6 +938,60 @@ function unicodeIdna() {
   }
   if (disStart !== -1) disallowed.push([disStart, 0x10ffff]);
 
+  // Validity tables for UTS #46 leading combining mark, RFC 5892 CONTEXTJ
+  // (Virama + Joining_Type), and RFC 5893 CheckBidi (non-L classes).
+  const markRe = /^\p{M}$/u;
+  const marks: number[] = [];
+  const viramas: number[] = [];
+  const joining: [number, string][] = [];
+  const bidi: [number, string][] = [];
+
+  for (const cp of validNfc) {
+    const ch = String.fromCodePoint(cp);
+    if (markRe.test(ch)) marks.push(cp);
+
+    const isVirama = Boolean(domainToASCII(`q${ch}\u200dq`) || domainToASCII(`\u05d0${ch}\u200d\u05d0`));
+    if (isVirama) viramas.push(cp);
+
+    if (cp !== 0x200c && cp !== 0x200d) {
+      const canRight = Boolean(domainToASCII(`\u0628\u200c${ch}`) || domainToASCII(`\u1820\u200c${ch}`));
+      const canLeft =
+        !isVirama &&
+        Boolean(
+          domainToASCII(`${ch}\u200c\u0628`) ||
+            domainToASCII(`\u05d0${ch}\u200c\u0628`) ||
+            domainToASCII(`${ch}\u200c\u1820`) ||
+            domainToASCII(`q${ch}\u200c\u1820`),
+        );
+      if (canLeft && canRight) joining.push([cp, 'D']);
+      else if (canLeft) joining.push([cp, 'L']);
+      else if (canRight) joining.push([cp, 'R']);
+      else if (domainToASCII(`\u0628\u200c${ch}\u0628`) || domainToASCII(`\u1820\u200c${ch}\u1820`)) {
+        joining.push([cp, 'T']);
+      }
+    }
+
+    if (cp === 0x200c || cp === 0x200d) {
+      bidi.push([cp, 'other']);
+      continue;
+    }
+    const ltrMid = Boolean(domainToASCII(`q${ch}q.\u05d0`));
+    const rtlMid = Boolean(domainToASCII(`\u05d0${ch}\u05d0`));
+    if (!ltrMid && !rtlMid) {
+      bidi.push([cp, 'forbidden']);
+    } else if (!ltrMid && rtlMid) {
+      if (domainToASCII(`${ch}\u05d0`)) bidi.push([cp, 'r_al']);
+      else if (!domainToASCII(`\u05d0${ch}1`)) bidi.push([cp, 'an']);
+      else throw new Error(`unexpected Bidi class for U+${cp.toString(16)}`);
+    } else if (ltrMid && !rtlMid) {
+      // Default class `.l`, omitted from table for compactness.
+    } else {
+      if (!domainToASCII(`\u05d0${ch}\u0660`)) bidi.push([cp, 'en']);
+      else if (domainToASCII(`q${ch}.\u05d0`)) bidi.push([cp, 'nsm']);
+      else bidi.push([cp, 'other']);
+    }
+  }
+
   const singleRuns: [number, number, number][] = [];
   for (const [cp, dst] of single) {
     const delta = dst - cp;
@@ -921,17 +1000,47 @@ function unicodeIdna() {
     else singleRuns.push([cp, 1, delta]);
   }
 
-  const ignoredRuns: [number, number][] = [];
-  for (const cp of ignored) {
-    const last = ignoredRuns[ignoredRuns.length - 1];
-    if (last && last[1] + 1 === cp) last[1] = cp;
-    else ignoredRuns.push([cp, cp]);
-  }
+  const toRanges = (list: number[]): [number, number][] => {
+    const out: [number, number][] = [];
+    for (const cp of list) {
+      const last = out[out.length - 1];
+      if (last && last[1] + 1 === cp) last[1] = cp;
+      else out.push([cp, cp]);
+    }
+    return out;
+  };
+  const toTaggedRanges = (list: [number, string][]): [number, number, string][] => {
+    const out: [number, number, string][] = [];
+    for (const [cp, tag] of list) {
+      const last = out[out.length - 1];
+      if (last && last[1] + 1 === cp && last[2] === tag) last[1] = cp;
+      else out.push([cp, cp, tag]);
+    }
+    return out;
+  };
+
+  const ignoredRuns = toRanges(ignored);
+  const markRuns = toRanges(marks);
+  const viramaRuns = toRanges(viramas);
+  const joiningRuns = toTaggedRanges(joining);
+  const bidiRuns = toTaggedRanges(bidi);
+
+  const emitRanges = (name: string, runs: [number, number][]) => {
+    let out = `\npub const ${name} = [_]Range{\n`;
+    for (let i = 0; i < runs.length; i += 5) {
+      out += `    ${runs.slice(i, i + 5).map(([s, e]) => `.{ .start = 0x${s.toString(16)}, .end = 0x${e.toString(16)} }`).join(', ')},\n`;
+    }
+    return `${out}};\n`;
+  };
 
   let text = '//! UTS #46 non-transitional IDNA tables, generated by `tests/parity/generate.ts`.\n\n';
   text += 'pub const SingleRun = struct { start: u24, len: u8, delta: i24 };\n';
   text += 'pub const MultiMap = struct { cp: u24, off: u16, len: u8 };\n';
   text += 'pub const Range = struct { start: u24, end: u24 };\n';
+  text += 'pub const JoinType = enum(u8) { U, L, D, R, T };\n';
+  text += 'pub const JoinRange = struct { start: u24, end: u24, kind: JoinType };\n';
+  text += 'pub const BidiClass = enum(u8) { l, r_al, an, en, nsm, other, forbidden };\n';
+  text += 'pub const BidiRange = struct { start: u24, end: u24, class: BidiClass };\n';
 
   text += '\n// zig fmt: off\npub const single_runs = [_]SingleRun{\n';
   for (let i = 0; i < singleRuns.length; i += 4) {
@@ -951,15 +1060,20 @@ function unicodeIdna() {
   }
   text += '};\n';
 
-  text += '\npub const ignored_ranges = [_]Range{\n';
-  for (let i = 0; i < ignoredRuns.length; i += 5) {
-    text += `    ${ignoredRuns.slice(i, i + 5).map(([s, e]) => `.{ .start = 0x${s.toString(16)}, .end = 0x${e.toString(16)} }`).join(', ')},\n`;
+  text += emitRanges('ignored_ranges', ignoredRuns);
+  text += emitRanges('disallowed_ranges', disallowed);
+  text += emitRanges('mark_ranges', markRuns);
+  text += emitRanges('virama_ranges', viramaRuns);
+
+  text += '\npub const joining_ranges = [_]JoinRange{\n';
+  for (let i = 0; i < joiningRuns.length; i += 4) {
+    text += `    ${joiningRuns.slice(i, i + 4).map(([s, e, k]) => `.{ .start = 0x${s.toString(16)}, .end = 0x${e.toString(16)}, .kind = .${k} }`).join(', ')},\n`;
   }
   text += '};\n';
 
-  text += '\npub const disallowed_ranges = [_]Range{\n';
-  for (let i = 0; i < disallowed.length; i += 5) {
-    text += `    ${disallowed.slice(i, i + 5).map(([s, e]) => `.{ .start = 0x${s.toString(16)}, .end = 0x${e.toString(16)} }`).join(', ')},\n`;
+  text += '\npub const bidi_ranges = [_]BidiRange{\n';
+  for (let i = 0; i < bidiRuns.length; i += 4) {
+    text += `    ${bidiRuns.slice(i, i + 4).map(([s, e, c]) => `.{ .start = 0x${s.toString(16)}, .end = 0x${e.toString(16)}, .class = .${c} }`).join(', ')},\n`;
   }
   text += '};\n// zig fmt: on\n';
   save('base/idna_data.zig', text);

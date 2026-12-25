@@ -7,7 +7,6 @@ const std = @import("std");
 const c = @import("../runtime/contracts.zig");
 const Snapshot = @import("Snapshot.zig");
 const rules = @import("rules.zig");
-const idna = @import("../base/idna.zig");
 const web_url = @import("../base/web_url.zig");
 const Allocator = std.mem.Allocator;
 
@@ -156,9 +155,8 @@ pub fn check(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error!
     const parsed = try web_url.parse(a, url);
     if (parsed) |p| {
         const host = normalizeHost(p.host);
-        const path = try normalizePath(a, p.path);
-        if (try matchRules(a, s, host, path)) |d| return d;
-        if (isPreapprovedHost(host, path)) return .{ .allow = .{} };
+        if (try matchRules(a, s, host, p.path)) |d| return d;
+        if (isPreapprovedHost(host, p.path)) return .{ .allow = .{} };
     }
     const suggestion_rule = if (parsed) |p|
         try std.fmt.allocPrint(a, "WebFetch({s})", .{normalizeHost(p.host)})
@@ -178,11 +176,10 @@ pub fn denied(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error
     if (url.len == 0) return .{ .kind = .other, .message = "No URL was provided, so it cannot be checked." };
     const p = try web_url.parse(a, url) orelse return null;
     const host = normalizeHost(p.host);
-    const path = try normalizePath(a, p.path);
     for (s.list(.deny)) |r| {
         const content = r.content orelse continue;
         if (!rules.toolMatches(r.tool, "WebFetch")) continue;
-        if (try ruleContentMatches(a, content, host, path)) {
+        if (try ruleContentMatches(a, content, host, p.path)) {
             return .{
                 .kind = .rule,
                 .message = try std.fmt.allocPrint(a, "Permission to use WebFetch has been denied by rule {s}.", .{r.text}),
@@ -195,39 +192,6 @@ pub fn denied(a: Allocator, s: *const Snapshot, url: []const u8) Allocator.Error
 
 fn normalizeHost(host: []const u8) []const u8 {
     return std.mem.trimEnd(u8, host, ".");
-}
-
-/// Resolves `.` and `..` segments (including `%2e` / `%2E` and backslashes) so
-/// path traversal cannot bypass preapproved path prefixes or path deny rules.
-fn normalizePath(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    if (raw.len == 0) return "/";
-    var parts: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitAny(u8, std.mem.trimStart(u8, raw, "/"), "/\\");
-    while (it.next()) |seg| {
-        const dots = dotCount(seg);
-        if (dots == 2) {
-            _ = parts.pop();
-        } else if (dots == 0) {
-            try parts.append(a, seg);
-        } else if (it.peek() == null) {
-            try parts.append(a, "");
-        }
-    }
-    if (parts.items.len == 0) return "/";
-    return std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", parts.items)});
-}
-
-fn dotCount(name: []const u8) usize {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < name.len) : (n += 1) {
-        if (name[i] == '.') {
-            i += 1;
-        } else if (std.ascii.startsWithIgnoreCase(name[i..], "%2e")) {
-            i += 3;
-        } else return 0;
-    }
-    return if (n <= 2) n else 0;
 }
 
 fn matchRules(a: Allocator, s: *const Snapshot, host: []const u8, path: []const u8) Allocator.Error!?c.Decision {
@@ -258,13 +222,13 @@ fn matchRules(a: Allocator, s: *const Snapshot, host: []const u8, path: []const 
 
 fn normalizeRuleHost(a: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
     if (raw.len == 0) return null;
-    if (raw[0] == '[') return std.mem.trimEnd(u8, raw, ".");
-    const ascii = try idna.toAscii(a, raw) orelse return null;
-    return normalizeHost(ascii);
+    const host = try web_url.parseHost(a, raw) orelse return null;
+    return normalizeHost(host);
 }
 
 /// Matches QC's `host` and `host/path` forms as well as `domain:host`.
-/// Rule hosts are normalized via IDNA so Unicode rules match normalized URLs.
+/// Rule hosts are normalized via WHATWG host parsing (IDNA, IPv4, IPv6) so
+/// rules match normalized URLs consistently.
 pub fn ruleContentMatches(a: Allocator, content: []const u8, host: []const u8, path: []const u8) Allocator.Error!bool {
     if (std.ascii.startsWithIgnoreCase(content, "domain:")) {
         const dom = std.mem.trim(u8, content["domain:".len..], " \t");
@@ -275,8 +239,7 @@ pub fn ruleContentMatches(a: Allocator, content: []const u8, host: []const u8, p
         if (path.len <= 1) return false;
         const rule_host = try normalizeRuleHost(a, content[0..slash]) orelse return false;
         if (!std.ascii.eqlIgnoreCase(rule_host, host)) return false;
-        const encoded_rule_path = try web_url.percentEncodePath(a, content[slash..]);
-        const norm_rule_path = try normalizePath(a, encoded_rule_path);
+        const norm_rule_path = try web_url.normalizePath(a, content[slash..]);
         return std.mem.eql(u8, norm_rule_path, path);
     }
     const rule_host = try normalizeRuleHost(a, content) orelse return false;
@@ -395,4 +358,63 @@ test "permission web_fetch: precedence and suggestions" {
     const homo = try check(a, s, "https://nod\u{0435}js.org/");
     try testing.expect(homo == .ask);
     try testing.expectEqualStrings("WebFetch(xn--nodjs-1we.org)", homo.ask.suggestions[0].add_rules.rules[0]);
+}
+
+test "permission web_fetch: canonical IP deny, RTL hosts, double-slash paths, and normalized URLs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const s = try Snapshot.create(testing.allocator, .{ .home = "/h", .data_root = "/d", .config_dir_name = ".qoder" });
+    defer s.release();
+    s.allow = try s.arena.allocator().dupe(rules.Rule, &.{
+        try rules.parse(s.arena.allocator(), "WebFetch"),
+    });
+    s.deny = try s.arena.allocator().dupe(rules.Rule, &.{
+        try rules.parse(s.arena.allocator(), "WebFetch(8.8.8.8)"),
+        try rules.parse(s.arena.allocator(), "WebFetch([2001:0db8:0000:0000::1])"),
+        try rules.parse(s.arena.allocator(), "WebFetch(ישראל.com)"),
+        try rules.parse(s.arena.allocator(), "WebFetch(docs.python.org)"),
+    });
+
+    // Item 1: non-canonical IPv4 and IPv6 spellings match canonical deny rules.
+    for ([_][]const u8{
+        "https://8.8.8.8/",
+        "https://0x8.0x8.0x8.0x8/",
+        "https://8.8.2056/",
+        "https://010.010.010.010/",
+        "https://8.8.8.8./",
+        "https://134744072/",
+        "https://\u{FF18}.\u{FF18}.\u{FF18}.\u{FF18}/",
+        "https://\u{FF10}\u{FF58}\u{FF18}.\u{FF18}.\u{FF18}.\u{FF18}/",
+        "https://[2001:db8::1]/",
+        "https://[2001:0db8:0000:0000:0000:0000:0000:0001]/",
+    }) |u| {
+        try testing.expect((try check(a, s, u)) == .deny);
+        try testing.expect((try denied(a, s, u)) != null);
+    }
+
+    // Item 2: RTL rules match both Unicode and punycode URLs.
+    try testing.expect((try check(a, s, "https://ישראל.com/")) == .deny);
+    try testing.expect((try check(a, s, "https://xn--4dbrk0ce.com/")) == .deny);
+
+    // Item 4: WHATWG normalized forms hit the same deny rules.
+    for ([_][]const u8{
+        "https:docs.python.org/",
+        "https:\\\\docs.python.org\\a",
+        "https://docs.\tpython.org/",
+    }) |u| {
+        try testing.expect((try check(a, s, u)) == .deny);
+        try testing.expect((try denied(a, s, u)) != null);
+    }
+
+    // Item 3: double leading slash must NOT match preapproved github.com/QwenLM.
+    const clean = try Snapshot.create(testing.allocator, .{ .home = "/h", .data_root = "/d", .config_dir_name = ".qoder" });
+    defer clean.release();
+    try testing.expect((try check(a, clean, "https://github.com/QwenLM/x")) == .allow);
+    try testing.expect((try check(a, clean, "https://github.com//QwenLM/x")) == .ask);
+    try testing.expect((try check(a, clean, "https://github.com//a/../QwenLM/x")) == .ask);
+    try testing.expect((try check(a, clean, "https:docs.python.org/")) == .allow);
+    try testing.expect((try check(a, clean, "https:\\\\docs.python.org\\a")) == .allow);
+    try testing.expect((try check(a, clean, "https://docs.\tpython.org/3/")) == .allow);
 }

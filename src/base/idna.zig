@@ -81,8 +81,25 @@ pub fn toAscii(a: Allocator, host: []const u8) Allocator.Error!?[]const u8 {
     if (normalized.len == 0) return null;
 
     // Step 3 & 4: Split on '.' and validate/convert each label.
+    // Decoded labels are kept briefly when needed so RFC 5893 CheckBidi can
+    // validate every label across a Bidi domain (including plain ASCII and
+    // decoded `xn--` labels).
+    const DecodedLabel = union(enum) {
+        ascii: []const u8,
+        owned_cps: []u21,
+    };
+    var labels: std.ArrayList(DecodedLabel) = .empty;
+    defer {
+        for (labels.items) |lbl| switch (lbl) {
+            .owned_cps => |cps| a.free(cps),
+            .ascii => {},
+        };
+        labels.deinit(a);
+    }
+
+    var is_bidi = false;
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
+    defer out.deinit(a);
     var first = true;
     var it = std.mem.splitScalar(u8, normalized, '.');
     while (it.next()) |label| {
@@ -93,21 +110,52 @@ pub fn toAscii(a: Allocator, host: []const u8) Allocator.Error!?[]const u8 {
         if (nfc.isAscii(label)) {
             for (label) |b| if (isForbiddenAscii(b)) return null;
             if (std.mem.startsWith(u8, label, "xn--")) {
-                if (!try validateAceLabel(a, label)) return null;
+                const cps = try decodeAndValidateAceLabel(a, label) orelse return null;
+                errdefer a.free(cps);
+                if (!validateLabelContext(cps)) {
+                    a.free(cps);
+                    return null;
+                }
+                if (hasBidiTrigger(cps)) is_bidi = true;
+                try labels.append(a, .{ .owned_cps = cps });
+            } else {
+                try labels.append(a, .{ .ascii = label });
             }
             try out.appendSlice(a, label);
         } else {
             if (std.mem.startsWith(u8, label, "xn--")) return null;
             const cps = try decodeUtf8Codepoints(a, label) orelse return null;
-            defer a.free(cps);
-            for (cps) |cp| if (cp < 0x80 and isForbiddenAscii(@intCast(cp))) return null;
-            const encoded = try punycodeEncode(a, cps) orelse return null;
+            errdefer a.free(cps);
+            for (cps) |cp| if (cp < 0x80 and isForbiddenAscii(@intCast(cp))) {
+                a.free(cps);
+                return null;
+            };
+            if (!validateLabelContext(cps)) {
+                a.free(cps);
+                return null;
+            }
+            if (hasBidiTrigger(cps)) is_bidi = true;
+            const encoded = try punycodeEncode(a, cps) orelse {
+                a.free(cps);
+                return null;
+            };
             defer a.free(encoded);
+            try labels.append(a, .{ .owned_cps = cps });
             try out.appendSlice(a, "xn--");
             try out.appendSlice(a, encoded);
         }
     }
     if (out.items.len == 0) return null;
+
+    if (is_bidi) {
+        for (labels.items) |lbl| {
+            const ok = switch (lbl) {
+                .ascii => |s| checkBidiAscii(s),
+                .owned_cps => |cps| checkBidiCps(cps),
+            };
+            if (!ok) return null;
+        }
+    }
     return try out.toOwnedSlice(a);
 }
 
@@ -121,11 +169,12 @@ fn hasAcePrefix(s: []const u8) bool {
 
 /// Validates an existing `xn--` label by decoding it, ensuring every code point
 /// is already UTS #46 canonical/NFC and valid, and confirming it round-trips.
-fn validateAceLabel(a: Allocator, label: []const u8) Allocator.Error!bool {
+/// Returns the owned decoded code points on success.
+fn decodeAndValidateAceLabel(a: Allocator, label: []const u8) Allocator.Error!?[]u21 {
     const body = label[4..];
-    if (body.len == 0) return false;
-    const cps = try punycodeDecode(a, body) orelse return false;
-    defer a.free(cps);
+    if (body.len == 0) return null;
+    const cps = try punycodeDecode(a, body) orelse return null;
+    errdefer a.free(cps);
 
     var has_non_ascii = false;
     var utf8: std.ArrayList(u8) = .empty;
@@ -133,23 +182,138 @@ fn validateAceLabel(a: Allocator, label: []const u8) Allocator.Error!bool {
     for (cps) |cp| {
         if (cp < 0x80) {
             const b: u8 = @intCast(cp);
-            if (b == '.' or isForbiddenAscii(b) or (b >= 'A' and b <= 'Z')) return false;
+            if (b == '.' or isForbiddenAscii(b) or (b >= 'A' and b <= 'Z')) {
+                a.free(cps);
+                return null;
+            }
         } else {
             has_non_ascii = true;
-            if (isDisallowed(cp) or isIgnored(cp) or mapSingle(cp) != null or mapMulti(cp) != null) return false;
+            if (isDisallowed(cp) or isIgnored(cp) or mapSingle(cp) != null or mapMulti(cp) != null) {
+                a.free(cps);
+                return null;
+            }
         }
         try appendUtf8(a, &utf8, cp);
     }
-    if (!has_non_ascii) return false;
+    if (!has_non_ascii) {
+        a.free(cps);
+        return null;
+    }
 
     const norm = try nfc.normalize(a, utf8.items);
     defer if (norm.ptr != utf8.items.ptr) a.free(norm);
-    if (!std.mem.eql(u8, norm, utf8.items)) return false;
-    if (std.mem.startsWith(u8, norm, "xn--")) return false;
+    if (!std.mem.eql(u8, norm, utf8.items) or std.mem.startsWith(u8, norm, "xn--")) {
+        a.free(cps);
+        return null;
+    }
 
-    const reencoded = try punycodeEncode(a, cps) orelse return false;
+    const reencoded = try punycodeEncode(a, cps) orelse {
+        a.free(cps);
+        return null;
+    };
     defer a.free(reencoded);
-    return std.mem.eql(u8, reencoded, body);
+    if (!std.mem.eql(u8, reencoded, body)) {
+        a.free(cps);
+        return null;
+    }
+    return cps;
+}
+
+/// UTS #46 Validity Criterion #6 (no leading combining mark) and RFC 5892
+/// CheckJoiners (CONTEXTJ rules for U+200C ZWNJ and U+200D ZWJ).
+fn validateLabelContext(cps: []const u21) bool {
+    if (cps.len == 0) return true;
+    if (isMark(cps[0])) return false;
+
+    for (cps, 0..) |cp, idx| {
+        if (cp == 0x200C) {
+            // RFC 5892 A.1: preceded by Virama, OR `(L|D) T* ZWNJ T* (R|D)`.
+            if (idx > 0 and isVirama(cps[idx - 1])) continue;
+            var left = idx;
+            var ok_left = false;
+            while (left > 0) {
+                left -= 1;
+                const jt = joinType(cps[left]);
+                if (jt == .T) continue;
+                ok_left = (jt == .L or jt == .D);
+                break;
+            }
+            if (!ok_left) return false;
+            var right = idx + 1;
+            var ok_right = false;
+            while (right < cps.len) : (right += 1) {
+                const jt = joinType(cps[right]);
+                if (jt == .T) continue;
+                ok_right = (jt == .R or jt == .D);
+                break;
+            }
+            if (!ok_right) return false;
+        } else if (cp == 0x200D) {
+            // RFC 5892 A.2: must be immediately preceded by a Virama.
+            if (idx == 0 or !isVirama(cps[idx - 1])) return false;
+        }
+    }
+    return true;
+}
+
+fn hasBidiTrigger(cps: []const u21) bool {
+    for (cps) |cp| {
+        const cls = bidiClass(cp);
+        if (cls == .r_al or cls == .an) return true;
+    }
+    return false;
+}
+
+/// RFC 5893 Bidi Rule for a decoded Unicode label in a Bidi domain.
+fn checkBidiCps(cps: []const u21) bool {
+    if (cps.len == 0) return true;
+    const first = bidiClass(cps[0]);
+    if (first == .r_al) {
+        var has_en = false;
+        var has_an = false;
+        var last_non_nsm: data.BidiClass = .r_al;
+        for (cps) |cp| {
+            const cls = bidiClass(cp);
+            switch (cls) {
+                .r_al => last_non_nsm = .r_al,
+                .an => {
+                    has_an = true;
+                    last_non_nsm = .an;
+                },
+                .en => {
+                    has_en = true;
+                    last_non_nsm = .en;
+                },
+                .other => last_non_nsm = .other,
+                .nsm => {},
+                .l, .forbidden => return false,
+            }
+        }
+        if (has_en and has_an) return false;
+        return last_non_nsm == .r_al or last_non_nsm == .en or last_non_nsm == .an;
+    } else if (first == .l) {
+        var last_non_nsm: data.BidiClass = .l;
+        for (cps) |cp| {
+            const cls = bidiClass(cp);
+            switch (cls) {
+                .l => last_non_nsm = .l,
+                .en => last_non_nsm = .en,
+                .other => last_non_nsm = .other,
+                .nsm => {},
+                .r_al, .an, .forbidden => return false,
+            }
+        }
+        return last_non_nsm == .l or last_non_nsm == .en;
+    }
+    return false;
+}
+
+/// RFC 5893 Bidi Rule for an ASCII-only label in a Bidi domain.
+fn checkBidiAscii(s: []const u8) bool {
+    if (s.len == 0) return true;
+    if (asciiBidiClass(s[0]) != .l) return false;
+    const last = asciiBidiClass(s[s.len - 1]);
+    return last == .l or last == .en;
 }
 
 fn decodeUtf8Codepoints(a: Allocator, s: []const u8) Allocator.Error!?[]u21 {
@@ -198,6 +362,58 @@ fn isDisallowed(cp: u21) bool {
 
 fn isIgnored(cp: u21) bool {
     return inRanges(&data.ignored_ranges, cp);
+}
+
+fn isMark(cp: u21) bool {
+    return inRanges(&data.mark_ranges, cp);
+}
+
+fn isVirama(cp: u21) bool {
+    return inRanges(&data.virama_ranges, cp);
+}
+
+fn joinType(cp: u21) data.JoinType {
+    if (cp < 0x80) return .U;
+    const key: u24 = cp;
+    var lo: usize = 0;
+    var hi: usize = data.joining_ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = data.joining_ranges[mid];
+        if (key < r.start) {
+            hi = mid;
+        } else if (key > r.end) {
+            lo = mid + 1;
+        } else {
+            return r.kind;
+        }
+    }
+    return .U;
+}
+
+fn asciiBidiClass(b: u8) data.BidiClass {
+    if ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')) return .l;
+    if (b >= '0' and b <= '9') return .en;
+    return .other;
+}
+
+fn bidiClass(cp: u21) data.BidiClass {
+    if (cp < 0x80) return asciiBidiClass(@intCast(cp));
+    const key: u24 = cp;
+    var lo: usize = 0;
+    var hi: usize = data.bidi_ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const r = data.bidi_ranges[mid];
+        if (key < r.start) {
+            hi = mid;
+        } else if (key > r.end) {
+            lo = mid + 1;
+        } else {
+            return r.class;
+        }
+    }
+    return .l;
 }
 
 fn mapSingle(cp: u21) ?u21 {
@@ -432,4 +648,51 @@ test "idna: punycode and UTS #46 normalization" {
     const owned_ace = (try toAscii(gpa, "XN--BCHER-KVA.EXAMPLE")).?;
     defer gpa.free(owned_ace);
     try testing.expectEqualStrings("xn--bcher-kva.example", owned_ace);
+}
+
+test "idna: RTL scripts, joiners, Bidi rules, and leading combining marks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "ישראל.com", "xn--4dbrk0ce.com" },
+        .{ "xn--4dbrk0ce.com", "xn--4dbrk0ce.com" },
+        .{ "مثال.إختبار", "xn--mgbh0fb.xn--kgbechtv" },
+        .{ "xn--mgbh0fb.xn--kgbechtv", "xn--mgbh0fb.xn--kgbechtv" },
+        .{ "ب\u{200C}ب.com", "xn--ngba799q.com" },
+        .{ "\u{0D9A}\u{0DCA}\u{200D}\u{0DBB}.com", "xn--3zc0eybz95j.com" },
+        .{ "\u{0915}\u{094D}\u{200C}\u{0915}.com", "xn--11ba1ow90g.com" },
+        .{ "\u{0915}\u{094D}\u{200D}\u{0915}.com", "xn--11ba1o090g.com" },
+        .{ "a1.ישראל", "a1.xn--4dbrk0ce" },
+        .{ "א1.com", "xn--1-zhc.com" },
+        .{ "ب\u{0660}.com", "xn--ngb6i.com" },
+        .{ "ب\u{06F0}.com", "xn--ngb41b.com" },
+    }) |tc| {
+        const got = (try toAscii(a, tc[0])) orelse return error.TestUnexpectedNull;
+        try testing.expectEqualStrings(tc[1], got);
+    }
+
+    // Invalid Bidi, invalid joiners, and leading combining marks must stay rejected.
+    for ([_][]const u8{
+        "aישראל.com",
+        "ישראלa.com",
+        "1ישראל.com",
+        "1a.ישראל",
+        "xn--4dbrk0ce.1a",
+        "xn--a-zhc.com",
+        "ب\u{0660}\u{06F0}.com",
+        "-א.com",
+        "א-.com",
+        "a\u{200C}b.com",
+        "a\u{200D}b.com",
+        "docs\u{200C}.python.org",
+        "docs\u{200D}.python.org",
+        "\u{0627}\u{200C}\u{0628}.com", // Right-joining Alef cannot precede ZWNJ
+        "\u{0301}a.com",
+        "a.\u{0301}b.com",
+    }) |bad| {
+        try testing.expect((try toAscii(a, bad)) == null);
+    }
 }

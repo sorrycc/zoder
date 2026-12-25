@@ -15,6 +15,7 @@ Requires Zig 0.17.1 on macOS or Linux.
 | `zig build rg-diff` | Comparison of Grep and Glob with ripgrep; needs bun |
 | `zig build shell-diff` | Comparison of the command parser with the one in qodercli; needs bun and qodercli |
 | `zig build schema-diff` | Comparison of the JSON Schema validator with qodercli's Ajv validator; needs bun and qodercli |
+| `zig build url-diff` | Comparison of URL and IDNA parsing with WHATWG `new URL`; needs bun |
 | `zig build crash` | Kills sessions at random moments and resumes them; needs bun |
 | `zig build control` | Tests of the control protocol; needs python3 |
 | `zig build protocol` | Tests against fake MCP and OAuth servers; needs python3 |

@@ -1039,14 +1039,19 @@ test "web_fetch: fake-IP literals, non-public DNS names, DNS error hints, and re
             "https://198.19.255.254/",
             "https://198.18.1/",
             "https://0306.022.0.1/",
+            "https://0xc6.0x12.0.1/",
+            "https://198.1179649/",
             "https://198.18.0.1./",
-            "https://[::ffff:198.18.0.1]/",
         }) |u| {
             const res = try strict.call(u, "read", &never);
             try testing.expect(res.is_error);
             try testing.expect(std.mem.find(u8, res.content.string, "Access to reserved or non-public address is blocked") != null);
             try testing.expect(std.mem.find(u8, res.content.string, "DNS for") == null);
         }
+        // IPv4-mapped IPv6 canonicalizes to [::ffff:c612:1] (no dots) and is refused before DNS/proxy.
+        const v6_res = try strict.call("https://[::ffff:198.18.0.1]/", "read", &never);
+        try testing.expect(v6_res.is_error);
+        try testing.expect(std.mem.find(u8, v6_res.content.string, "Invalid URL") != null);
         try testing.expectEqual(@as(usize, 0), dns.calls);
     }
 
@@ -1085,23 +1090,48 @@ test "web_fetch: fake-IP literals, non-public DNS names, DNS error hints, and re
         const a = h.arena.allocator();
         const never: c.Cancel = .{};
 
+        const HopDns = struct {
+            hop_ip: []const u8,
+            calls: usize = 0,
+
+            fn resolver(self: *@This()) net_guard.Resolver {
+                return .{ .ctx = self, .func = lookupFn };
+            }
+
+            fn lookupFn(ctx: ?*anyopaque, _: Io, alloc: Allocator, host: []const u8, port: u16) Allocator.Error![]const Io.net.IpAddress {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                self.calls += 1;
+                const ip = if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else self.hop_ip;
+                const out = try alloc.alloc(Io.net.IpAddress, 1);
+                out[0] = Io.net.IpAddress.parse(ip, port) catch unreachable;
+                return out;
+            }
+        };
+
         var srv: fetch.TestServer = try .init(h.threaded.io(), &.{});
         defer srv.deinit();
-        const redirect_reply = try std.fmt.allocPrint(a, "HTTP/1.1 302 Found\r\nLocation: http://www.127.0.0.1:{d}/next\r\nContent-Length: 0\r\n\r\n", .{srv.port()});
-        srv.replies = &.{ redirect_reply, redirect_reply, redirect_reply };
+        const redirect_reply = try std.fmt.allocPrint(a, "HTTP/1.1 302 Found\r\nLocation: http://www.localhost:{d}/next\r\nContent-Length: 0\r\n\r\n", .{srv.port()});
+        const bad_redirect_reply = try std.fmt.allocPrint(a, "HTTP/1.1 302 Found\r\nLocation: http://www.127.0.0.1:{d}/next\r\nContent-Length: 0\r\n\r\n", .{srv.port()});
+        srv.replies = &.{ redirect_reply, redirect_reply, redirect_reply, bad_redirect_reply };
         try srv.start();
 
         for ([_][]const u8{ "10.0.0.1", "198.18.0.5", "::ffff:198.18.0.1" }) |hop_ip| {
-            var dns: FakeWebFetchDns = .{ .ips = &.{hop_ip} };
+            var dns: HopDns = .{ .hop_ip = hop_ip };
             h.wf.resolver = dns.resolver();
-            const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-{s}", .{ srv.port(), hop_ip });
+            const url = try std.fmt.allocPrint(a, "http://localhost:{d}/redir-{s}", .{ srv.port(), hop_ip });
             const res = try h.call(url, "read", &never);
             try testing.expect(res.is_error);
-            try testing.expectEqual(@as(usize, 1), dns.calls);
-            try testing.expect(std.mem.find(u8, res.content.string, "www.127.0.0.1") != null);
+            try testing.expectEqual(@as(usize, 2), dns.calls);
+            try testing.expect(std.mem.find(u8, res.content.string, "www.localhost") != null);
             try testing.expect(std.mem.find(u8, res.content.string, hop_ip) != null);
             try testing.expect(std.mem.find(u8, res.content.string, "HTTPS_PROXY") != null);
         }
+
+        // Redirect target ending in a number (`www.127.0.0.1`) is rejected as an invalid URL.
+        const bad_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-bad", .{srv.port()});
+        const bad_res = try h.call(bad_url, "read", &never);
+        try testing.expect(bad_res.is_error);
+        try testing.expect(std.mem.find(u8, bad_res.content.string, "Redirect target URL is not valid") != null);
     }
 }
 
@@ -1224,4 +1254,22 @@ test "web_fetch: URL normalization, look-alike blocking, 303 redirects, and Retr
         try testing.expect(!r5.is_error);
         try testing.expect(std.mem.find(u8, r5.content.string, "http://10.0.0.1/secret") != null);
     }
+}
+
+test "web_fetch: canonical IPv4, RTL IDN, and WHATWG slashes/tabs in upgrade and redirects" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqualStrings("https://8.8.8.8/", (try validateAndUpgradeUrl(a, "http://0x8.0x8.0x8.0x8/", false)).?);
+    try testing.expectEqualStrings("https://8.8.8.8/", (try validateAndUpgradeUrl(a, "https://8.8.2056/", false)).?);
+    try testing.expectEqualStrings("https://8.8.8.8/", (try validateAndUpgradeUrl(a, "https://010.010.010.010/", false)).?);
+    try testing.expectEqualStrings("https://8.8.8.8/", (try validateAndUpgradeUrl(a, "https://8.8.8.8./", false)).?);
+    try testing.expectEqualStrings("https://xn--4dbrk0ce.com/", (try validateAndUpgradeUrl(a, "https://ישראל.com/", false)).?);
+    try testing.expectEqualStrings("https://docs.python.org/", (try validateAndUpgradeUrl(a, "https:docs.python.org/", false)).?);
+    try testing.expectEqualStrings("https://docs.python.org/a", (try validateAndUpgradeUrl(a, "https:\\\\docs.python.org\\a", false)).?);
+    try testing.expectEqualStrings("https://docs.python.org/3/", (try validateAndUpgradeUrl(a, "https://docs.\tpython.org/3/", false)).?);
+    try testing.expect((try validateAndUpgradeUrl(a, "https://1.2.3.256/", false)) == null);
+    try testing.expect((try validateAndUpgradeUrl(a, "https://foo.1/", false)) == null);
+    try testing.expect(try isSameOriginRedirect(a, "https://8.8.8.8/a", "https://0x8.0x8.0x8.0x8/b"));
 }

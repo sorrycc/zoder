@@ -21,7 +21,9 @@ pub fn main(init: std.process.Init) !void {
         in.interface.toss(1);
         const request = try json.parse(a, line.written());
         const start = q.util.monoMs(init.io);
-        var answer = if (json.get(request, "schema_op") != null)
+        var answer = if (json.get(request, "url_op") != null)
+            try checkUrl(a, request)
+        else if (json.get(request, "schema_op") != null)
             try checkSchema(a, request)
         else if (json.get(request, "command")) |c|
             try shell(a, c.string)
@@ -92,4 +94,29 @@ fn checkSchema(a: Allocator, r: json.Value) !json.Value {
     var val = try json.clone(a, json.get(r, "value") orelse .null);
     const err = try q.schema.validateWithMode(a, schema, &val, mode);
     return json.object(a, .{ .ok = err == null, .@"error" = err, .value = val });
+}
+
+fn checkUrl(a: Allocator, r: json.Value) !json.Value {
+    const op = json.str(r, "url_op");
+    if (std.mem.eql(u8, op, "resolve")) {
+        const resolved = try q.web_url.resolve(a, json.str(r, "base"), json.str(r, "location"));
+        return json.object(a, .{ .ok = resolved != null, .href = resolved });
+    }
+    return switch (try q.web_url.parseDetailed(a, json.str(r, "url"))) {
+        .ok => |p| json.object(a, .{
+            .kind = "ok",
+            .scheme = p.scheme,
+            .host = p.host,
+            .port = p.port,
+            .explicit_port = p.explicit_port,
+            .path = p.path,
+            .query = p.query,
+            .href = try p.format(a),
+        }),
+        .unsupported_scheme => |scheme| json.object(a, .{
+            .kind = "unsupported_scheme",
+            .scheme = scheme,
+        }),
+        .invalid => json.object(a, .{ .kind = "invalid" }),
+    };
 }
