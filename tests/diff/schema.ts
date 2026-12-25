@@ -364,7 +364,10 @@ const cases: Case[] = [
   { name: 'meta-invalid-anyOf-empty', op: 'validate_schema', schema: { anyOf: [] } },
   { name: 'meta-invalid-items-array-2020', op: 'validate_schema', schema: { $schema: DRAFT_2020, items: [{ type: 'string' }] } },
   { name: 'meta-invalid-prefixItems-2020', op: 'validate_schema', schema: { $schema: DRAFT_2020, prefixItems: 'bad' } },
+  { name: 'meta-invalid-items-empty-07', op: 'validate_schema', schema: { items: [] } },
   { name: 'meta-valid-unknown-schema', op: 'validate_schema', schema: { $schema: 'https://json-schema.org/draft/2030-99/schema', type: 'bad' } },
+  { name: 'unused-broken-ref-in-defs', op: 'validate', schema: { $defs: { unused: { $ref: '#/$defs/missing' } }, type: 'object', required: ['x'] }, value: {} },
+  { name: 'coerce-large-scientific-int', op: 'validate', mode: 'coerce', checkCoerced: true, schema: { type: 'object', properties: { n: { type: 'integer' } } }, value: { n: '1e16' } },
 ];
 
 function runQc(tc: Case): { ok: boolean; error: string | null; value?: unknown } {

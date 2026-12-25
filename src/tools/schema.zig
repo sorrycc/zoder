@@ -12,7 +12,6 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 const c = @import("../runtime/contracts.zig");
-const Engine = @import("../workflow/engine.zig");
 const formats = @import("schema_formats.zig");
 
 const Allocator = std.mem.Allocator;
@@ -187,7 +186,7 @@ pub fn validateAgentSchema(arena: Allocator, schema: Value) Allocator.Error!?[]c
     if (root_props != .object) {
         return "schema root must declare a properties object";
     }
-    return checkAgentSchemaNode(arena, schema, schema, draft, "schema", 0);
+    return checkAgentSchemaNode(arena, schema, schema, draft, null, "schema", 0);
 }
 
 /// Extracts top-level `required` property names from a JSON schema.
@@ -338,7 +337,7 @@ fn hasLenientCompileError(ctx: *Context, schema: Value, depth: usize) Allocator.
         }
     };
 
-    const map_keys = [_][]const u8{ "properties", "$defs", "definitions", "dependentSchemas" };
+    const map_keys = [_][]const u8{ "properties", "dependentSchemas" };
     for (map_keys) |mk| {
         if (json.get(schema, mk)) |m| if (m == .object) {
             for (m.object.values()) |sub| {
@@ -439,6 +438,7 @@ fn check(
         try ctx.ref_stack.append(a, .{ .ref = ref_str, .value_ptr = v });
         defer _ = ctx.ref_stack.pop();
         if (try check(ctx, target, v, path, segs, depth + 1)) |issue| return issue;
+        if (ctx.lenient_skip) return null;
     };
 
     // 2. `type` (string or array of strings), plus AJV `nullable: true`
@@ -632,7 +632,10 @@ fn checkType(
     if (type_v == .string) {
         const want = type_v.string;
         if (want.len == 0) return null;
-        if (matchesType(want, v.*)) return null;
+        if (matchesType(want, v.*)) {
+            if (ctx.coerce) normalizeMatchedNumber(want, v);
+            return null;
+        }
         if (ctx.coerce and try coerce(a, want, v)) return null;
         return .{
             .keyword = .type,
@@ -645,7 +648,10 @@ fn checkType(
     if (type_v == .array) {
         // First check native match without coercion so e.g. `123` stays a number for `["string", "number"]`.
         for (type_v.array.items) |entry| {
-            if (entry == .string and matchesType(entry.string, v.*)) return null;
+            if (entry == .string and matchesType(entry.string, v.*)) {
+                if (ctx.coerce) normalizeMatchedNumber(entry.string, v);
+                return null;
+            }
         }
         if (ctx.coerce) {
             for (type_v.array.items) |entry| {
@@ -653,9 +659,9 @@ fn checkType(
             }
         }
         var expected: std.ArrayList(u8) = .empty;
-        for (type_v.array.items, 0..) |entry, i| {
+        for (type_v.array.items) |entry| {
             if (entry != .string) continue;
-            if (i > 0) try expected.append(a, ',');
+            if (expected.items.len > 0) try expected.append(a, ',');
             try expected.appendSlice(a, entry.string);
         }
         return .{
@@ -715,6 +721,7 @@ fn checkArray(
                 try segs.append(a, .{ .index = i });
                 defer _ = segs.pop();
                 if (try check(ctx, prefix_v.array.items[i], &v.array.items[i], try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), segs, depth + 1)) |p| return p;
+                if (ctx.lenient_skip) return null;
             }
         };
         if (json.get(schema, "items")) |items_v| {
@@ -740,6 +747,7 @@ fn checkArray(
                     try segs.append(a, .{ .index = i });
                     defer _ = segs.pop();
                     if (try check(ctx, items_v, &v.array.items[i], try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), segs, depth + 1)) |p| return p;
+                    if (ctx.lenient_skip) return null;
                 }
             }
         }
@@ -753,6 +761,7 @@ fn checkArray(
                     try segs.append(a, .{ .index = i });
                     defer _ = segs.pop();
                     if (try check(ctx, items_v.array.items[i], &v.array.items[i], try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), segs, depth + 1)) |p| return p;
+                    if (ctx.lenient_skip) return null;
                 }
                 if (len > tuple_len) {
                     if (json.get(schema, "additionalItems")) |add_v| {
@@ -767,6 +776,7 @@ fn checkArray(
                                 try segs.append(a, .{ .index = i });
                                 defer _ = segs.pop();
                                 if (try check(ctx, add_v, &v.array.items[i], try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), segs, depth + 1)) |p| return p;
+                                if (ctx.lenient_skip) return null;
                             }
                         }
                     }
@@ -776,6 +786,7 @@ fn checkArray(
                     try segs.append(a, .{ .index = i });
                     defer _ = segs.pop();
                     if (try check(ctx, items_v, x, try std.fmt.allocPrint(a, "{s}/{d}", .{ path, i }), segs, depth + 1)) |p| return p;
+                    if (ctx.lenient_skip) return null;
                 }
             }
         }
@@ -890,6 +901,7 @@ fn checkObject(
             if (properties != null and properties.?.object.get(key) != null) continue;
             if (pattern_props != null) {
                 const matched = try matchesAnyPatternProp(ctx, pattern_props.?, key, path, segs);
+                if (ctx.lenient_skip) return null;
                 if (matched.issue) |iss| return iss;
                 if (matched.matched) continue;
             }
@@ -1288,9 +1300,7 @@ fn validateSchemaNode(
                 if (try validateSchemaNode(arena, v, draft, sub_path, depth + 1)) |err| return err;
             } else {
                 if (v == .array) {
-                    for (v.array.items, 0..) |item, i| {
-                        if (try validateSchemaNode(arena, item, draft, try std.fmt.allocPrint(arena, "{s}/{d}", .{ sub_path, i }), depth + 1)) |err| return err;
-                    }
+                    if (try validateSchemaArrayKeyword(arena, v, draft, sub_path, depth + 1)) |err| return err;
                 } else {
                     if (try validateSchemaNode(arena, v, draft, sub_path, depth + 1)) |err| return err;
                 }
@@ -1385,6 +1395,7 @@ fn checkAgentSchemaNode(
     root: Value,
     node: Value,
     draft: Draft,
+    inherited_props: ?Value,
     path: []const u8,
     depth: usize,
 ) Allocator.Error!?[]const u8 {
@@ -1397,21 +1408,39 @@ fn checkAgentSchemaNode(
         }
     };
 
-    // Check `required ⊆ properties` wherever `required` is declared.
+    const own_props = if (json.get(node, "properties")) |p| (if (p == .object) p else null) else null;
+
+    // Check `required ⊆ properties` (combinator branches may reference enclosing object properties).
     if (json.get(node, "required")) |req_v| if (req_v == .array and req_v.array.items.len > 0) {
-        const props = if (json.get(node, "properties")) |p| (if (p == .object) p else null) else null;
         for (req_v.array.items) |entry| {
             if (entry != .string) continue;
-            if (props == null or props.?.object.get(entry.string) == null) {
+            const in_own = own_props != null and own_props.?.object.get(entry.string) != null;
+            const in_parent = inherited_props != null and inherited_props.?.object.get(entry.string) != null;
+            if (!in_own and !in_parent) {
                 return try std.fmt.allocPrint(arena, "{s}: required property '{s}' is not defined in properties", .{ path, entry.string });
             }
         }
     };
 
-    // Check unsatisfiable numeric / length / count bounds.
+    // Check unsatisfiable numeric / length / count bounds (inclusive and exclusive).
     if (json.get(node, "minimum")) |min_v| if (json.get(node, "maximum")) |max_v| {
         if (asNumber(min_v)) |lo| if (asNumber(max_v)) |hi| {
             if (lo > hi) return try std.fmt.allocPrint(arena, "{s}: minimum ({s}) cannot exceed maximum ({s})", .{ path, try json.stringify(arena, min_v), try json.stringify(arena, max_v) });
+        };
+    };
+    if (json.get(node, "exclusiveMinimum")) |min_v| if (json.get(node, "maximum")) |max_v| {
+        if (asNumber(min_v)) |lo| if (asNumber(max_v)) |hi| {
+            if (lo >= hi) return try std.fmt.allocPrint(arena, "{s}: exclusiveMinimum ({s}) must be less than maximum ({s})", .{ path, try json.stringify(arena, min_v), try json.stringify(arena, max_v) });
+        };
+    };
+    if (json.get(node, "minimum")) |min_v| if (json.get(node, "exclusiveMaximum")) |max_v| {
+        if (asNumber(min_v)) |lo| if (asNumber(max_v)) |hi| {
+            if (lo >= hi) return try std.fmt.allocPrint(arena, "{s}: minimum ({s}) must be less than exclusiveMaximum ({s})", .{ path, try json.stringify(arena, min_v), try json.stringify(arena, max_v) });
+        };
+    };
+    if (json.get(node, "exclusiveMinimum")) |min_v| if (json.get(node, "exclusiveMaximum")) |max_v| {
+        if (asNumber(min_v)) |lo| if (asNumber(max_v)) |hi| {
+            if (lo >= hi) return try std.fmt.allocPrint(arena, "{s}: exclusiveMinimum ({s}) must be less than exclusiveMaximum ({s})", .{ path, try json.stringify(arena, min_v), try json.stringify(arena, max_v) });
         };
     };
     if (json.get(node, "minLength")) |min_v| if (json.get(node, "maxLength")) |max_v| {
@@ -1433,39 +1462,69 @@ fn checkAgentSchemaNode(
         return try std.fmt.allocPrint(arena, "{s}: enum must not be empty", .{path});
     };
 
-    // Recurse into subschemas.
-    const map_keys = [_][]const u8{ "properties", "patternProperties", "$defs", "definitions", "dependentSchemas" };
-    for (map_keys) |mk| {
+    const same_obj_props = own_props orelse inherited_props;
+
+    // Recurse into child-value containers (reset `inherited_props`).
+    const child_map_keys = [_][]const u8{ "properties", "patternProperties", "$defs", "definitions" };
+    for (child_map_keys) |mk| {
         if (json.get(node, mk)) |m| if (m == .object) {
             const base = try appendPointer(arena, path, mk);
             for (m.object.keys(), m.object.values()) |pk, pv| {
-                if (try checkAgentSchemaNode(arena, root, pv, draft, try appendPointer(arena, base, pk), depth + 1)) |err| return err;
+                if (try checkAgentSchemaNode(arena, root, pv, draft, null, try appendPointer(arena, base, pk), depth + 1)) |err| return err;
             }
         };
     }
-    const arr_keys = [_][]const u8{ "allOf", "anyOf", "oneOf", "prefixItems" };
-    for (arr_keys) |ak| {
-        if (std.mem.eql(u8, ak, "prefixItems") and draft != .draft2020_12) continue;
+    if (json.get(node, "dependentSchemas")) |m| if (m == .object) {
+        const base = try appendPointer(arena, path, "dependentSchemas");
+        for (m.object.keys(), m.object.values()) |pk, pv| {
+            if (try checkAgentSchemaNode(arena, root, pv, draft, same_obj_props, try appendPointer(arena, base, pk), depth + 1)) |err| return err;
+        }
+    };
+    if (json.get(node, "dependencies")) |m| if (m == .object) {
+        const base = try appendPointer(arena, path, "dependencies");
+        for (m.object.keys(), m.object.values()) |pk, pv| {
+            if (pv == .object) {
+                if (try checkAgentSchemaNode(arena, root, pv, draft, same_obj_props, try appendPointer(arena, base, pk), depth + 1)) |err| return err;
+            }
+        }
+    };
+    // Combinators apply to the same instance, so they inherit the enclosing object's `properties`.
+    const combinator_arr_keys = [_][]const u8{ "allOf", "anyOf", "oneOf" };
+    for (combinator_arr_keys) |ak| {
         if (json.get(node, ak)) |arr| if (arr == .array) {
             const base = try appendPointer(arena, path, ak);
             for (arr.array.items, 0..) |sub, i| {
-                if (try checkAgentSchemaNode(arena, root, sub, draft, try std.fmt.allocPrint(arena, "{s}/{d}", .{ base, i }), depth + 1)) |err| return err;
+                if (try checkAgentSchemaNode(arena, root, sub, draft, same_obj_props, try std.fmt.allocPrint(arena, "{s}/{d}", .{ base, i }), depth + 1)) |err| return err;
             }
         };
     }
-    const single_keys = [_][]const u8{ "additionalProperties", "additionalItems", "not", "if", "then", "else", "propertyNames", "contains" };
-    for (single_keys) |sk| {
+    if (draft == .draft2020_12) {
+        if (json.get(node, "prefixItems")) |arr| if (arr == .array) {
+            const base = try appendPointer(arena, path, "prefixItems");
+            for (arr.array.items, 0..) |sub, i| {
+                if (try checkAgentSchemaNode(arena, root, sub, draft, null, try std.fmt.allocPrint(arena, "{s}/{d}", .{ base, i }), depth + 1)) |err| return err;
+            }
+        };
+    }
+    const same_obj_single_keys = [_][]const u8{ "not", "if", "then", "else" };
+    for (same_obj_single_keys) |sk| {
         if (json.get(node, sk)) |sub| {
-            if (try checkAgentSchemaNode(arena, root, sub, draft, try appendPointer(arena, path, sk), depth + 1)) |err| return err;
+            if (try checkAgentSchemaNode(arena, root, sub, draft, same_obj_props, try appendPointer(arena, path, sk), depth + 1)) |err| return err;
+        }
+    }
+    const child_single_keys = [_][]const u8{ "additionalProperties", "additionalItems", "propertyNames", "contains" };
+    for (child_single_keys) |sk| {
+        if (json.get(node, sk)) |sub| {
+            if (try checkAgentSchemaNode(arena, root, sub, draft, null, try appendPointer(arena, path, sk), depth + 1)) |err| return err;
         }
     }
     if (json.get(node, "items")) |items_v| {
         const base = try appendPointer(arena, path, "items");
         if (items_v == .object) {
-            if (try checkAgentSchemaNode(arena, root, items_v, draft, base, depth + 1)) |err| return err;
+            if (try checkAgentSchemaNode(arena, root, items_v, draft, null, base, depth + 1)) |err| return err;
         } else if (items_v == .array and draft == .draft07) {
             for (items_v.array.items, 0..) |sub, i| {
-                if (try checkAgentSchemaNode(arena, root, sub, draft, try std.fmt.allocPrint(arena, "{s}/{d}", .{ base, i }), depth + 1)) |err| return err;
+                if (try checkAgentSchemaNode(arena, root, sub, draft, null, try std.fmt.allocPrint(arena, "{s}/{d}", .{ base, i }), depth + 1)) |err| return err;
             }
         }
     }
@@ -1706,6 +1765,32 @@ fn matchesType(want: []const u8, v: Value) bool {
     };
 }
 
+/// Normalizes integral `.float` (such as `2.0`) and `.number_string` into `.integer`
+/// when coercing `integer`/`number`, preserving existing tool expectations (e.g. `grep.zig`).
+fn normalizeMatchedNumber(want: []const u8, v: *Value) void {
+    if (!std.mem.eql(u8, want, "integer") and !std.mem.eql(u8, want, "number")) return;
+    switch (v.*) {
+        .float => |f| {
+            if (std.math.isFinite(f) and f == @trunc(f) and @abs(f) < 9007199254740992.0) {
+                v.* = .{ .integer = @intFromFloat(f) };
+            }
+        },
+        .number_string => |s| {
+            if (std.fmt.parseInt(i64, s, 10)) |n| {
+                v.* = .{ .integer = n };
+            } else |_| if (std.fmt.parseFloat(f64, s)) |f| {
+                if (std.math.isFinite(f)) {
+                    v.* = if (f == @trunc(f) and @abs(f) < 9007199254740992.0)
+                        .{ .integer = @intFromFloat(f) }
+                    else
+                        .{ .float = f };
+                }
+            } else |_| {}
+        },
+        else => {},
+    }
+}
+
 /// Makes `v` a value of the JSON type `want` matching AJV's `coerceTypes: true`.
 fn coerce(a: Allocator, want: []const u8, v: *Value) Allocator.Error!bool {
     const Kind = enum { string, number, integer, boolean, array, object, null };
@@ -1730,11 +1815,20 @@ fn coerce(a: Allocator, want: []const u8, v: *Value) Allocator.Error!bool {
                 .null => .{ .integer = 0 },
                 else => return false,
             };
-            // 2.0 is an integer in JSON Schema.
-            if (parsed == .float and parsed.float == @trunc(parsed.float) and @abs(parsed.float) < 1e15) {
-                v.* = .{ .integer = @intFromFloat(parsed.float) };
+            // 2.0 is an integer in JSON Schema; large integral floats (>= 2^53) stay `.float` and still satisfy `integer`.
+            if (parsed == .float) {
+                if (!std.math.isFinite(parsed.float)) return false;
+                if (parsed.float == @trunc(parsed.float)) {
+                    if (@abs(parsed.float) < 9007199254740992.0) {
+                        v.* = .{ .integer = @intFromFloat(parsed.float) };
+                    } else {
+                        v.* = parsed;
+                    }
+                } else {
+                    if (kind == .integer) return false;
+                    v.* = parsed;
+                }
             } else {
-                if (kind == .integer and parsed == .float) return false;
                 v.* = parsed;
             }
         },
@@ -1951,6 +2045,38 @@ test "schema: extended keywords, combinators, refs, unicode, modes, and ReDoS" {
 
         const good_agent = try json.parse(a, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}");
         try std.testing.expect(try validateAgentSchema(a, good_agent) == null);
+
+        // Conditional combinator `then.required` referencing enclosing object's `properties` is valid.
+        const cond_agent = try json.parse(a,
+            \\{"type":"object","properties":{"kind":{"type":"string"},"x":{"type":"string"}},"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{"required":["x"]}}
+        );
+        try std.testing.expect(try validateAgentSchema(a, cond_agent) == null);
+
+        // Unsatisfiable exclusive bounds are rejected by validateAgentSchema.
+        const bad_excl = try json.parse(a, "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\",\"exclusiveMinimum\":5,\"maximum\":5}}}");
+        try std.testing.expect(try validateAgentSchema(a, bad_excl) != null);
+    }
+
+    // Integral float 2.0 normalizes to .integer in coerce mode, and large integral string "1e16" coerces to integer.
+    {
+        const s = try json.parse(a, "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"big\":{\"type\":\"integer\"}}}");
+        var v = try json.parse(a, "{\"n\":2.0,\"big\":\"1e16\"}");
+        try std.testing.expect(try validate(a, s, &v) == null);
+        try std.testing.expect(json.get(v, "n").? == .integer);
+        try std.testing.expectEqual(@as(i64, 2), json.get(v, "n").?.integer);
+    }
+
+    // Unused broken $ref in $defs does not disable validation of active properties.
+    {
+        const s = try json.parse(a, "{\"$defs\":{\"unused\":{\"$ref\":\"#/$defs/missing\"}},\"type\":\"object\",\"required\":[\"x\"]}");
+        var v = try json.parse(a, "{}");
+        try std.testing.expectEqualStrings("params must have required property 'x'", (try validate(a, s, &v)).?);
+    }
+
+    // Draft-07 empty tuple `items: []` is rejected by validateSchema.
+    {
+        const s = try json.parse(a, "{\"items\":[]}");
+        try std.testing.expect(try validateSchema(a, s) != null);
     }
 }
 

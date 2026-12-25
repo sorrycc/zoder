@@ -2283,7 +2283,8 @@ fn validateStructured(
     if (run.validate_value) |vv| {
         return vv.func(vv.ctx, arena, schema, structured.*);
     }
-    var val = structured.* orelse return "Value of params must be an object";
+    const orig = structured.* orelse return "Value of params must be an object";
+    var val = try json.clone(arena, orig);
     if (try schema_validator.validate(arena, schema, &val)) |err| return err;
     structured.* = val;
     return null;
