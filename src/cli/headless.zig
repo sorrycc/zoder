@@ -854,18 +854,12 @@ pub const Session = struct {
         const command = try commandOf(a, s.rt.io, s.o.skills, user);
         var started: ?Started = null;
         var started_mcp: ?StartedMcp = null;
-        var started_goal: ?struct { metadata: []const u8, prompt: []const u8, restore_plan: bool } = null;
+        var started_goal: ?struct { metadata: []const u8, prompt: []const u8 } = null;
         switch (command) {
-            .none, .unknown, .goal => {},
+            .none, .unknown => {},
             .rejected => |message| return s.reject(message, 500),
             .compact => |extra| return s.compactNow(a, extra),
-            .skill => |x| started = try s.expand(a, x.skill, x.args) orelse return,
-            .mcp_prompt => |x| started_mcp = try s.expandMcpPrompt(a, x.name, x.args) orelse return,
-        }
-        const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
-        if (said.stop or said.decision == .deny) return s.refuse(a, &said);
-        if (command == .goal) {
-            switch (try goal_command.execute(a, s.o.goal, command.goal)) {
+            .goal => |raw_args| switch (try goal_command.execute(a, s.o.goal, raw_args)) {
                 .direct => |res| {
                     if (res.is_error) {
                         s.finish(.{ .outcome = .err, .numeric_code = 500, .err = .{ .kind = .invalid_request, .message = res.text } });
@@ -875,16 +869,19 @@ pub const Session = struct {
                     return s.finish(.{ .outcome = .end_turn, .text = res.text });
                 },
                 .query => |q| {
-                    started_goal = .{ .metadata = q.metadata, .prompt = q.prompt, .restore_plan = q.restore_plan };
+                    started_goal = .{ .metadata = q.metadata, .prompt = q.prompt };
                     if (q.restore_plan and s.o.plan != null) {
-                        const mode = s.o.engine.effectiveMode(s.scope);
-                        if (mode != .dont_ask and mode != .bypass_permissions) {
+                        if (s.o.engine.effectiveMode(s.scope) != .dont_ask) {
                             s.o.engine.setMode(.plan) catch {};
                         }
                     }
                 },
-            }
+            },
+            .skill => |x| started = try s.expand(a, x.skill, x.args) orelse return,
+            .mcp_prompt => |x| started_mcp = try s.expandMcpPrompt(a, x.name, x.args) orelse return,
         }
+        const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
+        if (said.stop or said.decision == .deny) return s.refuse(a, &said);
         try s.record(firstText(user));
         if (s.o.args.replay_user_messages) {
             const content: json.Value = if (s.replay_string and user.len == 1 and user[0] == .text)

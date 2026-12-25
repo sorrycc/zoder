@@ -3697,6 +3697,18 @@ PY`;
     requests: 5,
   },
   {
+    name: 'cron-loop-multiline-skill',
+    args: streamIn,
+    stdin: user('invoke multiline loops'),
+    replies: [
+      use(['Skill', { skill: 'loop', args: 'Check these:\n- CI status\n- open PRs' }]),
+      use(['Skill', { skill: 'loop', args: 'Check:\n- deploy\n- logs every 10m' }]),
+      say('done'),
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
     name: 'cron-loop-plain-print-refused',
     differs: ['exit', 'opening', 'stdout', 'request'],
     args: ['-p', '/loop 5m check build'],
@@ -4796,6 +4808,24 @@ PY`;
     ],
     exit: 0,
     requests: 3,
+  },
+  {
+    name: 'goal-slash-user-prompt-submit-hook',
+    args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--session-id', sessionId],
+    settings: hooks({
+      UserPromptSubmit: [json({ decision: 'block', reason: 'prompt blocked' })],
+    }),
+    stdin:
+      user('/goal New blocked goal --turns 3') +
+      user('/goal pause') +
+      user('/goal status') +
+      user('/goal resume') +
+      user('/goal status') +
+      user('/goal clear') +
+      user('/goal status'),
+    replies: [],
+    exit: 0,
+    requests: 0,
   },
 
   // ---- e219ffcd0b parity coverage: output limit recovery, tool errors, headless control, bash env, hooks

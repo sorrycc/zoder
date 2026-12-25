@@ -135,16 +135,41 @@ pub fn render(
     return .{ .ok = try buildDynamicPrompt(a, parsed.prompt, monitor_timeout_ms, parsed.max_turns) };
 }
 
+const TokenSpan = struct {
+    start: usize,
+    end: usize,
+    idx: usize,
+};
+
+fn isAsciiSpace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+fn scanTokenSpans(a: Allocator, text: []const u8) Allocator.Error![]const TokenSpan {
+    var out: std.ArrayList(TokenSpan) = .empty;
+    var i: usize = 0;
+    var idx: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and isAsciiSpace(text[i])) : (i += 1) {}
+        if (i >= text.len) break;
+        const start = i;
+        while (i < text.len and !isAsciiSpace(text[i])) : (i += 1) {}
+        try out.append(a, .{ .start = start, .end = i, .idx = idx });
+        idx += 1;
+    }
+    return out.items;
+}
+
 pub fn parseArgs(a: Allocator, raw: []const u8) Allocator.Error!ParsedArgs {
-    var tokens: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
-    while (it.next()) |tok| try tokens.append(a, tok);
+    const tokens = try scanTokenSpans(a, raw);
 
     var max_turns: ?[]const u8 = null;
-    var kept: std.ArrayList([]const u8) = .empty;
+    var kept: std.ArrayList(TokenSpan) = .empty;
+    var removed_any = false;
     var i: usize = 0;
-    while (i < tokens.items.len) : (i += 1) {
-        const tok = tokens.items[i];
+    while (i < tokens.len) : (i += 1) {
+        const span = tokens[i];
+        const tok = raw[span.start..span.end];
         if (std.mem.eql(u8, tok, "--durable") or std.mem.startsWith(u8, tok, "--durable=") or std.mem.eql(u8, tok, "--permanent") or std.mem.eql(u8, tok, "-p")) {
             return .{ .rejected = durable_refusal };
         }
@@ -152,38 +177,80 @@ pub fn parseArgs(a: Allocator, raw: []const u8) Allocator.Error!ParsedArgs {
             return .{ .rejected = max_credits_refusal };
         }
         if (std.mem.eql(u8, tok, "--max-turns")) {
-            if (i + 1 < tokens.items.len and isAllDigits(tokens.items[i + 1])) {
-                if (max_turns == null) max_turns = stripLeadingZeros(tokens.items[i + 1]);
-                i += 1;
-                continue;
+            if (i + 1 < tokens.len) {
+                const next = tokens[i + 1];
+                const next_tok = raw[next.start..next.end];
+                if (isAllDigits(next_tok)) {
+                    if (max_turns == null) max_turns = stripLeadingZeros(next_tok);
+                    removed_any = true;
+                    i += 1;
+                    continue;
+                }
             }
         } else if (std.mem.startsWith(u8, tok, "--max-turns=")) {
             const val = tok["--max-turns=".len..];
             if (isAllDigits(val)) {
                 if (max_turns == null) max_turns = stripLeadingZeros(val);
+                removed_any = true;
                 continue;
             }
         }
-        try kept.append(a, tok);
+        try kept.append(a, span);
     }
 
     if (kept.items.len == 0) {
         return .{ .ok = .{ .mode = .dynamic, .prompt = "", .max_turns = max_turns } };
     }
 
+    const cleaned: []const u8 = if (!removed_any)
+        util.trimSpace(raw)
+    else blk: {
+        var out: std.ArrayList(u8) = .empty;
+        for (kept.items, 0..) |cur, k| {
+            if (k == 0) {
+                try out.appendSlice(a, raw[cur.start..cur.end]);
+                continue;
+            }
+            const prev = kept.items[k - 1];
+            if (prev.idx + 1 == cur.idx) {
+                try out.appendSlice(a, raw[prev.end..cur.end]);
+            } else {
+                const skipped = raw[prev.end..cur.start];
+                const after_flag = raw[tokens[cur.idx - 1].end..cur.start];
+                if (std.mem.findScalarLast(u8, after_flag, '\n')) |nl| {
+                    try out.appendSlice(a, after_flag[nl..]);
+                } else if (std.mem.findScalar(u8, skipped, '\n') != null) {
+                    try out.append(a, '\n');
+                } else {
+                    try out.append(a, ' ');
+                }
+                try out.appendSlice(a, raw[cur.start..cur.end]);
+            }
+        }
+        break :blk out.items;
+    };
+
+    const cleaned_spans = try scanTokenSpans(a, cleaned);
+    if (cleaned_spans.len == 0) {
+        return .{ .ok = .{ .mode = .dynamic, .prompt = "", .max_turns = max_turns } };
+    }
+
     // Rule 1: leading token is an interval (`^\d+[smhd]$`).
-    if (isIntervalToken(kept.items[0])) {
-        const prompt = try std.mem.join(a, " ", kept.items[1..]);
+    const first_tok = cleaned[cleaned_spans[0].start..cleaned_spans[0].end];
+    if (isIntervalToken(first_tok)) {
+        var rest_toks: std.ArrayList([]const u8) = .empty;
+        for (cleaned_spans[1..]) |sp| try rest_toks.append(a, cleaned[sp.start..sp.end]);
+        const prompt = try std.mem.join(a, " ", rest_toks.items);
         return .{ .ok = .{
             .mode = .fixed,
-            .interval = kept.items[0],
+            .interval = first_tok,
             .prompt = prompt,
             .max_turns = max_turns,
         } };
     }
 
     // Rule 2: trailing `every <N><unit>` or `every <N> <unit-word>`.
-    if (try matchTrailingEvery(a, kept.items)) |m| {
+    if (try matchTrailingEvery(a, cleaned, cleaned_spans)) |m| {
         return .{ .ok = .{
             .mode = .fixed,
             .interval = m.interval,
@@ -192,10 +259,10 @@ pub fn parseArgs(a: Allocator, raw: []const u8) Allocator.Error!ParsedArgs {
         } };
     }
 
-    // Rule 3: dynamic-pacing mode.
+    // Rule 3: dynamic-pacing mode (preserves line breaks, matching QC).
     return .{ .ok = .{
         .mode = .dynamic,
-        .prompt = try std.mem.join(a, " ", kept.items),
+        .prompt = cleaned,
         .max_turns = max_turns,
     } };
 }
@@ -234,31 +301,40 @@ fn normalizeUnit(raw: []const u8) ?u8 {
 
 const TrailingMatch = struct { interval: []const u8, prompt: []const u8 };
 
-fn matchTrailingEvery(a: Allocator, toks: []const []const u8) Allocator.Error!?TrailingMatch {
+fn matchTrailingEvery(a: Allocator, text: []const u8, spans: []const TokenSpan) Allocator.Error!?TrailingMatch {
     // Requires at least one prompt token before `every` (matching QC `\s+every\s+...`).
     // Form A: `<prompt...> every <N><unit>`
-    if (toks.len >= 3 and std.ascii.eqlIgnoreCase(toks[toks.len - 2], "every")) {
-        const tail = toks[toks.len - 1];
-        var digits_end: usize = 0;
-        while (digits_end < tail.len and std.ascii.isDigit(tail[digits_end])) : (digits_end += 1) {}
-        if (digits_end > 0 and digits_end < tail.len) {
-            if (normalizeUnit(tail[digits_end..])) |unit| {
-                return .{
-                    .interval = try std.fmt.allocPrint(a, "{s}{c}", .{ tail[0..digits_end], unit }),
-                    .prompt = try std.mem.join(a, " ", toks[0 .. toks.len - 2]),
-                };
+    if (spans.len >= 3) {
+        const every_span = spans[spans.len - 2];
+        const tail_span = spans[spans.len - 1];
+        if (std.ascii.eqlIgnoreCase(text[every_span.start..every_span.end], "every")) {
+            const tail = text[tail_span.start..tail_span.end];
+            var digits_end: usize = 0;
+            while (digits_end < tail.len and std.ascii.isDigit(tail[digits_end])) : (digits_end += 1) {}
+            if (digits_end > 0 and digits_end < tail.len) {
+                if (normalizeUnit(tail[digits_end..])) |unit| {
+                    return .{
+                        .interval = try std.fmt.allocPrint(a, "{s}{c}", .{ tail[0..digits_end], unit }),
+                        .prompt = util.trimSpace(text[0..every_span.start]),
+                    };
+                }
             }
         }
     }
     // Form B: `<prompt...> every <N> <unit-word>`
-    if (toks.len >= 4 and std.ascii.eqlIgnoreCase(toks[toks.len - 3], "every")) {
-        const n = toks[toks.len - 2];
-        if (isAllDigits(n)) {
-            if (normalizeUnit(toks[toks.len - 1])) |unit| {
-                return .{
-                    .interval = try std.fmt.allocPrint(a, "{s}{c}", .{ n, unit }),
-                    .prompt = try std.mem.join(a, " ", toks[0 .. toks.len - 3]),
-                };
+    if (spans.len >= 4) {
+        const every_span = spans[spans.len - 3];
+        const n_span = spans[spans.len - 2];
+        const unit_span = spans[spans.len - 1];
+        if (std.ascii.eqlIgnoreCase(text[every_span.start..every_span.end], "every")) {
+            const n = text[n_span.start..n_span.end];
+            if (isAllDigits(n)) {
+                if (normalizeUnit(text[unit_span.start..unit_span.end])) |unit| {
+                    return .{
+                        .interval = try std.fmt.allocPrint(a, "{s}{c}", .{ n, unit }),
+                        .prompt = util.trimSpace(text[0..every_span.start]),
+                    };
+                }
             }
         }
     }
@@ -419,6 +495,52 @@ test "loop skill: parseArgs covers fixed, trailing, dynamic, max-turns, and refu
     try testing.expect(r5.interval == null);
     try testing.expectEqualStrings("monitor CI pipeline", r5.prompt);
     try testing.expectEqualStrings("3", r5.max_turns.?);
+
+    // Multi-line prompts keep line breaks in dynamic and trailing-every modes (matching QC).
+    const ml_dyn = (try parseArgs(a, "Check these:\n- CI status\n- open PRs")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn.mode);
+    try testing.expectEqualStrings("Check these:\n- CI status\n- open PRs", ml_dyn.prompt);
+
+    const ml_dyn_flag = (try parseArgs(a, "--max-turns 3\nCheck:\n- CI\n- PRs")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn_flag.mode);
+    try testing.expectEqualStrings("Check:\n- CI\n- PRs", ml_dyn_flag.prompt);
+    try testing.expectEqualStrings("3", ml_dyn_flag.max_turns.?);
+
+    const ml_dyn_mid = (try parseArgs(a, "monitor --max-turns 3 CI\n- step 1")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn_mid.mode);
+    try testing.expectEqualStrings("monitor CI\n- step 1", ml_dyn_mid.prompt);
+    try testing.expectEqualStrings("3", ml_dyn_mid.max_turns.?);
+
+    const ml_dyn_between = (try parseArgs(a, "- a\n--max-turns 3\n- b")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn_between.mode);
+    try testing.expectEqualStrings("- a\n- b", ml_dyn_between.prompt);
+    try testing.expectEqualStrings("3", ml_dyn_between.max_turns.?);
+
+    const ml_dyn_indented = (try parseArgs(a, "- a\n  --max-turns 3\n  - nested")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn_indented.mode);
+    try testing.expectEqualStrings("- a\n  - nested", ml_dyn_indented.prompt);
+    try testing.expectEqualStrings("3", ml_dyn_indented.max_turns.?);
+
+    const ml_dyn_two_flags = (try parseArgs(a, "line 1 --max-turns 3\n--max-turns 5 line 2")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn_two_flags.mode);
+    try testing.expectEqualStrings("line 1\nline 2", ml_dyn_two_flags.prompt);
+    try testing.expectEqualStrings("3", ml_dyn_two_flags.max_turns.?);
+
+    const ml_dyn_trail = (try parseArgs(a, "Check:\n- CI\n--max-turns=4")).ok;
+    try testing.expectEqual(Mode.dynamic, ml_dyn_trail.mode);
+    try testing.expectEqualStrings("Check:\n- CI", ml_dyn_trail.prompt);
+    try testing.expectEqualStrings("4", ml_dyn_trail.max_turns.?);
+
+    const ml_every = (try parseArgs(a, "Check:\n- deploy\n- logs every 10m")).ok;
+    try testing.expectEqual(Mode.fixed, ml_every.mode);
+    try testing.expectEqualStrings("10m", ml_every.interval.?);
+    try testing.expectEqualStrings("Check:\n- deploy\n- logs", ml_every.prompt);
+
+    // Leading-interval fixed mode flattens whitespace (matching QC).
+    const ml_fixed = (try parseArgs(a, "5m Check:\n- a\n- b")).ok;
+    try testing.expectEqual(Mode.fixed, ml_fixed.mode);
+    try testing.expectEqualStrings("5m", ml_fixed.interval.?);
+    try testing.expectEqualStrings("Check: - a - b", ml_fixed.prompt);
 
     // Unsupported durable and max-credits flags are refused cleanly.
     for ([_][]const u8{

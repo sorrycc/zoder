@@ -29,21 +29,27 @@ SDK or `--permission-prompt-tool`) `EnterPlanMode` and `ExitPlanMode`.
 
 The `/goal` slash command works in `-p` and `stream-json` sessions (including
 after `--resume`): `/goal <objective> [--turns <number>]` (or `/goal set ...`)
-starts a persistent goal, `/goal` or `/goal status` shows its state, `/goal pause`
-pauses it, `/goal resume` reactivates a paused or blocked goal (extending an
-exhausted turn budget), and `/goal clear` removes it.
+starts a persistent goal (preserving multi-line objectives), `/goal` or
+`/goal status` shows its state, `/goal pause` pauses it, `/goal resume`
+reactivates a paused or blocked goal (extending an exhausted turn budget and
+restoring plan mode if it was active, even when resuming with `--yolo`, skipped
+only in `dontAsk` mode), and `/goal clear` removes it. Direct `/goal` actions
+(`/goal`, `status`, `pause`, `clear`) run without triggering `UserPromptSubmit`
+hooks.
 
 `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, and the built-in
 `/loop` skill run session-only timers in long-lived `--input-format stream-json`
 and Agent SDK sessions. Cron fires that come due while a turn is running are
 deferred until idle and merged into one fire, and a wakeup waits until the turn
 finishes instead of interrupting it. In a worktree session, `.qoder/loop.md` is
-read from the active worktree directory. In plain `-p` mode (which exits when
-the turn finishes), `CronCreate`, `ScheduleWakeup` (other than `stop: true`),
-and `/loop` return an error instead of promising a timer that cannot fire.
-`durable: true` (and `/loop --durable`, `--permanent`, `-p`) and `maxCredits`
-(and `/loop --max-credits`) are omitted from tool schemas and refused with an
-error.
+read from the active worktree directory. Multi-line `/loop` prompts preserve
+line breaks in dynamic and trailing-`every` modes, and `/loop --max-turns <N>`
+with no prompt passes `maxTurns` to the autonomous loop. In plain `-p` mode
+(which exits when the turn finishes), `CronCreate`, `ScheduleWakeup` (other
+than `stop: true`), and `/loop` return an error instead of promising a timer
+that cannot fire. `durable: true` (and `/loop --durable`, `--permanent`, `-p`)
+and `maxCredits` (and `/loop --max-credits`) are omitted from tool schemas and
+refused with an error.
 
 `Monitor` watches a long-running shell command and sends stdout lines as
 task-notification events (with batching, rate limiting, and a hard timeout cap

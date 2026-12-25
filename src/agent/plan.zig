@@ -166,9 +166,6 @@ pub const PlanState = struct {
         plan_events: []const c.PlanAttachmentEvent,
         forked: bool,
     ) Allocator.Error!void {
-        if (hasExitedPlanModeInHistory(a, entries, plan_events)) {
-            p.has_exited = true;
-        }
         if (!forked) {
             const active = try extractActivePlanSlugFromEntries(a, io, entries, plan_events, p.plans_dir) orelse return;
             try p.setSlug(active);
@@ -303,14 +300,6 @@ fn isSystemReminder(text: []const u8) bool {
     return std.mem.startsWith(u8, util.trimSpace(text), "<system-reminder>");
 }
 
-fn containsMarker(m: Message, marker: []const u8) bool {
-    if (m.role != .user) return false;
-    for (m.blocks) |b| if (b == .text) {
-        if (isSystemReminder(b.text.text) and std.mem.find(u8, b.text.text, marker) != null) return true;
-    };
-    return false;
-}
-
 fn extractBetween(text: []const u8, prefix: []const u8, suffix: []const u8) ?[]const u8 {
     const start_at = std.mem.find(u8, text, prefix) orelse return null;
     const rest = text[start_at + prefix.len ..];
@@ -435,34 +424,6 @@ fn isApprovedMainExitResult(v: json.Value) bool {
     if (v != .object) return false;
     if (json.boolean(v, "isAgent")) return false;
     return std.mem.eql(u8, json.str(v, "status"), "approved");
-}
-
-fn hasExitedPlanModeInHistory(a: Allocator, entries: []const c.Entry, plan_events: []const c.PlanAttachmentEvent) bool {
-    for (plan_events) |ev| {
-        if (ev.kind == .exit) return true;
-    }
-    var exit_ids: std.StringHashMapUnmanaged(void) = .empty;
-    for (entries) |e| {
-        if (e.meta.forked) continue;
-        if (e.message.role == .user and containsMarker(e.message, plan_exit_marker)) return true;
-        if (e.message.role == .assistant) {
-            for (e.message.blocks) |b| if (b == .tool_use and std.mem.eql(u8, b.tool_use.name, "ExitPlanMode")) {
-                exit_ids.put(a, b.tool_use.id, {}) catch {};
-            };
-        }
-    }
-    if (exit_ids.count() == 0) return false;
-    for (entries) |e| {
-        if (e.meta.forked or e.message.role != .user) continue;
-        for (e.message.blocks, 0..) |b, idx| {
-            if (b == .tool_result and !b.tool_result.is_error and exit_ids.contains(b.tool_result.tool_use_id)) {
-                if (structuredAt(e.meta.structured, idx)) |st| {
-                    if (isApprovedMainExitResult(st)) return true;
-                }
-            }
-        }
-    }
-    return false;
 }
 
 fn latestPlanEventFor(
@@ -1092,7 +1053,8 @@ test "plan: resume ignores approved plan, forked entries, and invalid newest rec
     defer s_approved.deinit();
     try s_approved.restoreFromEntries(a, io, &approved_entries, false);
     try testing.expect(s_approved.slug == null);
-    try testing.expect(s_approved.has_exited);
+    try testing.expect(!s_approved.has_exited);
+    try testing.expect(!std.mem.eql(u8, "calm-river-otter", try s_approved.getSlug(io)));
 
     // 2. Rejected ExitPlanMode keeps slug A active.
     const rejected_entries = [_]c.Entry{
@@ -1119,7 +1081,8 @@ test "plan: resume ignores approved plan, forked entries, and invalid newest rec
     try s_agent.restoreFromEntries(a, io, &agent_exit_entries, false);
     try testing.expectEqualStrings("calm-river-otter", s_agent.slug.?);
 
-    // 4. Re-entering plan mode after approval recovers the newer slug B.
+    // 4. Re-entering plan mode after approval recovers the newer slug B and
+    // keeps it across a resumed enter/beginNewPlanIteration (matching QC).
     const enter_b_use = [_]types.Block{.{ .tool_use = .{ .id = "enter_b", .name = "EnterPlanMode", .input = json.emptyObject() } }};
     const enter_b_res = [_]types.Block{.{ .tool_result = .{ .tool_use_id = "enter_b", .content = .{ .string = "Entered." } } }};
     const enter_b_st = [_]?json.Value{try json.object(a, .{ .summary = "s", .payload = slug_b_path })};
@@ -1135,7 +1098,11 @@ test "plan: resume ignores approved plan, forked entries, and invalid newest rec
     defer s_reentered.deinit();
     try s_reentered.restoreFromEntries(a, io, &reentered_entries, false);
     try testing.expectEqualStrings("amber-brook-fox", s_reentered.slug.?);
-    try testing.expect(s_reentered.has_exited);
+    try testing.expect(!s_reentered.has_exited);
+    try testing.expect(!try s_reentered.beginNewPlanIteration(io));
+    s_reentered.enter();
+    try testing.expectEqualStrings("amber-brook-fox", try s_reentered.getSlug(io));
+    try testing.expect(!s_reentered.reentry_pending);
 
     // 5. Invalid newest EnterPlanMode path does not fall back to older valid slug A.
     const bad_st = [_]?json.Value{try json.object(a, .{ .summary = "s", .payload = "/etc/passwd" })};
@@ -1166,7 +1133,7 @@ test "plan: resume ignores approved plan, forked entries, and invalid newest rec
     defer s_qc_exit.deinit();
     try s_qc_exit.restoreFromEntriesWithEvents(a, io, approved_entries[0..2], &events, false);
     try testing.expect(s_qc_exit.slug == null);
-    try testing.expect(s_qc_exit.has_exited);
+    try testing.expect(!s_qc_exit.has_exited);
 
     // 8. Multi-result QC user line storing toolUseResult as an array still detects approved ExitPlanMode.
     const multi_use = [_]types.Block{
@@ -1191,7 +1158,7 @@ test "plan: resume ignores approved plan, forked entries, and invalid newest rec
     defer s_multi.deinit();
     try s_multi.restoreFromEntries(a, io, &multi_entries, false);
     try testing.expect(s_multi.slug == null);
-    try testing.expect(s_multi.has_exited);
+    try testing.expect(!s_multi.has_exited);
 }
 
 test "plan: changing plan file path immediately emits a full reminder" {

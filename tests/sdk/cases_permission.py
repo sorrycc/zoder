@@ -1,5 +1,6 @@
 """Questions to the host: answers, updates, races, and other ways to answer."""
 
+import contextlib
 import json
 import os
 import signal
@@ -475,3 +476,326 @@ def test_plan_mode_exit_unavailable_mode_reports_and_falls_back_safely(model):
         w_res = s.tool_result()
         check(not w_res.get("is_error"), w_res["content"])
         equal(s.result()["result"], "done")
+
+
+@contextlib.contextmanager
+def _block_goal_in_plan_mode(model):
+    """Starts a session, creates a goal, enters plan mode, blocks the goal, and yields (session_id, first_session)."""
+    with Session(model, args=STDIO) as first:
+        model.scripts[first.key] = [
+            tools(("CreateGoal", {"objective": "Plan the fix", "max_turns": 4})),
+            tools(("EnterPlanMode", {})),
+            tools(("UpdateGoal", {"status": "blocked"})),
+            text("blocked in plan"),
+        ]
+        first.init()
+        first.user("start")
+        r_create = first.tool_result()
+        check(not r_create.get("is_error"), r_create["content"])
+        q_enter = first.incoming_request("can_use_tool")
+        equal(q_enter["request"]["tool_name"], "EnterPlanMode")
+        first.reply(q_enter, {"behavior": "allow"})
+        r_enter = first.tool_result()
+        check(not r_enter.get("is_error"), r_enter["content"])
+        r_block = first.tool_result()
+        check(not r_block.get("is_error"), r_block["content"])
+        res = first.result()
+        equal(res["result"], "blocked in plan")
+        sid = res["session_id"]
+        first.end()
+        first.exit(0)
+        yield sid, first
+
+
+def test_goal_resume_restores_plan_mode_under_yolo_and_exits_safely(model):
+    """/goal resume restores plan mode under --yolo (skipping only dontAsk) and exits to the approved mode without granting more."""
+    # 1. --resume --yolo + /goal resume restores plan mode (Write refused), then ExitPlanMode without permissionMode returns to bypassPermissions.
+    with _block_goal_in_plan_mode(model) as (sid, first):
+        cfg = os.path.join(first.base, "config")
+        with Session(model, args=STDIO + ["--resume", sid, "--cwd", first.cwd, "--yolo"], config=cfg) as s:
+            model.scripts[s.key] = [
+                tools(write(os.path.join(first.cwd, "blocked.txt"), "nope\n")),
+                tools(("ExitPlanMode", {})),
+                tools(write(os.path.join(first.cwd, "allowed.txt"), "ok\n")),
+                tools(("UpdateGoal", {"status": "complete"})),
+                text("done yolo"),
+            ]
+            s.init()
+            s.user("/goal resume")
+            r_write = s.tool_result()
+            check(r_write.get("is_error") and "Plan mode is active" in r_write["content"], r_write["content"])
+            check(not os.path.exists(os.path.join(first.cwd, "blocked.txt")), "Write created project file in restored plan mode")
+
+            q_exit = s.incoming_request("can_use_tool")
+            equal(q_exit["request"]["tool_name"], "ExitPlanMode")
+            s.reply(q_exit, {"behavior": "allow", "updatedInput": {"approved": True}})
+            r_exit = s.tool_result()
+            check(not r_exit.get("is_error"), r_exit["content"])
+
+            # Returned to pre-plan bypassPermissions: Write succeeds without prompting.
+            r_write2 = s.tool_result()
+            check(not r_write2.get("is_error"), r_write2["content"])
+            r_done = s.tool_result()
+            check(not r_done.get("is_error"), r_done["content"])
+            equal(s.result()["result"], "done yolo")
+            with open(os.path.join(first.cwd, "allowed.txt")) as f:
+                equal(f.read(), "ok\n")
+            s.end()
+            s.exit(0)
+
+    # 2. Leaving restored plan mode with explicit acceptEdits or unsupported auto never grants bypassPermissions.
+    for requested_mode, next_tool, expect_prompt in (
+        ("acceptEdits", bash("touch should_ask.txt"), True),
+        ("auto", write("auto_fallback.txt", "ok\n"), True),
+    ):
+        with _block_goal_in_plan_mode(model) as (sid, first):
+            cfg = os.path.join(first.base, "config")
+            with Session(model, args=STDIO + ["--resume", sid, "--cwd", first.cwd, "--yolo"], config=cfg) as s:
+                tool_call = next_tool if next_tool[0] != "Write" else write(os.path.join(first.cwd, next_tool[1]["file_path"]), next_tool[1]["content"])
+                model.scripts[s.key] = [
+                    tools(write(os.path.join(first.cwd, "blocked.txt"), "nope\n")),
+                    tools(("ExitPlanMode", {})),
+                    tools(tool_call),
+                    tools(("UpdateGoal", {"status": "complete"})),
+                    text("done " + requested_mode),
+                ]
+                s.init()
+                s.user("/goal resume")
+                r_write = s.tool_result()
+                check(r_write.get("is_error") and "Plan mode is active" in r_write["content"], r_write["content"])
+
+                q_exit = s.incoming_request("can_use_tool")
+                equal(q_exit["request"]["tool_name"], "ExitPlanMode")
+                s.reply(q_exit, {"behavior": "allow", "updatedInput": {"approved": True, "permissionMode": requested_mode}})
+                r_exit = s.tool_result()
+                check(not r_exit.get("is_error"), r_exit["content"])
+
+                if expect_prompt:
+                    q_next = s.incoming_request("can_use_tool")
+                    equal(q_next["request"]["tool_name"], tool_call[0])
+                    s.reply(q_next, {"behavior": "deny", "message": "not granted"})
+                    r_next = s.tool_result()
+                    check(r_next.get("is_error"), r_next["content"])
+                r_done = s.tool_result()
+                check(not r_done.get("is_error"), r_done["content"])
+                equal(s.result()["result"], "done " + requested_mode)
+                s.end()
+                s.exit(0)
+
+    # 3. --resume --permission-mode dontAsk skips restoring plan mode (matching QC isPlanStateBlockedByMode).
+    with _block_goal_in_plan_mode(model) as (sid, first):
+        cfg = os.path.join(first.base, "config")
+        with Session(model, args=STDIO + ["--resume", sid, "--cwd", first.cwd, "--permission-mode", "dontAsk"], config=cfg) as s:
+            model.scripts[s.key] = [
+                tools(("ExitPlanMode", {})),
+                tools(("UpdateGoal", {"status": "complete"})),
+                text("done dontask"),
+            ]
+            s.init()
+            s.user("/goal resume")
+            r_exit = s.tool_result()
+            check(r_exit.get("is_error") and "not in plan mode" in r_exit["content"].lower(), r_exit["content"])
+            r_done = s.tool_result()
+            check(not r_done.get("is_error"), r_done["content"])
+            equal(s.result()["result"], "done dontask")
+            s.end()
+            s.exit(0)
+
+
+def _extract_plan_path(text_content):
+    marker = "**Plan file**: Write your plan to "
+    idx = text_content.find(marker)
+    check(idx >= 0, "missing plan file path in: " + text_content)
+    rest = text_content[idx + len(marker):]
+    return rest.splitlines()[0].strip()
+
+
+def test_plan_mode_resume_keeps_second_draft_and_never_reuses_approved(model):
+    """After approving plan A and writing draft B, resuming via set_permission_mode:plan or /goal resume keeps draft B; an approved-only plan A is never reused."""
+    # 1. Approve plan A -> EnterPlanMode -> write draft B -> end -> --resume + set_permission_mode: plan keeps draft B.
+    with Session(model, args=STDIO) as first:
+        plan_a_box = []
+        plan_b_box = []
+
+        def script1(_body, n):
+            if n == 1:
+                return tools(("EnterPlanMode", {}))
+            if n == 2:
+                return tools(write(plan_a_box[0], "# Plan A\n"))
+            if n == 3:
+                return tools(("ExitPlanMode", {}))
+            if n == 4:
+                return tools(("EnterPlanMode", {}))
+            if n == 5:
+                return tools(write(plan_b_box[0], "# Draft B\n"))
+            return text("draft b saved")
+
+        model.scripts[first.key] = script1
+        first.init()
+        first.user("plan twice")
+        q1 = first.incoming_request("can_use_tool")
+        equal(q1["request"]["tool_name"], "EnterPlanMode")
+        first.reply(q1, {"behavior": "allow"})
+        r_enter_a = first.tool_result()
+        plan_a = _extract_plan_path(r_enter_a["content"])
+        plan_a_box.append(plan_a)
+
+        r_wa = first.tool_result()
+        check(not r_wa.get("is_error"), r_wa["content"])
+
+        q_exit_a = first.incoming_request("can_use_tool")
+        equal(q_exit_a["request"]["tool_name"], "ExitPlanMode")
+        first.reply(q_exit_a, {"behavior": "allow", "updatedInput": {"approved": True}})
+        r_exit_a = first.tool_result()
+        check(not r_exit_a.get("is_error"), r_exit_a["content"])
+
+        q2 = first.incoming_request("can_use_tool")
+        equal(q2["request"]["tool_name"], "EnterPlanMode")
+        first.reply(q2, {"behavior": "allow"})
+        r_enter_b = first.tool_result()
+        plan_b = _extract_plan_path(r_enter_b["content"])
+        check(plan_b != plan_a, (plan_a, plan_b))
+        plan_b_box.append(plan_b)
+
+        r_wb = first.tool_result()
+        check(not r_wb.get("is_error"), r_wb["content"])
+        res1 = first.result()
+        equal(res1["result"], "draft b saved")
+        sid = res1["session_id"]
+        first.end()
+        first.exit(0)
+
+        cfg = os.path.join(first.base, "config")
+        with Session(model, args=STDIO + ["--resume", sid, "--cwd", first.cwd], config=cfg) as second:
+            model.scripts[second.key] = [
+                tools(("Edit", {"file_path": plan_b, "old_string": "# Draft B", "new_string": "# Draft B v2"})),
+                text("kept draft b"),
+            ]
+            second.init()
+            second.ok("set_permission_mode", mode="plan")
+            second.user("continue draft")
+            r_edit = second.tool_result()
+            check(not r_edit.get("is_error"), r_edit["content"])
+            equal(second.result()["result"], "kept draft b")
+            req_text = json.dumps(second.requests()[0]["body"])
+            check(plan_b in req_text, "resumed plan reminder did not keep draft B: " + req_text[-800:])
+            with open(plan_b) as f:
+                equal(f.read(), "# Draft B v2\n")
+            second.end()
+            second.exit(0)
+
+    # 2. Same approve A -> draft B with a blocked goal -> --resume --yolo + /goal resume keeps draft B and stays read-only on project files.
+    with Session(model, args=STDIO) as first:
+        plan_a_box = []
+        plan_b_box = []
+
+        def script2(_body, n):
+            if n == 1:
+                return tools(("CreateGoal", {"objective": "Two plans", "max_turns": 4}))
+            if n == 2:
+                return tools(("EnterPlanMode", {}))
+            if n == 3:
+                return tools(write(plan_a_box[0], "# Plan A\n"))
+            if n == 4:
+                return tools(("ExitPlanMode", {}))
+            if n == 5:
+                return tools(("EnterPlanMode", {}))
+            if n == 6:
+                return tools(write(plan_b_box[0], "# Draft B\n"))
+            if n == 7:
+                return tools(("UpdateGoal", {"status": "blocked"}))
+            return text("blocked on draft b")
+
+        model.scripts[first.key] = script2
+        first.init()
+        first.user("start goal")
+        check(not first.tool_result().get("is_error"), "CreateGoal failed")
+
+        q1 = first.incoming_request("can_use_tool")
+        first.reply(q1, {"behavior": "allow"})
+        plan_a = _extract_plan_path(first.tool_result()["content"])
+        plan_a_box.append(plan_a)
+        check(not first.tool_result().get("is_error"), "Write A failed")
+
+        q_exit = first.incoming_request("can_use_tool")
+        first.reply(q_exit, {"behavior": "allow", "updatedInput": {"approved": True}})
+        check(not first.tool_result().get("is_error"), "ExitPlanMode A failed")
+
+        q2 = first.incoming_request("can_use_tool")
+        first.reply(q2, {"behavior": "allow"})
+        plan_b = _extract_plan_path(first.tool_result()["content"])
+        check(plan_b != plan_a, (plan_a, plan_b))
+        plan_b_box.append(plan_b)
+        check(not first.tool_result().get("is_error"), "Write B failed")
+        check(not first.tool_result().get("is_error"), "UpdateGoal blocked failed")
+        res1 = first.result()
+        sid = res1["session_id"]
+        first.end()
+        first.exit(0)
+
+        cfg = os.path.join(first.base, "config")
+        with Session(model, args=STDIO + ["--resume", sid, "--cwd", first.cwd, "--yolo"], config=cfg) as second:
+            model.scripts[second.key] = [
+                tools(write(os.path.join(first.cwd, "nope.txt"), "bad\n"), ("Edit", {"file_path": plan_b, "old_string": "# Draft B", "new_string": "# Draft B resumed"})),
+                tools(("UpdateGoal", {"status": "complete"})),
+                text("resumed draft b"),
+            ]
+            second.init()
+            second.user("/goal resume")
+            r_proj = second.tool_result()
+            check(r_proj.get("is_error") and "Plan mode is active" in r_proj["content"], r_proj["content"])
+            r_edit = second.tool_result()
+            check(not r_edit.get("is_error"), r_edit["content"])
+            check(not second.tool_result().get("is_error"), "UpdateGoal complete failed")
+            equal(second.result()["result"], "resumed draft b")
+            with open(plan_b) as f:
+                equal(f.read(), "# Draft B resumed\n")
+            check(not os.path.exists(os.path.join(first.cwd, "nope.txt")), "project file written")
+            second.end()
+            second.exit(0)
+
+    # 3. Approved-only plan A must still NOT be reused after --resume + set_permission_mode: plan.
+    with Session(model, args=STDIO) as first:
+        plan_a_box = []
+
+        def script3(_body, n):
+            if n == 1:
+                return tools(("EnterPlanMode", {}))
+            if n == 2:
+                return tools(write(plan_a_box[0], "# Approved A\n"))
+            if n == 3:
+                return tools(("ExitPlanMode", {}))
+            return text("approved a")
+
+        model.scripts[first.key] = script3
+        first.init()
+        first.user("plan once")
+        q1 = first.incoming_request("can_use_tool")
+        first.reply(q1, {"behavior": "allow"})
+        plan_a = _extract_plan_path(first.tool_result()["content"])
+        plan_a_box.append(plan_a)
+        check(not first.tool_result().get("is_error"), "Write A failed")
+        q_exit = first.incoming_request("can_use_tool")
+        first.reply(q_exit, {"behavior": "allow", "updatedInput": {"approved": True}})
+        check(not first.tool_result().get("is_error"), "ExitPlanMode A failed")
+        res1 = first.result()
+        sid = res1["session_id"]
+        first.end()
+        first.exit(0)
+
+        cfg = os.path.join(first.base, "config")
+        with Session(model, args=STDIO + ["--resume", sid, "--cwd", first.cwd], config=cfg) as second:
+            model.scripts[second.key] = [
+                tools(write(plan_a, "# Overwrite Approved A\n")),
+                text("new plan only"),
+            ]
+            second.init()
+            second.ok("set_permission_mode", mode="plan")
+            second.user("new plan")
+            r_over = second.tool_result()
+            check(r_over.get("is_error") and "Plan mode is active" in r_over["content"], r_over["content"])
+            equal(second.result()["result"], "new plan only")
+            with open(plan_a) as f:
+                equal(f.read(), "# Approved A\n")
+            second.end()
+            second.exit(0)

@@ -304,6 +304,11 @@ test "goal command: parseAction subcommands, backtracking, legacy set, and --tur
     const bad = (try parseAction(a, "Do work --turns abc")).set;
     try testing.expectEqualStrings("Do work", bad.objective);
     try testing.expectEqualStrings("abc", bad.invalid_turns.?);
+
+    // Multi-line objective preserves line breaks (documented difference from QC).
+    const ml = (try parseAction(a, "Fix bugs:\n- bug 1\n- bug 2 --turns 4")).set;
+    try testing.expectEqualStrings("Fix bugs:\n- bug 1\n- bug 2", ml.objective);
+    try testing.expectEqual(@as(?i64, 4), ml.max_turns);
 }
 
 test "goal command: execute status, set, pause, resume, blocked resume, and clear" {
