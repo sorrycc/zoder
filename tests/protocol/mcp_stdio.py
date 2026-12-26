@@ -423,10 +423,10 @@ def test_handshake_and_list_separate_timeouts(model):
     """Handshake and initial tools/list each get a full MCP_TIMEOUT budget."""
     s = begin(
         model,
-        {"slow": config("slow=0.55", "slow-list=0.55", "names=echo")},
+        {"slow": config("slow=2.2", "slow-list=2.2", "names=echo")},
         tools(("mcp__slow__echo", {"text": "still-there"})),
         text("done"),
-        env={"MCP_TIMEOUT": "900"},
+        env={"MCP_TIMEOUT": "3600"},
     )
     with s:
         info = settled(s, "slow", "connected")

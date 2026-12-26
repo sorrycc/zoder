@@ -17,6 +17,7 @@ const HookEngine = @import("hooks/Engine.zig");
 const MemoryLog = @import("session/memory.zig").MemoryLog;
 const stub = @import("tools/stub.zig");
 const compact = @import("agent/compact.zig");
+const instructions = @import("agent/instructions.zig");
 const Compactor = compact.Compactor;
 const Allocator = std.mem.Allocator;
 const Runtime = c.Runtime;
@@ -822,6 +823,215 @@ test "compact: on request" {
     const log = x.k.log.log();
     const now = try log.vtable.messages(log.ptr, x.w.arena.allocator(), null);
     try std.testing.expectEqual(1, now.len);
+}
+
+test "compact: long startup context keeps restored files across auto, overflow, and manual compaction" {
+    const StartupProjector = struct {
+        startup: instructions.StartupBlocks,
+        fn project(ptr: *anyopaque, a: Allocator, messages: []const types.Message) Allocator.Error![]const types.Message {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return instructions.projectMessages(a, messages, self.startup);
+        }
+    };
+    const makeStartupInput = struct {
+        fn build(a: Allocator) ![]const c.PendingInput {
+            const big_skills = try a.alloc(u8, 6_000);
+            @memset(big_skills, 's');
+            const skills_block = try std.fmt.allocPrint(a, "<system-reminder>\nThe following skills are available for use with the Skill tool:\n{s}\n</system-reminder>\n", .{big_skills});
+            return a.dupe(c.PendingInput, &.{.{ .message = .{ .role = .user, .blocks = &.{
+                .{ .text = .{ .text = "<system-reminder>\n# Environment\n</system-reminder>\n" } },
+                .{ .text = .{ .text = skills_block } },
+                .{ .text = .{ .text = "hi" } },
+            } } }});
+        }
+    }.build;
+    const makeLongInstructions = struct {
+        fn build(a: Allocator) !instructions.StartupBlocks {
+            const big_agents = try a.alloc(u8, 24_000);
+            @memset(big_agents, 'a');
+            const inst = try std.fmt.allocPrint(a, "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\n{s}\n</system-reminder>\n", .{big_agents});
+            return .{ .instructions = inst };
+        }
+    }.build;
+    const makeRestoreFile = struct {
+        fn build(a: Allocator, io: std.Io, tmp: *std.testing.TmpDir) ![]const u8 {
+            var body: std.ArrayList(u8) = .empty;
+            for (0..900) |_| try body.appendSlice(a, "one is long\n");
+            try tmp.dir.writeFile(io, .{ .sub_path = "b1.txt", .data = body.items });
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            return std.fs.path.join(a, &.{ root, "b1.txt" });
+        }
+    }.build;
+
+    // 1. Overflow (reactive) compaction: pre_tokens (5_004) is smaller than startup
+    // context (~7_500 tokens) and smaller than startup + summary + b1 (~11_400 tokens),
+    // yet compaction must succeed and restore b1 (matching QC).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const long_err: Reply = .{ .fail = .{ .kind = .prompt_too_long, .message = "too long" } };
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                return a.dupe(Reply, &.{
+                    try useTool(a, "1", 10),
+                    try useTool(a, "2", 5_000),
+                    long_err,
+                    try answers(a, "<summary>SUM</summary>"),
+                    try answers(a, "fin"),
+                });
+            }
+        }.f);
+        defer x.deinit();
+        const a = x.w.arena.allocator();
+        const b1_path = try makeRestoreFile(a, x.w.t.rt.io, &tmp);
+        try x.k.scope.read_state.put(b1_path, .{ .hash = @splat(0), .mtime_ms = 1, .full = true });
+        var proj: StartupProjector = .{ .startup = try makeLongInstructions(a) };
+        x.k.options.user = try makeStartupInput(a);
+        x.k.options.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+        x.m.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+
+        try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+        try std.testing.expectEqual(@as(usize, 5), x.k.script.sent.items.len);
+        const after = try x.k.sentText(4);
+        try std.testing.expect(std.mem.find(u8, after, "Summary:\nSUM") != null);
+        try std.testing.expect(std.mem.find(u8, after, "Called the Read tool with the following input:") != null);
+        try std.testing.expect(std.mem.find(u8, after, "1\tone is long") != null);
+        try std.testing.expect(x.k.scope.read_state.get(b1_path) != null);
+    }
+
+    // 2. Automatic compaction with startup context larger than pre_tokens (8_000 in a
+    // 20_000 window, threshold 7_500): must succeed, restore b1, and not compact again
+    // on the immediate post-compact request.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                return a.dupe(Reply, &.{
+                    try useTool(a, "1", 10),
+                    try useTool(a, "2", 8_000),
+                    try answers(a, "<summary>AUTO_SUM</summary>"),
+                    try answers(a, "fin"),
+                });
+            }
+        }.f);
+        defer x.deinit();
+        const a = x.w.arena.allocator();
+        const b1_path = try makeRestoreFile(a, x.w.t.rt.io, &tmp);
+        try x.k.scope.read_state.put(b1_path, .{ .hash = @splat(0), .mtime_ms = 1, .full = true });
+        var proj: StartupProjector = .{ .startup = try makeLongInstructions(a) };
+        x.k.script.params.context_window = 20_000;
+        x.k.options.user = try makeStartupInput(a);
+        x.k.options.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+        x.m.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+
+        try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+        try std.testing.expectEqual(@as(usize, 4), x.k.script.sent.items.len);
+        const after = try x.k.sentText(3);
+        try std.testing.expect(std.mem.find(u8, after, "Summary:\nAUTO_SUM") != null);
+        try std.testing.expect(std.mem.find(u8, after, "1\tone is long") != null);
+        try std.testing.expectEqual(@as(u8, 0), x.k.scope.compaction.failures);
+    }
+
+    // 3. Manual compaction with long startup context succeeds and restores b1, while
+    // a summary longer than pre_tokens is still rejected.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                const bloated = try a.alloc(u8, 40_000);
+                @memset(bloated, 'z');
+                return a.dupe(Reply, &.{
+                    try answers(a, "one"),
+                    try answers(a, bloated),
+                    try answers(a, "<summary>MAN_SUM</summary>"),
+                });
+            }
+        }.f);
+        defer x.deinit();
+        const a = x.w.arena.allocator();
+        const b1_path = try makeRestoreFile(a, x.w.t.rt.io, &tmp);
+        try x.k.scope.read_state.put(b1_path, .{ .hash = @splat(0), .mtime_ms = 1, .full = true });
+        var proj: StartupProjector = .{ .startup = try makeLongInstructions(a) };
+        x.k.options.user = try makeStartupInput(a);
+        x.k.options.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+        x.m.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+
+        _ = try x.k.run();
+
+        const Waiter = struct {
+            done: bool = false,
+            tag: std.meta.Tag(compact.Outcome) = .canceled,
+            before: u64 = 0,
+            after: u64 = 0,
+            err: []const u8 = "",
+            fn on(ctx: *anyopaque, _: *Runtime, o: compact.Outcome) void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                s.done = true;
+                s.tag = o;
+                switch (o) {
+                    .done => |d| {
+                        s.before = d.before;
+                        s.after = d.after;
+                    },
+                    .failed => |msg| s.err = msg,
+                    else => {},
+                }
+            }
+        };
+        // Inflated summary (> pre_tokens) must still fail.
+        var bad: Waiter = .{};
+        x.m.compactNow(x.k.scope, "", .{ .ctx = &bad, .func = Waiter.on });
+        x.w.t.rt.pumpUntil(&bad.done);
+        try std.testing.expectEqual(std.meta.Tag(compact.Outcome).failed, bad.tag);
+        try std.testing.expectEqualStrings("The summary is not shorter than the conversation.", bad.err);
+
+        // Normal summary succeeds, reports conversation-only postTokens, and restores b1.
+        var ok: Waiter = .{};
+        x.m.compactNow(x.k.scope, "", .{ .ctx = &ok, .func = Waiter.on });
+        x.w.t.rt.pumpUntil(&ok.done);
+        try std.testing.expectEqual(std.meta.Tag(compact.Outcome).done, ok.tag);
+        try std.testing.expect(ok.after < 500 and ok.after < ok.before);
+        const log = x.k.log.log();
+        const msgs = try log.vtable.messages(log.ptr, a, null);
+        try std.testing.expectEqual(@as(usize, 2), msgs.len);
+        const restored_text = msgs[1].blocks[1].text.text;
+        try std.testing.expect(std.mem.find(u8, restored_text, "1\tone is long") != null);
+    }
+
+    // 4. Rapid-refill breaker still prevents compacting again and again when restored
+    // files or startup context keep pushing subsequent turns over the threshold.
+    {
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                return a.dupe(Reply, &.{
+                    try useTool(a, "1", 10),
+                    try useTool(a, "2", 50_000),
+                    try answers(a, "<summary>S1</summary>"),
+                    try useTool(a, "3", 50_000),
+                    try answers(a, "<summary>S2</summary>"),
+                    try useTool(a, "4", 50_000),
+                    try answers(a, "<summary>S3</summary>"),
+                    try useTool(a, "5", 50_000),
+                    try answers(a, "<summary>S4</summary>"),
+                    try useTool(a, "6", 50_000),
+                    try answers(a, "fin"),
+                });
+            }
+        }.f);
+        defer x.deinit();
+        x.k.script.params.context_window = 60_000;
+        try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+        try std.testing.expectEqual(@as(u8, 3), x.k.scope.compaction.rapid_refills);
+        // After 3 rapid refills (4 total auto-compactions), the 5th over-threshold turn
+        // proceeds directly to "fin" without compacting again.
+        try std.testing.expectEqual(@as(usize, 11), x.k.script.sent.items.len);
+    }
 }
 
 test "turn: waiting input joins after tool results only" {

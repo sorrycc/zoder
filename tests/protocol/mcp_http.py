@@ -329,7 +329,7 @@ def test_lazy_reconnect_contract_and_timeout(model):
                tools(("mcp_call", {"toolName": "mcp__w__echo", "arguments": {"text": "hi"}})),
                text("done"),
                settings={"mcp": {"lazyLoad": True}},
-               env={"MCP_TIMEOUT": "400"}) as s:
+               env={"MCP_TIMEOUT": "800"}) as s:
         stuck.append(True)
         for q in web4.streams.values():
             q.put(None)

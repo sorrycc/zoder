@@ -41,6 +41,7 @@ const max_truncations = 3;
 const small_tail_tokens = 8_000;
 const restore_files = 5;
 const restore_file_tokens = 5_000;
+const restore_total_tokens = 50_000;
 
 const directive = @embedFile("prompt/compact.md");
 const short_directive = @embedFile("prompt/compact_short.md");
@@ -359,6 +360,17 @@ fn keptContext(a: Allocator, messages: []const Message, gone: usize, keep_startu
             return std.mem.concat(a, Block, &.{ first, try contextBlocks(a, messages[i..], keep_startup) });
     }
     return first;
+}
+
+/// Estimates tokens of the compacted conversation itself (summary, optional
+/// preserved-tail reminder, tail, and unanswered turns), excluding retained
+/// startup/environment context blocks and ephemeral startup instructions,
+/// matching QC `fork-compact.ts` (`estimateBlocksTokenCount(newHistory)`).
+fn postCompactTokens(a: Allocator, messages: []const Message, context_len: usize) Allocator.Error!u64 {
+    if (messages.len == 0) return 0;
+    const stripped = try a.dupe(Message, messages);
+    stripped[0].blocks = messages[0].blocks[@min(context_len, messages[0].blocks.len)..];
+    return tokens.messages(stripped);
 }
 
 /// Whether the user messages already say `text`.
@@ -772,7 +784,8 @@ const Job = struct {
         try j.messages.append(a, .{ .role = .user, .blocks = first.items });
         try j.messages.appendSlice(a, j.parts.tail);
         try j.messages.appendSlice(a, j.parts.unanswered);
-        if (tokens.messages(try j.m.project(a, j.messages.items)) >= j.count) return j.fail("The summary is not shorter than the conversation.");
+        j.after = try postCompactTokens(a, j.messages.items, j.context_len);
+        if (j.after >= j.count) return j.fail("The summary is not shorter than the conversation.");
 
         // Files that the agent used last come back, unless it still sees them.
         j.shown = try shownFiles(a, j.parts.tail, j.scope.cwd);
@@ -833,17 +846,23 @@ const Job = struct {
         const a = j.arena.allocator();
         if (j.canceled()) return j.finish(.canceled);
         var restored: std.ArrayList(Block) = .empty;
-        for (j.files) |f| if (f.text) |text| {
+        var restored_tokens: u64 = 0;
+        for (j.files) |*f| if (f.text) |text| {
             const input = try json.object(a, .{ .file_path = f.path });
-            try restored.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "<system-reminder>\nCalled the Read tool with the following input: {s}\n</system-reminder>", .{try json.stringify(a, input)}) } });
-            try restored.append(a, .{ .text = .{ .text = try std.fmt.allocPrint(a, "<system-reminder>\nResult of calling the Read tool:\n{s}\n</system-reminder>", .{text}) } });
+            const pair = [2]Block{
+                .{ .text = .{ .text = try std.fmt.allocPrint(a, "<system-reminder>\nCalled the Read tool with the following input: {s}\n</system-reminder>", .{try json.stringify(a, input)}) } },
+                .{ .text = .{ .text = try std.fmt.allocPrint(a, "<system-reminder>\nResult of calling the Read tool:\n{s}\n</system-reminder>", .{text}) } },
+            };
+            const cost = tokens.blocks(&pair);
+            if (restored_tokens + cost > restore_total_tokens) {
+                f.text = null;
+                continue;
+            }
+            restored_tokens += cost;
+            try restored.appendSlice(a, &pair);
         };
         if (restored.items.len > 0) {
             try j.messages.append(a, .{ .role = .user, .blocks = restored.items });
-            if (tokens.messages(try j.m.project(a, j.messages.items)) >= j.count) {
-                _ = j.messages.pop();
-                for (j.files) |*f| f.text = null;
-            }
         }
 
         const log = j.m.log;
@@ -854,8 +873,7 @@ const Job = struct {
         const uuids = try a.alloc(c.Uuid, j.messages.items.len);
         for (uuids) |*u| u.* = ids.newUuid(j.m.rt.io);
         j.boundary = ids.newUuid(j.m.rt.io);
-        const after = tokens.messages(try j.m.project(a, j.messages.items));
-        j.after = after;
+        const after = j.after;
         const summarized = j.parts.old.len + if (j.with_tail) j.parts.tail.len else 0;
         const kept = j.parts.tail.len + j.parts.unanswered.len;
         const duration = util.monoMs(j.m.rt.io) - j.started_ms;
@@ -1264,4 +1282,25 @@ test "compact: split keeps combined goal_state and sibling system reminders in t
     const parts2 = split(&msgs_with_user, .auto);
     try expectEqual(@as(usize, 1), parts2.unanswered.len);
     try expectEqual(@as(usize, 3), parts2.tail.len);
+}
+
+test "compact: postCompactTokens excludes retained startup context blocks" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const big_skills = try a.alloc(u8, 12_000);
+    @memset(big_skills, 's');
+    const msgs = [_]Message{
+        .{ .role = .user, .blocks = &.{
+            .{ .text = .{ .text = "<system-reminder>\n# Environment\n</system-reminder>\n" } },
+            .{ .text = .{ .text = big_skills } },
+            .{ .text = .{ .text = "Summary:\nshort" } },
+        } },
+        say(.assistant, "ok"),
+    };
+    const counted = try postCompactTokens(a, &msgs, 2);
+    const full = tokens.messages(&msgs);
+    try expect(full > 3_000);
+    try expect(counted < 20);
+    try expectEqual(tokens.messages(&.{ say(.user, "Summary:\nshort"), say(.assistant, "ok") }), counted);
 }
