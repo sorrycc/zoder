@@ -912,6 +912,9 @@ const Job = struct {
         if (j.trigger == .auto) {
             s.rapid_refills = if (s.turns_since != null and s.turns_since.? < rapid_turns) s.rapid_refills + 1 else 0;
             s.turns_since = 0;
+        } else {
+            s.rapid_refills = 0;
+            s.turns_since = null;
         }
         s.fresh = true;
         try j.rememberFiles();

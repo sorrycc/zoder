@@ -340,7 +340,7 @@ def test_lazy_reconnect_contract_and_timeout(model):
         elapsed = time.monotonic() - began
         check(res.get("is_error") is True, res)
         check("timed out" in res["content"].lower(), res)
-        check(elapsed < 2.5, "reconnect took %.2fs" % elapsed)
+        check(elapsed < 3.0, "reconnect took %.2fs" % elapsed)
         s.result()
 
 

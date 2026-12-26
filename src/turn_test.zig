@@ -1032,6 +1032,44 @@ test "compact: long startup context keeps restored files across auto, overflow, 
         // proceeds directly to "fin" without compacting again.
         try std.testing.expectEqual(@as(usize, 11), x.k.script.sent.items.len);
     }
+
+    // 5. Single-shot reactive overflow guard: if the post-compact request (with
+    // restored b1) still overflows, reactive compaction does not run again and
+    // falls back to round truncation.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const long_err: Reply = .{ .fail = .{ .kind = .prompt_too_long, .message = "too long" } };
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                return a.dupe(Reply, &.{
+                    try useTool(a, "1", 10),
+                    try useTool(a, "2", 5_000),
+                    long_err,
+                    try answers(a, "<summary>SUM</summary>"),
+                    long_err,
+                    try answers(a, "fin"),
+                });
+            }
+        }.f);
+        defer x.deinit();
+        const a = x.w.arena.allocator();
+        const b1_path = try makeRestoreFile(a, x.w.t.rt.io, &tmp);
+        try x.k.scope.read_state.put(b1_path, .{ .hash = @splat(0), .mtime_ms = 1, .full = true });
+        var proj: StartupProjector = .{ .startup = try makeLongInstructions(a) };
+        x.k.options.user = try makeStartupInput(a);
+        x.k.options.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+        x.m.project_messages = .{ .ptr = &proj, .func = StartupProjector.project };
+
+        try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+        // 6 requests: call 1, call 2, overflow, summary, post-compact overflow, truncated retry.
+        try std.testing.expectEqual(@as(usize, 6), x.k.script.sent.items.len);
+        try std.testing.expect(x.k.scope.compaction.reactive_used);
+        try std.testing.expectEqual(@as(u8, 1), x.k.scope.compaction.truncations);
+        const last = try x.k.sentText(5);
+        try std.testing.expect(std.mem.find(u8, last, "[earlier conversation truncated for compaction retry]") != null);
+    }
 }
 
 test "turn: waiting input joins after tool results only" {
