@@ -5,7 +5,7 @@ import subprocess
 import time
 
 from cases_permission import STDIO, bash
-from harness import Session, check, equal, text, tools
+from harness import Session, check, equal, text, tools, wait_loop, wait_until
 
 TEAMS = {"QODER_AGENT_TEAMS": "1"}
 
@@ -288,7 +288,7 @@ def test_the_end_of_the_input(model):
 
 def test_the_end_of_the_session(model):
     main = [tools(later("slow")), text("waiting")]
-    with Run(model, main, args=["--dangerously-skip-permissions"], slow=[tools(bash("trap '' TERM; touch up; while :; do sleep 0.1; done")), text("never")]) as s:
+    with Run(model, main, args=["--dangerously-skip-permissions"], slow=[tools(bash("trap '' TERM; touch up; " + wait_loop(0.1))), text("never")]) as s:
         answered(s)
         eventually(lambda: os.path.exists(s.path("up")), "command")
         begin_ = time.monotonic()
@@ -299,7 +299,7 @@ def test_the_end_of_the_session(model):
 
 
 def test_a_new_mode_counts_for_running_agents(model):
-    wait = bash("until [ -e go ]; do sleep 0.02; done")
+    wait = bash(wait_until("go", 0.02))
     script = {"work": [tools(wait), tools(("Write", {"file_path": "made", "content": "x"})), text("ok")]}
     allowed = ["--allowed-tools", "Bash"]
     with Run(model, [tools(later("work")), text("waiting"), text("heard")], args=allowed, **script) as s:

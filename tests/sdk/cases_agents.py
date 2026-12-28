@@ -7,7 +7,7 @@ import time
 
 from cases_background import routes
 from cases_permission import STDIO, bash, begin
-from harness import Session, check, equal, text, tools
+from harness import Session, check, equal, text, tools, wait_until
 
 
 def agent(prompt, **more):
@@ -139,7 +139,7 @@ def test_the_main_conversation_as_an_agent(model):
 # ---- MCP servers and skills of agents ---------------------------------------
 
 # A `sleep` alone is refused.
-WAITS = "until [ -e never ]; do sleep 0.1; done"
+WAITS = wait_until("never", 0.1)
 SERVER = os.path.realpath(os.path.join(os.path.dirname(__file__), "../fixtures/mcp/server.py"))
 
 
@@ -206,7 +206,7 @@ def test_a_server_of_one_agent(model):
 def test_a_server_changes_its_tools_while_an_agent_calls_one(model):
     # The call is held up by a hook while another agent gets a new list.
     slow = {"PreToolUse": [{"matcher": "mcp__own__echo", "hooks": [{"type": "command", "command": "touch held; sleep 1.5"}]}]}
-    wait = bash("until [ -e held ]; do sleep 0.02; done")
+    wait = bash(wait_until("held", 0.02))
     script = {
         "echo": [tools(("mcp__own__echo", {"text": "x"})), text("used")],
         "change": [tools(wait), tools(("mcp__own__change", {})), text("changed")],
@@ -255,7 +255,7 @@ def test_the_server_of_an_agent_that_does_not_start(model):
 def test_a_server_outlives_the_agent_that_has_it(model):
     script = {
         "above": [tools(("Agent", {"description": "Below", "prompt": "below"})), text("over")],
-        "below": [tools(bash("until [ -e go ]; do sleep 0.02; done")), tools(("mcp__own__echo", {"text": "still here"})), text("used")],
+        "below": [tools(bash(wait_until("go", 0.02))), tools(("mcp__own__echo", {"text": "still here"})), text("used")],
     }
     main = [tools(agent("above", subagent_type="own")), text("done"), text("heard")]
     with Session(model, routes(main, **script), args=STDIO + ["--yolo"], env={"QODER_CLI_MAX_SUBAGENT_SPAWN_DEPTH": "2"}) as s:

@@ -19,7 +19,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sdk"))
 from cases_background import TEAMS, answered, routes  # noqa: E402
-from harness import FakeModel, Session, check, equal, text, tools  # noqa: E402
+from harness import FakeModel, Session, check, equal, kill_process_groups, text, tools, wait_loop, wait_until  # noqa: E402
 
 WORKERS = 5
 IGNORED = ".qoder/\nbuild/\n*.env\n"
@@ -50,6 +50,7 @@ class Repo:
         return self
 
     def __exit__(self, *rest):
+        kill_process_groups(self.base)
         shutil.rmtree(self.base, ignore_errors=True)
 
     def write(self, name, body):
@@ -358,7 +359,7 @@ def test_11_many_agents_of_two_programs(model):
 
 
 def test_12_after_a_crash(model):
-    waits = "until [ -e never ]; do sleep 0.1; done"
+    waits = wait_until("never", 0.1)
     script = {"dirty": [tools(bash("echo work > new; " + waits))], "clean": [tools(bash("echo x > x.env; " + waits))]}
     with Repo() as r:
         with r.session(model, routes([tools(agent("dirty"), agent("clean"))], **script)) as s:
@@ -384,7 +385,7 @@ def test_12_after_a_crash(model):
 
 
 def test_12_what_git_ignores_after_a_crash(model):
-    script = {"env": [tools(write("my.env", "x")), tools(bash("touch there; rm there; echo > x.env; until [ -e never ]; do sleep 0.1; done"))]}
+    script = {"env": [tools(write("my.env", "x")), tools(bash("touch there; rm there; echo > x.env; " + wait_until("never", 0.1)))]}
     with Repo() as r:
         with r.session(model, routes([tools(agent("env"))], **script)) as s:
             go(s)
@@ -406,7 +407,7 @@ def test_12_what_git_ignores_after_a_crash(model):
 
 def test_13_a_stopped_agent_keeps_what_it_wrote(model):
     # It goes on writing for a moment after it was told to stop.
-    script = {"write": [tools(bash("trap 'sleep 0.4; echo last > last; exit' TERM; echo first > first; while :; do sleep 0.05; done"))]}
+    script = {"write": [tools(bash("trap 'sleep 0.4; echo last > last; exit' TERM; echo first > first; " + wait_loop(0.05)))]}
     with Repo() as r:
         with r.session(model, routes([tools(later("write")), text("waiting")], **script)) as s:
             go(s)
@@ -421,10 +422,11 @@ def test_13_a_stopped_agent_keeps_what_it_wrote(model):
 def test_13_commands_that_outlive_the_agent(model):
     # The worktree stays closed to others and is only checked when they ended.
     for makes in (True, False):
-        command = "until [ -e %s ]; do sleep 0.02; done; " + ("echo late > late" if makes else "true")
+        tail = "echo late > late" if makes else "true"
         with Repo() as r:
             flag = os.path.join(r.base, "go")
-            script = {"park": [tools(bash(command % flag, run_in_background=True)), text("interim"), text("final")]}
+            command = wait_until(flag, 0.02) + "; " + tail
+            script = {"park": [tools(bash(command, run_in_background=True)), text("interim"), text("final")]}
             with r.session(model, routes([tools(later("park")), text("waiting"), text("heard"), text("heard")], **script)) as s:
                 go(s)
                 s.until(lambda f: f.get("subtype") == "task_notification", "first end")
@@ -468,22 +470,24 @@ def test_14_going_on(model):
                 tree = record["path"]
                 equal(os.path.exists(tree), first != "true")
                 holder = None
-                if between == "delete":
-                    git(r.path, "worktree", "remove", "--force", tree)
-                elif between == "hold":
-                    hold = "import fcntl,sys,time; f=open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)"
-                    holder = subprocess.Popen([sys.executable, "-c", hold, r.records()[0][:-5] + ".lock"], stdout=subprocess.PIPE)
-                    holder.stdout.readline()
-                s.user("more")
-                if between:
-                    answer = s.until(lambda f: f["type"] == "user" and "could not be resumed" in json.dumps(f), "refusal")
-                    check(told.format(tree) in json.dumps(answer), answer)
-                else:
-                    s.until(lambda f: f.get("subtype") == "task_notification", "second end")
-                    equal(results(s, True)[-1], tree + "\n" + told + "a\npackages")
-                if holder:
-                    holder.kill()
-                    holder.wait()
+                try:
+                    if between == "delete":
+                        git(r.path, "worktree", "remove", "--force", tree)
+                    elif between == "hold":
+                        hold = "import fcntl,sys,time; f=open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)"
+                        holder = subprocess.Popen([sys.executable, "-c", hold, r.records()[0][:-5] + ".lock"], stdout=subprocess.PIPE)
+                        holder.stdout.readline()
+                    s.user("more")
+                    if between:
+                        answer = s.until(lambda f: f["type"] == "user" and "could not be resumed" in json.dumps(f), "refusal")
+                        check(told.format(tree) in json.dumps(answer), answer)
+                    else:
+                        s.until(lambda f: f.get("subtype") == "task_notification", "second end")
+                        equal(results(s, True)[-1], tree + "\n" + told + "a\npackages")
+                finally:
+                    if holder:
+                        holder.kill()
+                        holder.wait()
             equal(read(r.path + "/a"), "one\n")
 
 

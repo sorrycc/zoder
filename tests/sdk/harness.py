@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import queue
+import shlex
 import shutil
 import signal
 import subprocess
@@ -128,6 +129,57 @@ def equal(got, want, what="value"):
         raise Failure("%s\n     got: %s\n    want: %s" % (what, json.dumps(got)[:1500], json.dumps(want)[:1500]))
 
 
+def kill_process_groups(marker):
+    """Kills leftover process groups whose command line contains `marker`,
+    skipping this process and its own process group."""
+    if not marker:
+        return
+    my_pid = os.getpid()
+    my_pgrp = os.getpgrp()
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,pgid=,command="], capture_output=True, text=True, check=False).stdout
+    except OSError:
+        return
+    pgids = set()
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, pgid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if marker not in parts[2] or pid == my_pid or pgid <= 1 or pgid == my_pgrp:
+            continue
+        pgids.add(pgid)
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.monotonic() + 1.0
+    while pgids and time.monotonic() < deadline:
+        for pgid in list(pgids):
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                pgids.discard(pgid)
+        if pgids:
+            time.sleep(0.01)
+
+
+def wait_until(path, step=0.1, limit=60):
+    """Bounded shell loop waiting for `path` to exist, exiting 1 on timeout."""
+    count = max(1, int(limit / step))
+    return 'i=""; until [ -e %s ]; do [ "${#i}" -ge %d ] && exit 1; sleep %s; i="${i}x"; done' % (shlex.quote(path), count, step)
+
+
+def wait_loop(step=0.1, limit=60):
+    """Bounded shell idle loop, exiting after ~`limit` s."""
+    count = max(1, int(limit / step))
+    return 'i=""; while [ "${#i}" -lt %d ]; do sleep %s; i="${i}x"; done' % (count, step)
+
+
 class Session:
     counter = 0
     counter_lock = threading.Lock()
@@ -183,6 +235,7 @@ class Session:
         except (ProcessLookupError, PermissionError):
             pass
         self.process.wait()
+        kill_process_groups(self.base)
         if isinstance(value, Exception):
             tail = "\n".join(json.dumps(f)[:300] for f in self.frames[-12:])
             value.args = ("%s\n  last frames:\n%s\n  stderr: %s" % (value, tail, self.stderr()[-800:]),)
