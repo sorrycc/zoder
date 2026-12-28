@@ -50,8 +50,10 @@ class Repo:
         return self
 
     def __exit__(self, *rest):
-        kill_process_groups(self.base)
-        shutil.rmtree(self.base, ignore_errors=True)
+        try:
+            kill_process_groups(self.base)
+        finally:
+            shutil.rmtree(self.base, ignore_errors=True)
 
     def write(self, name, body):
         path = os.path.join(self.path, name)

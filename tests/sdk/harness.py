@@ -129,15 +129,33 @@ def equal(got, want, what="value"):
         raise Failure("%s\n     got: %s\n    want: %s" % (what, json.dumps(got)[:1500], json.dumps(want)[:1500]))
 
 
+def _matches_marker(cmd, marker):
+    """True when `marker` appears in `cmd` as a full path or directory prefix."""
+    start = 0
+    step = len(marker)
+    while True:
+        idx = cmd.find(marker, start)
+        if idx < 0:
+            return False
+        end = idx + step
+        if end == len(cmd) or cmd[end] in "/ \t'\":;)":
+            return True
+        start = idx + 1
+
+
 def kill_process_groups(marker):
     """Kills leftover process groups whose command line contains `marker`,
     skipping this process and its own process group."""
     if not marker:
         return
+    marker = marker.rstrip("/") or marker
     my_pid = os.getpid()
     my_pgrp = os.getpgrp()
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,pgid=,command="], capture_output=True, text=True, check=False).stdout
+        out = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,pgid=,command="],
+            capture_output=True, encoding="utf-8", errors="replace", check=False,
+        ).stdout
     except OSError:
         return
     pgids = set()
@@ -149,7 +167,7 @@ def kill_process_groups(marker):
             pid, pgid = int(parts[0]), int(parts[1])
         except ValueError:
             continue
-        if marker not in parts[2] or pid == my_pid or pgid <= 1 or pgid == my_pgrp:
+        if not _matches_marker(parts[2], marker) or pid == my_pid or pgid <= 1 or pgid == my_pgrp:
             continue
         pgids.add(pgid)
     for pgid in pgids:
@@ -170,13 +188,13 @@ def kill_process_groups(marker):
 
 def wait_until(path, step=0.1, limit=60):
     """Bounded shell loop waiting for `path` to exist, exiting 1 on timeout."""
-    count = max(1, int(limit / step))
+    count = max(1, round(limit / step))
     return 'i=""; until [ -e %s ]; do [ "${#i}" -ge %d ] && exit 1; sleep %s; i="${i}x"; done' % (shlex.quote(path), count, step)
 
 
 def wait_loop(step=0.1, limit=60):
     """Bounded shell idle loop, exiting after ~`limit` s."""
-    count = max(1, int(limit / step))
+    count = max(1, round(limit / step))
     return 'i=""; while [ "${#i}" -lt %d ]; do sleep %s; i="${i}x"; done' % (count, step)
 
 
@@ -231,15 +249,17 @@ class Session:
 
     def __exit__(self, kind, value, trace):
         try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        self.process.wait()
-        kill_process_groups(self.base)
-        if isinstance(value, Exception):
-            tail = "\n".join(json.dumps(f)[:300] for f in self.frames[-12:])
-            value.args = ("%s\n  last frames:\n%s\n  stderr: %s" % (value, tail, self.stderr()[-800:]),)
-        shutil.rmtree(self.base, ignore_errors=True)
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            self.process.wait()
+            kill_process_groups(self.base)
+            if isinstance(value, Exception):
+                tail = "\n".join(json.dumps(f)[:300] for f in self.frames[-12:])
+                value.args = ("%s\n  last frames:\n%s\n  stderr: %s" % (value, tail, self.stderr()[-800:]),)
+        finally:
+            shutil.rmtree(self.base, ignore_errors=True)
 
     def read(self):
         for raw in self.process.stdout:
