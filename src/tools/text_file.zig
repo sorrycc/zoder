@@ -1,6 +1,7 @@
 //! Text files as the tools see them: LF line ends, UTF-8, no byte-order mark.
 //! Writing restores what the file had. Worker threads only.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
@@ -61,7 +62,7 @@ pub const OpenError = error{ OutOfMemory, NotFound, IsDirectory, NotRegular, Too
 /// Opens without blocking on pipes and devices.
 pub fn read(a: Allocator, io: Io, path: []const u8) OpenError!Text {
     // Look before opening: opening a FIFO for reading waits for a writer.
-    const st = Io.Dir.cwd().statFile(io, path, .{}) catch |e| return openError(e);
+    const st = statFile(io, path) catch |e| return openError(e);
     switch (st.kind) {
         .file => {},
         .directory => return error.IsDirectory,
@@ -119,6 +120,16 @@ pub fn decode(a: Allocator, raw: []const u8) Allocator.Error!Text {
     }
     t.content = text;
     return t;
+}
+
+/// On Linux, `Dir.statFile` of Zig 0.17.1 takes ENAMETOOLONG for a bug of the
+/// caller: it panics in debug builds and returns `error.Unexpected` in others.
+fn statFile(io: Io, path: []const u8) Io.Dir.StatFileError!Io.File.Stat {
+    if (builtin.os.tag == .linux) {
+        var names = std.mem.tokenizeScalar(u8, path, '/');
+        while (names.next()) |name| if (name.len > std.os.linux.NAME_MAX) return error.NameTooLong;
+    }
+    return Io.Dir.cwd().statFile(io, path, .{});
 }
 
 /// SHA-256 of `content` after removing what `decode` removes.
@@ -213,7 +224,7 @@ pub const ReplaceError = error{
 pub fn replace(a: Allocator, io: Io, real: []const u8, data: []const u8, expected: ?Text) ReplaceError!i64 {
     const cwd = Io.Dir.cwd();
     // Another program may have written in the meantime.
-    if (cwd.statFile(io, real, .{})) |st| {
+    if (statFile(io, real)) |st| {
         switch (st.kind) {
             .file => {},
             .directory => return error.IsDir,
@@ -547,6 +558,7 @@ test "text_file: long non-ASCII, emoji, NFD, 255-byte names and error reasons" {
     // Failure cases return specific OS reasons and leave no temporary files behind.
     const too_long = try std.fs.path.join(a, &.{ root, repeat("a", 252) ++ ".txt" });
     try std.testing.expectError(error.NameTooLong, replace(a, io, too_long, "x", null));
+    try std.testing.expectError(error.NameTooLong, statFile(io, too_long));
     const not_dir_parent = try std.fs.path.join(a, &.{ root, names[0], "child.txt" });
     try std.testing.expectError(error.NotDir, replace(a, io, not_dir_parent, "x", null));
     try std.testing.expectError(error.IsDir, replace(a, io, root, "x", null));

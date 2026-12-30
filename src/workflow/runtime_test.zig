@@ -1276,7 +1276,7 @@ test "workflow runtime: stops infinite sync loops and OOM without leaks" {
     defer r2.deinit();
     try std.testing.expect(r2.result.error_message != null);
     try std.testing.expect(r2.result.error_message.?.len > 0);
-    try std.testing.expect(!std.mem.eql(u8, r2.result.error_message.?, "null"));
+    try std.testing.expect(std.mem.find(u8, r2.result.error_message.?, "out of memory") != null);
 }
 
 test "workflow runtime: clears timers on completion and ignores late answers after stall" {

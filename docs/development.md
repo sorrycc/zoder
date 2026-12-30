@@ -73,6 +73,31 @@ different directory layout (`packages/harness/cli` rather than `packages/cli`).
 - `ZODER_FAKE_ROUTES` gives each agent its own file of `--fake-responses`: a
   JSON object mapping prompts, or `main`, to response files.
 
+## Releasing
+
+1. Change `.version` in `build.zig.zon`, the only place that has it. It must be
+   a plain X.Y.Z, at least 0.2.0.
+2. Commit and push to `main`.
+3. Tag that commit and push the tag:
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+[`release.yml`](../.github/workflows/release.yml) then checks that the tag is
+the version in `build.zig.zon`, runs the unit tests on macOS and Linux, builds
+the four archives and `SHA256SUMS`, and creates the GitHub release with
+generated notes.
+
+If a job fails, there is no release. Run the failed jobs again if the cause was
+temporary. Otherwise fix it on `main`, delete the tag
+(`git push origin :v0.2.0 && git tag -d v0.2.0`) and tag the new commit. Do not
+move the tag of a published release; make a new version.
+
+To move to another Zig, change the version and both checksums in
+[`setup-zig`](../.github/actions/setup-zig/action.yml) too.
+
 ## Source layout
 
 | Directory | Contents |

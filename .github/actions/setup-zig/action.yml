@@ -1,0 +1,31 @@
+name: Set up Zig
+description: Downloads Zig, checks it and puts it in PATH
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ZIG_VERSION: 0.17.1
+      run: |
+        # Checksums from https://ziglang.org/download/index.json
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          macOS-ARM64)
+            platform=aarch64-macos
+            sha256=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+            ;;
+          Linux-X64)
+            platform=x86_64-linux
+            sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+            ;;
+          *)
+            echo "::error::no Zig checksum for $RUNNER_OS-$RUNNER_ARCH"
+            exit 1
+            ;;
+        esac
+        name="zig-$platform-$ZIG_VERSION"
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 5 --retry-all-errors -o "$name.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+        echo "$sha256  $name.tar.xz" | shasum -a 256 -c -
+        tar -xJf "$name.tar.xz"
+        echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+        "./$name/zig" version

@@ -712,7 +712,8 @@ test "shell snapshot: falls back cleanly when profile hangs or fails" {
     const data_root = try std.fs.path.join(a, &.{ root, "data" });
 
     // Hanging profile times out cleanly and removes temporary files.
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zshrc", .data = "sleep 5\n" });
+    // Without zsh, as on many Linux systems, bash runs instead.
+    for ([_][]const u8{ ".zshrc", ".bashrc" }) |rc| try tmp.dir.writeFile(io, .{ .sub_path = rc, .data = "sleep 5\n" });
     var env = std.process.Environ.Map.init(a);
     try env.put("SHELL", "/bin/zsh");
     try env.put("HOME", root);
@@ -729,7 +730,7 @@ test "shell snapshot: falls back cleanly when profile hangs or fails" {
     try testing.expectEqual(@as(usize, 0), hung.profile.functions.len);
 
     // Failing profile (exit 1) also falls back cleanly.
-    try tmp.dir.writeFile(io, .{ .sub_path = ".zshrc", .data = "exit 1\n" });
+    for ([_][]const u8{ ".zshrc", ".bashrc" }) |rc| try tmp.dir.writeFile(io, .{ .sub_path = rc, .data = "exit 1\n" });
     try env.put("PATH", "/usr/bin:/bin:."); // change key to bypass cache
     const failed = try cache.resolve(testing.allocator, a, io, &env, .{}, data_root, root);
     try testing.expect(failed.snapshot_path == null);

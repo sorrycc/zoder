@@ -17,6 +17,26 @@ qodercli's source is available in [Qwen Code](https://github.com/QwenLM/qwen-cod
 
 Flags that require unimplemented features fail with a message.
 
+## Install
+
+On macOS 15 or later, or Linux, on arm64 or x64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sorrycc/zoder/main/install.sh | sh
+```
+
+This downloads the latest [release](https://github.com/sorrycc/zoder/releases), checks its SHA-256 and puts `zoder` in `~/.local/bin`. To choose the version or the directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sorrycc/zoder/main/install.sh | sh -s -- --version 0.2.0 --dir ~/bin
+```
+
+You can also download an archive from the releases page and unpack it yourself. The macOS programs are not notarized, so Gatekeeper blocks one that a browser downloaded. Check the archive against `SHA256SUMS`, unpack it, then allow the program:
+
+```sh
+xattr -d com.apple.quarantine zoder
+```
+
 ## Build
 
 Requires Zig 0.17.1 on macOS or Linux.

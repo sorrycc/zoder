@@ -1,12 +1,14 @@
 const std = @import("std");
 
+const default_version: []const u8 = @import("build.zig.zon").version;
+
 /// The Python SDK warns about CLIs older than this.
 const min_version: std.SemanticVersion = .{ .major = 0, .minor = 2, .patch = 0 };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const version = b.option([]const u8, "version", "Version printed by --version, X.Y.Z (default: 0.2.0)") orelse "0.2.0";
+    const version = b.option([]const u8, "version", "Version printed by --version, X.Y.Z (default: " ++ default_version ++ ")") orelse default_version;
     const strip = b.option(bool, "strip", "Strip debug info (default: on for release builds)") orelse (optimize != .debug);
     const filters = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this text") orelse &.{};
     checkVersion(version);

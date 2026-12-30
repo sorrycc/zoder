@@ -1,0 +1,104 @@
+name: Release
+
+# A tag that is not vX.Y.Z fails in the first job.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with build.zig.zon
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::the tag must be vX.Y.Z, got $TAG"
+            exit 1
+          fi
+          version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::the tag is $TAG, but build.zig.zon has version \"$version\""
+            exit 1
+          fi
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
+      - run: zig build test --summary all
+
+  package:
+    needs: [check, test]
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
+      - name: Build and pack
+        run: |
+          mkdir dist
+          while read -r name target; do
+            dir="$RUNNER_TEMP/zoder-$name"
+            zig build -Doptimize=small -Dtarget="$target" --prefix "$dir"
+            cp LICENSE THIRD_PARTY_NOTICES.md "$dir/bin/"
+            # Without these options, the tar of macOS adds ._ files and extended attributes.
+            COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 -czf "dist/zoder-$name.tar.gz" \
+              -C "$dir/bin" zoder LICENSE THIRD_PARTY_NOTICES.md
+          done <<'EOF'
+          darwin-arm64 aarch64-macos
+          darwin-x64 x86_64-macos
+          linux-arm64 aarch64-linux-musl
+          linux-x64 x86_64-linux-musl
+          EOF
+          cd dist
+          shasum -a 256 zoder-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" zoder-*.tar.gz SHA256SUMS

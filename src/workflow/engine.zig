@@ -155,7 +155,12 @@ io: ?std.Io,
 slice_active: bool = false,
 slice_start_ms: i64 = 0,
 interrupted_by: InterruptReason = .none,
+/// Stays set: the rejection of a script is only seen in a later slice.
 oom_hit: bool = false,
+/// Checked here and not by JS_SetMemoryLimit, which does not tell `oom_hit`:
+/// without memory for an Error object, scripts fail with a plain `null`.
+memory_limit: usize = 0,
+allocated: usize = 0,
 aborted: bool = false,
 
 const malloc_funcs: c.JSMallocFunctions = .{
@@ -192,9 +197,7 @@ pub fn init(gpa: Allocator, cfg: Config) error{ OutOfMemory, InitFailed }!*Engin
     if (cfg.abort_on_leaks) {
         c.JS_SetDumpFlags(rt, c.JS_ABORT_ON_LEAKS);
     }
-    if (cfg.memory_limit_bytes > 0) {
-        c.JS_SetMemoryLimit(rt, cfg.memory_limit_bytes);
-    }
+    e.memory_limit = cfg.memory_limit_bytes;
     if (cfg.stack_limit_bytes > 0) {
         c.JS_SetMaxStackSize(rt, cfg.stack_limit_bytes);
     }
@@ -248,7 +251,6 @@ fn nowMs(e: *const Engine) i64 {
 
 fn beginSlice(e: *Engine) void {
     e.interrupted_by = .none;
-    e.oom_hit = false;
     e.slice_start_ms = e.nowMs();
     e.slice_active = true;
 }
@@ -1103,12 +1105,17 @@ fn jsMalloc(opaque_ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
         return null;
     }
     const total = @sizeOf(AllocHeader) + size;
+    if (e.memory_limit > 0 and total > e.memory_limit -| e.allocated) {
+        e.oom_hit = true;
+        return null;
+    }
     const raw = e.gpa.alignedAlloc(u8, .@"16", total) catch {
         e.oom_hit = true;
         return null;
     };
     const hdr: *AllocHeader = @ptrCast(@alignCast(raw.ptr));
     hdr.* = .{ .size = size };
+    e.allocated += total;
     return raw.ptr + @sizeOf(AllocHeader);
 }
 
@@ -1130,7 +1137,9 @@ fn jsFree(opaque_ptr: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(opaque_ptr.?));
     const base: [*]align(16) u8 = @ptrCast(@alignCast(@as([*]u8, @ptrCast(p)) - @sizeOf(AllocHeader)));
     const hdr: *const AllocHeader = @ptrCast(base);
-    e.gpa.free(base[0 .. @sizeOf(AllocHeader) + hdr.size]);
+    const total = @sizeOf(AllocHeader) + hdr.size;
+    e.allocated -= total;
+    e.gpa.free(base[0..total]);
 }
 
 fn jsRealloc(opaque_ptr: ?*anyopaque, ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
@@ -1141,9 +1150,15 @@ fn jsRealloc(opaque_ptr: ?*anyopaque, ptr: ?*anyopaque, size: usize) callconv(.c
     }
     const old_size = jsMallocUsableSize(p);
     if (size == old_size) return p;
-    const new_ptr = jsMalloc(opaque_ptr, size) orelse return null;
+    // The old block goes away, so only the difference counts.
+    const e: *Engine = @ptrCast(@alignCast(opaque_ptr.?));
+    const old_total = @sizeOf(AllocHeader) + old_size;
+    e.allocated -= old_total;
+    const new_ptr = jsMalloc(opaque_ptr, size);
+    e.allocated += old_total;
+    if (new_ptr == null) return null;
     const copy_len = @min(old_size, size);
-    const dst: [*]u8 = @ptrCast(new_ptr);
+    const dst: [*]u8 = @ptrCast(new_ptr.?);
     const src: [*]const u8 = @ptrCast(p);
     @memcpy(dst[0..copy_len], src[0..copy_len]);
     jsFree(opaque_ptr, p);
