@@ -106,7 +106,11 @@ fn watch(io: Io, deadline: ?*const std.atomic.Value(i64), cancel: *const Cancel)
 fn worker(hc: *HttpClient, arena: Allocator, r: Request, cancel: *const Cancel) Outcome {
     return exchange(hc, arena, r) catch |e| {
         if (e == error.Canceled or cancel.requested()) return .canceled;
-        return .{ .failed = .{ .detail = @errorName(e), .refused = e == error.ConnectionRefused } };
+        return .{ .failed = .{
+            .detail = @errorName(e),
+            .refused = e == error.ConnectionRefused,
+            .permanent = e == error.Socks5AuthFailed or e == error.Socks5NoAcceptableAuth,
+        } };
     };
 }
 
@@ -126,9 +130,9 @@ fn exchange(hc: *HttpClient, arena: Allocator, r: Request) !Outcome {
             }
         } else try extra.append(arena, h);
     }
-    const tunnel = if (r.address == null) try transport.openTunnel(&hc.client, hc.env, uri) else null;
+    const tunnel = if (r.address == null) try transport.openTunnel(hc, uri) else null;
     defer if (tunnel) |t| t.close();
-    var req = try transport.openRequest(&hc.client, hc.env, r.method, uri, .{
+    var req = try transport.openRequest(hc, r.method, uri, .{
         .connection = if (tunnel) |t| &t.connection else if (r.address) |ip| try pinned(hc, uri, ip) else null,
         .redirect_behavior = .unhandled,
         // A connection kept by an MCP server that went away fails later.
@@ -312,7 +316,7 @@ test "fetch: unusable proxy fails closed even with pinned address, NO_PROXY bypa
     const never: Cancel = .{};
 
     var env: std.process.Environ.Map = .init(a);
-    try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    try env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
     var hc: HttpClient = undefined;
     hc.init(testing.allocator, io, &env);
     defer hc.deinit();
@@ -338,4 +342,42 @@ test "fetch: unusable proxy fails closed even with pinned address, NO_PROXY bypa
     const ok = fetch(&bypassed, a, .{ .method = .GET, .url = url }, &never);
     try testing.expectEqualStrings("ok", ok.ok.body);
     try testing.expectEqual(@as(usize, 1), s.n);
+}
+
+test "fetch: SOCKS5 proxy forwards requests with auth and remote DNS" {
+    const testing = std.testing;
+    const socks5 = @import("socks5.zig");
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var target: TestServer = try .init(io, &.{"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nvia5h"});
+    defer target.deinit();
+    try target.start();
+
+    var srv: socks5.TestSocksServer = try .init(io);
+    defer srv.server.deinit(io);
+    srv.username = "bob";
+    srv.password = "pw";
+    srv.forward_loopback_port = target.port();
+    var g: Io.Group = .init;
+    try g.concurrent(io, socks5.TestSocksServer.serve, .{&srv});
+    defer g.cancel(io);
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HTTP_PROXY", try std.fmt.allocPrint(a, "socks5h://bob:pw@127.0.0.1:{d}", .{srv.port()}));
+    var hc: HttpClient = undefined;
+    hc.init(testing.allocator, io, &env);
+    defer hc.deinit();
+
+    const never: Cancel = .{};
+    const url = try std.fmt.allocPrint(a, "http://remote-fetch.invalid:{d}/page", .{target.port()});
+    const res = fetch(&hc, a, .{ .method = .GET, .url = url }, &never);
+    try testing.expectEqualStrings("via5h", res.ok.body);
+    try testing.expect(srv.saw_auth.load(.acquire));
+    try testing.expectEqualStrings("remote-fetch.invalid", srv.lastHost());
+    try testing.expectEqual(@as(usize, 1), target.n);
 }

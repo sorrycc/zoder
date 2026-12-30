@@ -252,7 +252,7 @@ test "oauth net: unusable proxy blocks request and NO_PROXY allows bypass" {
     const never: Cancel = .{};
 
     var env: std.process.Environ.Map = .init(a);
-    try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    try env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
     var hc: fetch.HttpClient = undefined;
     hc.init(testing.allocator, io, &env);
     defer hc.deinit();

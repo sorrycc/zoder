@@ -14,7 +14,7 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { startMock } from './mock.ts';
+import { startMock, startSocksProxy } from './mock.ts';
 import { frames, opening, plain, request, type Paths } from './normalize.ts';
 import { cacheRoot, qcCheckout } from './qc.ts';
 import { scenarios, type Scenario } from './scenarios.ts';
@@ -30,6 +30,8 @@ const binary = binaryArg === '-' ? '-' : resolve(binaryArg);
 const qcSource = qcCheckout();
 const qcDir = qcSource.dir;
 const mock = startMock();
+const socks = await startSocksProxy();
+const socksAuth = await startSocksProxy({ user: 'alice', pass: 'secret' });
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'qz-parity-')));
 /**
  * Bun's cache of QC's transpiled source, for all scenarios: in each one's own
@@ -48,7 +50,7 @@ interface Outcome {
 async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
   const key = `${s.name}-${side}`;
   const base = join(root, key);
-  const paths: Paths = { cwd: join(base, 'ws'), home: join(base, 'home'), port: mock.port! };
+  const paths: Paths = { cwd: join(base, 'ws'), home: join(base, 'home'), port: mock.port!, socksPort: socks.port, socksAuthPort: socksAuth.port };
   mkdirSync(paths.cwd, { recursive: true });
   mkdirSync(join(paths.home, '.qoder'), { recursive: true });
   const here = (list: Reply[]) => list.map((r) => ({ ...r, body: r.body.replaceAll('<ws>', paths.cwd) }));
@@ -56,7 +58,14 @@ async function runSide(s: Scenario, side: 'qc' | 'zig'): Promise<Outcome> {
 
   const provider = { baseUrl: `http://127.0.0.1:${mock.port}/${key}`, apiKey: 'testkey', models: [{ model: 'm1' }], ...s.provider };
   const settings = { ...(s.noProvider ? {} : { providers: { [s.name]: provider, ...(s.other && { [`${s.name}-other`]: { ...provider, ...s.other } }) } }), ...s.settings };
-  const fill = (s: string) => s.replaceAll('<fixtures>', join(import.meta.dir, '../fixtures')).replaceAll('<mock>', `127.0.0.1:${mock.port}`);
+  const fill = (s: string) =>
+    s
+      .replaceAll('<fixtures>', join(import.meta.dir, '../fixtures'))
+      .replaceAll('<mock>', `127.0.0.1:${mock.port}`)
+      .replaceAll('<mock-port>', String(mock.port))
+      .replaceAll('<socks>', `127.0.0.1:${socks.port}`)
+      .replaceAll('<socks-auth>', `127.0.0.1:${socksAuth.port}`)
+      .replaceAll('<key>', key);
   writeFileSync(join(paths.home, '.qoder/settings.json'), fill(JSON.stringify(settings)));
   for (const [name, body] of Object.entries(s.files ?? {})) {
     const file = name.startsWith('~/') ? join(paths.home, name.slice(2)) : join(paths.cwd, name);
@@ -302,6 +311,8 @@ await Promise.all(
   }),
 );
 lock?.close();
+socks.stop();
+socksAuth.stop();
 mock.stop();
 // The result first: removing many files can take long on a busy machine.
 console.log(`${selected.length - failed}/${selected.length} scenarios match (${Math.round((Date.now() - started) / 1000)}s, ${reused} with kept results of qc)`);

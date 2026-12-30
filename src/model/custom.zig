@@ -293,7 +293,7 @@ const Attempt = struct {
                 break :blk .{ .http = .{ .operation = op, .status = x.code, .body = x.body } };
             },
             .failed => |f| blk: {
-                permanent = f.kind == .tls or f.kind == .proxy_config;
+                permanent = f.kind == .tls or f.kind == .proxy_config or f.kind == .proxy_auth;
                 break :blk switch (f.kind) {
                     .protocol_limit => .{ .malformed = try std.fmt.allocPrint(a, "{s}: response event is too large", .{op}) },
                     .first_payload_timeout => .{ .network = .{ .message = "inference.custom.stream: first payload timeout", .interruption = .read_timeout } },
@@ -301,7 +301,7 @@ const Attempt = struct {
                     .connection_refused => .{ .network = .{ .message = try std.fmt.allocPrint(a, "ECONNREFUSED: Unable to connect to {s}", .{sel.provider.base_url}) } },
                     .tls => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: TLS connection failed ({s})", .{ op, f.detail }) } },
                     .proxy_config => .{ .network = .{ .message = f.detail } },
-                    .connect, .closed => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: network error ({s})", .{ op, f.detail }) } },
+                    .proxy_auth, .connect, .closed => .{ .network = .{ .message = try std.fmt.allocPrint(a, "{s}: network error ({s})", .{ op, f.detail }) } },
                 };
             },
             .done => blk: {
@@ -704,7 +704,7 @@ test "provider: unusable proxy fails immediately without retrying or direct conn
     var h: Harness = undefined;
     try h.init(&.{.{ .body = ok_body }});
     defer h.deinit();
-    try h.t.env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    try h.t.env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
     h.custom.deinit();
     h.custom.init(h.t.rt, h.t.env, .{ .catalog = .{} });
     h.custom.backoff_divisor = 1; // would sleep >= 500ms if retried

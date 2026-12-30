@@ -44,6 +44,7 @@ pub const wire_messages = @import("model/wire/messages.zig");
 pub const wire_responses = @import("model/wire/responses.zig");
 pub const wire_gemini = @import("model/wire/gemini.zig");
 pub const wire = @import("model/wire.zig");
+pub const socks5 = @import("model/socks5.zig");
 pub const transport = @import("model/transport.zig");
 pub const EventStream = @import("model/EventStream.zig");
 pub const custom = @import("model/custom.zig");

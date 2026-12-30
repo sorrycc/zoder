@@ -969,7 +969,7 @@ test "web_fetch: unusable proxy blocks direct fetch and NO_PROXY allows bypass" 
     try srv.start();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/page", .{srv.port()});
 
-    try h.t.env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    try h.t.env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
     h.hc.deinit();
     h.hc.init(testing.allocator, h.threaded.io(), h.t.env);
 

@@ -2465,12 +2465,18 @@ PY`;
       },
     ];
   })(),
-  // ---- N4 proxy fail-closed
+  // ---- N4 proxy & SOCKS5
   { name: 'proxy-flag-bad', differs: ['stderr'], args: ['-p', 'hi', '--proxy', 'ftp://alice:secret@nope:21'], replies: [hello], exit: 1, requests: 0 },
-  { name: 'proxy-flag-socks5', differs: ['opening', 'stdout', 'stderr'], args: ['-p', 'hi', '--proxy', 'socks5://alice:secret@127.0.0.1:1', '--max-model-request-retries', '0'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'proxy-flag-socks4-bad', differs: ['stderr'], args: ['-p', 'hi', '--proxy', 'socks4://alice:secret@127.0.0.1:1'], replies: [hello], exit: 1, requests: 0 },
+  { name: 'proxy-flag-socks5', differs: ['stdout[1].message.content[0].text', 'stdout[2].errors[0]'], args: ['-p', 'hi', '--proxy', 'socks5://alice:secret@127.0.0.1:1', '--max-model-request-retries', '0'], replies: [hello], exit: 1, requests: 0 },
   { name: 'proxy-env-socks5', differs: ['stdout[1].message.content[0].text', 'stdout[2].errors[0]'], args: ['-p', 'hi', '--max-model-request-retries', '0'], env: { HTTP_PROXY: 'socks5://alice:secret@127.0.0.1:1' }, replies: [hello], exit: 1, requests: 0 },
   { name: 'proxy-env-bad', differs: ['opening', 'stdout', 'stderr'], args: ['-p', 'hi'], env: { HTTP_PROXY: 'ftp://alice:secret@nope:21' }, replies: [hello], exit: 1, requests: 0 },
   { name: 'proxy-env-socks5-no-proxy', args: ['-p', 'hi'], env: { HTTP_PROXY: 'socks5://alice:secret@127.0.0.1:1', NO_PROXY: '127.0.0.1' }, replies: [hello], exit: 0, requests: 1 },
+  { name: 'proxy-flag-socks5-ok', args: ['-p', 'hi', '--proxy', 'socks5://<socks>'], replies: [hello], exit: 0, requests: 1 },
+  { name: 'proxy-flag-socks5-auth', args: ['-p', 'hi', '--proxy', 'socks5://alice:secret@<socks-auth>'], replies: [hello], exit: 0, requests: 1 },
+  { name: 'proxy-flag-socks5h-remote-dns', args: ['-p', 'hi', '--proxy', 'socks5h://<socks>'], provider: { baseUrl: 'http://mock.invalid:<mock-port>/<key>' }, replies: [hello], exit: 0, requests: 1 },
+  { name: 'proxy-env-socks-ok', args: ['-p', 'hi'], env: { HTTP_PROXY: 'socks://<socks>' }, replies: [hello], exit: 0, requests: 1 },
+  { name: 'proxy-env-socks5-auth-fail', differs: ['stdout[1].message.content[0].text', 'stdout[2].errors[0]', 'stdout[2].error_code'], args: ['-p', 'hi', '--max-model-request-retries', '0'], env: { HTTP_PROXY: 'socks5://alice:wrong@<socks-auth>' }, replies: [hello], exit: 1, requests: 0 },
   // ---- shell prefix (QODER_SHELL_PREFIX / CLAUDE_CODE_SHELL_PREFIX)
   ...(() => {
     const wrapSetup = `ws="$PWD"; mkdir -p ../bin && printf '#!/bin/sh\\nif [ "$1" = "--audit" ]; then shift; printf "AUDIT\\\\n" >> "%s/prefix.log"; else printf "WRAPPED\\\\n" >> "%s/prefix.log"; fi\\nexec /bin/sh -c "$1"\\n' "$ws" "$ws" > ../bin/prefix-wrap && chmod +x ../bin/prefix-wrap`;

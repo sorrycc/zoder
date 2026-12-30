@@ -733,7 +733,7 @@ test "mcp http: unusable proxy stops Streamable HTTP and legacy SSE without dire
     // 1. Streamable HTTP fails closed without touching the direct server.
     {
         var env: std.process.Environ.Map = .init(a);
-        try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+        try env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
         var hc: fetch.HttpClient = undefined;
         hc.init(testing.allocator, threaded.io(), &env);
         defer hc.deinit();
@@ -777,7 +777,7 @@ test "mcp http: unusable proxy stops Streamable HTTP and legacy SSE without dire
     // 3. NO_PROXY allows direct connection.
     {
         var env: std.process.Environ.Map = .init(a);
-        try env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+        try env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
         try env.put("NO_PROXY", "127.0.0.1");
         var hc: fetch.HttpClient = undefined;
         hc.init(testing.allocator, threaded.io(), &env);

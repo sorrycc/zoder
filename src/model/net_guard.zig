@@ -48,7 +48,7 @@ pub fn proxyState(hc: *const fetch.HttpClient, a: Allocator, scheme: []const u8,
         return .direct;
     };
     if (hc.proxyProblemFor(uri)) |problem| return .{ .invalid = problem };
-    if ((if (secure) hc.client.https_proxy else hc.client.http_proxy) == null) return .direct;
+    if (!hc.hasProxyFor(if (secure) .tls else .plain)) return .direct;
     return if (transport.shouldBypassProxy(hc.env, uri)) .direct else .proxied;
 }
 
@@ -494,6 +494,22 @@ test "net_guard: resolvePublic blocks private and loopback addresses" {
     // Proxied hostnames let the proxy resolve DNS (e.g. corporate or TUN fake-IP networks).
     const host_via_proxy = try resolvePublic(&proxied_hc, a, "https", "no-such-host.invalid", 443, false);
     try testing.expect(host_via_proxy == .places and host_via_proxy.places.len == 1 and host_via_proxy.places[0] == null);
+
+    // SOCKS5 proxies are also recognized as proxied while keeping loopback/private literals blocked.
+    var socks_env: std.process.Environ.Map = .init(a);
+    try socks_env.put("HTTPS_PROXY", "socks5h://127.0.0.1:1080");
+    var socks_hc: fetch.HttpClient = undefined;
+    socks_hc.init(testing.allocator, io, &socks_env);
+    defer socks_hc.deinit();
+    try testing.expect((try proxyState(&socks_hc, a, "https", "no-such-host.invalid", 443)) == .proxied);
+    try testing.expect((try resolvePublic(&socks_hc, a, "https", "127.0.0.1", 443, false)) == .refused);
+    const host_via_socks = try resolvePublic(&socks_hc, a, "https", "no-such-host.invalid", 443, false);
+    try testing.expect(host_via_socks == .places and host_via_socks.places.len == 1 and host_via_socks.places[0] == null);
+    try socks_env.put("NO_PROXY", "127.0.0.1");
+    var socks_bypassed: fetch.HttpClient = undefined;
+    socks_bypassed.init(testing.allocator, io, &socks_env);
+    defer socks_bypassed.deinit();
+    try testing.expect((try proxyState(&socks_bypassed, a, "https", "127.0.0.1", 443)) == .direct);
 }
 
 test "net_guard: unusable proxy fails closed before DNS and respects NO_PROXY" {
@@ -505,7 +521,7 @@ test "net_guard: unusable proxy fails closed before DNS and respects NO_PROXY" {
     const a = arena.allocator();
 
     var env: std.process.Environ.Map = .init(a);
-    try env.put("HTTPS_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    try env.put("HTTPS_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
     var hc: fetch.HttpClient = undefined;
     hc.init(testing.allocator, io, &env);
     defer hc.deinit();

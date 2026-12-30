@@ -22,6 +22,8 @@ export interface Paths {
   cwd: string;
   home: string;
   port: number;
+  socksPort?: number;
+  socksAuthPort?: number;
 }
 
 /** Where each side keeps its own files. */
@@ -109,16 +111,20 @@ function text(raw0: string, p: Paths): string {
   // The build of QC puts the product name in.
   let s = raw.replaceAll('Qwen Code', 'Qoder CLI').replaceAll(p.cwd, '<ws>').replaceAll(p.home, '<home>').replace(UUID, '<uuid>');
   for (const [pattern, name] of OWN_FILES) s = s.replace(pattern, name);
-  return s
+  let out = s
     .replace(TASK, '<task>')
     .replace(AGENT, '<agent>')
     .replace(/<duration_ms>\d+</g, '<duration_ms>0<')
     .replaceAll(p.cwd, '<ws>')
     .replaceAll(p.home, '<home>')
     .replaceAll(`127.0.0.1:${p.port}`, '<mock>')
+    .replaceAll(`mock.invalid:${p.port}`, '<mock-remote>')
     .replace(UUID, '<uuid>')
     .replace(/\b(?:headless qodercli|zoder)\b/g, '<cli>')
     .replace(/( not found\.) Did you mean (one of: )?"[^?]*\?/g, '$1');
+  if (p.socksPort) out = out.replaceAll(`127.0.0.1:${p.socksPort}`, '<socks>');
+  if (p.socksAuthPort) out = out.replaceAll(`127.0.0.1:${p.socksAuthPort}`, '<socks-auth>');
+  return out;
 }
 
 function walk(v: any, p: Paths, key = ''): any {

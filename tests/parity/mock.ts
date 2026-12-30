@@ -1,5 +1,6 @@
 // A local provider: replies are chosen by the first path segment, by the
 // conversation, and by the number of requests that conversation already made.
+import { createConnection, createServer, type Socket } from 'node:net';
 import type { Reply } from './sse.ts';
 
 export interface Recorded {
@@ -126,5 +127,139 @@ export function startMock() {
       return [...(requests.get(key) ?? [])].sort((a, b) => order.indexOf(a.route) - order.indexOf(b.route));
     },
     stop: () => server.stop(true),
+  };
+}
+
+/**
+ * Minimal RFC 1928 / RFC 1929 SOCKS5 proxy for parity tests. Resolves
+ * `mock.invalid` to `127.0.0.1` so `socks5h://` remote DNS is exercised
+ * without touching external DNS.
+ */
+export async function startSocksProxy(auth?: { user: string; pass: string }) {
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    sockets.add(client);
+    client.on('close', () => sockets.delete(client));
+    let buf = Buffer.alloc(0);
+    let stage: 'greet' | 'auth' | 'connect' | 'relay' = 'greet';
+    let upstream: Socket | null = null;
+
+    const fail = () => {
+      client.destroy();
+      upstream?.destroy();
+    };
+
+    const advance = () => {
+      while (stage !== 'relay') {
+        if (stage === 'greet') {
+          if (buf.length < 2) return;
+          const ver = buf[0];
+          const nmethods = buf[1];
+          if (ver !== 5) return fail();
+          if (buf.length < 2 + nmethods) return;
+          const methods = buf.subarray(2, 2 + nmethods);
+          buf = buf.subarray(2 + nmethods);
+          const wanted = auth ? 2 : 0;
+          if (!methods.includes(wanted)) {
+            client.end(Buffer.from([5, 0xff]));
+            return;
+          }
+          client.write(Buffer.from([5, wanted]));
+          stage = auth ? 'auth' : 'connect';
+        } else if (stage === 'auth') {
+          if (buf.length < 2) return;
+          const ver = buf[0];
+          const ulen = buf[1];
+          if (ver !== 1) return fail();
+          if (buf.length < 2 + ulen + 1) return;
+          const plen = buf[2 + ulen];
+          if (buf.length < 3 + ulen + plen) return;
+          const user = buf.subarray(2, 2 + ulen).toString('utf8');
+          const pass = buf.subarray(3 + ulen, 3 + ulen + plen).toString('utf8');
+          buf = buf.subarray(3 + ulen + plen);
+          if (user !== auth!.user || pass !== auth!.pass) {
+            client.end(Buffer.from([1, 1]));
+            return;
+          }
+          client.write(Buffer.from([1, 0]));
+          stage = 'connect';
+        } else if (stage === 'connect') {
+          if (buf.length < 4) return;
+          const ver = buf[0];
+          const cmd = buf[1];
+          const atyp = buf[3];
+          if (ver !== 5 || cmd !== 1) {
+            client.end(Buffer.from([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]));
+            return;
+          }
+          let host = '';
+          let offset = 4;
+          if (atyp === 1) {
+            if (buf.length < 10) return;
+            host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+            offset = 8;
+          } else if (atyp === 3) {
+            if (buf.length < 5) return;
+            const dlen = buf[4];
+            if (buf.length < 5 + dlen + 2) return;
+            host = buf.subarray(5, 5 + dlen).toString('utf8');
+            offset = 5 + dlen;
+          } else if (atyp === 4) {
+            if (buf.length < 22) return;
+            const parts: string[] = [];
+            for (let i = 0; i < 16; i += 2) parts.push(buf.readUInt16BE(4 + i).toString(16));
+            host = parts.join(':');
+            offset = 20;
+          } else {
+            client.end(Buffer.from([5, 8, 0, 1, 0, 0, 0, 0, 0, 0]));
+            return;
+          }
+          const port = buf.readUInt16BE(offset);
+          const rest = buf.subarray(offset + 2);
+          buf = Buffer.alloc(0);
+          stage = 'relay';
+
+          const targetHost = host.toLowerCase() === 'mock.invalid' ? '127.0.0.1' : host;
+          client.pause();
+          upstream = createConnection({ host: targetHost, port }, () => {
+            client.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+            if (rest.length > 0) upstream!.write(rest);
+            client.pipe(upstream!);
+            upstream!.pipe(client);
+            client.resume();
+          });
+          sockets.add(upstream);
+          upstream.on('close', () => sockets.delete(upstream!));
+          upstream.on('error', () => {
+            if (!client.destroyed) client.end(Buffer.from([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]));
+          });
+          client.on('error', () => upstream?.destroy());
+          return;
+        }
+      }
+    };
+
+    client.on('data', (chunk: Buffer) => {
+      if (stage === 'relay') return;
+      buf = Buffer.concat([buf, chunk]);
+      advance();
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    port,
+    stop() {
+      for (const s of sockets) s.destroy();
+      server.close();
+    },
   };
 }

@@ -835,16 +835,29 @@ test "args: --proxy validation" {
     try std.testing.expectEqualStrings("http://127.0.0.1:8080", (try t.ok(&.{ "-p", "--proxy", "  http://127.0.0.1:8080  " })).proxy.?);
     try std.testing.expectEqualStrings("HTTP://127.0.0.1:8080", (try t.ok(&.{ "-p", "--proxy", "HTTP://127.0.0.1:8080" })).proxy.?);
     try std.testing.expectEqualStrings("https://alice:secret@proxy.local:8443", (try t.ok(&.{ "-p", "--proxy", "https://alice:secret@proxy.local:8443" })).proxy.?);
+    try std.testing.expectEqualStrings("socks5://127.0.0.1:1080", (try t.ok(&.{ "-p", "--proxy", "  socks5://127.0.0.1:1080  " })).proxy.?);
+    try std.testing.expectEqualStrings("socks5h://alice:secret@127.0.0.1:1080", (try t.ok(&.{ "-p", "--proxy", "socks5h://alice:secret@127.0.0.1:1080" })).proxy.?);
+    try std.testing.expectEqualStrings("SOCKS://[::1]:1080", (try t.ok(&.{ "-p", "--proxy", "SOCKS://[::1]:1080" })).proxy.?);
+    try std.testing.expectEqualStrings("socks5://proxy.local", (try t.ok(&.{ "-p", "--proxy", "socks5://proxy.local" })).proxy.?);
 
+    const long_user: [256]u8 = @splat('a');
+    const too_long_creds = "socks5://" ++ long_user ++ ":s3cr3t@127.0.0.1:1080";
     for ([_][]const u8{
-        "socks5://alice:s3cr3t@127.0.0.1:1080",
-        "socks5h://alice:s3cr3t@127.0.0.1:1080",
-        "socks://alice:s3cr3t@127.0.0.1:1080",
+        "socks4://alice:s3cr3t@127.0.0.1:1080",
+        "socks4a://alice:s3cr3t@127.0.0.1:1080",
         "ftp://alice:s3cr3t@nope:21",
+        "socks5://alice:@127.0.0.1:1080",
+        "socks5://:s3cr3t@127.0.0.1:1080",
+        "socks5://alice@127.0.0.1:1080",
+        "socks5://[127.0.0.1]:1080",
+        "socks5://[example.com]:1080",
+        "socks5://[::1]junk:1080",
+        too_long_creds,
         "",
         "   ",
         "127.0.0.1:8080",
         "http://",
+        "socks5://",
         "http://alice:s3cr3t@",
         "://alice:s3cr3t@bad",
     }) |bad| {
@@ -853,6 +866,7 @@ test "args: --proxy validation" {
         try std.testing.expect(std.mem.find(u8, res.fail, "--proxy") != null);
         try std.testing.expect(std.mem.find(u8, res.fail, "http://") != null);
         try std.testing.expect(std.mem.find(u8, res.fail, "https://") != null);
+        try std.testing.expect(std.mem.find(u8, res.fail, "socks5://") != null);
         try std.testing.expect(std.mem.find(u8, res.fail, "alice") == null);
         try std.testing.expect(std.mem.find(u8, res.fail, "s3cr3t") == null);
     }

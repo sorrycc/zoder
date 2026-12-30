@@ -10,6 +10,7 @@ const http = std.http;
 const util = @import("../base/util.zig");
 const Cancel = @import("../runtime/Cancel.zig");
 const sse = @import("sse.zig");
+const socks5 = @import("socks5.zig");
 const Tunnel = @import("Tunnel.zig");
 const version = @import("build_options").version;
 
@@ -27,15 +28,19 @@ pub const HttpClient = struct {
     env: *const std.process.Environ.Map,
     /// Owns the proxy configuration.
     arena: std.heap.ArenaAllocator,
+    http_socks_proxy: ?*const socks5.Proxy = null,
+    https_socks_proxy: ?*const socks5.Proxy = null,
     http_proxy_problem: ?ProxyProblem = null,
     https_proxy_problem: ?ProxyProblem = null,
 
     /// `env` supplies proxies and certificates and must outlive the client.
     pub fn init(hc: *HttpClient, gpa: Allocator, io: Io, env: *const std.process.Environ.Map) void {
         hc.* = .{ .gpa = gpa, .io = io, .client = .{ .allocator = gpa, .io = io }, .env = env, .arena = .init(gpa) };
-        const problems = configureClient(&hc.client, hc.arena.allocator(), env);
-        hc.http_proxy_problem = problems.http;
-        hc.https_proxy_problem = problems.https;
+        const cfg = configureClient(&hc.client, hc.arena.allocator(), env);
+        hc.http_socks_proxy = cfg.http_socks;
+        hc.https_socks_proxy = cfg.https_socks;
+        hc.http_proxy_problem = cfg.problems.http;
+        hc.https_proxy_problem = cfg.problems.https;
     }
 
     pub fn deinit(hc: *HttpClient) void {
@@ -54,6 +59,22 @@ pub const HttpClient = struct {
         if (shouldBypassProxy(hc.env, uri)) return null;
         return problem;
     }
+
+    /// True when a valid HTTP(S) or SOCKS5 proxy is configured for `protocol`.
+    pub fn hasProxyFor(hc: *const HttpClient, protocol: http.Client.Protocol) bool {
+        return switch (protocol) {
+            .plain => hc.client.http_proxy != null or hc.http_socks_proxy != null,
+            .tls => hc.client.https_proxy != null or hc.https_socks_proxy != null,
+        };
+    }
+
+    /// Returns the SOCKS5 proxy configured for `protocol`, if any.
+    pub fn socksProxyFor(hc: *const HttpClient, protocol: http.Client.Protocol) ?*const socks5.Proxy {
+        return switch (protocol) {
+            .plain => hc.http_socks_proxy,
+            .tls => hc.https_socks_proxy,
+        };
+    }
 };
 
 // ---- client configuration (proxies, NO_PROXY, custom CAs) ---------------------
@@ -66,7 +87,7 @@ pub const ProxyProblem = struct {
     scheme_buf: [32]u8 = undefined,
     scheme_len: u8 = 0,
 
-    pub const Kind = enum { unsupported_scheme, invalid_url };
+    pub const Kind = enum { unsupported_scheme, invalid_url, incomplete_socks5_credentials };
 
     pub fn scheme(p: *const ProxyProblem) []const u8 {
         return p.scheme_buf[0..p.scheme_len];
@@ -77,10 +98,11 @@ pub const ProxyProblem = struct {
     pub fn formatMessage(p: *const ProxyProblem, a: Allocator) Allocator.Error![]const u8 {
         return switch (p.kind) {
             .unsupported_scheme => if (p.scheme_len > 0)
-                std.fmt.allocPrint(a, "Unsupported proxy scheme \"{s}://\" in {s}: only http:// and https:// proxies are supported.", .{ p.scheme(), p.source })
+                std.fmt.allocPrint(a, "Unsupported proxy scheme \"{s}://\" in {s}: only http://, https://, socks5://, socks5h://, and socks:// proxies are supported.", .{ p.scheme(), p.source })
             else
-                std.fmt.allocPrint(a, "Unsupported proxy scheme in {s}: only http:// and https:// proxies are supported.", .{p.source}),
-            .invalid_url => std.fmt.allocPrint(a, "Invalid proxy URL in {s}: only http:// and https:// proxies with a valid host are supported.", .{p.source}),
+                std.fmt.allocPrint(a, "Unsupported proxy scheme in {s}: only http://, https://, socks5://, socks5h://, and socks:// proxies are supported.", .{p.source}),
+            .invalid_url => std.fmt.allocPrint(a, "Invalid proxy URL in {s}: only http://, https://, socks5://, socks5h://, and socks:// proxies with a valid host are supported.", .{p.source}),
+            .incomplete_socks5_credentials => std.fmt.allocPrint(a, "Invalid SOCKS5 proxy credentials in {s}: username and password must both be non-empty and at most 255 bytes (supported schemes: http://, https://, socks5://, socks5h://, socks://).", .{p.source}),
         };
     }
 };
@@ -90,9 +112,40 @@ pub const ProxyProblems = struct {
     https: ?ProxyProblem = null,
 };
 
+pub const ClientProxyConfig = struct {
+    http_socks: ?*const socks5.Proxy = null,
+    https_socks: ?*const socks5.Proxy = null,
+    problems: ProxyProblems = .{},
+};
+
+const ProxyScheme = enum {
+    http,
+    https,
+    socks5,
+    socks5h,
+    socks,
+
+    fn fromRaw(raw: []const u8) ?ProxyScheme {
+        if (std.ascii.eqlIgnoreCase(raw, "http")) return .http;
+        if (std.ascii.eqlIgnoreCase(raw, "https")) return .https;
+        if (std.ascii.eqlIgnoreCase(raw, "socks5")) return .socks5;
+        if (std.ascii.eqlIgnoreCase(raw, "socks5h")) return .socks5h;
+        if (std.ascii.eqlIgnoreCase(raw, "socks")) return .socks;
+        return null;
+    }
+
+    fn isSocks(s: ProxyScheme) bool {
+        return switch (s) {
+            .socks5, .socks5h, .socks => true,
+            .http, .https => false,
+        };
+    }
+};
+
 const ParsedProxy = union(enum) {
     none,
-    ok: *http.Client.Proxy,
+    http: *http.Client.Proxy,
+    socks5: *const socks5.Proxy,
     problem: ProxyProblem,
 };
 
@@ -100,7 +153,7 @@ const ParsedProxy = union(enum) {
 /// for explicit options such as `--proxy` where bare `host:port` is not allowed.
 pub fn validateProxy(source: []const u8, raw: []const u8, require_scheme: bool) ?ProxyProblem {
     return switch (parseProxyValue(null, source, raw, require_scheme)) {
-        .ok, .none => null,
+        .http, .socks5, .none => null,
         .problem => |p| p,
     };
 }
@@ -112,26 +165,30 @@ pub fn validateProxy(source: []const u8, raw: []const u8, require_scheme: bool) 
 ///
 /// Proxy allocations live in `arena` (which must outlive `c.deinit()`).
 /// Custom CA allocations use `c.allocator` and are freed by `c.deinit()`.
-/// Invalid or unsupported proxy values are returned in `ProxyProblems` so
-/// requests that would use them fail closed instead of connecting directly.
-pub fn configureClient(c: *http.Client, arena: Allocator, env: *const std.process.Environ.Map) ProxyProblems {
-    var problems: ProxyProblems = .{};
+/// SOCKS5 proxies are returned in `ClientProxyConfig` rather than written to
+/// `std.http.Client` (which only speaks HTTP/CONNECT). Invalid or unsupported
+/// proxy values are returned in `problems` so requests that would use them fail
+/// closed instead of connecting directly.
+pub fn configureClient(c: *http.Client, arena: Allocator, env: *const std.process.Environ.Map) ClientProxyConfig {
+    var cfg: ClientProxyConfig = .{};
     if (c.http_proxy == null) {
         switch (parseProxyFromEnv(arena, env, &.{ "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY" })) {
             .none => {},
-            .ok => |p| c.http_proxy = p,
-            .problem => |p| problems.http = p,
+            .http => |p| c.http_proxy = p,
+            .socks5 => |p| cfg.http_socks = p,
+            .problem => |p| cfg.problems.http = p,
         }
     }
     if (c.https_proxy == null) {
         switch (parseProxyFromEnv(arena, env, &.{ "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" })) {
             .none => {},
-            .ok => |p| c.https_proxy = p,
-            .problem => |p| problems.https = p,
+            .http => |p| c.https_proxy = p,
+            .socks5 => |p| cfg.https_socks = p,
+            .problem => |p| cfg.problems.https = p,
         }
     }
     loadCustomCaBundle(c, env);
-    return problems;
+    return cfg;
 }
 
 fn parseProxyFromEnv(arena: Allocator, env: *const std.process.Environ.Map, names: []const []const u8) ParsedProxy {
@@ -147,11 +204,12 @@ fn parseProxyValue(arena: ?Allocator, source: []const u8, raw_in: []const u8, re
     const uri = if (std.mem.find(u8, raw, "://")) |sep| blk: {
         const raw_scheme = raw[0..sep];
         if (!isValidScheme(raw_scheme)) return .{ .problem = .{ .source = source, .kind = .invalid_url } };
-        if (!std.ascii.eqlIgnoreCase(raw_scheme, "http") and !std.ascii.eqlIgnoreCase(raw_scheme, "https")) {
+        if (ProxyScheme.fromRaw(raw_scheme) == null) {
             var prob: ProxyProblem = .{ .source = source, .kind = .unsupported_scheme, .scheme_len = @intCast(raw_scheme.len) };
             for (raw_scheme, 0..) |ch, i| prob.scheme_buf[i] = std.ascii.toLower(ch);
             return .{ .problem = prob };
         }
+        if (!hasValidBracketedAuthority(raw[sep + 3 ..])) return .{ .problem = .{ .source = source, .kind = .invalid_url } };
         break :blk std.Uri.parse(raw) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } };
     } else blk: {
         if (require_scheme) return .{ .problem = .{ .source = source, .kind = .invalid_url } };
@@ -163,6 +221,42 @@ fn parseProxyValue(arena: ?Allocator, source: []const u8, raw_in: []const u8, re
             return .{ .problem = .{ .source = source, .kind = .invalid_url } };
         break :blk std.Uri.parse(prefixed) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } };
     };
+
+    const proxy_scheme = ProxyScheme.fromRaw(uri.scheme) orelse return .{ .problem = .{ .source = source, .kind = .invalid_url } };
+
+    if (proxy_scheme.isSocks()) {
+        var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+        const bare_host = uriTargetHost(uri, &host_buf) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } };
+
+        var user_buf: [255]u8 = undefined;
+        var pass_buf: [255]u8 = undefined;
+        var decoded_user: ?[]const u8 = null;
+        var decoded_pass: ?[]const u8 = null;
+        if (uri.user != null or uri.password != null) {
+            const u_comp = uri.user orelse return .{ .problem = .{ .source = source, .kind = .incomplete_socks5_credentials } };
+            const p_comp = uri.password orelse return .{ .problem = .{ .source = source, .kind = .incomplete_socks5_credentials } };
+            const u_raw = u_comp.toRaw(&user_buf) catch return .{ .problem = .{ .source = source, .kind = .incomplete_socks5_credentials } };
+            const p_raw = p_comp.toRaw(&pass_buf) catch return .{ .problem = .{ .source = source, .kind = .incomplete_socks5_credentials } };
+            if (u_raw.len == 0 or u_raw.len > 255 or p_raw.len == 0 or p_raw.len > 255) {
+                return .{ .problem = .{ .source = source, .kind = .incomplete_socks5_credentials } };
+            }
+            decoded_user = u_raw;
+            decoded_pass = p_raw;
+        }
+
+        const a = arena orelse return .none;
+        const host_bytes = a.dupe(u8, bare_host) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } };
+        const username = if (decoded_user) |u| (a.dupe(u8, u) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } }) else null;
+        const password = if (decoded_pass) |p| (a.dupe(u8, p) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } }) else null;
+        const proxy = a.create(socks5.Proxy) catch return .{ .problem = .{ .source = source, .kind = .invalid_url } };
+        proxy.* = .{
+            .host = host_bytes,
+            .port = uri.port orelse socks5.default_port,
+            .username = username,
+            .password = password,
+        };
+        return .{ .socks5 = proxy };
+    }
 
     const protocol = protocolFromScheme(uri.scheme) orelse return .{ .problem = .{ .source = source, .kind = .invalid_url } };
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
@@ -192,7 +286,7 @@ fn parseProxyValue(arena: ?Allocator, source: []const u8, raw_in: []const u8, re
         .port = uriPort(uri, protocol),
         .supports_connect = true,
     };
-    return .{ .ok = proxy };
+    return .{ .http = proxy };
 }
 
 fn isValidScheme(s: []const u8) bool {
@@ -431,34 +525,72 @@ pub fn ensureCaBundle(c: *http.Client) http.Client.RequestError!void {
     }
 }
 
-/// Connects through the HTTPS proxy, or returns null when none applies to `uri`.
-pub fn openTunnel(c: *http.Client, env: *const std.process.Environ.Map, uri: std.Uri) !?*Tunnel {
-    const proxy = c.https_proxy orelse return null;
-    if (http.Client.Protocol.fromUri(uri) != .tls or shouldBypassProxy(env, uri)) return null;
-    try ensureCaBundle(c);
-    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    const host = try Io.net.HostName.fromUri(uri, &host_buf);
-    return try Tunnel.open(c, proxy, host.bytes, uriPort(uri, .tls));
+fn hasValidBracketedAuthority(after_scheme: []const u8) bool {
+    const auth_end = std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len;
+    const authority = after_scheme[0..auth_end];
+    const host_start = if (std.mem.findLast(u8, authority, "@")) |at| at + 1 else 0;
+    const host_port = authority[host_start..];
+    if (host_port.len == 0 or host_port[0] != '[') return true;
+    const rb = std.mem.findScalar(u8, host_port, ']') orelse return false;
+    // After `]`, only end-of-authority or `:port` is valid in RFC 3986.
+    return rb + 1 == host_port.len or host_port[rb + 1] == ':';
 }
 
-/// Opens an HTTP request on `c`, bypassing configured proxies when `uri`
-/// matches `no_proxy` / `NO_PROXY` in `env`. HTTPS through a proxy needs the
-/// connection of a `Tunnel`.
+fn uriTargetHost(uri: std.Uri, buf: *[Io.net.HostName.max_len]u8) ![]const u8 {
+    const comp = uri.host orelse return error.UriMissingHost;
+    const raw = comp.toRaw(buf) catch return error.NameTooLong;
+    if (raw.len == 0) return error.InvalidHostName;
+    if (raw[0] == '[' or raw[raw.len - 1] == ']') {
+        if (raw.len < 2 or raw[0] != '[' or raw[raw.len - 1] != ']') return error.InvalidHostName;
+        const inner = raw[1 .. raw.len - 1];
+        const ip = Io.net.IpAddress.parse(inner, 0) catch return error.InvalidHostName;
+        return switch (ip) {
+            .ip6 => inner,
+            .ip4 => error.InvalidHostName,
+        };
+    }
+    try Io.net.HostName.validate(raw);
+    return raw;
+}
+
+/// Opens a tunnel through the applicable SOCKS5 proxy (for HTTP or HTTPS) or
+/// HTTPS CONNECT proxy (for HTTPS), or returns null when no tunnel is needed or
+/// `NO_PROXY` bypasses the proxy.
+pub fn openTunnel(hc: *HttpClient, uri: std.Uri) !?*Tunnel {
+    const protocol = http.Client.Protocol.fromUri(uri) orelse return null;
+    if (shouldBypassProxy(hc.env, uri)) return null;
+    if (hc.socksProxyFor(protocol)) |socks_proxy| {
+        if (protocol == .tls) try ensureCaBundle(&hc.client);
+        var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+        const host = try uriTargetHost(uri, &host_buf);
+        return try Tunnel.openSocks5(&hc.client, socks_proxy, host, uriPort(uri, protocol), protocol);
+    }
+    if (protocol != .tls) return null;
+    const proxy = hc.client.https_proxy orelse return null;
+    try ensureCaBundle(&hc.client);
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const host = try uriTargetHost(uri, &host_buf);
+    return try Tunnel.open(&hc.client, proxy, host, uriPort(uri, .tls));
+}
+
+/// Opens an HTTP request on `hc`, bypassing configured proxies when `uri`
+/// matches `no_proxy` / `NO_PROXY` in `hc.env`. SOCKS5 requests and HTTPS
+/// through an HTTP proxy pass their `Tunnel.connection` in `options_in`.
 pub fn openRequest(
-    c: *http.Client,
-    env: *const std.process.Environ.Map,
+    hc: *HttpClient,
     method: http.Method,
     uri: std.Uri,
     options_in: http.Client.RequestOptions,
 ) http.Client.RequestError!http.Client.Request {
+    const c = &hc.client;
     var options = options_in;
     if (options.connection == null) {
         const protocol = http.Client.Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
-        const has_proxy = switch (protocol) {
+        const has_http_proxy = switch (protocol) {
             .plain => c.http_proxy != null,
             .tls => c.https_proxy != null,
         };
-        if (has_proxy and shouldBypassProxy(env, uri)) {
+        if (has_http_proxy and shouldBypassProxy(hc.env, uri)) {
             if (protocol == .tls) try ensureCaBundle(c);
             var host_buf: [Io.net.HostName.max_len]u8 = undefined;
             const host_name = Io.net.HostName.fromUri(uri, &host_buf) catch |err| switch (err) {
@@ -497,6 +629,8 @@ pub const NetFailure = enum {
     /// The proxy configured for this request cannot be used (unsupported scheme
     /// or malformed URL). Never retried and never bypassed.
     proxy_config,
+    /// Proxy authentication or method negotiation was rejected. Never retried.
+    proxy_auth,
     first_payload_timeout,
     idle_timeout,
     closed,
@@ -599,6 +733,7 @@ fn worker(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: *c
         const kind: NetFailure = switch (e) {
             error.ConnectionRefused => .connection_refused,
             error.TlsInitializationFailed, error.CertificateBundleLoadFailure => .tls,
+            error.Socks5AuthFailed, error.Socks5NoAcceptableAuth => .proxy_auth,
             error.ProtocolLimit => .protocol_limit,
             error.HttpConnectionClosing, error.ReadFailed, error.WriteFailed, error.ConnectionResetByPeer, error.HttpChunkInvalid, error.HttpChunkTruncated, error.HttpHeadersInvalid, error.HttpRequestTruncated => .closed,
             else => .connect,
@@ -622,9 +757,9 @@ fn exchange(hc: *HttpClient, arena: Allocator, p: Post, act: *Activity, cancel: 
             authorization = .{ .override = h.value };
         } else try extra.append(arena, h);
     }
-    const tunnel = try openTunnel(&hc.client, hc.env, uri);
+    const tunnel = try openTunnel(hc, uri);
     defer if (tunnel) |t| t.close();
-    var req = try openRequest(&hc.client, hc.env, .POST, uri, .{
+    var req = try openRequest(hc, .POST, uri, .{
         .connection = if (tunnel) |t| &t.connection else null,
         .redirect_behavior = .unhandled,
         .keep_alive = true,
@@ -751,8 +886,9 @@ test "transport: configureClient parses proxy env vars" {
 
         var c: http.Client = .{ .allocator = testing.allocator, .io = io };
         defer c.deinit();
-        const probs = configureClient(&c, arena.allocator(), &env);
-        try testing.expect(probs.http == null and probs.https == null);
+        const cfg = configureClient(&c, arena.allocator(), &env);
+        try testing.expect(cfg.problems.http == null and cfg.problems.https == null);
+        try testing.expect(cfg.http_socks == null and cfg.https_socks == null);
 
         try testing.expect(c.http_proxy != null);
         try testing.expectEqualStrings("lower.proxy", c.http_proxy.?.host.bytes);
@@ -777,16 +913,44 @@ test "transport: configureClient parses proxy env vars" {
 
         var c: http.Client = .{ .allocator = testing.allocator, .io = io };
         defer c.deinit();
-        const probs = configureClient(&c, arena.allocator(), &env);
+        const cfg = configureClient(&c, arena.allocator(), &env);
 
         try testing.expect(c.http_proxy == null);
-        try testing.expect(probs.http != null);
-        try testing.expectEqualStrings("HTTP_PROXY", probs.http.?.source);
-        try testing.expectEqual(ProxyProblem.Kind.invalid_url, probs.http.?.kind);
-        try testing.expect(probs.https == null);
+        try testing.expect(cfg.problems.http != null);
+        try testing.expectEqualStrings("HTTP_PROXY", cfg.problems.http.?.source);
+        try testing.expectEqual(ProxyProblem.Kind.invalid_url, cfg.problems.http.?.kind);
+        try testing.expect(cfg.problems.https == null);
         try testing.expect(c.https_proxy != null);
         try testing.expectEqualStrings("all.proxy", c.https_proxy.?.host.bytes);
         try testing.expectEqual(@as(u16, 9090), c.https_proxy.?.port);
+    }
+
+    // SOCKS5 schemes (socks5, socks5h, socks), default port 1080, IPv6 host, and percent-decoded auth.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("http_proxy", "SOCKS5H://alice%40corp:p%3Ass@proxy.socks");
+        try env.put("HTTPS_PROXY", "socks://[::1]:1081");
+
+        var c: http.Client = .{ .allocator = testing.allocator, .io = io };
+        defer c.deinit();
+        const cfg = configureClient(&c, arena.allocator(), &env);
+        try testing.expect(cfg.problems.http == null and cfg.problems.https == null);
+        try testing.expect(c.http_proxy == null and c.https_proxy == null);
+
+        try testing.expect(cfg.http_socks != null);
+        try testing.expectEqualStrings("proxy.socks", cfg.http_socks.?.host);
+        try testing.expectEqual(@as(u16, 1080), cfg.http_socks.?.port);
+        try testing.expectEqualStrings("alice@corp", cfg.http_socks.?.username.?);
+        try testing.expectEqualStrings("p:ss", cfg.http_socks.?.password.?);
+
+        try testing.expect(cfg.https_socks != null);
+        try testing.expectEqualStrings("::1", cfg.https_socks.?.host);
+        try testing.expectEqual(@as(u16, 1081), cfg.https_socks.?.port);
+        try testing.expect(cfg.https_socks.?.username == null);
+        try testing.expect(cfg.https_socks.?.password == null);
     }
 }
 
@@ -1001,10 +1165,12 @@ test "transport: unusable proxy fails closed without direct connection or creden
         secret: []const u8,
     };
     for ([_]BadCase{
-        .{ .env_key = "HTTP_PROXY", .env_val = "socks5://alice:s3cr3t@127.0.0.1:1080", .url = http_url, .want_scheme = "socks5://", .secret = "s3cr3t" },
-        .{ .env_key = "ALL_PROXY", .env_val = "socks5h://bob:hunter2@127.0.0.1:1080", .url = http_url, .want_scheme = "socks5h://", .secret = "hunter2" },
-        .{ .env_key = "HTTPS_PROXY", .env_val = "socks://carol:topsecret@127.0.0.1:1080", .url = https_url, .want_scheme = "socks://", .secret = "topsecret" },
-        .{ .env_key = "HTTP_PROXY", .env_val = "ftp://dave:pw999@nope:21", .url = http_url, .want_scheme = "ftp://", .secret = "pw999" },
+        .{ .env_key = "HTTP_PROXY", .env_val = "socks4://alice:s3cr3t@127.0.0.1:1080", .url = http_url, .want_scheme = "socks4://", .secret = "s3cr3t" },
+        .{ .env_key = "ALL_PROXY", .env_val = "socks4a://bob:hunter2@127.0.0.1:1080", .url = http_url, .want_scheme = "socks4a://", .secret = "hunter2" },
+        .{ .env_key = "HTTPS_PROXY", .env_val = "ftp://carol:topsecret@127.0.0.1:1080", .url = https_url, .want_scheme = "ftp://", .secret = "topsecret" },
+        .{ .env_key = "HTTP_PROXY", .env_val = "socks5://alice:@127.0.0.1:1080", .url = http_url, .want_scheme = null, .secret = "alice" },
+        .{ .env_key = "HTTP_PROXY", .env_val = "socks5://:pw999@127.0.0.1:1080", .url = http_url, .want_scheme = null, .secret = "pw999" },
+        .{ .env_key = "HTTP_PROXY", .env_val = "socks5://alice@127.0.0.1:1080", .url = http_url, .want_scheme = null, .secret = "alice" },
         .{ .env_key = "HTTP_PROXY", .env_val = "://eve:leakme@bad", .url = http_url, .want_scheme = null, .secret = "leakme" },
         .{ .env_key = "HTTP_PROXY", .env_val = "http://frank:mysecret@", .url = http_url, .want_scheme = null, .secret = "mysecret" },
     }) |case| {
@@ -1028,6 +1194,7 @@ test "transport: unusable proxy fails closed without direct connection or creden
         try testing.expect(std.mem.find(u8, outcome.failed.detail, case.env_key) != null);
         try testing.expect(std.mem.find(u8, outcome.failed.detail, "http://") != null);
         try testing.expect(std.mem.find(u8, outcome.failed.detail, "https://") != null);
+        try testing.expect(std.mem.find(u8, outcome.failed.detail, "socks5://") != null);
         if (case.want_scheme) |s| try testing.expect(std.mem.find(u8, outcome.failed.detail, s) != null);
         try testing.expect(std.mem.find(u8, outcome.failed.detail, case.secret) == null);
         try testing.expect(std.mem.find(u8, outcome.failed.detail, "alice") == null);
@@ -1039,7 +1206,7 @@ test "transport: unusable proxy fails closed without direct connection or creden
     {
         var env: std.process.Environ.Map = .init(testing.allocator);
         defer env.deinit();
-        try env.put("HTTPS_PROXY", "socks5://127.0.0.1:1080");
+        try env.put("HTTPS_PROXY", "socks4://127.0.0.1:1080");
         var hc: HttpClient = undefined;
         hc.init(testing.allocator, io, &env);
         defer hc.deinit();
@@ -1055,7 +1222,7 @@ test "transport: unusable proxy fails closed without direct connection or creden
     {
         var env: std.process.Environ.Map = .init(testing.allocator);
         defer env.deinit();
-        try env.put("HTTP_PROXY", "socks5://127.0.0.1:1080");
+        try env.put("HTTP_PROXY", "socks4://127.0.0.1:1080");
         try env.put("NO_PROXY", "127.0.0.1");
         var hc: HttpClient = undefined;
         hc.init(testing.allocator, io, &env);
@@ -1066,5 +1233,199 @@ test "transport: unusable proxy fails closed without direct connection or creden
         const outcome = post(&hc, a, .{ .url = http_url, .headers = &.{}, .body = "", .handler = .{ .ctx = &act, .func = ignore } }, &act, &cancel);
         try testing.expect(outcome == .done);
         try testing.expectEqual(@as(u32, 2), target.hits.load(.monotonic));
+    }
+}
+
+test "transport: SOCKS5 proxy relays HTTP, HTTPS TLS, auth, remote DNS and respects NO_PROXY" {
+    const testing = std.testing;
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Target = struct {
+        io: Io,
+        server: Io.net.Server,
+        hits: std.atomic.Value(u32) = .init(0),
+        last_head: [1024]u8 = undefined,
+        last_head_len: std.atomic.Value(usize) = .init(0),
+
+        fn serve(t: *@This()) Io.Cancelable!void {
+            while (true) {
+                const stream = t.server.accept(t.io) catch |e| return if (e == error.Canceled) error.Canceled;
+                defer stream.close(t.io);
+                _ = t.hits.fetchAdd(1, .monotonic);
+                var in_buf: [2048]u8 = undefined;
+                var reader = stream.reader(t.io, &in_buf);
+                var len: usize = 0;
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                    const take_n = @min(line.len, t.last_head.len - len);
+                    @memcpy(t.last_head[len..][0..take_n], line[0..take_n]);
+                    len += take_n;
+                    if (line.len <= 2) break;
+                }
+                t.last_head_len.store(len, .release);
+                var writer = stream.writer(t.io, &.{});
+                writer.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n") catch {};
+            }
+        }
+    };
+
+    const address: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var target: Target = .{ .io = io, .server = try address.listen(io, .{}) };
+    defer target.server.deinit(io);
+    var target_group: Io.Group = .init;
+    try target_group.concurrent(io, Target.serve, .{&target});
+    defer target_group.cancel(io);
+    const target_port = target.server.socket.address.getPort();
+
+    const ignore = struct {
+        fn on(_: *anyopaque, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    }.on;
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Plain HTTP through socks5h:// with RFC 1929 percent-decoded auth and remote DNS (only-remote.invalid).
+    {
+        var srv: socks5.TestSocksServer = try .init(io);
+        defer srv.server.deinit(io);
+        srv.username = "alice@corp";
+        srv.password = "s3:cr3t";
+        srv.forward_loopback_port = target_port;
+        var g: Io.Group = .init;
+        try g.concurrent(io, socks5.TestSocksServer.serve, .{&srv});
+        defer g.cancel(io);
+
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("HTTP_PROXY", try std.fmt.allocPrint(a, "socks5h://alice%40corp:s3%3Acr3t@127.0.0.1:{d}", .{srv.port()}));
+        var hc: HttpClient = undefined;
+        hc.init(testing.allocator, io, &env);
+        defer hc.deinit();
+
+        var act: Activity = .init(io);
+        const cancel: Cancel = .{};
+        const outcome = post(&hc, a, .{
+            .url = try std.fmt.allocPrint(a, "http://only-remote.invalid:{d}/v1/chat", .{target_port}),
+            .headers = &.{},
+            .body = "hello",
+            .handler = .{ .ctx = &act, .func = ignore },
+        }, &act, &cancel);
+        try testing.expect(outcome == .done);
+        try testing.expect(srv.saw_auth.load(.acquire));
+        try testing.expectEqual(@as(u8, 0x03), srv.last_atyp.load(.acquire));
+        try testing.expectEqualStrings("only-remote.invalid", srv.lastHost());
+        try testing.expectEqual(@as(u32, 1), target.hits.load(.monotonic));
+        const head = target.last_head[0..target.last_head_len.load(.acquire)];
+        // Origin-form request line and no Proxy-Authorization header leaked to target.
+        try testing.expect(std.mem.startsWith(u8, head, "POST /v1/chat HTTP/1.1\r\n"));
+        try testing.expect(std.mem.find(u8, head, "proxy-authorization") == null);
+    }
+
+    // 2. ALL_PROXY with socks:// no-auth relays HTTP, and NO_PROXY bypasses it.
+    {
+        var srv: socks5.TestSocksServer = try .init(io);
+        defer srv.server.deinit(io);
+        srv.forward_loopback_port = target_port;
+        var g: Io.Group = .init;
+        try g.concurrent(io, socks5.TestSocksServer.serve, .{&srv});
+        defer g.cancel(io);
+
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("ALL_PROXY", try std.fmt.allocPrint(a, "socks://127.0.0.1:{d}", .{srv.port()}));
+        var hc: HttpClient = undefined;
+        hc.init(testing.allocator, io, &env);
+        defer hc.deinit();
+
+        var act: Activity = .init(io);
+        const cancel: Cancel = .{};
+        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{target_port});
+        try testing.expect(post(&hc, a, .{ .url = url, .headers = &.{}, .body = "", .handler = .{ .ctx = &act, .func = ignore } }, &act, &cancel) == .done);
+        try testing.expectEqual(@as(u32, 1), srv.connects.load(.monotonic));
+        try testing.expectEqual(@as(u32, 2), target.hits.load(.monotonic));
+
+        // Now bypass with NO_PROXY.
+        try env.put("NO_PROXY", "127.0.0.1");
+        var bypassed: HttpClient = undefined;
+        bypassed.init(testing.allocator, io, &env);
+        defer bypassed.deinit();
+        var act2: Activity = .init(io);
+        try testing.expect(post(&bypassed, a, .{ .url = url, .headers = &.{}, .body = "", .handler = .{ .ctx = &act2, .func = ignore } }, &act2, &cancel) == .done);
+        try testing.expectEqual(@as(u32, 1), srv.connects.load(.monotonic));
+        try testing.expectEqual(@as(u32, 3), target.hits.load(.monotonic));
+    }
+
+    // 3. HTTPS through SOCKS5 performs TLS inside the tunnel and never sends plaintext SECRET.
+    {
+        var srv: socks5.TestSocksServer = try .init(io);
+        defer srv.server.deinit(io);
+        srv.capture_after = true;
+        var g: Io.Group = .init;
+        try g.concurrent(io, socks5.TestSocksServer.serve, .{&srv});
+        defer g.cancel(io);
+
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("HTTPS_PROXY", try std.fmt.allocPrint(a, "socks5://127.0.0.1:{d}", .{srv.port()}));
+        var hc: HttpClient = undefined;
+        hc.init(testing.allocator, io, &env);
+        defer hc.deinit();
+
+        var act: Activity = .init(io);
+        const cancel: Cancel = .{};
+        const outcome = post(&hc, a, .{
+            .url = "https://api.test/v1",
+            .headers = &.{.{ .name = "authorization", .value = "Bearer SECRET" }},
+            .body = "SECRET",
+            .handler = .{ .ctx = &act, .func = ignore },
+            .limits = .{ .first_payload_ms = 10_000 },
+        }, &act, &cancel);
+        try testing.expect(outcome == .failed);
+        try testing.expectEqual(@as(u32, 1), srv.connects.load(.monotonic));
+        try testing.expectEqual(@as(u8, 0x03), srv.last_atyp.load(.acquire));
+        try testing.expectEqualStrings("api.test", srv.lastHost());
+        try testing.expectEqual(@as(u16, 443), srv.last_port.load(.acquire));
+        const after_len = srv.after_len.load(.acquire);
+        try testing.expect(after_len > 5);
+        try testing.expectEqualSlices(u8, &.{ 0x16, 0x03 }, srv.after[0..2]);
+        try testing.expect(std.mem.find(u8, srv.after[0..after_len], "SECRET") == null);
+    }
+
+    // 4. Wrong SOCKS5 credentials fail without leaking password or touching target.
+    {
+        var srv: socks5.TestSocksServer = try .init(io);
+        defer srv.server.deinit(io);
+        srv.username = "alice";
+        srv.password = "right";
+        srv.forward_loopback_port = target_port;
+        var g: Io.Group = .init;
+        try g.concurrent(io, socks5.TestSocksServer.serve, .{&srv});
+        defer g.cancel(io);
+
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("HTTP_PROXY", try std.fmt.allocPrint(a, "socks5://alice:wrongpass@127.0.0.1:{d}", .{srv.port()}));
+        var hc: HttpClient = undefined;
+        hc.init(testing.allocator, io, &env);
+        defer hc.deinit();
+
+        var act: Activity = .init(io);
+        const cancel: Cancel = .{};
+        const outcome = post(&hc, a, .{
+            .url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{target_port}),
+            .headers = &.{},
+            .body = "",
+            .handler = .{ .ctx = &act, .func = ignore },
+        }, &act, &cancel);
+        try testing.expect(outcome == .failed);
+        try testing.expectEqual(NetFailure.proxy_auth, outcome.failed.kind);
+        try testing.expectEqualStrings("Socks5AuthFailed", outcome.failed.detail);
+        try testing.expect(std.mem.find(u8, outcome.failed.detail, "wrongpass") == null);
+        try testing.expectEqual(@as(u32, 3), target.hits.load(.monotonic));
     }
 }

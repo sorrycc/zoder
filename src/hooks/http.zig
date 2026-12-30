@@ -350,7 +350,7 @@ test "hooks http: unusable proxy blocks request and NO_PROXY allows bypass" {
         }
     };
 
-    try t.env.put("HTTP_PROXY", "socks5://alice:s3cr3t@127.0.0.1:1080");
+    try t.env.put("HTTP_PROXY", "socks4://alice:s3cr3t@127.0.0.1:1080");
     var client: fetch.HttpClient = undefined;
     client.init(testing.allocator, threaded.io(), t.env);
     defer client.deinit();
