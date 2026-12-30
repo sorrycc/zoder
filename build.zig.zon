@@ -1,6 +1,6 @@
 .{
     .name = .zoder,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0xff5a04285f553bb3,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "src", "vendor", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md" },
