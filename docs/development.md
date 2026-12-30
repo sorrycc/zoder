@@ -75,16 +75,16 @@ different directory layout (`packages/harness/cli` rather than `packages/cli`).
 
 ## Releasing
 
-1. Change `.version` in `build.zig.zon`, the only place that has it. It must be
-   a plain X.Y.Z. Below 0.2.0 the Python SDK logs a warning that the runtime is
-   unsupported, but still runs.
-2. Commit and push to `main`.
-3. Tag that commit and push the tag:
+On `main`, clean and level with `origin/main`:
 
-   ```sh
-   git tag vX.Y.Z
-   git push origin vX.Y.Z
-   ```
+```sh
+scripts/bump.sh patch   # or minor, major, or a version such as 1.2.0
+```
+
+It changes `.version` in `build.zig.zon`, the only place that has it, commits
+that, and pushes `main` with the tag `vX.Y.Z`. The version must be a plain
+X.Y.Z. Below 0.2.0 the Python SDK logs a warning that the runtime is
+unsupported, but still runs.
 
 [`release.yml`](../.github/workflows/release.yml) then checks that the tag is
 the version in `build.zig.zon`, runs the unit tests on macOS and Linux, builds
