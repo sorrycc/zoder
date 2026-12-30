@@ -1471,25 +1471,27 @@ pub const Session = struct {
         return access.workspaceRoots(a);
     }
 
-    /// A Read tool call succeeded; load matching conditional rules and
-    /// subdirectory AGENTS.md files on demand.
-    pub fn onRead(ptr: *anyopaque, path: []const u8) void {
+    /// A Read tool call succeeded (in the main conversation or a subagent);
+    /// load matching conditional rules and subdirectory AGENTS.md files on demand.
+    pub fn onRead(ptr: *anyopaque, scope: *c.Scope, path: []const u8) void {
         const s: *Session = @ptrCast(@alignCast(ptr));
         var scratch: std.heap.ArenaAllocator = .init(s.rt.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const raw_roots = s.effectiveWorkspaceRoots(a) catch s.scope.workspace.write_roots;
+        const access = Engine.Access.init(s.o.engine, scope);
+        defer access.deinit();
+        const raw_roots = access.readRoots(a) catch scope.workspace.read_roots;
         if (s.o.worktree_session) |ws| {
             const mapped_path = ws.resolveResourcePath(a, path) catch path;
             const mapped_roots = a.alloc([]const u8, raw_roots.len) catch {
-                s.jit_rules.noteAccess(mapped_path, raw_roots) catch {};
+                s.jit_rules.noteAccessFor(scope, mapped_path, raw_roots) catch {};
                 return;
             };
             for (mapped_roots, raw_roots) |*dst, r| dst.* = ws.resolveResourcePath(a, r) catch r;
-            s.jit_rules.noteAccess(mapped_path, mapped_roots) catch {};
+            s.jit_rules.noteAccessFor(scope, mapped_path, mapped_roots) catch {};
             return;
         }
-        s.jit_rules.noteAccess(path, raw_roots) catch {};
+        s.jit_rules.noteAccessFor(scope, path, raw_roots) catch {};
     }
 
     // ---- hooks --------------------------------------------------------------
@@ -1980,6 +1982,10 @@ pub const Session = struct {
         defer s.answering = null;
         const texts = try queue.merged(a, item);
         var messages: std.ArrayList(c.PendingInput) = .empty;
+        if (try s.jit_rules.drain(a)) |rem| {
+            const note = try a.dupe(Block, &.{.{ .text = .{ .text = rem } }});
+            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+        }
         if (try s.languageReminder(a)) |rem| {
             const note = try a.dupe(Block, &.{.{ .text = .{ .text = rem } }});
             try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });

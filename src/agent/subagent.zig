@@ -39,6 +39,7 @@ const model = @import("model.zig");
 const prompt = @import("prompt.zig");
 const compact = @import("compact.zig");
 const instructions = @import("instructions.zig");
+const jit_instructions = @import("jit_instructions.zig");
 const language_mod = @import("language.zig");
 const git_context = @import("git_context.zig");
 const task_record = @import("task_record.zig");
@@ -119,6 +120,8 @@ pub const Agents = struct {
     /// AGENTS.md as the main conversation got it.
     shared_instructions: ?[]const u8 = null,
     has_instructions: bool = false,
+    /// Session-shared JIT instruction tracker (each subagent keeps its own `Cursor`).
+    jit_rules: ?*jit_instructions.Tracker = null,
     /// For stderr.
     warn: struct { ptr: *anyopaque, func: *const fn (*anyopaque, []const u8) void },
     /// Gets what an agent used, once, when it ends.
@@ -846,6 +849,7 @@ const Child = struct {
     compactor: compact.Compactor = undefined,
     before_request: [1]c.BeforeRequest = undefined,
     language_state: language_mod.SessionState = .{},
+    jit_cursor: ?jit_instructions.Cursor = null,
     /// Those of the session, but frames go through `emit`.
     svc: c.Services,
     /// What the tools were made from.
@@ -854,6 +858,7 @@ const Child = struct {
     /// Snapshot of main-session instructions captured on the main thread before spawning `prepare`.
     shared_has_instructions: bool = false,
     shared_instructions: ?[]const u8 = null,
+    needs_startup_seed: bool = false,
     ready: Ready = .{},
 
     timer: ?Runtime.TimerId = null,
@@ -874,7 +879,15 @@ const Child = struct {
     kept: []const c.Message = &.{},
 
     /// Collected on a worker.
-    const Ready = struct { is_git: bool = false, is_worktree: bool = false, git_status: ?[]const u8 = null, instructions: ?[]const u8 = null, branch: ?[]const u8 = null, output_path: ?[]const u8 = null };
+    const Ready = struct {
+        is_git: bool = false,
+        is_worktree: bool = false,
+        git_status: ?[]const u8 = null,
+        instructions: ?[]const u8 = null,
+        collected: ?instructions.Collected = null,
+        branch: ?[]const u8 = null,
+        output_path: ?[]const u8 = null,
+    };
 
     fn cast(ptr: *anyopaque) *Child {
         return @ptrCast(@alignCast(ptr));
@@ -1136,6 +1149,7 @@ const Child = struct {
         }
         x.shared_has_instructions = s.has_instructions;
         x.shared_instructions = s.shared_instructions;
+        x.needs_startup_seed = !s.has_instructions and (if (s.jit_rules) |jit| !jit.startup_seeded else false);
         try s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x);
     }
 
@@ -1253,17 +1267,18 @@ const Child = struct {
         }
         x.ready.branch = if (x.tree) |t| t.branch else instructions.gitBranch(a, io, cwd) catch null;
         if (x.ready.output_path == null) x.link();
-        if (x.d.bare or x.resumed) return .{};
-        // Collected anew: the session may be old, and the directory another.
-        x.ready.git_status = git_context.collect(a, io, s.env, cwd, &x.scope.?.cancel);
-        if (x.fork != null) return .{}; // as in QC, without AGENTS.md
-        if (x.shared_has_instructions) {
+        const want_instructions = !x.d.bare and !x.resumed and x.fork == null;
+        if (!x.d.bare and !x.resumed) {
+            // Collected anew: the session may be old, and the directory another.
+            x.ready.git_status = git_context.collect(a, io, s.env, cwd, &x.scope.?.cancel);
+        }
+        if (want_instructions and x.shared_has_instructions) {
             x.ready.instructions = x.shared_instructions;
-        } else {
+        } else if (want_instructions or x.needs_startup_seed) {
             var ignored: std.ArrayList([]const u8) = .empty; // `--resume` said it when the session was new
             const f = s.instruction_files;
             const add_dirs = if (x.scope.?.workspace.write_roots.len > 1) x.scope.?.workspace.write_roots[1..] else &.{};
-            x.ready.instructions = instructions.collect(a, io, .{
+            if (instructions.collectDetailed(a, io, .{
                 .user_root = f.user_root,
                 .cwd = f.cwd,
                 .add_dirs = add_dirs,
@@ -1272,7 +1287,10 @@ const Child = struct {
                 .user = f.user,
                 .project = f.project,
                 .warnings = &ignored,
-            }) catch null;
+            })) |collected| {
+                if (want_instructions) x.ready.instructions = collected.instructions;
+                x.ready.collected = collected;
+            } else |_| {}
         }
         return .{};
     }
@@ -1364,10 +1382,19 @@ const Child = struct {
         if (x.is_hook_agent) {
             return x.ask(task, system, try a.dupe(Block, &.{task}));
         }
+        if (s.jit_rules) |jit| {
+            if (!jit.startup_seeded) if (x.ready.collected) |collected| {
+                try jit.replaceStartup(collected.loaded_paths, collected.rule_bytes_used, collected.agents_md_bytes_used);
+            };
+            x.jit_cursor = jit.cursor(scope, x.d.bare or x.fork != null);
+        }
         if (x.resumed) {
             try x.side.?.restore(x.entries);
             scope.recovery = x.recovery;
             try resume_session.restoreFiles(&scope.read_state, x.entries);
+            if (s.jit_rules) |jit| if (x.jit_cursor) |*cur| {
+                try cur.restoreFromEntries(jit, x.entries);
+            };
             // It knows the rest.
             var again: std.ArrayList(Block) = .empty;
             for (x.hints) |text| try again.append(a, .{ .text = .{ .text = text } });
@@ -1468,10 +1495,17 @@ const Child = struct {
         s.skills.forget(id);
         const lang_replay = try x.language_state.postCompactReminder(a, pre_compact);
         x.language_state.onCompact();
+        const log = x.side.?.log();
+        const surviving = try log.vtable.messages(log.ptr, a, null);
+        const jit_text = if (s.jit_rules) |jit|
+            (if (x.jit_cursor) |*cur| try cur.reconcileAfterCompact(a, jit, surviving) else null)
+        else
+            null;
         const list = try x.news(a);
         var out: std.ArrayList([]const u8) = .empty;
         if (try s.skills.invoked(a, id)) |texts| try out.append(a, texts);
         try out.appendSlice(a, list);
+        if (jit_text) |text| try out.append(a, text);
         if (lang_replay) |text| try out.append(a, text);
         return out.items;
     }
@@ -1489,6 +1523,9 @@ const Child = struct {
         var out: std.ArrayList(c.PendingInput) = .empty;
         var extra: std.ArrayList([]const u8) = .empty;
         try extra.appendSlice(a, try x.news(a));
+        if (s.jit_rules) |jit| if (x.jit_cursor) |*cur| {
+            if (try cur.drain(a, jit)) |text| try extra.append(a, text);
+        };
         if (x.side) |side| {
             const log = side.log();
             const before = try log.vtable.messages(log.ptr, a, null);
@@ -1806,6 +1843,7 @@ const Child = struct {
         if (x.holding) s.mcp.letGo();
         if (x.done) |done| done.func(done.ctx, s.rt, &o);
         if (mine) if (s.ended) |f| f.func(f.ptr, &.{ .agent_id = &x.agent_id, .messages = messages, .history = x.kept });
+        if (x.jit_cursor) |*cur| cur.deinit();
         if (x.scope) |scope| {
             // Agents that it started can go on, and look at what it had.
             if (scope.refs > 1) scope.tools = scope.tools.clone(scope.arena.allocator()) catch &no_tools;

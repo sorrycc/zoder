@@ -6789,4 +6789,181 @@ return args;`,
     exit: 0,
     requests: 1,
   },
+  // ---- subagent JIT AGENTS.md and rules
+  {
+    name: 'subagent-agents-md-subdir',
+    args: ['-p', 'hi', '--yolo'],
+    setup: 'mkdir -p .git',
+    files: {
+      'AGENTS.md': 'root agents\n',
+      'other/a.txt': 'other\n',
+      'sub/AGENTS.md': 'when asked for the sub code, say SUB-99\n',
+      'sub/file.txt': 'hello\n',
+      'sub/other.txt': 'world\n',
+    },
+    replies: [use(agent('look')), hello],
+    agents: {
+      look: [
+        use(['Read', { file_path: '<ws>/other/a.txt' }]),
+        use(['Read', { file_path: '<ws>/sub/file.txt' }]),
+        use(['Read', { file_path: '<ws>/sub/other.txt' }]),
+        say('done'),
+      ],
+    },
+    exit: 0,
+    requests: 6,
+  },
+  {
+    name: 'subagent-agents-md-levels-rules',
+    differs: ['request[3].body.messages[3].content'],
+    args: ['-p', 'hi', '--yolo'],
+    setup: 'mkdir -p .git',
+    files: {
+      '.qoder/rules/r.md': md('paths: ["a/**"]', 'RULE-A'),
+      'a/AGENTS.md': 'LEVEL-A\n@./extra.md\n',
+      'a/extra.md': 'EXTRA-A\n',
+      'a/AGENTS.local.md': 'LOCAL-A\n',
+      'a/b/AGENTS.md': 'LEVEL-B\n',
+      'a/b/AGENTS.local.md': 'LOCAL-B\n',
+      'a/b/file.txt': 'deep\n',
+    },
+    replies: [use(agent('deep')), hello],
+    agents: {
+      deep: [use(['Read', { file_path: '<ws>/a/b/file.txt' }]), say('done')],
+    },
+    zigCheck: (zig) => {
+      const subReq = JSON.stringify(zig.requests[3]?.body ?? {});
+      return subReq.includes('EXTRA-A') ? [] : ['expected @./extra.md import to be delivered to subagent'];
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'subagent-agents-md-deny',
+    args: ['-p', 'hi', '--yolo'],
+    setup: 'mkdir -p .git',
+    files: {
+      '.qoder/settings.json': JSON.stringify({ permissions: { deny: ['Read(/sub/AGENTS.md)'] } }),
+      'sub/AGENTS.md': 'DENIED-SUB-99\n',
+      'sub/file.txt': 'hello\n',
+      'ok/AGENTS.md': 'ALLOWED-OK-99\n',
+      'ok/file.txt': 'world\n',
+    },
+    replies: [use(agent('check')), hello],
+    agents: {
+      check: [
+        use(['Read', { file_path: '<ws>/sub/file.txt' }], ['Read', { file_path: '<ws>/ok/file.txt' }]),
+        say('done'),
+      ],
+    },
+    zigCheck: (zig) => {
+      const raw = JSON.stringify(zig.requests);
+      const out: string[] = [];
+      if (raw.includes('DENIED-SUB-99')) out.push('Read-denied sub/AGENTS.md leaked');
+      if (!raw.includes('ALLOWED-OK-99')) out.push('allowed ok/AGENTS.md was not injected');
+      return out;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'subagent-agents-md-bare',
+    args: ['-p', 'hi'],
+    setup: 'mkdir -p .git',
+    files: {
+      'AGENTS.md': 'ROOT-AGENTS\n',
+      'sub/AGENTS.md': 'SUB-BARE-99\n',
+      'sub/file.txt': 'hello\n',
+    },
+    replies: [use(agent('explore-sub', { subagent_type: 'Explore' })), hello],
+    agents: {
+      'explore-sub': [use(['Read', { file_path: '<ws>/sub/file.txt' }]), say('done')],
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'subagent-agents-md-resume',
+    unordered: true,
+    args: ['-p', 'hi', '--yolo'],
+    env: teams,
+    setup: 'mkdir -p .git',
+    files: {
+      'sub/AGENTS.md': 'SUB-RESUME-99\n',
+      'sub/file.txt': 'one\n',
+      'sub/other.txt': 'two\n',
+    },
+    replies: [use(later('bg-sub')), hello, use(send('general-purpose', 'go on')), say('sent'), say('seen')],
+    agents: {
+      'bg-sub': [
+        { ...use(['Read', { file_path: '<ws>/sub/file.txt' }]), delay: 500 },
+        say('first'),
+        { ...use(['Read', { file_path: '<ws>/sub/other.txt' }]), delay: 700 },
+        say('second'),
+      ],
+    },
+    exit: 0,
+    requests: 9,
+  },
+  {
+    name: 'subagent-agents-md-symlink-escape',
+    differs: ['request'],
+    args: ['-p', 'hi', '--yolo'],
+    setup:
+      'mkdir -p .git ../outside sub imp && ' +
+      'printf "OUTSIDE_SECRET\\n" > ../outside/secret.md && ' +
+      'ln -s ../../outside/secret.md sub/AGENTS.md && ' +
+      'printf "hi\\n" > sub/file.txt && ' +
+      'printf "IMP_OK\\n@./link.md\\n" > imp/AGENTS.md && ' +
+      'ln -s ../../outside/secret.md imp/link.md && ' +
+      'printf "hi\\n" > imp/file.txt',
+    replies: [use(agent('esc')), hello],
+    agents: {
+      esc: [
+        use(['Read', { file_path: '<ws>/sub/file.txt' }], ['Read', { file_path: '<ws>/imp/file.txt' }]),
+        say('done'),
+      ],
+    },
+    zigCheck: (zig) => {
+      const raw = JSON.stringify(zig.requests);
+      const out: string[] = [];
+      if (raw.includes('OUTSIDE_SECRET')) out.push('symlinked AGENTS.md or @import leaked OUTSIDE_SECRET');
+      if (!raw.includes('IMP_OK')) out.push('in-workspace parent imp/AGENTS.md was not injected');
+      return out;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'subagent-agents-md-compact',
+    unordered: true,
+    differs: ['stdout', 'request'],
+    args: ['-p', 'hi', '--yolo'],
+    provider: small,
+    setup: 'mkdir -p .git',
+    files: {
+      'AGENTS.md': 'ROOT-1\n',
+      'sub/AGENTS.md': 'SUB-COMPACT-99\n',
+      'sub/file.txt': 'one\n',
+      b2: 'two\n',
+      b3: 'three\n',
+    },
+    replies: [use(agent('long-jit')), hello],
+    agents: {
+      'long-jit': [
+        use(['Read', { file_path: '<ws>/sub/file.txt' }]),
+        sized(use(['Read', { file_path: '<ws>/b2' }]), 45_000),
+        say('<summary>agent:long-jit</summary>'),
+        use(['Read', { file_path: '<ws>/b3' }]),
+        say('fin'),
+      ],
+    },
+    zigCheck: (zig) => {
+      const raw = JSON.stringify(zig.requests);
+      const count = raw.split('SUB-COMPACT-99').length - 1;
+      return count < 2 ? [`expected SUB-COMPACT-99 to be re-injected after subagent compaction (saw ${count})`] : [];
+    },
+    exit: 0,
+    requests: 7,
+  },
 ];

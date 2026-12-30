@@ -30,7 +30,7 @@ abandoned_reads: std.atomic.Value(usize) = .init(0),
 /// Tells skills which files the agent touched.
 touched: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
 /// Tells on-demand instructions which file a successful Read accessed.
-read_ok: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, path: []const u8) void } = null,
+read_ok: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, scope: *c.Scope, path: []const u8) void } = null,
 /// Fires `FileChanged` hooks after `Write`, `Edit`, or `NotebookEdit` updates a file.
 file_changed: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, scope: *c.Scope, path: []const u8, event: []const u8) void } = null,
 

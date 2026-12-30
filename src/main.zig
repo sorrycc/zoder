@@ -1100,6 +1100,7 @@ const App = struct {
         host.read_ok = .{ .ctx = &session, .func = q.headless.Session.onRead };
         host.file_changed = .{ .ctx = &hooks, .func = fireFileChanged };
         bash.on_cwd_changed = .{ .ctx = &hooks, .func = fireCwdChanged };
+        agents.jit_rules = &session.jit_rules;
         try session.jit_rules.restoreFromEntries(loaded.entries);
         // Only then can another Turn follow.
         if (lines) hooks.rewake = .{ .ptr = &session, .func = q.headless.Session.rewake };

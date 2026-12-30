@@ -1051,3 +1051,214 @@ test "stress: workflow with many agents stopped mid-run" {
     wf_host.deinit();
     try w.deinit();
 }
+
+test "subagent: JIT subdirectory AGENTS.md loads on Read, enforces Read deny and symlink escape, and deduplicates on resume" {
+    const jit_instructions = @import("jit_instructions.zig");
+    const instructions = @import("instructions.zig");
+    const read_tool = @import("../tools/read.zig");
+
+    var w: World = undefined;
+    try w.init(answer(agent("fg-jit", wait_for_it)) ++ say("main-done"));
+    const a = w.arena.allocator();
+    const ws = w.scope.cwd;
+    const root = w.tmp.path();
+    const user_root = try std.fs.path.join(a, &.{ root, "home", ".qoder" });
+
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, ".git/HEAD" }), "");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "AGENTS.md" }), "ROOT-AGENTS\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "sub/AGENTS.md" }), "SUB-99\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "sub/file.txt" }), "one\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "sub/other.txt" }), "two\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "denied/AGENTS.md" }), "DENIED-BODY\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "denied/file.txt" }), "d\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "esc/file.txt" }), "e\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ root, "outside/secret.md" }), "SECRET-OUTSIDE\n");
+    try std.Io.Dir.cwd().symLink(
+        testing.io,
+        try std.fs.path.join(a, &.{ root, "outside/secret.md" }),
+        try std.fs.path.join(a, &.{ ws, "esc/AGENTS.md" }),
+        .{},
+    );
+
+    try w.engine.applyUpdates(&.{.{ .add_rules = .{
+        .rules = &.{"Read(/denied/AGENTS.md)"},
+        .behavior = .deny,
+        .destination = .session,
+    } }});
+
+    try w.tools.setOwned(.builtin, &.{
+        try w.agents.tool(a),
+        try read_tool.tool(a, &w.host),
+        try w.bash.tool(a),
+    });
+    w.scope.tools = try c.ToolView.mainView(a, &w.tools, .{});
+
+    var warnings: std.ArrayList([]const u8) = .empty;
+    const startup = try instructions.collectDetailed(a, testing.io, .{
+        .user_root = user_root,
+        .cwd = ws,
+        .warnings = &warnings,
+    });
+    w.agents.shareInstructions(startup.instructions);
+
+    var tracker: jit_instructions.Tracker = .init(testing.allocator, testing.io, .{
+        .user_root = user_root,
+        .engine = w.engine,
+        .scope = w.scope,
+    });
+    defer tracker.deinit();
+    try tracker.replaceStartup(startup.loaded_paths, startup.rule_bytes_used, startup.agents_md_bytes_used);
+    w.agents.jit_rules = &tracker;
+
+    const ReadBridge = struct {
+        tracker: *jit_instructions.Tracker,
+        engine: *Engine,
+        fn onRead(ptr: *anyopaque, scope: *c.Scope, path: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const access = Engine.Access.init(self.engine, scope);
+            defer access.deinit();
+            const roots = access.readRoots(scratch.allocator()) catch scope.workspace.read_roots;
+            self.tracker.noteAccessFor(scope, path, roots) catch {};
+        }
+    };
+    var bridge: ReadBridge = .{ .tracker = &tracker, .engine = w.engine };
+    w.host.read_ok = .{ .ctx = &bridge, .func = ReadBridge.onRead };
+
+    const read_sub1 = try std.fmt.allocPrint(a, "{{\"file_path\":{s}}}", .{try json.quote(a, try std.fs.path.join(a, &.{ ws, "sub/file.txt" }))});
+    const read_denied = try std.fmt.allocPrint(a, "{{\"file_path\":{s}}}", .{try json.quote(a, try std.fs.path.join(a, &.{ ws, "denied/file.txt" }))});
+    const read_esc = try std.fmt.allocPrint(a, "{{\"file_path\":{s}}}", .{try json.quote(a, try std.fs.path.join(a, &.{ ws, "esc/file.txt" }))});
+    const read_sub2 = try std.fmt.allocPrint(a, "{{\"file_path\":{s}}}", .{try json.quote(a, try std.fs.path.join(a, &.{ ws, "sub/other.txt" }))});
+    const sub_replies = try std.fmt.allocPrint(
+        a,
+        "{{\"method\":\"generateContentStream\",\"response\":[{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"Read\",\"args\":{s}}}}},{{\"functionCall\":{{\"name\":\"Read\",\"args\":{s}}}}},{{\"functionCall\":{{\"name\":\"Read\",\"args\":{s}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}}}]}}\n" ++
+            "{{\"method\":\"generateContentStream\",\"response\":[{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"Read\",\"args\":{s}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}}}]}}\n" ++
+            "{s}",
+        .{ read_sub1, read_denied, read_esc, read_sub2, say("sub-done") },
+    );
+    try w.fake.route(a, "fg-jit", sub_replies);
+
+    try w.run();
+    try w.settle();
+
+    // Inspect subagent sidechain transcript: SUB-99 appears once as Memory:, denied/escaped never appear.
+    const id = w.tasks.recipient("general-purpose").one.agent.?.agent_id;
+    const raw_side = util.readFile(a, testing.io, try Sidechain.file(a, w.agents.data.?, "s", id), 1 << 20).?;
+    const root_mem_hdr = try std.fmt.allocPrint(a, "Memory: {s}/AGENTS.md:", .{ws});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw_side, "Memory: "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw_side, "SUB-99"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, raw_side, root_mem_hdr));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, raw_side, "DENIED-BODY"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, raw_side, "SECRET-OUTSIDE"));
+
+    // Main session also receives SUB-99 once via shared discovery.
+    const main_jit = (try tracker.drain(a)).?;
+    try testing.expect(std.mem.find(u8, main_jit, "SUB-99") != null);
+    try testing.expect(std.mem.find(u8, main_jit, "DENIED-BODY") == null);
+    try testing.expect(std.mem.find(u8, main_jit, "SECRET-OUTSIDE") == null);
+    try testing.expect((try tracker.drain(a)) == null);
+
+    // Resume the same subagent and read sub/other.txt again: SUB-99 must not be repeated.
+    const resume_replies = try std.fmt.allocPrint(
+        a,
+        "{{\"method\":\"generateContentStream\",\"response\":[{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"Read\",\"args\":{s}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}}}]}}\n{s}",
+        .{ read_sub2, say("resumed-done") },
+    );
+    try w.fake.route(a, "resume-jit", resume_replies);
+    const task = w.tasks.agentById(id).?;
+    try w.background.wake(Background.targetOf(task), "resume-jit", null);
+    try w.settle();
+
+    const raw_side_after = util.readFile(a, testing.io, try Sidechain.file(a, w.agents.data.?, "s", id), 1 << 20).?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw_side_after, "SUB-99"));
+    try w.deinit();
+}
+
+test "subagent: JIT subdirectory AGENTS.md works inside worktree isolation and enforces Read deny and symlink escape" {
+    const jit_instructions = @import("jit_instructions.zig");
+    const read_tool = @import("../tools/read.zig");
+
+    var w: World = undefined;
+    try w.init(answer(agent("wt-jit", wait_for_it ++ isolated)) ++ say("main-done"));
+    const a = w.arena.allocator();
+    const ws = w.scope.cwd;
+    const root = w.tmp.path();
+    const user_root = try std.fs.path.join(a, &.{ root, "home", ".qoder" });
+
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, ".gitignore" }), ".qoder/\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "sub/AGENTS.md" }), "WT-SUB-99\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "sub/file.txt" }), "one\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "denied/AGENTS.md" }), "WT-DENIED\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "denied/file.txt" }), "d\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ ws, "esc/file.txt" }), "e\n");
+    try util.writeFile(testing.io, try std.fs.path.join(a, &.{ root, "outside/secret.md" }), "WT-SECRET\n");
+    try std.Io.Dir.cwd().symLink(
+        testing.io,
+        try std.fs.path.join(a, &.{ root, "outside/secret.md" }),
+        try std.fs.path.join(a, &.{ ws, "esc/AGENTS.md" }),
+        .{},
+    );
+
+    const git_init = try std.process.run(a, testing.io, .{
+        .argv = &.{ "sh", "-c", "git init -q && git config user.email t@t && git config user.name t && git add . && git commit -qm init" },
+        .cwd = .{ .path = ws },
+    });
+    try testing.expect(git_init.term == .exited and git_init.term.exited == 0);
+
+    try w.engine.applyUpdates(&.{.{ .add_rules = .{
+        .rules = &.{"Read(/denied/AGENTS.md)"},
+        .behavior = .deny,
+        .destination = .session,
+    } }});
+
+    try w.tools.setOwned(.builtin, &.{
+        try w.agents.tool(a),
+        try read_tool.tool(a, &w.host),
+        try w.bash.tool(a),
+    });
+    w.scope.tools = try c.ToolView.mainView(a, &w.tools, .{});
+
+    var tracker: jit_instructions.Tracker = .init(testing.allocator, testing.io, .{
+        .user_root = user_root,
+        .engine = w.engine,
+        .scope = w.scope,
+    });
+    defer tracker.deinit();
+    w.agents.jit_rules = &tracker;
+
+    const ReadBridge = struct {
+        tracker: *jit_instructions.Tracker,
+        engine: *Engine,
+        fn onRead(ptr: *anyopaque, scope: *c.Scope, path: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const access = Engine.Access.init(self.engine, scope);
+            defer access.deinit();
+            const roots = access.readRoots(scratch.allocator()) catch scope.workspace.read_roots;
+            self.tracker.noteAccessFor(scope, path, roots) catch {};
+        }
+    };
+    var bridge: ReadBridge = .{ .tracker = &tracker, .engine = w.engine };
+    w.host.read_ok = .{ .ctx = &bridge, .func = ReadBridge.onRead };
+
+    // Relative paths resolve against the subagent's worktree cwd.
+    try w.fake.route(
+        a,
+        "wt-jit",
+        answer(use("Read", "{\"file_path\":\"sub/file.txt\"}") ++ "," ++ use("Read", "{\"file_path\":\"denied/file.txt\"}") ++ "," ++ use("Read", "{\"file_path\":\"esc/file.txt\"}")) ++ say("wt-done"),
+    );
+
+    try w.run();
+    try w.settle();
+
+    const id = w.tasks.recipient("general-purpose").one.agent.?.agent_id;
+    const raw_side = util.readFile(a, testing.io, try Sidechain.file(a, w.agents.data.?, "s", id), 1 << 20).?;
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw_side, "WT-SUB-99"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, raw_side, "WT-DENIED"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, raw_side, "WT-SECRET"));
+    // Isolated worktree AGENTS.md must not leak into the main session.
+    try testing.expect((try tracker.drain(a)) == null);
+    try w.deinit();
+}

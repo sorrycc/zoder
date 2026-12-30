@@ -575,6 +575,13 @@ pub const Access = struct {
         const s = x.s orelse return x.scope.workspace.write_roots;
         return (try s.workspace(a, x.scope.workspace)).write_roots;
     }
+
+    /// Effective readable workspace roots, including parent workspace roots for
+    /// worktree subagents and directories added while the session runs.
+    pub fn readRoots(x: Access, a: Allocator) Allocator.Error![]const []const u8 {
+        const s = x.s orelse return x.scope.workspace.read_roots;
+        return (try s.workspace(a, x.scope.workspace)).read_roots;
+    }
 };
 
 const Check = struct {
