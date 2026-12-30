@@ -76,13 +76,14 @@ different directory layout (`packages/harness/cli` rather than `packages/cli`).
 ## Releasing
 
 1. Change `.version` in `build.zig.zon`, the only place that has it. It must be
-   a plain X.Y.Z, at least 0.2.0.
+   a plain X.Y.Z. Below 0.2.0 the Python SDK logs a warning that the runtime is
+   unsupported, but still runs.
 2. Commit and push to `main`.
 3. Tag that commit and push the tag:
 
    ```sh
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
    ```
 
 [`release.yml`](../.github/workflows/release.yml) then checks that the tag is
@@ -92,7 +93,7 @@ generated notes.
 
 If a job fails, there is no release. Run the failed jobs again if the cause was
 temporary. Otherwise fix it on `main`, delete the tag
-(`git push origin :v0.2.0 && git tag -d v0.2.0`) and tag the new commit. Do not
+(`git push origin :vX.Y.Z && git tag -d vX.Y.Z`) and tag the new commit. Do not
 move the tag of a published release; make a new version.
 
 To move to another Zig, change the version and both checksums in

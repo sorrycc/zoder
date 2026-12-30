@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/sorrycc/zoder/main/install.sh | sh
 This downloads the latest [release](https://github.com/sorrycc/zoder/releases), checks its SHA-256 and puts `zoder` in `~/.local/bin`. To choose the version or the directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sorrycc/zoder/main/install.sh | sh -s -- --version 0.2.0 --dir ~/bin
+curl -fsSL https://raw.githubusercontent.com/sorrycc/zoder/main/install.sh | sh -s -- --version X.Y.Z --dir ~/bin
 ```
 
 You can also download an archive from the releases page and unpack it yourself. The macOS programs are not notarized, so Gatekeeper blocks one that a browser downloaded. Check the archive against `SHA256SUMS`, unpack it, then allow the program:

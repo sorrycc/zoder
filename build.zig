@@ -2,9 +2,6 @@ const std = @import("std");
 
 const default_version: []const u8 = @import("build.zig.zon").version;
 
-/// The Python SDK warns about CLIs older than this.
-const min_version: std.SemanticVersion = .{ .major = 0, .minor = 2, .patch = 0 };
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -193,5 +190,4 @@ fn checkVersion(version: []const u8) void {
     const v = std.SemanticVersion.parse(version) catch
         std.debug.panic("-Dversion must be X.Y.Z, got \"{s}\"", .{version});
     if (v.pre != null or v.build != null) std.debug.panic("-Dversion must be plain X.Y.Z, got \"{s}\"", .{version});
-    if (v.order(min_version) == .lt) std.debug.panic("-Dversion must be at least 0.2.0, got \"{s}\"", .{version});
 }
