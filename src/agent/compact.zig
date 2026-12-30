@@ -18,8 +18,10 @@ const tokens = @import("../model/tokens.zig");
 const attachments = @import("attachments.zig");
 const instructions_mod = @import("instructions.zig");
 const jit_instructions = @import("jit_instructions.zig");
+const language_mod = @import("language.zig");
 const goal_templates = @import("../goal/templates.zig");
 const providers = @import("../config/providers.zig");
+const settings_mod = @import("../config/settings.zig");
 const Engine = @import("../permission/Engine.zig");
 const permission_paths = @import("../permission/paths.zig");
 const text_file = @import("../tools/text_file.zig");
@@ -33,7 +35,7 @@ const Block = types.Block;
 
 const summary_tokens = 20_000;
 const min_buffer = 13_000;
-const max_failures = 3;
+pub const default_max_failures: u32 = 3;
 const rapid_turns = 3;
 const max_rapid = 3;
 const max_truncations = 3;
@@ -59,6 +61,8 @@ pub const Limits = struct {
     window: ?u32 = null,
     /// `QODER_AUTOCOMPACT_PCT_OVERRIDE`: can only lower the threshold.
     percent: ?f64 = null,
+    /// `compression.autoCompact.maxConsecutiveFailures`: auto-compact circuit breaker limit.
+    max_failures: u32 = default_max_failures,
 
     pub fn fromEnv(env: *const std.process.Environ.Map) Limits {
         const window = std.fmt.parseInt(u32, util.trimSpace(util.getenv(env, "QODER_AUTOCOMPACT_WINDOW")), 10) catch 0;
@@ -67,6 +71,31 @@ pub const Limits = struct {
             .window = if (window > 0) window else null,
             .percent = if (percent > 0 and percent <= 100) percent else null,
         };
+    }
+
+    pub fn fromSettings(env: *const std.process.Environ.Map, s: settings_mod.Settings) Limits {
+        var out = fromEnv(env);
+        if (s.get(&.{ "compression", "autoCompact", "maxConsecutiveFailures" })) |v| {
+            out.max_failures = parseMaxFailures(v) orelse default_max_failures;
+        }
+        return out;
+    }
+
+    fn parseMaxFailures(v: json.Value) ?u32 {
+        return switch (v) {
+            .integer => |n| if (n <= 0) 0 else @intCast(@min(n, std.math.maxInt(u32))),
+            .float => |f| floatToMaxFailures(f),
+            .number_string => |s| floatToMaxFailures(std.fmt.parseFloat(f64, s) catch return null),
+            else => null,
+        };
+    }
+
+    fn floatToMaxFailures(f: f64) ?u32 {
+        if (!std.math.isFinite(f)) return null;
+        if (f <= 0) return 0;
+        const ceiled = @ceil(f);
+        if (ceiled >= @as(f64, @floatFromInt(std.math.maxInt(u32)))) return std.math.maxInt(u32);
+        return @intFromFloat(ceiled);
     }
 
     /// The prompt size at which a conversation is compacted.
@@ -339,6 +368,7 @@ fn contextBlocks(a: Allocator, messages: []const Message, keep_startup: bool) Al
         }
         if (std.mem.startsWith(u8, text, jit_instructions.memory_reminder_prefix)) continue;
         if (std.mem.startsWith(u8, text, goal_templates.goal_state_reminder_prefix)) continue;
+        if (language_mod.isReminderBlock(text)) continue;
         if (std.mem.startsWith(u8, text, attachments.invalid_image_prefix)) continue;
         if (std.mem.startsWith(u8, text, "<system-reminder>\nSessionStart")) continue;
         if (attachments.isPdfReference(text)) continue;
@@ -427,7 +457,8 @@ pub const Compactor = struct {
     /// Ephemeral startup-instruction projection for outbound requests and counts.
     project_messages: ?c.ProjectMessages = null,
     /// What the model has to hear again, because the summary does not say it.
-    retell: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8 } = null,
+    /// Receives the pre-compaction message history (`j.all`).
+    retell: ?struct { ptr: *anyopaque, func: *const fn (*anyopaque, Allocator, []const Message) Allocator.Error![]const []const u8 } = null,
 
     fn project(m: *const Compactor, a: Allocator, messages: []const Message) Allocator.Error![]const Message {
         return if (m.project_messages) |p| p.func(p.ptr, a, messages) else messages;
@@ -467,7 +498,7 @@ pub const Compactor = struct {
             n.* +|= 1;
         };
         const limit = m.limits.threshold(sel.params.context_window, sel.params.max_output_tokens);
-        if (fresh or count < limit or s.failures >= max_failures or s.rapid_refills >= max_rapid or lastAnswer(req.messages) == null)
+        if (fresh or count < limit or s.failures >= m.limits.max_failures or s.rapid_refills >= max_rapid or lastAnswer(req.messages) == null)
             return cont.func(cont.ctx, rt, .proceed);
         m.start(scope, .auto, "", count, .{ .request = cont });
     }
@@ -978,7 +1009,7 @@ const Job = struct {
 
     fn afterStartHook(j: *Job, o: *const c.HookOutcome) Allocator.Error!void {
         try j.remind(o);
-        if (j.m.retell) |x| try j.add(try x.func(x.ptr, j.arena.allocator()));
+        if (j.m.retell) |x| try j.add(try x.func(x.ptr, j.arena.allocator(), j.all));
         j.finish(.{ .done = .{ .before = j.count, .after = j.after } });
     }
 
@@ -1306,4 +1337,47 @@ test "compact: postCompactTokens excludes retained startup context blocks" {
     try expect(full > 3_000);
     try expect(counted < 20);
     try expectEqual(tokens.messages(&.{ say(.user, "Summary:\nshort"), say(.assistant, "ok") }), counted);
+}
+
+test "compact: Limits.fromSettings reads compression.autoCompact.maxConsecutiveFailures" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = std.process.Environ.Map.init(a);
+
+    const makeSettings = struct {
+        fn f(alloc: Allocator, raw: []const u8) !settings_mod.Settings {
+            return .{
+                .merged = try json.parse(alloc, raw),
+                .layers = .initFill(json.emptyObject()),
+                .warnings = &.{},
+            };
+        }
+    }.f;
+
+    try expectEqual(@as(u32, 3), Limits.fromSettings(&env, try makeSettings(a, "{}")).max_failures);
+    try expectEqual(@as(u32, 1), Limits.fromSettings(&env, try makeSettings(a, "{\"compression\":{\"autoCompact\":{\"maxConsecutiveFailures\":1}}}")).max_failures);
+    try expectEqual(@as(u32, 0), Limits.fromSettings(&env, try makeSettings(a, "{\"compression\":{\"autoCompact\":{\"maxConsecutiveFailures\":0}}}")).max_failures);
+    try expectEqual(@as(u32, 0), Limits.fromSettings(&env, try makeSettings(a, "{\"compression\":{\"autoCompact\":{\"maxConsecutiveFailures\":-2}}}")).max_failures);
+    try expectEqual(@as(u32, 2), Limits.fromSettings(&env, try makeSettings(a, "{\"compression\":{\"autoCompact\":{\"maxConsecutiveFailures\":1.5}}}")).max_failures);
+    try expectEqual(std.math.maxInt(u32), Limits.fromSettings(&env, try makeSettings(a, "{\"compression\":{\"autoCompact\":{\"maxConsecutiveFailures\":99999999999999999999}}}")).max_failures);
+    try expectEqual(@as(u32, 3), Limits.fromSettings(&env, try makeSettings(a, "{\"compression\":{\"autoCompact\":{\"maxConsecutiveFailures\":\"bad\"}}}")).max_failures);
+}
+
+test "compact: contextBlocks skips reply-language reminders" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env_block = "<system-reminder>\n# Environment\n</system-reminder>\n";
+    const lang_block = try language_mod.render(a, "Chinese", false);
+    const msgs = [_]Message{
+        .{ .role = .user, .blocks = &.{
+            .{ .text = .{ .text = env_block } },
+            .{ .text = .{ .text = lang_block } },
+            .{ .text = .{ .text = "hi" } },
+        } },
+    };
+    const kept = try contextBlocks(a, &msgs, false);
+    try expectEqual(@as(usize, 1), kept.len);
+    try expectEqualStrings(env_block, kept[0].text.text);
 }

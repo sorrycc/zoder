@@ -41,6 +41,7 @@ pub const WorktreeState = struct {
 
 pub const PlanEvent = c.PlanAttachmentEvent;
 pub const UltraEffortEvent = c.UltraEffortAttachmentEvent;
+pub const LanguageEvent = c.LanguageAttachmentEvent;
 
 pub const Loaded = struct {
     /// Oldest first; each is the parent of the next.
@@ -49,6 +50,8 @@ pub const Loaded = struct {
     plan_events: []const PlanEvent = &.{},
     /// Non-forked QC ultra_effort attachments along the active chain, oldest first.
     ultra_effort_events: []const UltraEffortEvent = &.{},
+    /// Non-forked QC language attachments along the active chain, oldest first.
+    language_events: []const LanguageEvent = &.{},
     /// Of the last `runtime-config` record, or the last real assistant message
     /// when `runtime-config` has no `model`.
     model: ?[]const u8 = null,
@@ -282,6 +285,7 @@ pub fn parseWithOptions(a: Allocator, text: []const u8, o: ParseOptions) Allocat
 
     var plan_events: std.ArrayList(PlanEvent) = .empty;
     var ultra_effort_events: std.ArrayList(UltraEffortEvent) = .empty;
+    var language_events: std.ArrayList(LanguageEvent) = .empty;
     var last_entry_uuid: ?c.Uuid = null;
     for (active_full) |r| {
         if (!r.link) {
@@ -307,10 +311,18 @@ pub fn parseWithOptions(a: Allocator, text: []const u8, o: ParseOptions) Allocat
                     .after_uuid = last_entry_uuid,
                 });
             }
+            if (r.language_attachment) |la| {
+                try language_events.append(a, .{
+                    .language = la.language,
+                    .supersedes_previous = la.supersedes_previous,
+                    .after_uuid = last_entry_uuid,
+                });
+            }
         }
     }
     out.plan_events = plan_events.items;
     out.ultra_effort_events = ultra_effort_events.items;
+    out.language_events = language_events.items;
     out.entries = try join(a, active_chain);
     if (historical) {
         out.entries = try filterUnresolvedToolUses(a, out.entries);
@@ -1462,4 +1474,40 @@ test "resume: --resume-drops-turn validates discarded suffix per QC" {
     const ext = base ++ "{\"type\":\"user\",\"uuid\":\"" ++ usr3 ++ "\",\"parentUuid\":\"" ++ a2 ++ "\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"role\":\"user\",\"content\":\"done\"}}\n";
     const ext_err = (try parseWithOptions(a, ext, .{ .resume_session_at = a1, .resume_drops_turn = usr2 })).fail;
     try std.testing.expect(std.mem.find(u8, ext_err, "range contains an externally-sourced user entry") != null);
+}
+
+test "resume: decodes QC language attachments along active chain" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw =
+        \\{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"message":{"role":"user","content":"hi"}}
+        \\{"type":"attachment","uuid":"22222222-2222-4222-8222-222222222222","parentUuid":"11111111-1111-4111-8111-111111111111","attachment":{"type":"language","language":"Chinese"}}
+        \\{"type":"attachment","uuid":"33333333-3333-4333-8333-333333333333","parentUuid":"22222222-2222-4222-8222-222222222222","attachment":{"type":"language","language":"French","supersedesPrevious":true}}
+        \\{"type":"attachment","uuid":"44444444-4444-4444-8444-444444444444","parentUuid":"33333333-3333-4333-8333-333333333333","attachment":{"type":"language"}}
+        \\
+    ;
+    const loaded = try parse(a, raw);
+    try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
+    try std.testing.expectEqual(@as(usize, 3), loaded.language_events.len);
+    try std.testing.expectEqualStrings("Chinese", loaded.language_events[0].language.?);
+    try std.testing.expect(!loaded.language_events[0].supersedes_previous);
+    try std.testing.expectEqualStrings("French", loaded.language_events[1].language.?);
+    try std.testing.expect(loaded.language_events[1].supersedes_previous);
+    try std.testing.expect(loaded.language_events[2].language == null);
+    try std.testing.expectEqualStrings("11111111-1111-4111-8111-111111111111", &loaded.language_events[2].after_uuid.?);
+
+    // Attachment after a multi-block assistant turn anchors to the merged entry's head UUID.
+    const multi_block =
+        \\{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"message":{"role":"user","content":"hi"}}
+        \\{"type":"assistant","uuid":"22222222-2222-4222-8222-222222222222","parentUuid":"11111111-1111-4111-8111-111111111111","requestId":"r1","message":{"id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}
+        \\{"type":"assistant","uuid":"33333333-3333-4333-8333-333333333333","parentUuid":"22222222-2222-4222-8222-222222222222","requestId":"r1","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"ok"}]}}
+        \\{"type":"attachment","uuid":"44444444-4444-4444-8444-444444444444","parentUuid":"33333333-3333-4333-8333-333333333333","attachment":{"type":"language","language":"Japanese"}}
+        \\
+    ;
+    const loaded_multi = try parse(a, multi_block);
+    try std.testing.expectEqual(@as(usize, 2), loaded_multi.entries.len);
+    try std.testing.expectEqual(@as(usize, 1), loaded_multi.language_events.len);
+    try std.testing.expectEqualStrings("Japanese", loaded_multi.language_events[0].language.?);
+    try std.testing.expectEqualStrings(&loaded_multi.entries[1].uuid, &loaded_multi.language_events[0].after_uuid.?);
 }

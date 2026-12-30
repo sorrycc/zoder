@@ -39,6 +39,7 @@ const model = @import("model.zig");
 const prompt = @import("prompt.zig");
 const compact = @import("compact.zig");
 const instructions = @import("instructions.zig");
+const language_mod = @import("language.zig");
 const git_context = @import("git_context.zig");
 const task_record = @import("task_record.zig");
 const activity = @import("activity.zig");
@@ -91,6 +92,8 @@ pub const Agents = struct {
     version: []const u8,
     limits: toolset.Limits,
     compaction: compact.Limits = .{},
+    /// Normalized preferred reply language from `settings.language`.
+    language: ?[]const u8 = null,
     /// False with `QODER_ENABLE_AGENT_SESSIONS=0`: nobody asks for the
     /// background then.
     sessions: bool = true,
@@ -105,7 +108,14 @@ pub const Agents = struct {
     /// `--forward-subagent-text`
     forward_text: bool = false,
     /// Where instructions are, for a session that did not load them.
-    instruction_files: struct { user_root: []const u8, cwd: []const u8, config_dir_name: []const u8 = ".qoder", user: bool = true, project: bool = true },
+    instruction_files: struct {
+        user_root: []const u8,
+        cwd: []const u8,
+        agents_md_excludes: []const []const u8 = &.{},
+        config_dir_name: []const u8 = ".qoder",
+        user: bool = true,
+        project: bool = true,
+    },
     /// AGENTS.md as the main conversation got it.
     shared_instructions: ?[]const u8 = null,
     has_instructions: bool = false,
@@ -835,6 +845,7 @@ const Child = struct {
     side: ?*Sidechain = null,
     compactor: compact.Compactor = undefined,
     before_request: [1]c.BeforeRequest = undefined,
+    language_state: language_mod.SessionState = .{},
     /// Those of the session, but frames go through `emit`.
     svc: c.Services,
     /// What the tools were made from.
@@ -1252,7 +1263,16 @@ const Child = struct {
             var ignored: std.ArrayList([]const u8) = .empty; // `--resume` said it when the session was new
             const f = s.instruction_files;
             const add_dirs = if (x.scope.?.workspace.write_roots.len > 1) x.scope.?.workspace.write_roots[1..] else &.{};
-            x.ready.instructions = instructions.collect(a, io, .{ .user_root = f.user_root, .cwd = f.cwd, .add_dirs = add_dirs, .config_dir_name = f.config_dir_name, .user = f.user, .project = f.project, .warnings = &ignored }) catch null;
+            x.ready.instructions = instructions.collect(a, io, .{
+                .user_root = f.user_root,
+                .cwd = f.cwd,
+                .add_dirs = add_dirs,
+                .agents_md_excludes = f.agents_md_excludes,
+                .config_dir_name = f.config_dir_name,
+                .user = f.user,
+                .project = f.project,
+                .warnings = &ignored,
+            }) catch null;
         }
         return .{};
     }
@@ -1437,7 +1457,7 @@ const Child = struct {
     }
 
     /// After a compaction.
-    fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
+    fn retell(ptr: *anyopaque, a: Allocator, pre_compact: []const types.Message) Allocator.Error![]const []const u8 {
         const x = cast(ptr);
         if (x.is_hook_agent) return &.{};
         const s = x.s;
@@ -1446,9 +1466,14 @@ const Child = struct {
         s.registry.forget(id);
         s.mcp.forget(id);
         s.skills.forget(id);
+        const lang_replay = try x.language_state.postCompactReminder(a, pre_compact);
+        x.language_state.onCompact();
         const list = try x.news(a);
-        const texts = try s.skills.invoked(a, id) orelse return list;
-        return std.mem.concat(a, []const u8, &.{ &.{texts}, list });
+        var out: std.ArrayList([]const u8) = .empty;
+        if (try s.skills.invoked(a, id)) |texts| try out.append(a, texts);
+        try out.appendSlice(a, list);
+        if (lang_replay) |text| try out.append(a, text);
+        return out.items;
     }
 
     fn drain(ptr: *anyopaque, scope: *c.Scope, a: Allocator, after_tools: bool) Allocator.Error![]const c.PendingInput {
@@ -1462,10 +1487,16 @@ const Child = struct {
         };
         if (!after_tools) return &.{};
         var out: std.ArrayList(c.PendingInput) = .empty;
-        const said = try x.news(a);
-        if (said.len > 0) {
-            const blocks = try a.alloc(Block, said.len);
-            for (blocks, said) |*b, text| b.* = .{ .text = .{ .text = text } };
+        var extra: std.ArrayList([]const u8) = .empty;
+        try extra.appendSlice(a, try x.news(a));
+        if (x.side) |side| {
+            const log = side.log();
+            const before = try log.vtable.messages(log.ptr, a, null);
+            if (try x.language_state.reminder(a, s.language, before)) |text| try extra.append(a, text);
+        }
+        if (extra.items.len > 0) {
+            const blocks = try a.alloc(Block, extra.items.len);
+            for (blocks, extra.items) |*b, text| b.* = .{ .text = .{ .text = text } };
             try out.append(a, .{ .message = .{ .role = .user, .blocks = blocks }, .synthetic = true });
         }
         // Its background commands report here.

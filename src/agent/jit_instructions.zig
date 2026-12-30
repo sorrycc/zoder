@@ -40,6 +40,8 @@ pub const Options = struct {
     config_dir_name: []const u8 = ".qoder",
     user: bool = true,
     project: bool = true,
+    /// Glob patterns or absolute paths excluded via `agentsMdExcludes`.
+    agents_md_excludes: []const []const u8 = &.{},
     /// Optional permission engine and scope for Read-deny checks.
     engine: ?*Engine = null,
     scope: ?*c.Scope = null,
@@ -215,9 +217,15 @@ pub const Tracker = struct {
         const gate: ImportGate = .{ .tracker = t, .allowed = allowed_roots };
         const import_filter: instructions.ImportFilter = .{ .ctx = &gate, .allow = ImportGate.allow };
 
+        const expanded_excludes = if (t.opts.agents_md_excludes.len > 0)
+            try instructions.resolveExcludePatterns(a, t.io, t.opts.agents_md_excludes)
+        else
+            &.{};
+
         var discovered_imports: std.ArrayList([]const u8) = .empty;
 
         for (candidates.items) |cand| {
+            if (instructions.isAgentsMdExcluded(cand.path, expanded_excludes)) continue;
             var real: []const u8 = undefined;
             if (cand.kind != .rule) {
                 const facts = try permission_paths.resolve(a, t.io, cand.path);
@@ -524,6 +532,10 @@ pub const Tracker = struct {
     };
 
     fn renderItem(t: *const Tracker, a: Allocator, item: LoadedItem, budgets: Budgets) Allocator.Error!?[]const u8 {
+        if (t.opts.agents_md_excludes.len > 0) {
+            const expanded_excludes = try instructions.resolveExcludePatterns(a, t.io, t.opts.agents_md_excludes);
+            if (instructions.isAgentsMdExcluded(item.path, expanded_excludes)) return null;
+        }
         // Re-verify workspace and symlink containment before re-reading from disk
         // (protects against post-discovery symlink swaps, removed --add-dir, and
         // out-of-workspace entries restored from a transcript before compaction).
@@ -1562,4 +1574,46 @@ test "jit_instructions: add_dirs startup files are not doubled and extra rules l
     defer proj_only.deinit();
     try proj_only.noteAccess(try e.pathOf("home/.qoder/sub/f.txt"), &.{ repo, sub_in_user });
     try std.testing.expect((try proj_only.drain(a)) == null);
+}
+
+test "jit_instructions: agentsMdExcludes skips matching subdir files, imports, and rules" {
+    var e: TestEnv = try .init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+
+    try e.write("repo/.git/HEAD", "");
+    try e.write("repo/.qoder/rules/skip.md", "---\npaths: [\"sub/**\"]\n---\nSKIP_RULE\n");
+    try e.write("repo/.qoder/rules/keep.md", "---\npaths: [\"sub/**\"]\n---\nKEEP_RULE\n");
+    try e.write("repo/sub/AGENTS.md", "SUB_EXCLUDED\n@./extra.md\n");
+    try e.write("repo/sub/extra.md", "IMPORT_OF_EXCLUDED\n");
+    try e.write("repo/sub/AGENTS.local.md", "SUB_LOCAL_KEPT\n");
+    try e.write("repo/sub/nested/AGENTS.md", "NESTED_KEPT\n");
+    try e.write("repo/sub/nested/file.txt", "hi\n");
+
+    const repo = try e.pathOf("repo");
+    const user_root = try e.pathOf("home/.qoder");
+    const sub_agents = try e.pathOf("repo/sub/AGENTS.md");
+    const roots = [_][]const u8{repo};
+
+    var tracker: Tracker = .init(std.testing.allocator, std.testing.io, .{
+        .user_root = user_root,
+        .agents_md_excludes = &.{ sub_agents, "**/rules/skip.md" },
+    });
+    defer tracker.deinit();
+
+    try tracker.noteAccess(try e.pathOf("repo/sub/nested/file.txt"), &roots);
+    const out = (try tracker.drain(a)).?;
+    try std.testing.expect(std.mem.find(u8, out, "KEEP_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, out, "NESTED_KEPT") != null);
+    try std.testing.expect(std.mem.find(u8, out, "SUB_LOCAL_KEPT") != null);
+    try std.testing.expect(std.mem.find(u8, out, "SKIP_RULE") == null);
+    try std.testing.expect(std.mem.find(u8, out, "SUB_EXCLUDED") == null);
+    try std.testing.expect(std.mem.find(u8, out, "IMPORT_OF_EXCLUDED") == null);
+
+    // After compaction, newly configured excludes suppress previously loaded items too.
+    tracker.opts.agents_md_excludes = &.{ sub_agents, "**/rules/skip.md", "**/nested/AGENTS.md" };
+    const after_compact = (try tracker.reconcileAfterCompact(a, &.{})).?;
+    try std.testing.expect(std.mem.find(u8, after_compact, "KEEP_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, after_compact, "SUB_LOCAL_KEPT") != null);
+    try std.testing.expect(std.mem.find(u8, after_compact, "NESTED_KEPT") == null);
 }

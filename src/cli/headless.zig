@@ -36,6 +36,7 @@ const InputQueue = @import("../protocol/InputQueue.zig");
 const origin = @import("../agent/origin.zig");
 const instructions = @import("../agent/instructions.zig");
 const jit_instructions = @import("../agent/jit_instructions.zig");
+const language_mod = @import("../agent/language.zig");
 const git_context = @import("../agent/git_context.zig");
 const subagent = @import("../agent/subagent.zig");
 const Agents = subagent.Agents;
@@ -93,10 +94,16 @@ pub const Options = struct {
     workflow_keyword_trigger_enabled: bool = true,
     /// Session ultracode reminder state (tracks enter/maintenance/exit cadence).
     ultracode: ?*ultracode_mod.SessionState = null,
+    /// Normalized preferred reply language from `settings.language`.
+    language: ?[]const u8 = null,
+    /// Session reply-language reminder state (tracks resumed QC attachments & cadence).
+    language_state: ?*language_mod.SessionState = null,
     user_root: []const u8,
     home: []const u8 = "",
     /// Name of the project configuration directory (usually `.qoder`).
     config_dir_name: []const u8 = ".qoder",
+    /// Glob patterns or absolute paths excluded via `settings.agentsMdExcludes`.
+    agents_md_excludes: []const []const u8 = &.{},
     /// Absolute, with symbolic links resolved.
     cwd: []const u8,
     model_display: []const u8,
@@ -142,6 +149,8 @@ pub const Options = struct {
     hook_diagnostics: []const hook_types.Diagnostic = &.{},
     /// A settings file could not be read, so hooks may be missing.
     hooks_incomplete: bool = false,
+    /// Compaction limits (env overrides + `compression.autoCompact.maxConsecutiveFailures`).
+    compaction: ?compact.Limits = null,
     /// Prepared `--attachment` paths and `@path` prefix for the initial prompt.
     attachments: attachment.Prepared = .{},
 };
@@ -186,6 +195,8 @@ pub const Session = struct {
     /// True once the initial startup instructions have been collected and seeded.
     startup_ready: bool = false,
     jit_rules: jit_instructions.Tracker,
+    /// Fallback language state when `Options.language_state` is null.
+    fallback_language_state: language_mod.SessionState = .{},
     /// The next user message is the first one of the session.
     first: bool = true,
     /// What the SessionStart hooks say; goes in front of the next message.
@@ -258,6 +269,7 @@ pub const Session = struct {
                 .config_dir_name = o.config_dir_name,
                 .user = hasSource(o.args.setting_sources, .user),
                 .project = hasSource(o.args.setting_sources, .project),
+                .agents_md_excludes = o.agents_md_excludes,
                 .engine = o.engine,
                 .scope = scope,
             }),
@@ -271,7 +283,7 @@ pub const Session = struct {
                 .svc = svc,
                 .log = o.store.log(),
                 .system = o.system,
-                .limits = .fromEnv(o.env),
+                .limits = o.compaction orelse .fromEnv(o.env),
                 .engine = o.engine,
                 .store = o.store,
             },
@@ -634,6 +646,7 @@ pub const Session = struct {
             .user_root = s.o.user_root,
             .cwd = s.o.cwd,
             .add_dirs = add_dirs,
+            .agents_md_excludes = s.o.agents_md_excludes,
             .config_dir_name = s.o.config_dir_name,
             .user = hasSource(sources, .user),
             .project = hasSource(sources, .project),
@@ -647,13 +660,15 @@ pub const Session = struct {
     }
 
     /// After compaction.
-    fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
+    fn retell(ptr: *anyopaque, a: Allocator, pre_compact: []const types.Message) Allocator.Error![]const []const u8 {
         const s: *Session = @ptrCast(@alignCast(ptr));
         try s.refreshStartupInstructions();
         s.o.agents.registry.forget(null);
         s.o.mcp.forget(null);
         s.o.skills.forget(null);
         if (s.o.ultracode) |uc| uc.onCompact();
+        const lang_replay = try s.languageState().postCompactReminder(a, pre_compact);
+        s.languageState().onCompact();
         const log = s.o.store.log();
         const surviving = try log.vtable.messages(log.ptr, a, null);
         const jit_text = try s.jit_rules.reconcileAfterCompact(a, surviving);
@@ -663,7 +678,18 @@ pub const Session = struct {
         try out.appendSlice(a, list);
         if (jit_text) |text| try out.append(a, text);
         if (try s.planPostCompact(a)) |text| try out.append(a, text);
+        if (lang_replay) |text| try out.append(a, text);
         return out.items;
+    }
+
+    fn languageState(s: *Session) *language_mod.SessionState {
+        return s.o.language_state orelse &s.fallback_language_state;
+    }
+
+    fn languageReminder(s: *Session, a: Allocator) Allocator.Error!?[]const u8 {
+        const log = s.o.store.log();
+        const history = try log.vtable.messages(log.ptr, a, null);
+        return s.languageState().reminder(a, s.o.language, history);
     }
 
     fn onModeChange(ptr: *anyopaque, mode: c.PermissionMode) void {
@@ -957,6 +983,9 @@ pub const Session = struct {
         if (try s.ultracodeReminder(a, model_override, effort_override)) |text| {
             try blocks.append(a, .{ .text = .{ .text = text } });
         }
+        if (try s.languageReminder(a)) |text| {
+            try blocks.append(a, .{ .text = .{ .text = text } });
+        }
         // Keyword opt-in reminder: gated on `is_tui_prompt` (false in headless `-p`/SDK),
         // matching QC `input/processor.ts` and `get-attachments.ts`.
         if (ultracode_mod.keywordReminder(firstText(user), .{
@@ -1040,6 +1069,7 @@ pub const Session = struct {
         for (try s.news(a)) |t| try blocks.append(a, .{ .text = .{ .text = t } });
         try blocks.appendSlice(a, about[cut..]);
         for (try s.planReminders(a, false)) |t| try blocks.append(a, .{ .text = .{ .text = t } });
+        if (try s.languageReminder(a)) |t| try blocks.append(a, .{ .text = .{ .text = t } });
         try blocks.append(a, .{ .text = .{ .text = text } });
 
         var messages: std.ArrayList(c.PendingInput) = .empty;
@@ -1788,6 +1818,7 @@ pub const Session = struct {
         try extra.appendSlice(a, try s.news(a));
         try extra.appendSlice(a, try s.planReminders(a, false));
         if (s.o.goal) |g| if (try g.stateReminder(a)) |text| try extra.append(a, text);
+        if (try s.languageReminder(a)) |text| try extra.append(a, text);
         if (try s.taskReminder(a)) |text| try extra.append(a, text);
         if (extra.items.len == 0) return queued;
         const blocks = try a.alloc(Block, extra.items.len);
@@ -1830,9 +1861,13 @@ pub const Session = struct {
         s.answering = kindOf(item.input.origin.?);
         defer s.answering = null;
         const texts = try queue.merged(a, item);
-        const messages = try a.alloc(c.PendingInput, texts.len);
-        for (messages, texts) |*m, text| m.* = try s.admit(a, text, item.input.origin.?, .{});
-        try s.runTurn(messages, null);
+        var messages: std.ArrayList(c.PendingInput) = .empty;
+        if (try s.languageReminder(a)) |rem| {
+            const note = try a.dupe(Block, &.{.{ .text = .{ .text = rem } }});
+            try messages.append(a, .{ .message = .{ .role = .user, .blocks = note }, .synthetic = true });
+        }
+        for (texts) |text| try messages.append(a, try s.admit(a, text, item.input.origin.?, .{}));
+        try s.runTurn(messages.items, null);
     }
 
     fn checkinIsBusy(ptr: *anyopaque) bool {
@@ -1993,6 +2028,7 @@ const Context = struct {
                 .user_root = s.o.user_root,
                 .cwd = s.o.cwd,
                 .add_dirs = add_dirs,
+                .agents_md_excludes = s.o.agents_md_excludes,
                 .config_dir_name = s.o.config_dir_name,
                 .user = hasSource(sources, .user),
                 .project = hasSource(sources, .project),
@@ -2004,6 +2040,7 @@ const Context = struct {
                 .user_root = s.o.user_root,
                 .cwd = s.o.cwd,
                 .add_dirs = add_dirs,
+                .agents_md_excludes = s.o.agents_md_excludes,
                 .config_dir_name = s.o.config_dir_name,
                 .user = hasSource(sources, .user),
                 .project = hasSource(sources, .project),

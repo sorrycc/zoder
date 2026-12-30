@@ -910,6 +910,15 @@ const App = struct {
         }
         const skill_budget = try app.skillBudget(plan, if (fake == null) try custom.selector.window(a, model_key) else null, wire_model);
         const kept: ?q.paths.DataPaths = if (args.no_session_persistence) null else plan.data;
+        const compaction_limits = q.compact.Limits.fromSettings(app.env, plan.settings);
+        const configured_language = try q.language.normalize(a, plan.settings.string(&.{"language"}));
+        var language_state: q.language.SessionState = .{};
+        language_state.restoreFromEntries(loaded.entries, loaded.language_events);
+        var agents_md_excludes: std.ArrayList([]const u8) = .empty;
+        if (plan.settings.get(&.{"agentsMdExcludes"})) |v| if (v == .array) {
+            for (v.array.items) |item| if (item == .string and item.string.len > 0) try agents_md_excludes.append(a, item.string);
+        };
+
         agents = .{
             .rt = rt,
             .svc = &services,
@@ -938,7 +947,8 @@ const App = struct {
             .home = plan.paths.home,
             .version = q.version,
             .limits = .fromEnv(app.env),
-            .compaction = .fromEnv(app.env),
+            .compaction = compaction_limits,
+            .language = configured_language,
             .sessions = agents.sessions,
             .messages = agents.messages,
             .lean = agents.lean,
@@ -947,6 +957,7 @@ const App = struct {
             .instruction_files = .{
                 .user_root = plan.paths.user_root,
                 .cwd = session_original_cwd,
+                .agents_md_excludes = agents_md_excludes.items,
                 .config_dir_name = plan.paths.dir_name,
                 .user = readsFrom(args.setting_sources, .user),
                 .project = readsFrom(args.setting_sources, .project),
@@ -1039,9 +1050,12 @@ const App = struct {
             .ultracode_enabled = ultracode_enabled,
             .workflow_keyword_trigger_enabled = kw_trigger_enabled,
             .ultracode = &ultracode_state,
+            .language = configured_language,
+            .language_state = &language_state,
             .user_root = plan.paths.user_root,
             .home = plan.paths.home,
             .config_dir_name = plan.paths.dir_name,
+            .agents_md_excludes = agents_md_excludes.items,
             .cwd = session_original_cwd,
             .model_display = display,
             .model_wire = wire_model,
@@ -1073,6 +1087,7 @@ const App = struct {
             .hooks = &hooks,
             .hook_diagnostics = hook_problems,
             .hooks_incomplete = plan.settings.warnings.len > 0,
+            .compaction = compaction_limits,
             .attachments = attachments,
         });
         if (main_agent) |d| {

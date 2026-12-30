@@ -202,6 +202,11 @@ pub const PlanAttachment = struct {
 
 pub const UltraEffortAttachment = enum { enter, exit };
 
+pub const LanguageAttachment = struct {
+    language: ?[]const u8 = null,
+    supersedes_previous: bool = false,
+};
+
 pub const RawType = enum { user, assistant, attachment, system, progress, other };
 
 /// Exact synthetic prompt strings matching QC `SYNTHETIC_MESSAGES`
@@ -248,6 +253,8 @@ pub const Record = struct {
     plan_attachment: ?PlanAttachment = null,
     /// UltraCode session lifecycle attachment from a QC transcript.
     ultra_effort_attachment: ?UltraEffortAttachment = null,
+    /// Reply-language preference attachment from a QC transcript.
+    language_attachment: ?LanguageAttachment = null,
     /// Something of QC between two messages: only its place counts.
     link: bool = false,
 };
@@ -303,6 +310,13 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
         if (std.mem.eql(u8, at, "ultra_effort_exit")) break :blk .exit;
         break :blk null;
     } else null;
+    const language_attachment: ?LanguageAttachment = if (queued) |q| blk: {
+        if (!std.mem.eql(u8, json.str(q, "type"), "language")) break :blk null;
+        break :blk .{
+            .language = optional(q, "language"),
+            .supersedes_previous = json.boolean(q, "supersedesPrevious"),
+        };
+    } else null;
     if (link) return .{
         .uuid = uuid,
         .raw_uuid = raw_uuid,
@@ -317,6 +331,7 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
         .forked = forked,
         .plan_attachment = plan_attachment,
         .ultra_effort_attachment = ultra_effort_attachment,
+        .language_attachment = language_attachment,
         .link = true,
     };
     const message = json.get(v, "message") orelse .null;

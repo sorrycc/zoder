@@ -12,6 +12,7 @@ const glob = @import("../base/glob.zig");
 const util = @import("../base/util.zig");
 const permission_paths = @import("../permission/paths.zig");
 const skills_fm = @import("../skills/frontmatter.zig");
+const language_mod = @import("language.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const path = std.fs.path;
@@ -103,6 +104,7 @@ pub fn projectMessages(a: Allocator, messages: []const types.Message, startup: S
 
     var out_blocks: std.ArrayList(types.Block) = .empty;
     var hoisted_hooks: std.ArrayList(types.Block) = .empty;
+    var hoisted_lang: std.ArrayList(types.Block) = .empty;
     var stripped = false;
     var i: usize = 0;
 
@@ -138,6 +140,28 @@ pub fn projectMessages(a: Allocator, messages: []const types.Message, startup: S
         }
     }
 
+    // Locate a compact summary block in `blocks[i..]` so any post-compact
+    // language reminder blocks that landed after it (including as the trailing
+    // block) can be hoisted ahead of the summary, matching QC
+    // `reorderLeadingSegmentForAPI`.
+    const summary_idx: ?usize = blk: {
+        for (blocks[i..], i..) |b, idx| {
+            if (b == .text and isCompactSummaryBlock(b.text.text)) break :blk idx;
+        }
+        break :blk null;
+    };
+    if (summary_idx) |s_idx| {
+        var k: usize = s_idx + 1;
+        while (k < blocks.len) : (k += 1) {
+            if (blocks[k] == .text and language_mod.isReminderBlock(blocks[k].text.text)) {
+                var text = blocks[k].text.text;
+                while (std.mem.endsWith(u8, text, "\n\n")) text = text[0 .. text.len - 1];
+                try hoisted_lang.append(a, .{ .text = .{ .text = text } });
+                stripped = true;
+            }
+        }
+    }
+
     const adding = startup.instructions != null or startup.model_decision_rules != null;
     if (!stripped and !adding) return messages;
 
@@ -146,12 +170,20 @@ pub fn projectMessages(a: Allocator, messages: []const types.Message, startup: S
     const skip_limit = if (env_idx != null and blocks.len > 0) blocks.len - 1 else blocks.len;
     for (blocks[i..], i..) |b, idx| {
         if (hoisted_hooks.items.len > 0 and idx < skip_limit and b == .text and isLeadingHookBlock(b.text.text)) continue;
+        if (hoisted_lang.items.len > 0) {
+            if (summary_idx.? == idx) try out_blocks.appendSlice(a, hoisted_lang.items);
+            if (idx > summary_idx.? and b == .text and language_mod.isReminderBlock(b.text.text)) continue;
+        }
         try out_blocks.append(a, b);
     }
 
     const out = try a.dupe(types.Message, messages);
     out[0].blocks = out_blocks.items;
     return out;
+}
+
+fn isCompactSummaryBlock(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "This session is being continued from a previous conversation that ran out of context.");
 }
 
 fn isLeadingHookBlock(text: []const u8) bool {
@@ -192,6 +224,8 @@ pub const Options = struct {
     cwd: []const u8,
     /// Additional workspace directories (`--add-dir`, `permissions.additionalDirectories`).
     add_dirs: []const []const u8 = &.{},
+    /// Glob patterns or absolute paths of project/local AGENTS.md / rule files to exclude.
+    agents_md_excludes: []const []const u8 = &.{},
     /// Name of the project configuration directory (usually `.qoder`).
     config_dir_name: []const u8 = ".qoder",
     user: bool = true,
@@ -199,6 +233,83 @@ pub const Options = struct {
     /// Receives one line per skipped file or import.
     warnings: *std.ArrayList([]const u8),
 };
+
+/// Expands `agentsMdExcludes` patterns by normalizing path separators, dropping
+/// empty entries, and adding symlink-resolved variants for absolute prefixes.
+/// Follows QC `resolveExcludePatterns` in `utils/memoryDiscovery.ts`.
+pub fn resolveExcludePatterns(arena: Allocator, io: Io, patterns: []const []const u8) Allocator.Error![]const []const u8 {
+    var expanded: std.ArrayList([]const u8) = .empty;
+    for (patterns) |raw| {
+        if (raw.len == 0) continue;
+        const normalized = if (std.mem.findScalar(u8, raw, '\\') != null) blk: {
+            const copy = try arena.dupe(u8, raw);
+            for (copy) |*ch| if (ch.* == '\\') {
+                ch.* = '/';
+            };
+            break :blk copy;
+        } else raw;
+        try expanded.append(arena, normalized);
+    }
+
+    const base_len = expanded.items.len;
+    for (expanded.items[0..base_len]) |normalized| {
+        if (!std.mem.startsWith(u8, normalized, "/")) continue;
+        const glob_start = std.mem.findAny(u8, normalized, "*?{[");
+        const static_prefix = if (glob_start) |idx| normalized[0..idx] else normalized;
+
+        // Try resolving the deepest static directory (handling `/link/**/AGENTS.md`),
+        // falling back to `dirname(static_prefix)` as in QC `resolveExcludePatterns`.
+        const candidates = [2]?[]const u8{
+            if (glob_start != null and static_prefix.len > 1 and static_prefix[static_prefix.len - 1] == '/')
+                static_prefix[0 .. static_prefix.len - 1]
+            else
+                null,
+            path.dirname(static_prefix),
+        };
+        for (candidates) |maybe_dir| {
+            const dir_to_resolve = maybe_dir orelse continue;
+            if (dir_to_resolve.len == 0 or dir_to_resolve.len > normalized.len) continue;
+            const resolved_raw = Io.Dir.cwd().realPathFileAlloc(io, dir_to_resolve, arena) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            for (resolved_raw) |*ch| if (ch.* == '\\') {
+                ch.* = '/';
+            };
+            if (!std.mem.eql(u8, resolved_raw, dir_to_resolve)) {
+                const suffix = normalized[dir_to_resolve.len..];
+                const prefix = if (suffix.len > 0 and suffix[0] == '/' and std.mem.eql(u8, resolved_raw, "/")) "" else resolved_raw;
+                const resolved_pattern = try std.mem.concat(arena, u8, &.{ prefix, suffix });
+                const dup = for (expanded.items) |existing| {
+                    if (std.mem.eql(u8, existing, resolved_pattern)) break true;
+                } else false;
+                if (!dup) try expanded.append(arena, resolved_pattern);
+            }
+            break;
+        }
+    }
+
+    return expanded.items;
+}
+
+/// Checks whether `file_path` matches any pattern returned by
+/// `resolveExcludePatterns`. Follows QC `isAgentsMdExcluded`.
+pub fn isAgentsMdExcluded(file_path: []const u8, expanded_patterns: []const []const u8) bool {
+    if (expanded_patterns.len == 0) return false;
+    var stack_buf: [4096]u8 = undefined;
+    const normalized = if (std.mem.findScalar(u8, file_path, '\\') == null)
+        file_path
+    else if (file_path.len <= stack_buf.len) blk: {
+        for (file_path, 0..) |ch, i| stack_buf[i] = if (ch == '\\') '/' else ch;
+        break :blk stack_buf[0..file_path.len];
+    } else file_path;
+    const nocase = builtin.os.tag.isDarwin() or builtin.os.tag == .windows;
+    for (expanded_patterns) |pattern| {
+        if (pattern.len == 0) continue;
+        if (glob.matchOpts(pattern, normalized, .{ .case_insensitive = nocase, .braces = true })) return true;
+    }
+    return false;
+}
 
 pub const Collected = struct {
     /// Rendered `<system-reminder>` block for AGENTS.md and startup rules.
@@ -240,6 +351,11 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
     }
 
     if (o.project) {
+        const expanded_excludes = if (o.agents_md_excludes.len > 0)
+            try resolveExcludePatterns(arena, io, o.agents_md_excludes)
+        else
+            &.{};
+
         var workspace_dirs: std.ArrayList([]const u8) = .empty;
         try workspace_dirs.append(arena, o.cwd);
         const cwd_real = Io.Dir.cwd().realPathFileAlloc(io, o.cwd, arena) catch |e| switch (e) {
@@ -291,14 +407,14 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
 
             for (dirs.items) |d| {
                 const candidate = try path.join(arena, &.{ d, file_name });
-                if (util.exists(io, candidate)) {
+                if (util.exists(io, candidate) and !isAgentsMdExcluded(candidate, expanded_excludes)) {
                     const dup = for (project_candidates.items) |c| {
                         if (permission_paths.same(c.file, candidate)) break true;
                     } else false;
                     if (!dup) try project_candidates.append(arena, .{ .file = candidate, .is_rule = false });
                 }
                 const local_cand = try path.join(arena, &.{ d, local_file_name });
-                if (util.exists(io, local_cand)) {
+                if (util.exists(io, local_cand) and !isAgentsMdExcluded(local_cand, expanded_excludes)) {
                     const dup = for (local_candidates.items) |c| {
                         if (permission_paths.same(c, local_cand)) break true;
                     } else false;
@@ -310,6 +426,7 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
             if (ws_idx == 0 and reached_top) {
                 const proj_rules_dir = try path.join(arena, &.{ top, o.config_dir_name, rules_dir_name });
                 for (try collectRuleFiles(arena, io, proj_rules_dir, o.warnings)) |rule_file| {
+                    if (isAgentsMdExcluded(rule_file, expanded_excludes)) continue;
                     const meta = try readRuleMeta(arena, io, rule_file, o.warnings) orelse continue;
                     switch (meta.trigger) {
                         .always_on => try project_candidates.append(arena, .{ .file = rule_file, .is_rule = true }),
@@ -1922,4 +2039,141 @@ test "instructions: blocks symlink escapes in startup AGENTS.md and @import" {
         .warnings = &f.warnings,
     });
     try std.testing.expectEqual(@as(usize, 0), bad.loaded_paths.len);
+}
+
+test "instructions: agentsMdExcludes patterns and symlink expansion" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    // Normalization, empty filtering, and nonexistent absolute directories.
+    const basic = try resolveExcludePatterns(a, std.testing.io, &.{ "", "C:\\Users\\test\\AGENTS.md", "**/AGENTS.md", "/nonexistent-dir-zzz/AGENTS.md" });
+    try std.testing.expectEqual(@as(usize, 3), basic.len);
+    try std.testing.expectEqualStrings("C:/Users/test/AGENTS.md", basic[0]);
+    try std.testing.expectEqualStrings("**/AGENTS.md", basic[1]);
+    try std.testing.expectEqualStrings("/nonexistent-dir-zzz/AGENTS.md", basic[2]);
+
+    // Matching semantics: exact, **, *, dot directories, backslash paths.
+    try std.testing.expect(!isAgentsMdExcluded("/app/AGENTS.md", &.{}));
+    try std.testing.expect(isAgentsMdExcluded("/app/AGENTS.md", &.{"/app/AGENTS.md"}));
+    try std.testing.expect(isAgentsMdExcluded("/app/src/AGENTS.md", &.{"**/AGENTS.md"}));
+    try std.testing.expect(!isAgentsMdExcluded("/app/README.md", &.{"**/AGENTS.md"}));
+    try std.testing.expect(isAgentsMdExcluded("/app/.hidden/AGENTS.md", &.{"**/.hidden/AGENTS.md"}));
+    try std.testing.expect(isAgentsMdExcluded("/app/.hidden/AGENTS.md", &.{"**/AGENTS.md"}));
+    try std.testing.expect(isAgentsMdExcluded("/app/packages/sub/AGENTS.md", &.{"/app/packages/*/AGENTS.md"}));
+    try std.testing.expect(!isAgentsMdExcluded("/app/packages/deep/sub/AGENTS.md", &.{"/app/packages/*/AGENTS.md"}));
+    try std.testing.expect(isAgentsMdExcluded("C:\\app\\AGENTS.md", &.{"C:/app/AGENTS.md"}));
+
+    // Symlink prefix expansion for both literal and glob patterns.
+    try f.write("real/sub/AGENTS.md", "X\n");
+    const real_dir = try path.join(a, &.{ f.root, "real" });
+    const link_dir = try path.join(a, &.{ f.root, "link" });
+    try Io.Dir.cwd().symLink(std.testing.io, real_dir, link_dir, .{});
+    const link_exact = try path.join(a, &.{ link_dir, "sub/AGENTS.md" });
+    const real_exact = try path.join(a, &.{ real_dir, "sub/AGENTS.md" });
+    const expanded_exact = try resolveExcludePatterns(a, std.testing.io, &.{link_exact});
+    try std.testing.expect(isAgentsMdExcluded(link_exact, expanded_exact));
+    try std.testing.expect(isAgentsMdExcluded(real_exact, expanded_exact));
+
+    const link_glob = try path.join(a, &.{ link_dir, "**/AGENTS.md" });
+    const expanded_glob = try resolveExcludePatterns(a, std.testing.io, &.{link_glob});
+    try std.testing.expect(isAgentsMdExcluded(real_exact, expanded_glob));
+}
+
+test "instructions: agentsMdExcludes filters project and local files but preserves user layer" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    try f.write("home/.qoder/AGENTS.md", "USER_GLOBAL\n");
+    try f.write("home/.qoder/rules/u.md", "USER_RULE\n");
+    try f.write("home/.qoder/rules/u-md.md", "---\ntrigger: model_decision\ndescription: user decision\n---\nUSER_DECISION\n");
+    try f.write("repo/.git/HEAD", "");
+    try f.write("repo/AGENTS.md", "ROOT_PROJ\n");
+    try f.write("repo/AGENTS.local.md", "ROOT_LOCAL\n");
+    try f.write("repo/sub/AGENTS.md", "SUB_PROJ\n");
+    try f.write("repo/.qoder/rules/keep.md", "PROJ_RULE_KEEP\n");
+    try f.write("repo/.qoder/rules/skip.md", "PROJ_RULE_SKIP\n");
+    try f.write("repo/.qoder/rules/md-keep.md", "---\ntrigger: model_decision\ndescription: keep decision\n---\nKEEP\n");
+    try f.write("repo/.qoder/rules/md-skip.md", "---\ntrigger: model_decision\ndescription: skip decision\n---\nSKIP\n");
+
+    const user_root = try path.join(a, &.{ f.root, "home/.qoder" });
+    const sub_cwd = try path.join(a, &.{ f.root, "repo/sub" });
+    const root_agents = try path.join(a, &.{ f.root, "repo/AGENTS.md" });
+
+    // Broad wildcard must still keep user AGENTS.md and user rules.
+    const all_excluded = try collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = sub_cwd,
+        .agents_md_excludes = &.{"**/*.md"},
+        .warnings = &f.warnings,
+    });
+    try std.testing.expect(std.mem.find(u8, all_excluded.instructions.?, "USER_GLOBAL") != null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.instructions.?, "USER_RULE") != null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.instructions.?, "ROOT_PROJ") == null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.instructions.?, "ROOT_LOCAL") == null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.instructions.?, "SUB_PROJ") == null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.instructions.?, "PROJ_RULE_KEEP") == null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.model_decision_rules.?, "user decision") != null);
+    try std.testing.expect(std.mem.find(u8, all_excluded.model_decision_rules.?, "keep decision") == null);
+
+    // Targeted excludes filter exact project AGENTS.md, local file, and matching project rules only.
+    const targeted = try collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = sub_cwd,
+        .agents_md_excludes = &.{ root_agents, "**/AGENTS.local.md", "**/rules/*skip.md" },
+        .warnings = &f.warnings,
+    });
+    try std.testing.expect(std.mem.find(u8, targeted.instructions.?, "USER_GLOBAL") != null);
+    try std.testing.expect(std.mem.find(u8, targeted.instructions.?, "SUB_PROJ") != null);
+    try std.testing.expect(std.mem.find(u8, targeted.instructions.?, "PROJ_RULE_KEEP") != null);
+    try std.testing.expect(std.mem.find(u8, targeted.instructions.?, "ROOT_PROJ") == null);
+    try std.testing.expect(std.mem.find(u8, targeted.instructions.?, "ROOT_LOCAL") == null);
+    try std.testing.expect(std.mem.find(u8, targeted.instructions.?, "PROJ_RULE_SKIP") == null);
+    try std.testing.expect(std.mem.find(u8, targeted.model_decision_rules.?, "keep decision") != null);
+    try std.testing.expect(std.mem.find(u8, targeted.model_decision_rules.?, "skip decision") == null);
+}
+
+test "instructions: projectMessages hoists post-compact language reminders before summary" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const env_b = "<system-reminder>\n# Environment\n</system-reminder>\n";
+    const date_b = "<system-reminder>\nToday's date is 2026-12-30.\n</system-reminder>\n";
+    const sum_b = "This session is being continued from a previous conversation that ran out of context.\n\nSummary:\nS\n";
+    const lang_b = try std.fmt.allocPrint(a, "{s}\n", .{try language_mod.render(a, "Chinese", false)});
+    const msgs = [_]types.Message{.{
+        .role = .user,
+        .blocks = &.{
+            .{ .text = .{ .text = env_b } },
+            .{ .text = .{ .text = date_b } },
+            .{ .text = .{ .text = sum_b } },
+            .{ .text = .{ .text = lang_b } },
+            .{ .text = .{ .text = "second" } },
+        },
+    }};
+    const projected = try projectMessages(a, &msgs, .{});
+    const out = projected[0].blocks;
+    try std.testing.expectEqual(@as(usize, 5), out.len);
+    try std.testing.expectEqualStrings(env_b, out[0].text.text);
+    try std.testing.expectEqualStrings(date_b, out[1].text.text);
+    try std.testing.expectEqualStrings(try language_mod.render(a, "Chinese", false), out[2].text.text);
+    try std.testing.expectEqualStrings(sum_b, out[3].text.text);
+    try std.testing.expectEqualStrings("second", out[4].text.text);
+
+    // Also hoists when the language reminder is the final block (no trailing user prompt).
+    const no_prompt = [_]types.Message{.{
+        .role = .user,
+        .blocks = &.{
+            .{ .text = .{ .text = env_b } },
+            .{ .text = .{ .text = sum_b } },
+            .{ .text = .{ .text = lang_b } },
+        },
+    }};
+    const projected2 = try projectMessages(a, &no_prompt, .{});
+    const out2 = projected2[0].blocks;
+    try std.testing.expectEqual(@as(usize, 3), out2.len);
+    try std.testing.expectEqualStrings(try language_mod.render(a, "Chinese", false), out2[1].text.text);
+    try std.testing.expectEqualStrings(sum_b, out2[2].text.text);
 }

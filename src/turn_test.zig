@@ -770,6 +770,47 @@ test "compact: failures stop it until the next prompt" {
     try std.testing.expectEqual(3, x.k.scope.compaction.failures);
 }
 
+test "compact: configured max_failures controls auto-compact circuit breaker" {
+    // max_failures = 1 stops after the first auto-compact failure.
+    {
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                var out: std.ArrayList(Reply) = .empty;
+                const broken: Reply = .{ .fail = .{ .kind = .server, .message = "down" } };
+                try out.append(a, try useTool(a, "1", 99_000));
+                try out.append(a, broken); // 1st auto-compact fails -> breaker opens
+                try out.append(a, try useTool(a, "2", 99_000));
+                try out.append(a, try answers(a, "fin"));
+                return out.items;
+            }
+        }.f);
+        defer x.deinit();
+        x.m.limits.max_failures = 1;
+        try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+        try std.testing.expectEqual(@as(usize, 4), x.k.script.sent.items.len);
+        try std.testing.expectEqual(@as(u32, 1), x.k.scope.compaction.failures);
+    }
+    // max_failures = 0 disables automatic compaction immediately.
+    {
+        var x: Compacting = undefined;
+        try x.init(struct {
+            fn f(a: Allocator) ![]const Reply {
+                return a.dupe(Reply, &.{
+                    try useTool(a, "1", 99_000),
+                    try useTool(a, "2", 99_000),
+                    try answers(a, "fin"),
+                });
+            }
+        }.f);
+        defer x.deinit();
+        x.m.limits.max_failures = 0;
+        try std.testing.expectEqualStrings("fin", (try x.k.run()).text);
+        try std.testing.expectEqual(@as(usize, 3), x.k.script.sent.items.len);
+        try std.testing.expectEqual(@as(u32, 0), x.k.scope.compaction.failures);
+    }
+}
+
 test "compact: a chosen context window counts, not that of the model" {
     var x: Compacting = undefined;
     try x.init(struct {
@@ -977,7 +1018,7 @@ test "compact: long startup context keeps restored files across auto, overflow, 
         const after = try x.k.sentText(3);
         try std.testing.expect(std.mem.find(u8, after, "Summary:\nAUTO_SUM") != null);
         try std.testing.expect(std.mem.find(u8, after, "1\tone is long") != null);
-        try std.testing.expectEqual(@as(u8, 0), x.k.scope.compaction.failures);
+        try std.testing.expectEqual(@as(u32, 0), x.k.scope.compaction.failures);
     }
 
     // 3. Manual compaction with long startup context succeeds and restores b1, while
@@ -1267,7 +1308,7 @@ test "compact: an agent is summarized by its own model and told on its own" {
     const T = struct {
         told: usize = 0,
         done: bool = false,
-        fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
+        fn retell(ptr: *anyopaque, a: Allocator, _: []const types.Message) Allocator.Error![]const []const u8 {
             const t: *@This() = @ptrCast(@alignCast(ptr));
             t.told += 1;
             return a.dupe([]const u8, &.{"agents and skills"});

@@ -310,7 +310,7 @@ pub const FileState = struct {
 /// Owned by `agent/compact.zig`; the Turn only records token counts.
 pub const CompactionState = struct {
     /// Reset by every user submission.
-    failures: u8 = 0,
+    failures: u32 = 0,
     reactive_used: bool = false,
     truncations: u8 = 0,
     /// Oldest rounds left out of requests, because even a summary failed.
@@ -903,6 +903,14 @@ pub const PlanAttachmentEvent = struct {
 
 pub const UltraEffortAttachmentEvent = struct {
     kind: enum { enter, exit },
+    /// UUID of the nearest preceding non-link entry on the active chain, or null.
+    after_uuid: ?Uuid = null,
+};
+
+pub const LanguageAttachmentEvent = struct {
+    /// Configured reply language, or null when the attachment cleared a prior preference.
+    language: ?[]const u8 = null,
+    supersedes_previous: bool = false,
     /// UUID of the nearest preceding non-link entry on the active chain, or null.
     after_uuid: ?Uuid = null,
 };
