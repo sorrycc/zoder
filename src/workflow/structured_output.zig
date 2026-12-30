@@ -43,9 +43,18 @@ pub const Holder = struct {
     }
 };
 
+pub const ToolOptions = struct {
+    description: []const u8 = description,
+    /// When true (workflow mode), enforce `Holder.max_retries` and end the turn
+    /// once the retry cap is exceeded. When false (agent hook mode), validation
+    /// errors return normally so the model can retry within `maxTurns`.
+    enforce_retry_cap: bool = true,
+};
+
 const Context = struct {
     holder: *Holder,
     schema: json.Value,
+    enforce_retry_cap: bool,
 };
 
 const vtable: c.Tool.VTable = .{
@@ -56,16 +65,21 @@ const vtable: c.Tool.VTable = .{
 };
 
 pub fn tool(arena: Allocator, holder: *Holder, schema: json.Value) Allocator.Error!c.Tool {
+    return toolWithOptions(arena, holder, schema, .{});
+}
+
+pub fn toolWithOptions(arena: Allocator, holder: *Holder, schema: json.Value, opts: ToolOptions) Allocator.Error!c.Tool {
     const ctx = try arena.create(Context);
     ctx.* = .{
         .holder = holder,
         .schema = try json.clone(arena, schema),
+        .enforce_retry_cap = opts.enforce_retry_cap,
     };
     return .{
         .ptr = ctx,
         .spec = .{
             .name = tool_name,
-            .description = description,
+            .description = opts.description,
             .input_schema = ctx.schema,
         },
         // Skip generic executor parameter validation so `run` can count retries
@@ -99,7 +113,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
 fn execute(ctx: *Context, call: *c.ToolCall) Allocator.Error!c.ToolResult {
     const h = ctx.holder;
     const a = call.arena;
-    if (h.retry_cap_exceeded) {
+    if (ctx.enforce_retry_cap and h.retry_cap_exceeded) {
         return retryCapResult(a, h, null);
     }
 
@@ -109,7 +123,7 @@ fn execute(ctx: *Context, call: *c.ToolCall) Allocator.Error!c.ToolResult {
 
     if (try schema_validator.validate(a, ctx.schema, &input)) |val_err| {
         h.failed_call_count += 1;
-        if (h.result == null and h.failed_call_count >= h.max_retries) {
+        if (ctx.enforce_retry_cap and h.result == null and h.failed_call_count >= h.max_retries) {
             h.retry_cap_exceeded = true;
             return retryCapResult(a, h, val_err);
         }

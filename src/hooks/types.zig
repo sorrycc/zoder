@@ -9,6 +9,8 @@ const Allocator = std.mem.Allocator;
 
 pub const default_timeout_ms = 600_000;
 pub const default_prompt_timeout_ms = 30_000;
+pub const default_agent_timeout_ms = 60_000;
+pub const default_agent_max_turns: u32 = 50;
 
 /// In the order they run: a lower one comes first.
 pub const Source = enum { runtime, flag, project, local, user, builtin };
@@ -26,7 +28,12 @@ pub const Http = struct {
     allowed_env: ?[]const []const u8 = null,
 };
 pub const Prompt = struct { prompt: []const u8, model: ?[]const u8 = null };
-pub const Agent = struct { prompt: []const u8 };
+pub const Agent = struct {
+    prompt: []const u8,
+    tools: ?[]const []const u8 = null,
+    max_turns: u32 = default_agent_max_turns,
+    model: ?[]const u8 = null,
+};
 
 pub const Action = union(enum) {
     command: Command,
@@ -69,7 +76,7 @@ pub const Hook = struct {
             } else std.fmt.allocPrint(a, "command\x00{t}\x00{s}\x00{s}", .{ x.shell, x.command, condition }),
             .http => |x| std.fmt.allocPrint(a, "http\x00{s}\x00{s}", .{ x.url, condition }),
             .prompt => |x| std.fmt.allocPrint(a, "prompt\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
-            .agent => |x| std.fmt.allocPrint(a, "{s}\x00{s}\x00{s}", .{ if (h.background) "agent-bg" else "agent", @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
+            .agent => |x| std.fmt.allocPrint(a, "agent\x00{s}\x00{s}", .{ @import("../base/util.zig").truncateUtf16(x.prompt, 64), condition }),
             .callback => std.fmt.allocPrint(a, "runtime\x00{s}", .{h.name}),
         };
     }
@@ -91,6 +98,10 @@ pub const Ended = struct {
     effect: ?Effect = null,
     /// Why there is no effect, for people.
     failure: []const u8 = "",
+    /// True when the hook ended without a verdict (e.g. agent hook timed out,
+    /// was cancelled, or finished without calling StructuredOutput). Blocks
+    /// nothing and does not retire `once: true`.
+    cancelled: bool = false,
     /// Of a command that ran to its end.
     exit_code: ?i32 = null,
     /// For output frames; null when none is due.
@@ -198,6 +209,22 @@ pub fn blocking(reason: []const u8) Effect {
 pub const EndedCont = struct {
     ctx: *anyopaque,
     func: *const fn (*anyopaque, *c.Runtime, *const Ended) void,
+};
+
+pub const AgentRequest = struct {
+    scope: *c.Scope,
+    event: c.HookEvent,
+    agent: Agent,
+    input: json.Value,
+    timeout_ms: u64,
+    cancel: *const c.Cancel,
+};
+
+/// Executes a `type: "agent"` verification subagent. Main thread only.
+/// `cont` runs exactly once, never from inside `start`.
+pub const AgentRunner = struct {
+    ptr: *anyopaque,
+    start: *const fn (*anyopaque, AgentRequest, EndedCont) Allocator.Error!void,
 };
 
 test "hooks reader: lone surrogate in JSON output becomes U+FFFD" {

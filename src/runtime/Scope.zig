@@ -36,6 +36,8 @@ pub const Options = struct {
     tool_constraints: c.ToolConstraints = .{},
     /// Suppresses Bash `run_in_background` and foreground-timeout auto-backgrounding.
     disable_shell_auto_background: bool = false,
+    /// Marks a `type: "agent"` hook verification subagent (propagated to descendants).
+    is_hook_agent: bool = false,
     /// Optional explicit parent cancel token (overrides default parent/root wiring).
     external_cancel: ?*const c.Cancel = null,
 };
@@ -62,6 +64,7 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
         break :blk .{ .root = cwd, .project_root = cwd, .write_roots = roots, .read_roots = roots };
     };
     const token_parent = opts.external_cancel orelse if (opts.parent != null and !opts.background) &opts.parent.?.cancel else &rt.root_cancel;
+    const is_hook_agent = opts.is_hook_agent or (if (opts.parent) |p| p.is_hook_agent else false);
     s.* = .{
         .rt = rt,
         .arena = undefined,
@@ -83,7 +86,8 @@ pub fn create(rt: *c.Runtime, opts: Options) error{OutOfMemory}!*c.Scope {
             .bash_command_clamp = try dupeList(a, null, opts.tool_constraints.bash_command_clamp),
         },
         .disable_shell_auto_background = opts.disable_shell_auto_background,
-        .inherited = if (opts.inherited) |x| try x.clone(a) else if (opts.parent) |p| (if (p.selection) |x| try x.clone(a) else if (p.inherited) |x| try x.clone(a) else null) else null,
+        .is_hook_agent = is_hook_agent,
+        .inherited = if (is_hook_agent) null else if (opts.inherited) |x| try x.clone(a) else if (opts.parent) |p| (if (p.selection) |x| try x.clone(a) else if (p.inherited) |x| try x.clone(a) else null) else null,
         .max_turns = opts.max_turns,
         .cwd = cwd,
         .workspace = workspace,

@@ -91,6 +91,8 @@ client: ?*HttpClient = null,
 allowed_urls: ?[]const []const u8 = null,
 /// For hooks that ask a model.
 provider: ?c.Provider = null,
+/// For `type: "agent"` verification subagent hooks.
+agent_runner: ?types.AgentRunner = null,
 session_env: ?*SessionEnv = null,
 /// Directory for texts that were cut.
 overflow_dir: ?[]const u8 = null,
@@ -304,9 +306,9 @@ fn slotOf(e: *Engine, x: Chosen) ?*Scoped {
     return null;
 }
 
-/// A hook that refused with its exit code stays, or the next try would pass.
+/// A hook that refused with its exit code or was cancelled stays, or the next try would pass.
 fn retire(e: *Engine, x: Chosen, ended: *const types.Ended) void {
-    if (!x.hook.once or ended.effect == null or ended.failure.len > 0 or (ended.exit_code orelse 0) != 0) return;
+    if (!x.hook.once or ended.cancelled or ended.effect == null or ended.failure.len > 0 or (ended.exit_code orelse 0) != 0) return;
     if (ended.effect.?.outcome.decision == .deny) return;
     if (e.slotOf(x)) |s| s.gone[x.scoped.?.index] = true;
 }
@@ -517,32 +519,18 @@ const Call = struct {
                     .cancel = run.cancel(),
                 }, .{ .ctx = call, .func = onEnded });
             },
-            .agent => {
-                if (agentBlocks(run.event)) {
-                    const reason = try agentRefusal(a, run.event, h);
-                    var effect = types.blocking(reason);
-                    effect.outcome.unsupported_agent = true;
-                    return call.ended(&.{ .effect = effect });
-                }
-                return call.ended(&.{});
+            .agent => |x| {
+                const runner = e.agent_runner orelse return call.ended(&.{ .failure = "Agent hooks are not available" });
+                try runner.start(runner.ptr, .{
+                    .scope = run.scope,
+                    .event = run.event,
+                    .agent = x,
+                    .input = run.input,
+                    .timeout_ms = run.timeoutOf(h),
+                    .cancel = run.cancel(),
+                }, .{ .ctx = call, .func = onEnded });
             },
         }
-    }
-
-    fn agentBlocks(event: c.HookEvent) bool {
-        return switch (event) {
-            .PreToolUse, .UserPromptSubmit, .PreCompact, .TaskCreated, .TaskCompleted, .PermissionRequest, .Stop, .SubagentStop, .PostToolUse, .PostToolUseFailure => true,
-            else => false,
-        };
-    }
-
-    fn agentRefusal(a: Allocator, event: c.HookEvent, h: *const Hook) Allocator.Error![]const u8 {
-        const trimmed = std.mem.trim(u8, h.matcher orelse "", " \t\r\n");
-        const m = if (trimmed.len > 0) trimmed else "*";
-        if (h.condition) |cond| {
-            return std.fmt.allocPrint(a, "{t} agent hook (matcher \"{s}\", if \"{s}\") refused: {s}", .{ event, m, cond, config.unsupported_agent_reason });
-        }
-        return std.fmt.allocPrint(a, "{t} agent hook (matcher \"{s}\") refused: {s}", .{ event, m, config.unsupported_agent_reason });
     }
 
     fn refuse(call: *Call, why: []const u8) void {
@@ -632,8 +620,8 @@ const Call = struct {
         x.worktree_path = try a.dupe(u8, x.worktree_path);
         // The host knows what it said; the names are for everybody else.
         switch (call.chosen.hook.action) {
-            .callback, .agent => {},
-            .prompt => o.hook_name = call.chosen.hook.name,
+            .callback => {},
+            .prompt, .agent => o.hook_name = call.chosen.hook.name,
             .command => |y| {
                 o.hook_name = call.chosen.hook.name;
                 o.hook_command = y.command;
@@ -695,7 +683,8 @@ fn fire(ptr: *anyopaque, scope: *c.Scope, event: c.HookEvent, input: json.Value,
     const run = e.rt.gpa.create(Run) catch @panic("out of memory"); // a lost outcome would hang the caller
     run.* = .{ .e = e, .event = event, .scope = scope, .arena = .init(e.rt.gpa), .node = undefined, .cont = cont };
     run.node = .{ .cont = .{ .ctx = run, .func = Run.deliver }, .dispose = Run.dispose };
-    if (e.enabled) e.start(run, input) catch {
+    // Never fire nested hooks from inside an agent-hook verification scope (recursion guard).
+    if (e.enabled and !scope.is_hook_agent) e.start(run, input) catch {
         run.effects = &.{};
         if (event == .PreToolUse) {
             run.merged = .{ .outcome = .{
@@ -852,13 +841,24 @@ const Background = struct {
                 const provider = e.provider orelse return b.drop();
                 try prompt.start(e.rt, .{ .provider = provider, .prompt = x, .event = b.hook.event, .input = b.input, .session_id = scope.session_id, .agent_id = scope.agent_id, .main_key = scope.modelKey(), .timeout_ms = b.hook.timeout_ms, .cancel = &e.background_cancel }, .{ .ctx = b, .func = onEnded });
             },
-            .callback, .agent => return b.drop(), // the host has its own marker for this; async agent hooks cannot block
+            .agent => |x| {
+                const runner = e.agent_runner orelse return b.drop();
+                try runner.start(runner.ptr, .{
+                    .scope = scope,
+                    .event = b.hook.event,
+                    .agent = x,
+                    .input = b.input,
+                    .timeout_ms = b.hook.timeout_ms,
+                    .cancel = &e.background_cancel,
+                }, .{ .ctx = b, .func = onEnded });
+            },
+            .callback => return b.drop(), // the host has its own marker for this
         }
         scope.retain();
         if (e.slotOf(chosen)) |s| s.users += 1;
         e.background += 1;
         if (b.hook.rewake != null and e.rewake != null) e.rewaking += 1 else b.hook.rewake = null;
-        if (b.hook.action != .prompt) frameStarted(e, scope, &b.id, &b.hook);
+        if (b.hook.action != .prompt and b.hook.action != .agent) frameStarted(e, scope, &b.id, &b.hook);
     }
 
     fn copy(a: Allocator, h: *const Hook) Allocator.Error!Hook {
@@ -1475,107 +1475,120 @@ test "hooks prompt: an agent without a model of its own" {
     try testing.expect(x.right);
 }
 
-test "hooks engine: agent hooks fail closed on blocking events and respect matcher, if, async, once and enabled" {
+test "hooks engine: agent hooks dispatch sync/async, respect recursion guard, once, and merge semantics" {
+    const MockRunner = struct {
+        calls: u32 = 0,
+        last_event: ?c.HookEvent = null,
+        last_timeout_ms: u64 = 0,
+        reply: types.Ended = .{},
+
+        const Pending = struct {
+            cont: types.EndedCont,
+            ended: types.Ended,
+            fn run(ctx: ?*anyopaque, rt: *c.Runtime, _: c.Runtime.Result) void {
+                const p: *@This() = @ptrCast(@alignCast(ctx.?));
+                const cont = p.cont;
+                const ended = p.ended;
+                rt.gpa.destroy(p);
+                cont.func(cont.ctx, rt, &ended);
+            }
+        };
+
+        fn runner(self: *@This()) types.AgentRunner {
+            return .{ .ptr = self, .start = startFn };
+        }
+        fn startFn(ptr: *anyopaque, req: types.AgentRequest, cont: types.EndedCont) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.last_event = req.event;
+            self.last_timeout_ms = req.timeout_ms;
+            const p = try req.scope.rt.gpa.create(Pending);
+            p.* = .{ .cont = cont, .ended = self.reply };
+            req.scope.rt.complete(.{ .ctx = p, .func = Pending.run }, .{});
+        }
+    };
+
     var f: Fixture = undefined;
-    try f.init("{}");
-    defer f.deinit();
-    const a = f.arena.allocator();
-    var loaded: config.Loaded = .{};
-    try config.read(a, &loaded, json.parseOrNull(a,
+    try f.init(
         \\{
         \\  "PreToolUse": [
-        \\    {"matcher": "Bash", "hooks": [{"type": "agent", "prompt": "check rm", "if": "Bash(rm *)"}]},
+        \\    {"matcher": "Bash", "hooks": [{"type": "agent", "prompt": "check rm", "if": "Bash(rm *)", "timeout": 12}]},
         \\    {"matcher": "Write", "async": true, "hooks": [{"type": "agent", "prompt": "async write"}]}
-        \\  ],
-        \\  "UserPromptSubmit": [{"hooks": [{"type": "agent", "prompt": "check prompt"}]}],
-        \\  "PreCompact": [{"matcher": "manual", "hooks": [{"type": "agent", "prompt": "check compact"}]}],
-        \\  "TaskCreated": [{"hooks": [{"type": "agent", "prompt": "check create"}]}],
-        \\  "TaskCompleted": [{"hooks": [{"type": "agent", "prompt": "check complete"}]}],
-        \\  "PermissionRequest": [{"matcher": "Bash", "hooks": [{"type": "agent", "prompt": "check perm"}]}],
-        \\  "Stop": [{"hooks": [{"type": "agent", "prompt": "check stop"}]}],
-        \\  "SubagentStop": [{"matcher": "Plan", "hooks": [{"type": "agent", "prompt": "check sub stop"}]}],
-        \\  "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "agent", "prompt": "check post"}]}],
-        \\  "PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "agent", "prompt": "check post fail"}]}],
-        \\  "SessionStart": [{"hooks": [{"type": "agent", "prompt": "check start"}]}],
-        \\  "Notification": [{"hooks": [{"type": "agent", "prompt": "check notify"}]}]
+        \\  ]
         \\}
-    ).?, .project);
-    try testing.expectEqual(13, loaded.diagnostics.items.len);
-    try f.e.add(loaded.hooks.items);
+    );
+    defer f.deinit();
+    const a = f.arena.allocator();
 
-    // Matching PreToolUse refuses with event, matcher, if and reason.
+    // Without a wired runner, agent hooks fail non-blockingly.
     const bash_rm = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf /tmp/x\"},\"tool_use_id\":\"t1\"}";
-    const pre = f.run(.PreToolUse, bash_rm);
-    try testing.expectEqual(.deny, pre.decision);
-    try testing.expect(pre.unsupported_agent);
-    try testing.expect(std.mem.find(u8, pre.reason, "PreToolUse") != null);
-    try testing.expect(std.mem.find(u8, pre.reason, "matcher \"Bash\"") != null);
-    try testing.expect(std.mem.find(u8, pre.reason, "if \"Bash(rm *)\"") != null);
-    try testing.expect(std.mem.find(u8, pre.reason, config.unsupported_agent_reason) != null);
+    try testing.expectEqual(.none, f.run(.PreToolUse, bash_rm).decision);
+    try testing.expect(std.mem.find(u8, f.said.items, "Agent hooks are not available") != null);
 
-    // Non-matching `if` and non-matching matcher are allowed through.
+    var mock: MockRunner = .{};
+    f.e.agent_runner = mock.runner();
+
+    // Blocking agent hook result (ok=false) denies with hook attribution.
+    mock.reply = .{ .effect = types.blocking("blocked by verifier") };
+    const denied = f.run(.PreToolUse, bash_rm);
+    try testing.expectEqual(.deny, denied.decision);
+    try testing.expectEqual(@as(u32, 1), mock.calls);
+    try testing.expectEqual(@as(u64, 12_000), mock.last_timeout_ms);
+    try testing.expectEqualStrings("check rm hook blocking error: blocked by verifier", try denied.blockedBy(a));
+
+    // Non-matching `if` does not invoke the runner.
     try testing.expectEqual(.none, f.run(.PreToolUse, bash_ls).decision);
-    try testing.expectEqual(.none, f.run(.PreToolUse, "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"/a\"}}").decision);
+    try testing.expectEqual(@as(u32, 1), mock.calls);
 
-    // async: true agent hook does not block (matches QC background semantics).
-    try testing.expectEqual(.none, f.run(.PreToolUse, "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/a\"}}").decision);
+    // Cancelled / no-StructuredOutput result defers (does not block).
+    mock.reply = .{ .cancelled = true };
+    const deferred = f.run(.PreToolUse, bash_rm);
+    try testing.expectEqual(.none, deferred.decision);
+    try testing.expectEqual(@as(u32, 2), mock.calls);
 
-    // A project async: true agent hook must not deduplicate away a user sync agent hook with the same prompt.
-    var user_loaded: config.Loaded = .{};
-    try config.read(a, &user_loaded, json.parseOrNull(a,
-        \\{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"agent","prompt":"async write"}]},{"matcher":"   ","hooks":[{"type":"agent","prompt":"ws matcher","if":"Glob(*)"}]}]}
-    ).?, .user);
-    try f.e.add(user_loaded.hooks.items);
-    const write_out = f.run(.PreToolUse, "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/a\"}}");
-    try testing.expectEqual(.deny, write_out.decision);
-    try testing.expect(write_out.unsupported_agent);
-    // Whitespace-only matcher normalizes to "*".
-    const glob_out = f.run(.PreToolUse, "{\"tool_name\":\"Glob\",\"tool_input\":{\"pattern\":\"*.zig\"}}");
-    try testing.expectEqual(.deny, glob_out.decision);
-    try testing.expect(std.mem.find(u8, glob_out.reason, "matcher \"*\"") != null);
+    // async: true agent hook runs in background without blocking the triggering call.
+    mock.reply = .{ .effect = types.blocking("ignored in background") };
+    const write_in = "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/a\"}}";
+    try testing.expect(!f.run(.PreToolUse, write_in).ran);
+    while (f.e.background > 0) f.t.rt.pumpOnce();
+    try testing.expectEqual(@as(u32, 3), mock.calls);
 
-    // Other blocking events refuse; non-matching matcher passes.
-    const ups = f.run(.UserPromptSubmit, "{\"prompt\":\"hi\"}");
-    try testing.expectEqual(.deny, ups.decision);
-    try testing.expect(ups.unsupported_agent);
-    try testing.expect(std.mem.find(u8, ups.reason, "UserPromptSubmit") != null);
-    try testing.expect(std.mem.find(u8, ups.reason, "matcher \"*\"") != null);
-
-    try testing.expectEqual(.deny, f.run(.PreCompact, "{\"trigger\":\"manual\"}").decision);
-    try testing.expectEqual(.none, f.run(.PreCompact, "{\"trigger\":\"auto\"}").decision);
-    try testing.expectEqual(.deny, f.run(.TaskCreated, "{\"task_id\":\"1\"}").decision);
-    try testing.expectEqual(.deny, f.run(.TaskCompleted, "{\"task_id\":\"1\"}").decision);
-    try testing.expectEqual(.deny, f.run(.PermissionRequest, bash_ls).decision);
-    const stop = f.run(.Stop, "{}");
-    try testing.expectEqual(.deny, stop.decision);
-    try testing.expect(stop.unsupported_agent);
-    try testing.expectEqual(.deny, f.run(.SubagentStop, "{\"agent_type\":\"Plan\"}").decision);
-    try testing.expectEqual(.none, f.run(.SubagentStop, "{\"agent_type\":\"Explore\"}").decision);
-    try testing.expectEqual(.deny, f.run(.PostToolUse, bash_ls).decision);
-    try testing.expectEqual(.deny, f.run(.PostToolUseFailure, bash_ls).decision);
-
-    // Non-blocking events do not refuse.
-    try testing.expectEqual(.none, f.run(.SessionStart, "{\"source\":\"startup\"}").decision);
-    try testing.expectEqual(.none, f.run(.Notification, "{\"notification_type\":\"idle_prompt\"}").decision);
-
-    // Scoped `once: true` agent hook stays active on repeated calls and warns with event + owner.
-    f.said.clearRetainingCapacity();
+    // Scoped `once: true`: cancelled and denied keep the hook; allow retires it.
     try f.e.registerScoped("skill:guard", json.parseOrNull(a,
-        \\{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"agent","prompt":"check read","once":true}]}],"Stop":3}
+        \\{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"agent","prompt":"check read","once":true}]}]}
     ).?, .skill);
-    try testing.expect(std.mem.find(u8, f.said.items, "PreToolUse") != null);
-    try testing.expect(std.mem.find(u8, f.said.items, "skill:guard") != null);
-    try testing.expect(std.mem.find(u8, f.said.items, "Stop") != null);
-    for (0..2) |_| {
-        const read_out = f.run(.PreToolUse, "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"/a\"}}");
-        try testing.expectEqual(.deny, read_out.decision);
-    }
+    const read_in = "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"/a\"}}";
+    mock.reply = .{ .cancelled = true };
+    try testing.expectEqual(.none, f.run(.PreToolUse, read_in).decision);
+    mock.reply = .{ .effect = types.blocking("nope") };
+    try testing.expectEqual(.deny, f.run(.PreToolUse, read_in).decision);
+    mock.reply = .{ .effect = .{ .outcome = .{ .ran = true, .decision = .allow } } };
+    try testing.expectEqual(.allow, f.run(.PreToolUse, read_in).decision);
+    const calls_after_retire = mock.calls;
+    try testing.expect(!f.run(.PreToolUse, read_in).ran);
+    try testing.expectEqual(calls_after_retire, mock.calls);
 
-    // When hooks are disabled, nothing is refused.
+    // Recursion guard: a scope with `is_hook_agent = true` never fires hooks.
+    const hook_scope = try @import("../runtime/Scope.zig").create(f.t.rt, .{
+        .session_id = "S",
+        .model_key = "p/m",
+        .cwd = "/",
+        .tools = &.{},
+        .parent = f.scope,
+        .is_hook_agent = true,
+    });
+    defer hook_scope.release();
+    const saved_scope = f.scope;
+    f.scope = hook_scope;
+    mock.reply = .{ .effect = types.blocking("must not fire") };
+    try testing.expect(!f.run(.PreToolUse, bash_rm).ran);
+    try testing.expectEqual(calls_after_retire, mock.calls);
+    f.scope = saved_scope;
+
+    // When hooks are disabled, nothing runs.
     f.e.enabled = false;
     try testing.expect(!f.run(.PreToolUse, bash_rm).ran);
-    try testing.expect(!f.run(.UserPromptSubmit, "{\"prompt\":\"hi\"}").ran);
-    try testing.expect(!f.run(.Stop, "{}").ran);
+    try testing.expectEqual(calls_after_retire, mock.calls);
 }
 
 test "hooks engine: FileChanged matches basename, delivers file_path and event, and writes QODER_ENV_FILE" {

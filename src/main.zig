@@ -902,6 +902,7 @@ const App = struct {
             .warn = .{ .ptr = app, .func = warnText },
         };
         defer if (!app.leave_now) agents.deinit();
+        hooks.agent_runner = q.hook_agent.runner(&agents);
         workflow_host = .{
             .rt = rt,
             .agents = &agents,
@@ -1278,11 +1279,8 @@ const App = struct {
             const origin = try hookOrigin(a, layer, s.layer_files.get(layer));
             for (loaded.diagnostics.items[diag_before..]) |*d| d.origin = origin;
             for (loaded.late.items[late_before..]) |*d| d.origin = origin;
-            var runnable: usize = 0;
-            for (loaded.hooks.items[before..]) |h| if (h.action != .agent) {
-                runnable += 1;
-            };
-            if (runnable > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ runnable, if (runnable == 1) "" else "s", layer });
+            const count = loaded.hooks.items.len - before;
+            if (count > 0 and hooks.enabled and (layer == .project or layer == .local)) app.warn("[hooks] running {d} hook{s} from {t} settings", .{ count, if (count == 1) "" else "s", layer });
         }
         try hooks.add(loaded.hooks.items);
         if (plan.args.debug and loaded.unfired.items.len > 0 and hooks.enabled) app.warn("[hooks] zoder never raises these events, their hooks will not run: {s}", .{try std.mem.join(a, ", ", loaded.unfired.items)});

@@ -12,7 +12,6 @@ const Hook = types.Hook;
 const Diagnostic = types.Diagnostic;
 
 const max_hooks = 1000;
-pub const unsupported_agent_reason = "Agent hooks are not supported by zoder yet.";
 /// Keys beside the events that say something else.
 const other_keys = [_][]const u8{ "enabled", "disabled", "notifications" };
 
@@ -44,10 +43,7 @@ pub fn read(a: Allocator, out: *Loaded, v: json.Value, source: types.Source) All
         }
         const before = out.hooks.items.len;
         for (groups.array.items, 0..) |group, i| try readGroup(a, out, event, source, group, i);
-        const added_runnable = for (out.hooks.items[before..]) |h| {
-            if (h.action != .agent) break true;
-        } else false;
-        if (added_runnable and !event.fired() and !listed(out.unfired.items, name)) try out.unfired.append(a, name);
+        if (out.hooks.items.len > before and !event.fired() and !listed(out.unfired.items, name)) try out.unfired.append(a, name);
     }
 }
 
@@ -66,13 +62,6 @@ fn readGroup(a: Allocator, out: *Loaded, event: c.HookEvent, source: types.Sourc
             });
             continue;
         };
-        if (hook.action == .agent) {
-            try out.diagnostics.append(a, .{
-                .event = @tagName(event),
-                .hook_ref = try reference(a, source, event, group_index, i, v),
-                .message = unsupported_agent_reason,
-            });
-        }
         hook.matcher = if (matcher.len > 0) matcher else null;
         hook.sequential = json.boolean(group, "sequential");
         const own = if (hook.action == .command) json.get(v, "async") else null;
@@ -135,11 +124,29 @@ fn readHook(a: Allocator, event: c.HookEvent, source: types.Source, v: json.Valu
             const question = json.str(v, "prompt");
             if (question.len == 0) return fail(problem, "Agent hook missing prompt field");
             name = question;
-            break :blk .{ .agent = .{ .prompt = question } };
+            var tools: ?[]const []const u8 = null;
+            if (json.get(v, "tools")) |list| if (list == .array) {
+                var items: std.ArrayList([]const u8) = .empty;
+                for (list.array.items) |x| if (x == .string and x.string.len > 0) try items.append(a, x.string);
+                tools = items.items;
+            };
+            const raw_turns = json.int(v, "maxTurns");
+            const max_turns: u32 = if (raw_turns > 0) std.math.cast(u32, raw_turns) orelse std.math.maxInt(u32) else types.default_agent_max_turns;
+            const model = json.str(v, "model");
+            break :blk .{ .agent = .{
+                .prompt = question,
+                .tools = tools,
+                .max_turns = max_turns,
+                .model = if (model.len > 0) model else null,
+            } };
         },
     };
     const timeout = milliseconds(json.float(v, "timeout"));
-    const fallback: u64 = if (kind == .prompt) types.default_prompt_timeout_ms else types.default_timeout_ms;
+    const fallback: u64 = switch (kind) {
+        .prompt => types.default_prompt_timeout_ms,
+        .agent => types.default_agent_timeout_ms,
+        else => types.default_timeout_ms,
+    };
     const status = json.str(v, "statusMessage");
     const condition = json.str(v, "if");
     return .{
@@ -233,7 +240,7 @@ test "hooks config: fields" {
     try testing.expect(!std.mem.eql(u8, try h[0].key(a), try h[1].key(a)));
 }
 
-test "hooks config: agent hooks keep diagnostic and register guard when prompt is set" {
+test "hooks config: agent hooks parse prompt, tools, maxTurns, model and timeout" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -241,26 +248,39 @@ test "hooks config: agent hooks keep diagnostic and register guard when prompt i
     try read(a, &out, json.parseOrNull(a,
         \\{"PreToolUse":[
         \\ {"matcher":"Bash","hooks":[
-        \\  {"type":"agent","prompt":"Is this safe?","if":"Bash(rm *)","once":true},
+        \\  {"type":"agent","prompt":"Is this safe?","tools":["Read","Glob"],"maxTurns":7,"model":"p/fast","timeout":12.5,"if":"Bash(rm *)","once":true},
+        \\  {"type":"agent","prompt":"Defaults only","tools":[]},
         \\  {"type":"agent"}]}]}
     ).?, .project);
-    try testing.expectEqual(1, out.hooks.items.len);
+    try testing.expectEqual(2, out.hooks.items.len);
     const h = out.hooks.items[0];
     try testing.expect(h.action == .agent);
     try testing.expectEqualStrings("Is this safe?", h.action.agent.prompt);
+    try testing.expectEqualDeep(@as(?[]const []const u8, &.{ "Read", "Glob" }), h.action.agent.tools);
+    try testing.expectEqual(@as(u32, 7), h.action.agent.max_turns);
+    try testing.expectEqualStrings("p/fast", h.action.agent.model.?);
+    try testing.expectEqual(@as(u64, 12_500), h.timeout_ms);
     try testing.expectEqualStrings("Bash", h.matcher.?);
     try testing.expectEqualStrings("Bash(rm *)", h.condition.?);
     try testing.expect(h.once);
     try testing.expectEqualStrings("agent\x00Is this safe?\x00Bash(rm *)", try h.key(a));
-    try testing.expectEqual(2, out.diagnostics.items.len);
-    try testing.expectEqualStrings("PreToolUse", out.diagnostics.items[0].event.?);
-    try testing.expectEqualStrings(unsupported_agent_reason, out.diagnostics.items[0].message);
-    try testing.expect(out.diagnostics.items[0].hook_ref != null);
-    try testing.expectEqualStrings("Agent hook missing prompt field", out.diagnostics.items[1].message);
 
-    // An agent hook on an unfired event does not also trigger `unfired` warnings.
+    const d = out.hooks.items[1];
+    try testing.expect(d.action.agent.tools != null and d.action.agent.tools.?.len == 0);
+    try testing.expectEqual(types.default_agent_max_turns, d.action.agent.max_turns);
+    try testing.expectEqual(types.default_agent_timeout_ms, d.timeout_ms);
+    try testing.expect(d.action.agent.model == null);
+
+    // Only the malformed agent hook missing `prompt` produces a diagnostic.
+    try testing.expectEqual(1, out.diagnostics.items.len);
+    try testing.expectEqualStrings("PreToolUse", out.diagnostics.items[0].event.?);
+    try testing.expect(out.diagnostics.items[0].hook_ref != null);
+    try testing.expectEqualStrings("Agent hook missing prompt field", out.diagnostics.items[0].message);
+
+    // A valid agent hook on an unfired event counts as runnable for `unfired`.
     var unfired: Loaded = .{};
     try read(a, &unfired, json.parseOrNull(a, "{\"CwdChanged\":[{\"hooks\":[{\"type\":\"agent\",\"prompt\":\"watch\"}]}]}").?, .user);
-    try testing.expectEqual(0, unfired.unfired.items.len);
-    try testing.expectEqual(1, unfired.diagnostics.items.len);
+    try testing.expectEqual(1, unfired.unfired.items.len);
+    try testing.expectEqualStrings("CwdChanged", unfired.unfired.items[0]);
+    try testing.expectEqual(0, unfired.diagnostics.items.len);
 }

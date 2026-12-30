@@ -123,6 +123,9 @@ pub const Scope = struct {
     tool_constraints: ToolConstraints = .{},
     /// Suppresses `Bash` backgrounding and timeout auto-backgrounding (workflow agents).
     disable_shell_auto_background: bool = false,
+    /// True for a `type: "agent"` hook verification subagent (and any descendant).
+    /// Pins permissions to `dont_ask` and suppresses nested hooks to prevent recursion.
+    is_hook_agent: bool = false,
 
     pub fn retain(s: *Scope) void {
         s.refs += 1;
@@ -853,8 +856,6 @@ pub const HookOutcome = struct {
     suppress_output: bool = false,
     stop: bool = false,
     stop_reason: []const u8 = "",
-    /// Set when an unsupported `type: "agent"` hook failed closed.
-    unsupported_agent: bool = false,
     updated_input: ?json.Value = null,
     updated_output: ?json.Value = null,
     updated_mcp_output: ?json.Value = null,

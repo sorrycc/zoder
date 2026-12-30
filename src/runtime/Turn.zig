@@ -38,6 +38,8 @@ pub const Options = struct {
     overlay: ?c.QueryOverlay = null,
     /// Tell hooks how the Turn ends.
     end_hooks: bool = true,
+    /// Model selection/request purpose override (defaults to `.main` or `.subagent`).
+    purpose: ?types.Purpose = null,
     /// Of an agent, for its hooks; "" for none.
     transcript_path: []const u8 = "",
     /// Honour `QODER_DISABLE_MALFORMED_TOOL_USE_RETRY`.
@@ -253,8 +255,9 @@ fn prepare(t: *Turn) error{OutOfMemory}!void {
 fn select(t: *Turn) error{OutOfMemory}!void {
     if (t.canceled()) return t.finish(.{ .outcome = .aborted, .aborted_while = .streaming });
     const p = t.svc.provider;
+    const purpose = t.opts.purpose orelse if (t.scope.agent_id == null) types.Purpose.main else types.Purpose.subagent;
     try p.vtable.select(p.ptr, t.rt, t.step.allocator(), .{
-        .purpose = if (t.scope.agent_id == null) .main else .subagent,
+        .purpose = purpose,
         .session_id = t.scope.session_id,
         .agent_id = t.scope.agent_id,
         .turn_index = t.num_turns,
@@ -263,7 +266,7 @@ fn select(t: *Turn) error{OutOfMemory}!void {
         .effort = (if (t.overlay) |o| o.effort else null) orelse t.scope.effort,
         .temperature = t.scope.temperature,
         .main_key = t.scope.modelKey(),
-        .parent = t.scope.inherited,
+        .parent = if (purpose == .hook_prompt) null else t.scope.inherited,
     }, &t.scope.cancel, .{ .ctx = t, .func = onSelect });
 }
 
@@ -308,7 +311,7 @@ fn buildRequest(t: *Turn) error{OutOfMemory}!void {
     const normalized = try history.normalizeWithTools(a, try t.log.messagesFor(a, null, active_recovery), t.selection.provider.id, tools);
     const messages = if (t.opts.project_messages) |p| try p.func(p.ptr, a, normalized) else normalized;
     t.request = .{
-        .purpose = if (t.scope.agent_id == null) .main else .subagent,
+        .purpose = t.opts.purpose orelse if (t.scope.agent_id == null) .main else .subagent,
         .session_id = t.scope.session_id,
         .request_id = try a.dupe(u8, &request_id),
         .system = t.opts.system,
@@ -518,10 +521,6 @@ fn afterStop(t: *Turn, o: *const c.HookOutcome) error{OutOfMemory}!void {
     const reason = t.last_stop;
     const is_main = t.scope.agent_id == null;
     const emit_hook_meta = is_main and t.opts.include_hook_events;
-    if (o.unsupported_agent and !t.canceled()) {
-        const msg = try t.step.allocator().dupe(u8, if (o.reason.len > 0) o.reason else "Agent hooks are not supported by zoder yet.");
-        return t.fail(.{ .kind = .unknown, .message = msg });
-    }
     if (o.stop) {
         const dr: ?[]const u8 = if (emit_hook_meta and o.display_reason.len > 0)
             try t.arena.allocator().dupe(u8, o.display_reason)

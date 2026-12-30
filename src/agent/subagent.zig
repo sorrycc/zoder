@@ -491,6 +491,14 @@ pub const LaunchOptions = struct {
     register_task: bool = true,
     /// True for workflow agents: prevents Bash `run_in_background` and auto-backgrounding.
     disable_shell_auto_background: bool = false,
+    /// True for `type: "agent"` hook verification subagents: runs in-memory
+    /// with raw custom system/user prompt, `dont_ask` permissions, recursion
+    /// suppression, no SubagentStart/Stop hooks, and no output frames.
+    is_hook_agent: bool = false,
+    /// Optional millisecond timeout (overrides `definition.timeout_minutes`).
+    timeout_ms: ?u64 = null,
+    /// Optional model selection/request purpose override (e.g. `.hook_prompt`).
+    purpose: ?types.Purpose = null,
     /// Optional live tool progress callback.
     on_progress: ?ProgressCont = null,
     /// Optional query event callback (for workflow stall tracking).
@@ -619,6 +627,9 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         },
         .register_task = o.register_task,
         .disable_shell_auto_background = o.disable_shell_auto_background,
+        .is_hook_agent = o.is_hook_agent,
+        .timeout_ms = o.timeout_ms,
+        .purpose = o.purpose,
         .on_progress = o.on_progress,
         .on_query_event = o.on_query_event,
     };
@@ -627,7 +638,9 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         x.d = own;
         x.registered = own;
     }
-    if (o.parent.selection orelse if (o.parent.inherited) |*i| i else null) |i| x.inherited = try i.clone(a);
+    if (!o.is_hook_agent) {
+        if (o.parent.selection orelse if (o.parent.inherited) |*i| i else null) |i| x.inherited = try i.clone(a);
+    }
     if (o.fork) |f| {
         x.task_id = x.agent_id;
         const own = try a.create(Definition);
@@ -641,10 +654,10 @@ pub fn launch(s: *Agents, o: LaunchOptions, done: ?OutcomeCont) error{OutOfMemor
         x.d = own;
         x.fork = .{ .tools = try dupeAll(a, f.tools), .effort = if (f.effort) |e| try a.dupe(u8, e) else null, .hooks = try json.clone(a, f.hooks) };
     }
-    if (s.data) |data| {
+    if (!o.is_hook_agent) if (s.data) |data| {
         x.transcript_path = try Sidechain.file(a, data, session, &x.agent_id);
         x.output_path = try std.fmt.allocPrint(a, "{s}/{s}.output", .{ try data.tasks(a, session), x.task_id });
-    }
+    };
     x.key = try std.fmt.allocPrint(a, "a-{s}", .{x.agent_id});
     x.svc.output = .{ .ptr = x, .emit = Child.emit };
     if (o.register_task) {
@@ -797,6 +810,9 @@ const Child = struct {
     tool_constraints: c.ToolConstraints = .{},
     register_task: bool = true,
     disable_shell_auto_background: bool = false,
+    is_hook_agent: bool = false,
+    timeout_ms: ?u64 = null,
+    purpose: ?types.Purpose = null,
     on_progress: ?ProgressCont = null,
     on_query_event: ?QueryEventCont = null,
     wants_home: bool,
@@ -887,7 +903,11 @@ const Child = struct {
         };
         if (x.register_task and x.fork == null) try x.save(.running, null, .{ .ctx = x, .func = saved });
         if (x.register_task and !x.resumed) try x.saveMeta();
-        if (d.timeout_minutes) |n| x.timer = try s.rt.after(@as(u64, n) * 60_000, .{ .ctx = x, .func = expired });
+        if (x.timeout_ms) |ms| {
+            x.timer = try s.rt.after(ms, .{ .ctx = x, .func = expired });
+        } else if (d.timeout_minutes) |n| {
+            x.timer = try s.rt.after(@as(u64, n) * 60_000, .{ .ctx = x, .func = expired });
+        }
         // Whoever waits for the start should not wait for git as well.
         if (x.started != null) return s.rt.spawn(.{ .ctx = x, .func = linked }, linkFirst, x);
         try x.moveIn();
@@ -1071,6 +1091,7 @@ const Child = struct {
             .extra_tools = x.extra_tools,
             .tool_constraints = x.tool_constraints,
             .disable_shell_auto_background = x.disable_shell_auto_background,
+            .is_hook_agent = x.is_hook_agent,
             .external_cancel = if (!x.register_task) &x.cancel else null,
         });
         if (!x.register_task and x.tool_use_id != null) {
@@ -1098,6 +1119,10 @@ const Child = struct {
         }
         if (x.home) |home| try home.follow(x.scope.?);
         if (x.background or !x.register_task) x.keepTools();
+        if (x.is_hook_agent) {
+            if (x.scope.?.cancel.requested()) return x.canceled();
+            return x.talk();
+        }
         x.shared_has_instructions = s.has_instructions;
         x.shared_instructions = s.shared_instructions;
         try s.rt.spawn(.{ .ctx = x, .func = prepared }, prepare, x);
@@ -1135,6 +1160,12 @@ const Child = struct {
         cont.func(cont.ctx, x.s.rt, &.{ .agent_id = &x.agent_id, .model_key = if (x.model_key.len > 0) x.model_key else x.parent.modelKey(), .output_path = x.output_path });
     }
 
+    fn rootScope(scope: *const c.Scope) *const c.Scope {
+        var cur = scope;
+        while (cur.parent) |p| cur = p;
+        return cur;
+    }
+
     fn buildTools(x: *Child) Allocator.Error!toolset.Built {
         const s = x.s;
         const a = x.arena.allocator();
@@ -1143,9 +1174,10 @@ const Child = struct {
         const named = try std.mem.concat(a, []const u8, &.{ x.named_servers, got.session_servers });
         const extra_names = try a.alloc([]const u8, x.extra_tools.len);
         for (extra_names, x.extra_tools) |*dst, et| dst.* = et.spec.name;
-        const built = try s.toolsForWithExtras(a, x.d, x.parent, x.background, got.tool_names, named, extra_names, x.tool_constraints.disallowed_tools);
+        const base_scope = if (x.is_hook_agent) rootScope(x.parent) else x.parent;
+        const built = try s.toolsForWithExtras(a, x.d, base_scope, x.background, got.tool_names, named, extra_names, x.tool_constraints.disallowed_tools);
         x.generation = s.tools.generation();
-        x.parent_tools = x.parent.tools;
+        x.parent_tools = base_scope.tools;
         return built;
     }
 
@@ -1286,13 +1318,17 @@ const Child = struct {
         const s = x.s;
         const a = x.arena.allocator();
         const scope = x.scope.?;
-        x.side = Sidechain.open(s.rt, s.data, .{ .session_id = scope.session_id, .cwd = scope.cwd, .version = s.version, .git_branch = x.ready.branch }, &x.agent_id) catch |e| switch (e) {
+        x.side = Sidechain.open(s.rt, if (x.is_hook_agent) null else s.data, .{ .session_id = scope.session_id, .cwd = scope.cwd, .version = s.version, .git_branch = x.ready.branch }, &x.agent_id) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidId => unreachable, // made by `newAgentId`
         };
         x.side.?.onTrouble(.{ .ctx = x, .func = trouble });
-        const system_text = if (!x.register_task) x.d.prompt else s.registry.texts.prompt(x.d, scope.tools, s.tools);
-        const system = try prompt.agentSystem(a, system_text);
+        const system = if (x.is_hook_agent)
+            try prompt.customSystem(a, x.d.prompt)
+        else blk: {
+            const system_text = if (!x.register_task) x.d.prompt else s.registry.texts.prompt(x.d, scope.tools, s.tools);
+            break :blk try prompt.agentSystem(a, system_text);
+        };
         x.compactor = .{
             .rt = s.rt,
             .svc = &x.svc,
@@ -1305,6 +1341,9 @@ const Child = struct {
         };
         x.before_request = .{x.compactor.beforeRequest()};
         const task: Block = .{ .text = .{ .text = x.prompt } };
+        if (x.is_hook_agent) {
+            return x.ask(task, system, try a.dupe(Block, &.{task}));
+        }
         if (x.resumed) {
             try x.side.?.restore(x.entries);
             scope.recovery = x.recovery;
@@ -1350,12 +1389,13 @@ const Child = struct {
             .user = messages,
             .system = system,
             .on_done = .{ .ctx = x, .func = turnDone },
-            .include_partial = s.include_partial,
-            .drain_input = .{ .ptr = x, .func = drain },
+            .include_partial = if (x.is_hook_agent) false else s.include_partial,
+            .drain_input = if (x.is_hook_agent) null else .{ .ptr = x, .func = drain },
             .before_request = &x.before_request,
             .on_overflow = x.compactor.onOverflow(),
             .overlay = if (x.fork) |f| .{ .allowed_tools = f.tools } else null,
-            .end_hooks = x.fork == null,
+            .end_hooks = x.fork == null and !x.is_hook_agent,
+            .purpose = x.purpose,
             .transcript_path = x.transcript_path,
             .disable_malformed_tool_use_retry = Turn.malformedRetryDisabled(s.env),
         }) catch |e| switch (e) {
@@ -1399,6 +1439,7 @@ const Child = struct {
     /// After a compaction.
     fn retell(ptr: *anyopaque, a: Allocator) Allocator.Error![]const []const u8 {
         const x = cast(ptr);
+        if (x.is_hook_agent) return &.{};
         const s = x.s;
         const id = x.scope.?.agent_id;
         x.caught_up = true;
@@ -1443,7 +1484,7 @@ const Child = struct {
     fn emit(ptr: *anyopaque, scope: *const c.Scope, f: c.Frame) void {
         const x = cast(ptr);
         const s = x.s;
-        if (x.fork != null) return; // the call has a result, that is all
+        if (x.fork != null or x.is_hook_agent) return; // the call has a result, that is all
         const out = s.svc.output;
         switch (f) {
             .assistant => |m| {
@@ -1610,7 +1651,7 @@ const Child = struct {
         const side = x.side orelse return x.moveOut();
         x.side = null;
         const log = side.log();
-        if (s.data == null and s.ended != null) x.kept = keepHistory(x.arena.allocator(), log, x.scope.?.recovery) catch &.{};
+        if (x.register_task and s.data == null and s.ended != null) x.kept = keepHistory(x.arena.allocator(), log, x.scope.?.recovery) catch &.{};
         log.vtable.mark.?(log.ptr, null) catch {}; // without it the latest message counts
         side.close(.{ .ctx = x, .func = closed });
     }

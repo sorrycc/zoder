@@ -121,7 +121,6 @@ pub fn mergeWith(a: Allocator, event: c.HookEvent, list: []const Effect, files: 
             out.stop = true;
             if (x.stop_reason.len > 0) try stops.append(a, x.stop_reason);
         }
-        if (x.unsupported_agent) out.unsupported_agent = true;
         if (x.updated_input) |v| out.updated_input = v;
         if (x.updated_output) |v| out.updated_output = v;
         if (x.updated_mcp_output) |v| out.updated_mcp_output = v;
@@ -499,11 +498,10 @@ test "hooks merge" {
 
     const agent = try merge(a, .PreToolUse, "Bash", &.{
         .{ .outcome = .{ .ran = true, .decision = .allow } },
-        .{ .outcome = .{ .ran = true, .decision = .deny, .unsupported_agent = true, .reason = "agent refused" } },
+        .{ .outcome = .{ .ran = true, .decision = .deny, .hook_name = "verify-bash", .reason = "agent refused" } },
     }, files);
     try testing.expectEqual(.deny, agent.outcome.decision);
-    try testing.expect(agent.outcome.unsupported_agent);
-    try testing.expectEqualStrings("agent refused", try agent.outcome.blockedBy(a));
+    try testing.expectEqualStrings("verify-bash hook blocking error: agent refused", try agent.outcome.blockedBy(a));
 
     // WorktreeCreate: hookSpecificOutput.worktreePath wins over plain stdout; stdout fallback works.
     const wc_spec = try merge(a, .WorktreeCreate, "", &.{

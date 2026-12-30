@@ -124,6 +124,7 @@ pub const agent_servers = @import("agent/servers.zig");
 pub const agent_preload = @import("agent/preload.zig");
 pub const fork = @import("agent/fork.zig");
 pub const subagent = @import("agent/subagent.zig");
+pub const hook_agent = @import("agent/hook_agent.zig");
 pub const background = @import("agent/background.zig");
 pub const send_message = @import("agent/send_message.zig");
 pub const wind_down = @import("agent/wind_down.zig");

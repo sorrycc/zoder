@@ -379,6 +379,9 @@ fn loadExcludes(e: *Engine, a: Allocator, settings: settings_mod.Settings) Alloc
 /// only while the session is in the default mode. In a chain of agents the
 /// outermost declaration wins, so that none can lift what bounds its parent.
 pub fn effectiveMode(e: *const Engine, scope: *const c.Scope) c.PermissionMode {
+    // A hook verification agent has no user attached and always runs in
+    // `dont_ask` regardless of the session mode (matching QC `hookAgentLoopContext`).
+    if (scope.is_hook_agent) return .dont_ask;
     if (e.mode != .default) return e.mode;
     var mode = e.mode;
     var next = scope;

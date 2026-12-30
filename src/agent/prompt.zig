@@ -110,6 +110,12 @@ pub fn agentSystem(arena: Allocator, own: []const u8) Allocator.Error![]const Bl
     return arena.dupe(Block, &.{textBlock(try std.fmt.allocPrint(arena, "{s}\n\n{s}\n\n{s}", .{ agent_prefix, own, agent_notes }))});
 }
 
+/// A custom fixed-body system prompt (matching QC `buildSystemPromptForTurn`
+/// with `source: 'custom'`, e.g. agent hooks).
+pub fn customSystem(arena: Allocator, body: []const u8) Allocator.Error![]const Block {
+    return arena.dupe(Block, &.{textBlock(try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ override_prefix, body }))});
+}
+
 fn textBlock(text: []const u8) Block {
     return .{ .text = .{ .text = text } };
 }

@@ -1348,44 +1348,6 @@ test "turn: canceling the parent ends every child" {
     }
 }
 
-test "turn: unsupported Stop agent hook fails the turn once without looping" {
-    const AgentStop = struct {
-        fired: u32 = 0,
-        fn hooks(s: *@This()) c.Hooks {
-            return .{ .ptr = s, .fire = fire };
-        }
-        fn fire(ptr: *anyopaque, _: *c.Scope, event: c.HookEvent, _: json.Value, cont: c.HookCont) void {
-            const s: *@This() = @ptrCast(@alignCast(ptr));
-            if (event == .Stop) {
-                s.fired += 1;
-                const o: c.HookOutcome = .{
-                    .ran = true,
-                    .decision = .deny,
-                    .stop = true,
-                    .unsupported_agent = true,
-                    .reason = "Stop agent hook (matcher \"*\") refused: Agent hooks are not supported by zoder yet.",
-                };
-                return cont.func(cont.ctx, undefined, &o);
-            }
-            const empty: c.HookOutcome = .{};
-            cont.func(cont.ctx, undefined, &empty);
-        }
-    };
-    var w: World = undefined;
-    try w.init();
-    defer w.deinit();
-    var h: AgentStop = .{};
-    w.svc.hooks = h.hooks();
-    var k: Talk = undefined;
-    try k.init(&w, "s", &.{ .{ .say = .{ .blocks = &.{text("done")} } }, .{ .say = .{ .blocks = &.{text("should never run")} } } }, 0);
-    defer k.deinit();
-    const r = try k.run();
-    try std.testing.expectEqual(c.Outcome.err, r.outcome);
-    try std.testing.expectEqual(1, h.fired);
-    try std.testing.expectEqual(1, k.script.sent.items.len);
-    try std.testing.expect(std.mem.find(u8, r.err.?.message, "Stop agent hook") != null);
-}
-
 const sample_img_block: Block = .{ .image = .{ .base64 = .{ .media_type = "image/png", .data = "iVBORw0KGgoAAAANSUhEUgAAAAsAAAALCAYAAACprHcmAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAFklEQVR4nGO4oyHyn1jMMKpYY2iHBgB1vfzgoM5voQAAAABJRU5ErkJggg==" } } };
 const img_user_input = [_]c.PendingInput{.{ .message = .{ .role = .user, .blocks = &.{ sample_img_block, text("describe") } } }};
 

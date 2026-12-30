@@ -87,8 +87,25 @@ function skills(s: string): string {
     .replace(/(Slash commands available in this session: )([^.]*), and \d+ more\./g, (_, head, list) => `${head}${shared(list.split(', ')).join(', ')}, and more.`);
 }
 
+const HOOK_DATA_MARKER = '\nHook event data:\n';
+
+function stripHookExtrasInText(s: string): string {
+  const at = s.indexOf(HOOK_DATA_MARKER);
+  if (at === -1) return s;
+  const start = at + HOOK_DATA_MARKER.length;
+  try {
+    const parsed = JSON.parse(s.slice(start));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const k of HOOK_EXTRAS) delete parsed[k];
+      return s.slice(0, start) + JSON.stringify(parsed, null, 2);
+    }
+  } catch {}
+  return s;
+}
+
 function text(raw0: string, p: Paths): string {
-  const raw = agents(raw0.includes('ession') || raw0.includes('kill') ? skills(raw0) : raw0);
+  const cleaned = stripHookExtrasInText(raw0);
+  const raw = agents(cleaned.includes('ession') || cleaned.includes('kill') ? skills(cleaned) : cleaned);
   // The build of QC puts the product name in.
   let s = raw.replaceAll('Qwen Code', 'Qoder CLI').replaceAll(p.cwd, '<ws>').replaceAll(p.home, '<home>').replace(UUID, '<uuid>');
   for (const [pattern, name] of OWN_FILES) s = s.replace(pattern, name);
