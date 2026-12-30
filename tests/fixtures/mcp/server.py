@@ -121,6 +121,8 @@ class Fake:
             ])
         if "unicode" in self.on:
             base.append(tool("résumé_lookup", description="Überblick über Łódź и Привет Άλφα"))
+        if "multimodal-budget" in self.on:
+            base.append(tool("big_image", {"n": {"type": "integer"}, "tag": {"type": "string"}}, annotations={"readOnlyHint": True}))
         out = [self.overrides.get(t["name"], t) for t in base if names is None or t["name"] in names]
         out += [tool("extra_%03d" % i, description="Number %d of many" % i) for i in range(int(self.on.get("many", 0)))]
         return out + self.extra
@@ -253,6 +255,12 @@ class Fake:
         if name == "big":
             n = int(args.get("n", 100000))
             return {"content": [text(json.dumps({"a": ["x"] * (n // 5)}) if args.get("json") else "0123456789" * (n // 10))]}
+        if name == "big_image":
+            n = int(args.get("n", 45000))
+            tag = str(args.get("tag", "A"))
+            unit = (tag + "0123456789")[:10]
+            body = (unit * ((n + len(unit) - 1) // len(unit)))[:n]
+            return {"content": [text(body), {"type": "image", "mimeType": "image/png", "data": PNG}]}
         if name == "structured":
             return {"content": [text("plain"), {"type": "image", "mimeType": "image/png", "data": PNG}], "structuredContent": {"b": 1, "a": [True, None]}}
         if name == "picture":

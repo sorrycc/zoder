@@ -7,7 +7,7 @@ const DataPaths = @import("../config/paths.zig").DataPaths;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-const preview_chars = 2000;
+pub const preview_chars = 2000;
 /// How every preview of a saved text begins.
 pub const persisted_start = "<persisted-output>\n";
 
@@ -20,11 +20,14 @@ pub fn shorten(a: Allocator, io: Io, data: ?DataPaths, session_id: []const u8, t
     return persisted(a, text, file);
 }
 
-/// Like `shorten`, but null when the file cannot be written.
+/// Like `shorten`, but null when the file cannot be written or the preview
+/// would not shorten `text` (so no orphaned file is written on disk).
 pub fn replace(a: Allocator, io: Io, data: DataPaths, session_id: []const u8, tool: []const u8, call_id: []const u8, text: []const u8) ?[]const u8 {
     const file = path(a, data, session_id, tool, call_id) catch return null;
+    const short = persisted(a, text, file) catch return null;
+    if (util.utf16Len(short) >= util.utf16Len(text)) return null;
     save(io, file, text) catch return null;
-    return persisted(a, text, file) catch null;
+    return short;
 }
 
 const max_stem_bytes = 200;

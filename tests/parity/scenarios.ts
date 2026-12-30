@@ -1209,6 +1209,45 @@ for p in glob.glob(os.path.join(os.environ["HOME"], ".qoder/projects/*/${session
   { name: 'mcp_stdio-refused', args: hooked, settings: { ...eager, permissions: { allow: ['mcp__a__echo'], deny: ['mcp__a__add'] }, mcpServers: { a: fake('names=echo,add,fail'), b: fake('names=echo') } }, replies: [use(['mcp__a__echo', { text: 'x' }]), use(['mcp__b__echo', { text: 'x' }]), hello], exit: 0 },
   { name: 'mcp_stdio-changed', args: ['-p', 'hi', '--yolo'], settings: { ...eager, ...hooks({ PreToolUse: [out('PreToolUse', { updatedInput: {}, permissionDecision: 'allow' })] }), mcpServers: { fake: fake('names=structured,picture,mixed') } }, replies: [use(['mcp__fake__structured', {}], ['mcp__fake__picture', {}], ['mcp__fake__mixed', {}]), hello], exit: 0 },
   { name: 'mcp_stdio-limit', args: ['-p', 'hi', '--yolo'], env: { QODER_CLI_MAX_MCP_OUTPUT_TOKENS: '100' }, settings: { ...eager, mcpServers: { fake: fake('names=echo') } }, replies: [use(['mcp__fake__echo', { text: 'some words '.repeat(100) }]), hello], exit: 0 },
+  { name: 'mcp_multimodal-batch-budget', args: ['-p', 'hi', '--yolo'], provider: visionModel,
+    differs: ['stdout[7].message.content[0].content[0].text', 'request[1].body.messages[3].content[0].text'],
+    settings: { ...eager, mcpServers: { fake: fake('multimodal-budget', 'names=big_image,picture') } },
+    replies: [
+      use(
+        ['mcp__fake__big_image', { n: 45050, tag: 'A' }],
+        ['mcp__fake__big_image', { n: 45040, tag: 'B' }],
+        ['mcp__fake__big_image', { n: 45030, tag: 'C' }],
+        ['mcp__fake__big_image', { n: 45020, tag: 'D' }],
+        ['mcp__fake__big_image', { n: 45010, tag: 'E' }],
+        ['mcp__fake__picture', {}],
+      ),
+      hello,
+    ],
+    exit: 0, requests: 2,
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const parts = zig.stdout[7]?.message?.content?.[0]?.content;
+      if (!Array.isArray(parts) || parts.length !== 2) {
+        errs.push(`expected spilled call 0 stdout content array of 2 blocks, got ${JSON.stringify(parts)}`);
+      } else {
+        if (!String(parts[0]?.text ?? '').startsWith('<persisted-output>\n')) {
+          errs.push(`expected call 0 text to be spilled with <persisted-output>, got ${JSON.stringify(String(parts[0]?.text ?? '').slice(0, 80))}`);
+        }
+        if (parts[1]?.type !== 'image') errs.push(`expected call 0 image block preserved, got ${JSON.stringify(parts[1])}`);
+      }
+      const reqContent = zig.requests[1]?.body?.messages?.[3]?.content;
+      if (!Array.isArray(reqContent) || reqContent.length !== 2) {
+        errs.push(`expected request[1] call 0 tool message array of 2 blocks, got ${JSON.stringify(reqContent)}`);
+      } else {
+        if (!String(reqContent[0]?.text ?? '').startsWith('<persisted-output>\n')) {
+          errs.push(`expected request[1] call 0 text block to start with <persisted-output>, got ${JSON.stringify(String(reqContent[0]?.text ?? '').slice(0, 80))}`);
+        }
+        if (reqContent[1]?.type !== 'image_url') {
+          errs.push(`expected request[1] call 0 image_url block preserved, got ${JSON.stringify(reqContent[1])}`);
+        }
+      }
+      return errs;
+    } },
   { name: 'mcp_stdio-broken', args: ['-p', 'hi', '--yolo'], differs: ['stderr', 'stdout[2].message.content[0].content', 'request[1].body.messages[3].content', 'request[1].body.mcp_tools'], settings: { ...eager, mcpServers: { crash: fake('crash'), gone: { command: '/no/such/program' }, off: { ...fake(), disabled: true }, fine: fake('names=die,echo') } }, replies: [use(['mcp__fine__die', {}]), hello], exit: 0 },
   { name: 'mcp_lazy', args: ['-p', 'hi', '--yolo'], settings: { mcpServers: { fake: { ...fake('names=echo,add,odd keys,fail,later'), description: 'Does things' }, 'other one': fake('names=echo,slow', 'instructions=Other instructions') } }, replies: [
     use(['mcp_list', {}], ['mcp_list', { keyword: 'echo', includeDescription: true }], ['mcp_list', { server: 'other one' }], ['mcp_list', { keyword: 'add numbers', limit: 1 }]),

@@ -131,36 +131,144 @@ const BatchRun = struct {
         run.finishBatch();
     }
 
+    fn isTextBlock(v: json.Value) bool {
+        return std.mem.eql(u8, json.str(v, "type"), "text");
+    }
+
+    /// Character count of the model-visible text in a tool result, matching QC
+    /// `stringifyToolResultContent(content).length` (UTF-16 code units; images
+    /// and other non-text blocks contribute 0).
     fn resultChars(r: ?c.ToolResult) usize {
         const content = (r orelse return 0).content;
-        return if (content == .string) util.utf16Len(content.string) else 0;
+        return switch (content) {
+            .string => |s| util.utf16Len(s),
+            .array => |arr| blk: {
+                var chars: usize = 0;
+                var texts: usize = 0;
+                for (arr.items) |part| {
+                    if (!isTextBlock(part)) continue;
+                    if (texts > 0) chars += 1;
+                    texts += 1;
+                    chars += util.utf16Len(json.str(part, "text"));
+                }
+                break :blk chars;
+            },
+            else => 0,
+        };
+    }
+
+    fn isPersistedPreview(text: []const u8) bool {
+        return std.mem.startsWith(u8, text, spill.persisted_start) or
+            (std.mem.find(u8, text, "[OUTPUT TRUNCATED - MCP tool") != null and
+                std.mem.find(u8, text, "Full output has been saved to: ") != null);
     }
 
     /// Already a preview: its file holds the full text and must stay.
     fn savedBefore(r: ?c.ToolResult) bool {
         const content = (r orelse return false).content;
-        return content == .string and std.mem.startsWith(u8, content.string, spill.persisted_start);
+        return switch (content) {
+            .string => |s| isPersistedPreview(s),
+            .array => |arr| blk: {
+                var first_text: ?[]const u8 = null;
+                for (arr.items) |part| {
+                    if (!isTextBlock(part)) continue;
+                    if (first_text != null) break :blk false;
+                    first_text = json.str(part, "text");
+                }
+                const text = first_text orelse break :blk false;
+                break :blk isPersistedPreview(text);
+            },
+            else => false,
+        };
+    }
+
+    /// Joins text blocks of a tool result with `\n`, matching QC
+    /// `stringifyToolResultContent`. Non-text blocks (such as images) are omitted.
+    fn spillText(a: Allocator, content: json.Value) Allocator.Error![]const u8 {
+        return switch (content) {
+            .string => |s| s,
+            .array => |arr| blk: {
+                var out: std.ArrayList(u8) = .empty;
+                var texts: usize = 0;
+                for (arr.items) |part| {
+                    if (!isTextBlock(part)) continue;
+                    if (texts > 0) try out.append(a, '\n');
+                    texts += 1;
+                    try out.appendSlice(a, json.str(part, "text"));
+                }
+                break :blk out.items;
+            },
+            else => "",
+        };
+    }
+
+    /// Replaces text parts of `content` with `short` while preserving images
+    /// and extra fields on the first text block (such as `cache_control`),
+    /// matching QC `replaceTextParts`.
+    fn replaceContent(a: Allocator, content: json.Value, short: []const u8) Allocator.Error!json.Value {
+        if (content != .array) return .{ .string = short };
+        var list = json.emptyArray(a);
+        var inserted = false;
+        for (content.array.items) |part| {
+            if (isTextBlock(part)) {
+                if (!inserted) {
+                    var copy = try json.shallowCopy(a, part);
+                    try json.put(a, &copy, "text", .{ .string = short });
+                    try json.push(&list, copy);
+                    inserted = true;
+                }
+                continue;
+            }
+            try json.push(&list, part);
+        }
+        if (!inserted) try list.array.insert(0, try json.object(a, .{ .type = "text", .text = short }));
+        return list;
     }
 
     /// Saves the largest results to files until the rest fits.
-    fn limitJob(_: Allocator, run: *BatchRun) c.Runtime.Result {
+    fn limitJob(scratch: Allocator, run: *BatchRun) c.Runtime.Result {
         const data = run.e.data orelse return .{};
         const results = run.batch.results;
+        const skipped = scratch.alloc(bool, results.len) catch return .{};
+        @memset(skipped, false);
         var total: usize = 0;
         for (results) |r| total += resultChars(r);
         while (total > max_batch_chars) {
             var largest: ?usize = null;
-            for (results, 0..) |r, i| if (!savedBefore(r) and resultChars(r) > (if (largest) |k| resultChars(results[k]) else 0)) {
-                largest = i;
-            };
+            var largest_size: usize = 0;
+            for (results, 0..) |r, i| {
+                if (skipped[i] or savedBefore(r)) continue;
+                const sz = resultChars(r);
+                if (sz == 0) continue;
+                if (largest == null or sz > largest_size or
+                    (sz == largest_size and std.mem.order(u8, run.batch.calls[i].id, run.batch.calls[largest.?].id) == .lt))
+                {
+                    largest = i;
+                    largest_size = sz;
+                }
+            }
             const at = largest orelse break;
-            const size = resultChars(results[at]);
+            if (largest_size <= spill.preview_chars) break;
             const call = run.batch.calls[at];
-            const short = spill.replace(run.batch.arena, run.rt.io, data, call.scope.session_id, call.name, call.id, results[at].?.content.string) orelse break;
+            const original = spillText(scratch, results[at].?.content) catch {
+                skipped[at] = true;
+                continue;
+            };
+            const short = spill.replace(run.batch.arena, run.rt.io, data, call.scope.session_id, call.name, call.id, original) orelse {
+                skipped[at] = true;
+                continue;
+            };
             const now = util.utf16Len(short);
-            if (now >= size) break;
-            results[at].?.content = .{ .string = short };
-            total = total - size + now;
+            if (now >= largest_size) {
+                skipped[at] = true;
+                continue;
+            }
+            const updated = replaceContent(run.batch.arena, results[at].?.content, short) catch {
+                skipped[at] = true;
+                continue;
+            };
+            results[at].?.content = updated;
+            total = total - largest_size + now;
         }
         return .{};
     }
@@ -1001,4 +1109,343 @@ const CallRun = struct {
 /// `tool_use_result` of a failure the model can work around.
 fn softFailure(a: Allocator) ?json.Value {
     return json.object(a, .{ .isHardFailure = false }) catch null;
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const BatchTestHarness = struct {
+    const MockTool = struct {
+        results: []const c.ToolResult,
+        fn traits(_: *anyopaque, _: *const c.ToolCall) c.Traits {
+            return .{ .read_only = true, .concurrency_safe = true };
+        }
+        fn validate(_: *anyopaque, _: *c.ToolCall) ?[]const u8 {
+            return null;
+        }
+        fn target(_: *anyopaque, call: *const c.ToolCall) c.PermissionTarget {
+            return .{ .tool = call.name, .kind = .none, .default = .allow, .read_only = true };
+        }
+        fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const idx: usize = @intCast(json.intOr(call.input, "idx", 0));
+            const r = self.results[idx];
+            cont.func(cont.ctx, call.scope.rt, &r);
+        }
+    };
+
+    fn noopHooks() c.Hooks {
+        const State = struct {
+            var dummy: u8 = 0;
+        };
+        return .{
+            .ptr = &State.dummy,
+            .fire = struct {
+                fn f(_: *anyopaque, _: *c.Scope, _: c.HookEvent, _: json.Value, cont: c.HookCont) void {
+                    const empty: c.HookOutcome = .{};
+                    cont.func(cont.ctx, undefined, &empty);
+                }
+            }.f,
+        };
+    }
+
+    fn runBatch(
+        a: Allocator,
+        rt: *c.Runtime,
+        data: DataPaths,
+        call_ids: []const []const u8,
+        tool_results: []const c.ToolResult,
+    ) ![]?c.ToolResult {
+        var reg: c.Registry = .init(std.testing.allocator);
+        defer reg.deinit();
+        var mock: MockTool = .{ .results = tool_results };
+        const vtable: c.Tool.VTable = .{
+            .traits = MockTool.traits,
+            .validate = MockTool.validate,
+            .permission_target = MockTool.target,
+            .run = MockTool.run,
+        };
+        try reg.setOwned(.builtin, &.{.{
+            .ptr = &mock,
+            .vtable = &vtable,
+            .spec = .{
+                .name = "MockMulti",
+                .description = "test",
+                .input_schema = try json.parse(a, "{\"type\":\"object\",\"properties\":{\"idx\":{\"type\":\"integer\"}}}"),
+            },
+            .max_result_chars = std.math.maxInt(u32),
+        }});
+        const view = try c.ToolView.mainView(a, &reg, .{});
+        const scope = try @import("../runtime/Scope.zig").create(rt, .{
+            .session_id = "s-budget",
+            .model_key = "m",
+            .cwd = "/",
+            .tools = view,
+            .workspace = .{ .root = "/", .project_root = "/", .write_roots = &.{"/"}, .read_roots = &.{"/"} },
+        });
+        defer scope.release();
+
+        var exec: Executor = .{ .registry = &reg, .hooks = noopHooks(), .data = data };
+        const runner = exec.runner();
+        const calls = try a.alloc(*c.ToolCall, call_ids.len);
+        for (calls, call_ids, 0..) |*slot, id, i| {
+            const call = try a.create(c.ToolCall);
+            call.* = .{
+                .id = id,
+                .name = "MockMulti",
+                .input = try json.object(a, .{ .idx = @as(i64, @intCast(i)) }),
+                .arena = a,
+                .scope = scope,
+                .cancel = &scope.cancel,
+                .message_uuid = @splat('0'),
+            };
+            slot.* = call;
+        }
+        const results = try a.alloc(?c.ToolResult, call_ids.len);
+        @memset(results, null);
+        var batch: c.Batch = .{ .calls = calls, .results = results, .view = view, .arena = a };
+        var done = false;
+        runner.runBatch(runner.ptr, rt, &batch, .{
+            .ctx = &done,
+            .func = struct {
+                fn f(ctx: *anyopaque, _: *c.Runtime, _: *c.Batch) void {
+                    @as(*bool, @ptrCast(@alignCast(ctx))).* = true;
+                }
+            }.f,
+        });
+        rt.pumpUntil(&done);
+        return results;
+    }
+
+    fn makeImageBlock(a: Allocator, b64: []const u8) !json.Value {
+        return json.object(a, .{
+            .type = "image",
+            .source = .{ .type = "base64", .media_type = "image/png", .data = b64 },
+        });
+    }
+
+    fn makeTextBlock(a: Allocator, text: []const u8) !json.Value {
+        return json.object(a, .{ .type = "text", .text = text });
+    }
+};
+
+test "executor batch budget: multimodal arrays are counted, spilled, and preserve images" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const data: DataPaths = .{ .root = root, .project = root };
+
+    const base_text = @import("../test_util.zig").repeat("0123456789", 4500); // 45,000 chars
+    const img = try BatchTestHarness.makeImageBlock(a, "img-data-keep");
+    var ids: [5][]const u8 = undefined;
+    var inputs: [5]c.ToolResult = undefined;
+    for (0..5) |i| {
+        ids[i] = try std.fmt.allocPrint(a, "c{d}", .{i});
+        var arr = json.emptyArray(a);
+        try json.push(&arr, try BatchTestHarness.makeTextBlock(a, base_text[i * 10 ..]));
+        try json.push(&arr, img);
+        inputs[i] = .{ .content = arr };
+    }
+
+    const got = try BatchTestHarness.runBatch(a, t.rt, data, &ids, &inputs);
+    // Call 0 (45,000 chars, largest) was spilled; calls 1..4 stay intact (remaining ~182K <= 200K).
+    try testing.expect(got[0].?.content == .array);
+    try testing.expectEqual(@as(usize, 2), got[0].?.content.array.items.len);
+    const spilled_text = json.str(got[0].?.content.array.items[0], "text");
+    try testing.expect(std.mem.startsWith(u8, spilled_text, spill.persisted_start));
+    try testing.expectEqualStrings("image", json.str(got[0].?.content.array.items[1], "type"));
+    try testing.expectEqualStrings("img-data-keep", json.str(json.get(got[0].?.content.array.items[1], "source").?, "data"));
+
+    const saved_path = try spill.path(a, data, "s-budget", "MockMulti", "c0");
+    try testing.expectEqualStrings(base_text, util.readFile(a, testing.io, saved_path, 1 << 20).?);
+
+    for (1..5) |i| {
+        try testing.expect(got[i].?.content == .array);
+        try testing.expectEqualStrings(base_text[i * 10 ..], json.str(got[i].?.content.array.items[0], "text"));
+        try testing.expectEqualStrings("image", json.str(got[i].?.content.array.items[1], "type"));
+    }
+}
+
+test "executor batch budget: multi-text multimodal result collapses text, keeps cache_control and image, and does not mutate input" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const data: DataPaths = .{ .root = root, .project = root };
+
+    const head_text = @import("../test_util.zig").repeat("A", 150_000);
+    const tail_text = @import("../test_util.zig").repeat("B", 100_000);
+    const first_block = try json.object(a, .{
+        .type = "text",
+        .text = head_text,
+        .cache_control = .{ .type = "ephemeral", .ttl = "1h" },
+    });
+    const img = try BatchTestHarness.makeImageBlock(a, "pic-b64");
+    const second_block = try BatchTestHarness.makeTextBlock(a, tail_text);
+    var arr = json.emptyArray(a);
+    try json.push(&arr, first_block);
+    try json.push(&arr, img);
+    try json.push(&arr, second_block);
+
+    const got = try BatchTestHarness.runBatch(a, t.rt, data, &.{"m1"}, &.{.{ .content = arr }});
+    const out = got[0].?.content.array.items;
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try testing.expectEqualStrings("text", json.str(out[0], "type"));
+    try testing.expect(std.mem.startsWith(u8, json.str(out[0], "text"), spill.persisted_start));
+    const cc = json.get(out[0], "cache_control").?;
+    try testing.expectEqualStrings("ephemeral", json.str(cc, "type"));
+    try testing.expectEqualStrings("1h", json.str(cc, "ttl"));
+    try testing.expectEqualStrings("image", json.str(out[1], "type"));
+    try testing.expectEqualStrings("pic-b64", json.str(json.get(out[1], "source").?, "data"));
+
+    // Original text block was not mutated.
+    try testing.expectEqual(@as(usize, 150_000), json.str(first_block, "text").len);
+
+    // Persisted file holds all text blocks joined by '\n' (no image placeholders).
+    const saved_path = try spill.path(a, data, "s-budget", "MockMulti", "m1");
+    const expected_file = try std.mem.concat(a, u8, &.{ head_text, "\n", tail_text });
+    try testing.expectEqualStrings(expected_file, util.readFile(a, testing.io, saved_path, 1 << 20).?);
+}
+
+test "executor batch budget: mixed string and multimodal results share 200K limit" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const data: DataPaths = .{ .root = root, .project = root };
+
+    const img = try BatchTestHarness.makeImageBlock(a, "img");
+
+    // Case A: multimodal 100K pushes string 120K over 200K -> larger string spills, multimodal stays intact.
+    const s120 = @import("../test_util.zig").repeat("S", 120_000);
+    const m100 = @import("../test_util.zig").repeat("M", 100_000);
+    var arr_a = json.emptyArray(a);
+    try json.push(&arr_a, try BatchTestHarness.makeTextBlock(a, m100));
+    try json.push(&arr_a, img);
+    const got_a = try BatchTestHarness.runBatch(a, t.rt, data, &.{ "a0", "a1" }, &.{
+        .{ .content = .{ .string = s120 } },
+        .{ .content = arr_a },
+    });
+    try testing.expect(std.mem.startsWith(u8, got_a[0].?.content.string, spill.persisted_start));
+    try testing.expectEqualStrings(m100, json.str(got_a[1].?.content.array.items[0], "text"));
+
+    // Case B: string 90K + multimodal 130K -> larger multimodal spills (keeping image), string stays intact.
+    const s90 = @import("../test_util.zig").repeat("s", 90_000);
+    const m130 = @import("../test_util.zig").repeat("m", 130_000);
+    var arr_b = json.emptyArray(a);
+    try json.push(&arr_b, try BatchTestHarness.makeTextBlock(a, m130));
+    try json.push(&arr_b, img);
+    const got_b = try BatchTestHarness.runBatch(a, t.rt, data, &.{ "b0", "b1" }, &.{
+        .{ .content = .{ .string = s90 } },
+        .{ .content = arr_b },
+    });
+    try testing.expectEqualStrings(s90, got_b[0].?.content.string);
+    try testing.expect(std.mem.startsWith(u8, json.str(got_b[1].?.content.array.items[0], "text"), spill.persisted_start));
+    try testing.expectEqualStrings("image", json.str(got_b[1].?.content.array.items[1], "type"));
+}
+
+test "executor batch budget: image-only base64 ignored, savedBefore, UTF-16, and unwritable sibling skipped" {
+    const testing = std.testing;
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const data: DataPaths = .{ .root = root, .project = root };
+
+    // 1. Image-only result with >200K base64 is never counted or spilled.
+    const huge_b64 = @import("../test_util.zig").repeat("X", 250_000);
+    var img_only = json.emptyArray(a);
+    try json.push(&img_only, try BatchTestHarness.makeImageBlock(a, huge_b64));
+    try testing.expectEqual(@as(usize, 0), BatchRun.resultChars(.{ .content = img_only }));
+    const got_img = try BatchTestHarness.runBatch(a, t.rt, data, &.{"img0"}, &.{.{ .content = img_only }});
+    try testing.expectEqual(@as(usize, 1), got_img[0].?.content.array.items.len);
+    try testing.expectEqualStrings(huge_b64, json.str(json.get(got_img[0].?.content.array.items[0], "source").?, "data"));
+
+    // 2. UTF-16 accounting for multi-text arrays (emoji = 2 UTF-16 units; '\n' separator = 1).
+    var utf16_arr = json.emptyArray(a);
+    try json.push(&utf16_arr, try BatchTestHarness.makeTextBlock(a, "a😀")); // 3 UTF-16 units
+    try json.push(&utf16_arr, try BatchTestHarness.makeImageBlock(a, "ignored-b64"));
+    try json.push(&utf16_arr, try BatchTestHarness.makeTextBlock(a, "é")); // 1 UTF-16 unit
+    try testing.expectEqual(@as(usize, 5), BatchRun.resultChars(.{ .content = utf16_arr }));
+
+    // 3. savedBefore recognizes single-text-block persisted arrays (both `<persisted-output>` and MCP previews), not arrays with extra text blocks.
+    var persisted_arr = json.emptyArray(a);
+    try json.push(&persisted_arr, try BatchTestHarness.makeTextBlock(a, spill.persisted_start ++ "preview"));
+    try json.push(&persisted_arr, try BatchTestHarness.makeImageBlock(a, "pic"));
+    try testing.expect(BatchRun.savedBefore(.{ .content = persisted_arr }));
+    try json.push(&persisted_arr, try BatchTestHarness.makeTextBlock(a, "more text"));
+    try testing.expect(!BatchRun.savedBefore(.{ .content = persisted_arr }));
+
+    // Already-saved MCP multimodal output is recognized by savedBefore and its disk file is never overwritten.
+    const mcp_path = try spill.path(a, data, "s-budget", "MockMulti", "mcp1");
+    try spill.save(testing.io, mcp_path, "FULL-MCP-OUTPUT-MUST-SURVIVE");
+    const mcp_text = try std.fmt.allocPrint(a, "preview...\n[OUTPUT TRUNCATED - MCP tool 't' from server 's' produced ~99999 tokens]\n\nFull output has been saved to: {s}", .{mcp_path});
+    var mcp_arr = json.emptyArray(a);
+    try json.push(&mcp_arr, try BatchTestHarness.makeTextBlock(a, mcp_text));
+    try json.push(&mcp_arr, try BatchTestHarness.makeImageBlock(a, "pic"));
+    try testing.expect(BatchRun.savedBefore(.{ .content = mcp_arr }));
+    // Even if a sibling pushes the batch over 200K and fails to spill, mcp1 is skipped and its disk file stays intact.
+    const blocked_sib = try spill.path(a, data, "s-budget", "MockMulti", "blk_sib");
+    try std.Io.Dir.cwd().createDirPath(testing.io, blocked_sib);
+    _ = try BatchTestHarness.runBatch(a, t.rt, data, &.{ "blk_sib", "mcp1" }, &.{
+        .{ .content = .{ .string = @import("../test_util.zig").repeat("Q", 205_000) } },
+        .{ .content = mcp_arr },
+    });
+    try testing.expectEqualStrings("FULL-MCP-OUTPUT-MUST-SURVIVE", util.readFile(a, testing.io, mcp_path, 1024).?);
+
+    // 4. Many small results (>200K total, each <= preview_chars) leave no orphaned spill files on disk.
+    var small_tmp = testing.tmpDir(.{});
+    defer small_tmp.cleanup();
+    const small_root = try small_tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const small_data: DataPaths = .{ .root = small_root, .project = small_root };
+    const tiny2k = @import("../test_util.zig").repeat("k", 2000);
+    var tiny_ids: [105][]const u8 = undefined;
+    var tiny_inputs: [105]c.ToolResult = undefined;
+    for (0..105) |i| {
+        tiny_ids[i] = try std.fmt.allocPrint(a, "t{d}", .{i});
+        tiny_inputs[i] = .{ .content = .{ .string = tiny2k } };
+    }
+    const got_tiny = try BatchTestHarness.runBatch(a, t.rt, small_data, &tiny_ids, &tiny_inputs);
+    try testing.expectEqualStrings(tiny2k, got_tiny[0].?.content.string);
+    const tiny_file0 = try spill.path(a, small_data, "s-budget", "MockMulti", "t0");
+    try testing.expect(util.readFile(a, testing.io, tiny_file0, 64) == null);
+
+    // 5. Unwritable target for one candidate preserves it while sibling multimodal candidates still spill.
+    const blocked_path = try spill.path(a, data, "s-budget", "MockMulti", "a");
+    try std.Io.Dir.cwd().createDirPath(testing.io, blocked_path);
+    const big150 = @import("../test_util.zig").repeat("Z", 150_000);
+    const small_img = try BatchTestHarness.makeImageBlock(a, "ok-img");
+    var sib_inputs: [3]c.ToolResult = undefined;
+    for (0..3) |i| {
+        var arr = json.emptyArray(a);
+        try json.push(&arr, try BatchTestHarness.makeTextBlock(a, big150));
+        try json.push(&arr, small_img);
+        sib_inputs[i] = .{ .content = arr };
+    }
+    const got_sib = try BatchTestHarness.runBatch(a, t.rt, data, &.{ "a", "b", "c" }, &sib_inputs);
+    // "a" could not be written (path is a directory) -> stays intact; "b" and "c" spill (bringing total ~154K <= 200K).
+    try testing.expectEqualStrings(big150, json.str(got_sib[0].?.content.array.items[0], "text"));
+    try testing.expect(std.mem.startsWith(u8, json.str(got_sib[1].?.content.array.items[0], "text"), spill.persisted_start));
+    try testing.expect(std.mem.startsWith(u8, json.str(got_sib[2].?.content.array.items[0], "text"), spill.persisted_start));
+    const saved_b = try spill.path(a, data, "s-budget", "MockMulti", "b");
+    try testing.expectEqualStrings(big150, util.readFile(a, testing.io, saved_b, 1 << 20).?);
 }
