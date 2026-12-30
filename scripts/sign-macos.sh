@@ -121,8 +121,8 @@ index=0
 for bin in "${binaries[@]}"; do
     index=$((index + 1))
     echo "==> Signing $bin"
-    codesign "${codesign_args[@]}" "$bin"
-    codesign --verify --strict --verbose=2 "$bin"
+    codesign "${codesign_args[@]}" -- "$bin"
+    codesign --verify --strict --verbose=2 -- "$bin"
 
     zip_path="$tmp_dir/payload-$index.zip"
     submit_json="$tmp_dir/submit-$index.json"
@@ -130,7 +130,7 @@ for bin in "${binaries[@]}"; do
 
     (
         umask 077
-        zip -q -j "$zip_path" "$bin"
+        zip -q -j "$zip_path" -- "$bin"
     )
     chmod 600 "$zip_path"
 
@@ -161,13 +161,17 @@ except Exception:
     sys.exit(0)
 
 if isinstance(data, dict):
-    status = str(data.get("status", "") or "")
-    sub_id = str(data.get("id", "") or "")
-    print(f"{status}\t{sub_id}")
+    status = str(data.get("status", "") or "").replace("\n", " ").replace("\r", " ")
+    sub_id = str(data.get("id", "") or "").replace("\n", " ").replace("\r", " ")
+    print(status)
+    print(sub_id)
 PY
         )"
         if [ -n "$parsed" ]; then
-            IFS=$'\t' read -r status submission_id <<< "$parsed"
+            {
+                IFS= read -r status || true
+                IFS= read -r submission_id || true
+            } <<< "$parsed"
         fi
     fi
 

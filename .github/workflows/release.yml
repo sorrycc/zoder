@@ -97,7 +97,7 @@ jobs:
           security import "$cert_file" -k "$keychain" \
             -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           rm -f "$cert_file"
-          if curl -fsSL -o "$ca_file" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer; then
+          if curl -fsSL --retry 3 --retry-delay 5 -o "$ca_file" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer; then
             security import "$ca_file" -k "$keychain" || true
             rm -f "$ca_file"
           else
@@ -107,7 +107,8 @@ jobs:
           security list-keychains -d user -s "$keychain" login.keychain
           xcrun notarytool store-credentials notary --keychain "$keychain" \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
-          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+          identities="$(security find-identity -v -p codesigning "$keychain")"
+          identity="$(awk 'match($0, /"Developer ID Application: [^"]*"/) && !found { print substr($0, RSTART + 1, RLENGTH - 2); found = 1 }' <<< "$identities")"
           if [ -z "$identity" ]; then
             echo "::error::no Developer ID Application identity in MACOS_CERTIFICATE"
             exit 1
@@ -142,7 +143,10 @@ jobs:
           if-no-files-found: error
       - name: Remove the keychain
         if: always()
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+        run: |
+          if [ -e "$RUNNER_TEMP/signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          fi
 
   release:
     needs: package
