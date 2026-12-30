@@ -32,6 +32,22 @@ pub const Candidate = struct {
     /// Display path shown in `Memory: <path>:`.
     path: []const u8,
     kind: Kind,
+    memory_type: []const u8 = "Project",
+    globs: []const []const u8 = &.{},
+};
+
+pub const LoadedEvent = struct {
+    file_path: []const u8,
+    memory_type: []const u8,
+    load_reason: []const u8,
+    globs: []const []const u8 = &.{},
+    trigger_file_path: []const u8,
+    parent_file_path: ?[]const u8 = null,
+};
+
+pub const OnLoaded = struct {
+    ptr: *anyopaque,
+    func: *const fn (*anyopaque, LoadedEvent) void,
 };
 
 pub const Options = struct {
@@ -45,6 +61,8 @@ pub const Options = struct {
     /// Optional permission engine and scope for Read-deny checks.
     engine: ?*Engine = null,
     scope: ?*c.Scope = null,
+    /// Optional observer notified when JIT discovers new instructions or `@import`s.
+    on_loaded: ?OnLoaded = null,
 };
 
 const LoadedItem = struct {
@@ -195,12 +213,12 @@ pub const Tracker = struct {
         if (t.opts.project and !permission_paths.same(best_root, t.opts.user_root)) {
             const proj_rules_dir = try fs_path.join(a, &.{ ceiling, t.opts.config_dir_name, instructions.rules_dir_name });
             const include_always_on = try isDifferentCeiling(a, t.io, workspace_roots, ceiling, t.opts.user_root);
-            try collectRulesFromDir(a, t.io, proj_rules_dir, ceiling, accessed_path, include_always_on, &candidates);
+            try collectRulesFromDir(a, t.io, proj_rules_dir, ceiling, accessed_path, include_always_on, "Project", &candidates);
             try t.collectSubdirAgentsMd(a, accessed_path, best_root, ceiling, &candidates);
         }
         if (t.opts.user) {
             const user_rules_dir = try fs_path.join(a, &.{ t.opts.user_root, instructions.rules_dir_name });
-            try collectRulesFromDir(a, t.io, user_rules_dir, best_root, accessed_path, false, &candidates);
+            try collectRulesFromDir(a, t.io, user_rules_dir, best_root, accessed_path, false, "User", &candidates);
         }
 
         const ImportGate = struct {
@@ -222,7 +240,8 @@ pub const Tracker = struct {
         else
             &.{};
 
-        var discovered_imports: std.ArrayList([]const u8) = .empty;
+        const DiscoveredImport = struct { path: []const u8, parent: []const u8 };
+        var discovered_imports: std.ArrayList(DiscoveredImport) = .empty;
 
         for (candidates.items) |cand| {
             if (instructions.isAgentsMdExcluded(cand.path, expanded_excludes)) continue;
@@ -251,8 +270,8 @@ pub const Tracker = struct {
             // Discover transitive @import targets (matching QC loadJitSubdirectoryMemory).
             const dir = fs_path.dirname(cand.path) orelse "/";
             const imp_root = try instructions.gitRootBefore(a, t.io, dir, t.opts.user_root) orelse dir;
-            const imports = try instructions.collectImportPaths(a, t.io, cand.path, body, imp_root, import_filter);
-            for (imports) |imp| try discovered_imports.append(a, imp);
+            const imports = try instructions.collectImportEdges(a, t.io, cand.path, body, imp_root, import_filter);
+            for (imports) |imp| try discovered_imports.append(a, .{ .path = imp.path, .parent = imp.parent });
 
             if (util.trimSpace(body).len == 0) continue;
 
@@ -260,11 +279,22 @@ pub const Tracker = struct {
             const idx = t.loaded.items.len;
             try t.loaded.append(t.gpa, .{ .path = owned_path, .real_path = owned_real, .kind = cand.kind });
             try t.pending.append(t.gpa, idx);
+            if (t.opts.on_loaded) |cb| {
+                const reason: []const u8 = if (cand.globs.len > 0) "path_glob_match" else "nested_traversal";
+                cb.func(cb.ptr, .{
+                    .file_path = cand.path,
+                    .memory_type = cand.memory_type,
+                    .load_reason = reason,
+                    .globs = cand.globs,
+                    .trigger_file_path = accessed_path,
+                });
+            }
         }
 
         // Emit newly discovered @import children after their parent files,
         // matching QC's `loadedPaths` insertion order.
-        for (discovered_imports.items) |imp_path| {
+        for (discovered_imports.items) |imp| {
+            const imp_path = imp.path;
             const facts = try permission_paths.resolve(a, t.io, imp_path);
             if (!factsWithinRoots(facts, allowed_roots)) continue;
             const real = facts.real.?;
@@ -285,6 +315,15 @@ pub const Tracker = struct {
             const idx = t.loaded.items.len;
             try t.loaded.append(t.gpa, .{ .path = owned_path, .real_path = owned_real, .kind = imp_kind });
             try t.pending.append(t.gpa, idx);
+            if (t.opts.on_loaded) |cb| {
+                cb.func(cb.ptr, .{
+                    .file_path = imp_path,
+                    .memory_type = "Project",
+                    .load_reason = "include",
+                    .trigger_file_path = accessed_path,
+                    .parent_file_path = imp.parent,
+                });
+            }
         }
     }
 
@@ -516,11 +555,11 @@ pub const Tracker = struct {
 
         for (dirs.items) |d| {
             const candidate = try fs_path.join(a, &.{ d, instructions.file_name });
-            if (isRegularFile(t.io, candidate)) try out.append(a, .{ .path = candidate, .kind = .agents_md });
+            if (isRegularFile(t.io, candidate)) try out.append(a, .{ .path = candidate, .kind = .agents_md, .memory_type = "Project" });
         }
         for (dirs.items) |d| {
             const candidate = try fs_path.join(a, &.{ d, instructions.local_file_name });
-            if (isRegularFile(t.io, candidate)) try out.append(a, .{ .path = candidate, .kind = .agents_local_md });
+            if (isRegularFile(t.io, candidate)) try out.append(a, .{ .path = candidate, .kind = .agents_local_md, .memory_type = "Local" });
         }
     }
 
@@ -652,15 +691,16 @@ fn collectRulesFromDir(
     glob_base_dir: []const u8,
     accessed_path: []const u8,
     include_always_on: bool,
+    memory_type: []const u8,
     out: *std.ArrayList(Candidate),
 ) Allocator.Error!void {
     var conditional: std.ArrayList(Candidate) = .empty;
     for (try instructions.collectRuleFiles(a, io, rules_dir, null)) |rule_file| {
         const meta = try instructions.readRuleMeta(a, io, rule_file, null) orelse continue;
         switch (meta.trigger) {
-            .always_on => if (include_always_on) try out.append(a, .{ .path = rule_file, .kind = .rule }),
+            .always_on => if (include_always_on) try out.append(a, .{ .path = rule_file, .kind = .rule, .memory_type = memory_type }),
             .glob => if (meta.globs.len > 0 and try instructions.globsMatchTarget(a, meta.globs, glob_base_dir, accessed_path)) {
-                try conditional.append(a, .{ .path = rule_file, .kind = .rule });
+                try conditional.append(a, .{ .path = rule_file, .kind = .rule, .memory_type = memory_type, .globs = meta.globs });
             },
             .manual, .model_decision => {},
         }
@@ -1616,4 +1656,77 @@ test "jit_instructions: agentsMdExcludes skips matching subdir files, imports, a
     try std.testing.expect(std.mem.find(u8, after_compact, "KEEP_RULE") != null);
     try std.testing.expect(std.mem.find(u8, after_compact, "SUB_LOCAL_KEPT") != null);
     try std.testing.expect(std.mem.find(u8, after_compact, "NESTED_KEPT") == null);
+}
+
+test "jit_instructions: on_loaded reports path_glob_match, nested_traversal, and include with metadata" {
+    var e: TestEnv = try .init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+
+    try e.write("repo/.git/HEAD", "");
+    try e.write("repo/.qoder/rules/ts.md", "---\npaths: [\"sub/**/*.ts\"]\n---\nTS_RULE\n");
+    try e.write("repo/sub/AGENTS.md", "SUB_DOC\n@./imp.md\n");
+    try e.write("repo/sub/imp.md", "IMP_DOC\n@./imp2.md\n");
+    try e.write("repo/sub/imp2.md", "IMP2_DOC\n");
+    try e.write("repo/sub/AGENTS.local.md", "LOCAL_DOC\n");
+    try e.write("repo/sub/app.ts", "export {};\n");
+
+    const Rec = struct {
+        a: Allocator,
+        events: std.ArrayList(LoadedEvent) = .empty,
+
+        fn on(ptr: *anyopaque, ev: LoadedEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const globs = self.a.alloc([]const u8, ev.globs.len) catch return;
+            for (globs, ev.globs) |*dst, g| dst.* = self.a.dupe(u8, g) catch "";
+            self.events.append(self.a, .{
+                .file_path = self.a.dupe(u8, ev.file_path) catch "",
+                .memory_type = self.a.dupe(u8, ev.memory_type) catch "",
+                .load_reason = self.a.dupe(u8, ev.load_reason) catch "",
+                .globs = globs,
+                .trigger_file_path = self.a.dupe(u8, ev.trigger_file_path) catch "",
+                .parent_file_path = if (ev.parent_file_path) |p| self.a.dupe(u8, p) catch null else null,
+            }) catch {};
+        }
+    };
+
+    var rec: Rec = .{ .a = a };
+    const repo = try e.pathOf("repo");
+    const user_root = try e.pathOf("home/.qoder");
+    const trigger = try e.pathOf("repo/sub/app.ts");
+    const roots = [_][]const u8{repo};
+
+    var tracker: Tracker = .init(std.testing.allocator, std.testing.io, .{
+        .user_root = user_root,
+        .on_loaded = .{ .ptr = &rec, .func = Rec.on },
+    });
+    defer tracker.deinit();
+
+    try tracker.noteAccess(trigger, &roots);
+    try std.testing.expectEqual(@as(usize, 5), rec.events.items.len);
+    // 1. Conditional rule -> path_glob_match + globs
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[0].file_path, "ts.md"));
+    try std.testing.expectEqualStrings("Project", rec.events.items[0].memory_type);
+    try std.testing.expectEqualStrings("path_glob_match", rec.events.items[0].load_reason);
+    try std.testing.expectEqual(@as(usize, 1), rec.events.items[0].globs.len);
+    try std.testing.expectEqualStrings("sub/**/*.ts", rec.events.items[0].globs[0]);
+    try std.testing.expectEqualStrings(trigger, rec.events.items[0].trigger_file_path);
+    // 2. Subdir AGENTS.md -> nested_traversal
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[1].file_path, "sub/AGENTS.md"));
+    try std.testing.expectEqualStrings("Project", rec.events.items[1].memory_type);
+    try std.testing.expectEqualStrings("nested_traversal", rec.events.items[1].load_reason);
+    // 3. Subdir AGENTS.local.md -> Local + nested_traversal
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[2].file_path, "sub/AGENTS.local.md"));
+    try std.testing.expectEqualStrings("Local", rec.events.items[2].memory_type);
+    try std.testing.expectEqualStrings("nested_traversal", rec.events.items[2].load_reason);
+    // 4. Direct @import -> include + parent_file_path = sub/AGENTS.md
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[3].file_path, "sub/imp.md"));
+    try std.testing.expectEqualStrings("include", rec.events.items[3].load_reason);
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[3].parent_file_path.?, "sub/AGENTS.md"));
+    try std.testing.expectEqualStrings(trigger, rec.events.items[3].trigger_file_path);
+    // 5. Transitive @import -> include + parent_file_path = sub/imp.md (immediate importer)
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[4].file_path, "sub/imp2.md"));
+    try std.testing.expectEqualStrings("include", rec.events.items[4].load_reason);
+    try std.testing.expect(std.mem.endsWith(u8, rec.events.items[4].parent_file_path.?, "sub/imp.md"));
+    try std.testing.expectEqualStrings(trigger, rec.events.items[4].trigger_file_path);
 }

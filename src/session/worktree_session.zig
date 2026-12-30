@@ -121,6 +121,11 @@ pub const WorktreeSession = struct {
         return ws.active;
     }
 
+    fn notifyCwdChanged(ws: *WorktreeSession, old_cwd: []const u8, new_cwd: []const u8) void {
+        if (std.mem.eql(u8, old_cwd, new_cwd)) return;
+        if (ws.hooks) |he| he.fireCwdChanged(ws.scope, old_cwd, new_cwd);
+    }
+
     fn say(ws: *const WorktreeSession, comptime fmt: []const u8, args: anytype) void {
         const w = ws.warn orelse return;
         const text = std.fmt.allocPrint(ws.gpa, fmt, args) catch return;
@@ -717,6 +722,7 @@ pub const WorktreeSession = struct {
             ws.active = act;
             ws.scope.resetWrites();
             ws.writes_lost = false;
+            ws.notifyCwdChanged(prev_cwd, act.worktree_cwd);
             const warning = if (info.warnings.len > 0) std.mem.join(j.arena.allocator(), " ", info.warnings) catch null else null;
             cont.func(cont.ctx, rt, .{ .ok = .{
                 .active = act,
@@ -825,6 +831,7 @@ pub const WorktreeSession = struct {
             ws.active = act;
             ws.scope.resetWrites();
             ws.writes_lost = false;
+            ws.notifyCwdChanged(prev_cwd, act.worktree_cwd);
             h.cont.func(h.cont.ctx, rt, .{ .ok = .{
                 .active = act,
                 .created = true,
@@ -1082,6 +1089,7 @@ pub const WorktreeSession = struct {
             ws.active = null;
             ws.scope.resetWrites();
             ws.writes_lost = false;
+            ws.notifyCwdChanged(before_cwd, act.original_cwd);
 
             if (j.partial_msg) |msg| {
                 return j.cont.func(j.cont.ctx, rt, .{ .partial = .{
@@ -1147,6 +1155,7 @@ pub const WorktreeSession = struct {
                 ws.active = null;
                 ws.scope.resetWrites();
                 ws.writes_lost = false;
+                ws.notifyCwdChanged(before_cwd, act.original_cwd);
                 return h.cont.func(h.cont.ctx, rt, .{ .removed = .{
                     .worktree_path = act.path,
                     .original_cwd = act.original_cwd,
@@ -1176,6 +1185,7 @@ pub const WorktreeSession = struct {
             ws.active = null;
             ws.scope.resetWrites();
             ws.writes_lost = false;
+            ws.notifyCwdChanged(before_cwd, act.original_cwd);
             return h.cont.func(h.cont.ctx, rt, .{ .partial = .{
                 .action = .remove,
                 .worktree_path = act.path,
@@ -1214,6 +1224,7 @@ pub const WorktreeSession = struct {
             ws.active = null;
             ws.scope.resetWrites();
             ws.writes_lost = false;
+            ws.notifyCwdChanged(before_cwd, act.original_cwd);
             return ws.finishExitSoon(cont, .{ .partial = .{
                 .action = .remove,
                 .worktree_path = act.path,

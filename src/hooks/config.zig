@@ -201,10 +201,10 @@ test "hooks config: diagnostics are those of QC" {
     const a = arena.allocator();
     var out: Loaded = .{};
     try read(a, &out, json.parseOrNull(a,
-        \\{"enabled":true,"Nope":[],"PreToolUse":[{"hooks":[{"type":"zzz"},{"type":"command"}]},{}],"Stop":3,"CwdChanged":[{"hooks":[{"type":"command","command":"true"}]}]}
+        \\{"enabled":true,"Nope":[],"PreToolUse":[{"hooks":[{"type":"zzz"},{"type":"command"}]},{}],"Stop":3,"ConfigChange":[{"hooks":[{"type":"command","command":"true"}]}]}
     ).?, .user);
     try testing.expectEqual(1, out.hooks.items.len);
-    try testing.expectEqualStrings("CwdChanged", out.unfired.items[0]);
+    try testing.expectEqualStrings("ConfigChange", out.unfired.items[0]);
     const want = [_]Diagnostic{
         .{ .event = "Nope", .message = "Invalid hook event name." },
         // The references were captured from QC.
@@ -279,8 +279,8 @@ test "hooks config: agent hooks parse prompt, tools, maxTurns, model and timeout
 
     // A valid agent hook on an unfired event counts as runnable for `unfired`.
     var unfired: Loaded = .{};
-    try read(a, &unfired, json.parseOrNull(a, "{\"CwdChanged\":[{\"hooks\":[{\"type\":\"agent\",\"prompt\":\"watch\"}]}]}").?, .user);
+    try read(a, &unfired, json.parseOrNull(a, "{\"ConfigChange\":[{\"hooks\":[{\"type\":\"agent\",\"prompt\":\"watch\"}]}]}").?, .user);
     try testing.expectEqual(1, unfired.unfired.items.len);
-    try testing.expectEqualStrings("CwdChanged", unfired.unfired.items[0]);
+    try testing.expectEqualStrings("ConfigChange", unfired.unfired.items[0]);
     try testing.expectEqual(0, unfired.diagnostics.items.len);
 }

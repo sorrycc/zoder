@@ -106,12 +106,45 @@ pub fn pathFor(s: *const SessionEnv, a: Allocator, event: c.HookEvent, index: us
     return std.fmt.allocPrint(a, "{s}/{s}/{s}-hook-{d}.sh", .{ s.root, s.session_id, eventPrefix(event), index });
 }
 
-/// Unique per-call path for concurrent events (such as fire-and-forget `FileChanged`).
+/// Unique per-call path for concurrent events (such as fire-and-forget `CwdChanged` / `FileChanged`).
 pub fn pathForCall(s: *const SessionEnv, a: Allocator, event: c.HookEvent, index: usize, call_id: ?[]const u8) Allocator.Error![]const u8 {
-    if (event == .FileChanged) if (call_id) |id| {
+    if (event == .FileChanged or event == .CwdChanged) if (call_id) |id| {
         return std.fmt.allocPrint(a, "{s}/{s}/{s}-hook-{d}-{s}.sh", .{ s.root, s.session_id, eventPrefix(event), index, id });
     };
     return s.pathFor(a, event, index);
+}
+
+/// Main thread. Clears `CwdChanged` and `FileChanged` environment entries when
+/// the working directory changes, preserving `Setup` and `SessionStart` exports.
+/// Matches QC `clearCwdEnvFiles`.
+pub fn clearCwd(s: *SessionEnv, io: Io) void {
+    const cwd_prio = eventPriority(.CwdChanged);
+    const file_prio = eventPriority(.FileChanged);
+    var i: usize = s.scripts.count();
+    while (i > 0) {
+        i -= 1;
+        const k = s.scripts.keys()[i];
+        if (k.priority == cwd_prio or k.priority == file_prio) {
+            s.gpa.free(s.scripts.values()[i]);
+            s.scripts.swapRemoveAt(i);
+        }
+    }
+    if (s.joined) |x| {
+        s.gpa.free(x);
+        s.joined = null;
+    }
+    const dir_path = std.fs.path.join(s.gpa, &.{ s.root, s.session_id }) catch return;
+    defer s.gpa.free(dir_path);
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.name, ".sh")) continue;
+        if (std.mem.startsWith(u8, e.name, "cwdchanged-hook-") or std.mem.startsWith(u8, e.name, "filechanged-hook-")) {
+            dir.deleteFile(io, e.name) catch {};
+        }
+    }
 }
 
 // ---- in jobs ----------------------------------------------------------------
@@ -127,7 +160,8 @@ pub fn create(io: Io, file: []const u8) !void {
 
 /// What a hook wrote. A hook that failed leaves nothing.
 pub fn take(a: Allocator, io: Io, file: []const u8, ok: bool) []const u8 {
-    const is_per_call = std.mem.startsWith(u8, util.basename(file), "filechanged-hook-");
+    const base = util.basename(file);
+    const is_per_call = std.mem.startsWith(u8, base, "filechanged-hook-") or std.mem.startsWith(u8, base, "cwdchanged-hook-");
     defer if (is_per_call) Io.Dir.cwd().deleteFile(io, file) catch {};
     if (ok) return util.readFile(a, io, file, max_script_bytes) orelse "";
     if (!is_per_call) {
@@ -169,6 +203,11 @@ test "hooks session env" {
     try util.writeFile(io, file, "export B=2\n");
     try s.set(1, take(a, io, file, true));
     try s.set(0, " export A=1 ");
+    try std.testing.expectEqualStrings("export A=1\nexport B=2\n", s.script("S").?);
+    try s.setFor(.CwdChanged, 0, "export C=3");
+    try s.setFor(.FileChanged, 0, "export D=4");
+    try std.testing.expectEqualStrings("export A=1\nexport B=2\nexport C=3\nexport D=4\n", s.script("S").?);
+    s.clearCwd(io);
     try std.testing.expectEqualStrings("export A=1\nexport B=2\n", s.script("S").?);
     try std.testing.expect(s.script("other") == null);
     try std.testing.expectEqualStrings("", take(a, io, file, false));

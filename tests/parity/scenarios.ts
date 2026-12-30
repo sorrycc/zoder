@@ -5625,6 +5625,110 @@ PY`;
     ],
     exit: 0,
   },
+  {
+    name: 'hooks_query-end',
+    args: hooked,
+    unordered: true,
+    settings: {
+      hooks: {
+        QueryEnd: [
+          {
+            matcher: 'end_turn',
+            hooks: [
+              sh('python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({\'event\':d[\'hook_event_name\'],\'reason\':d[\'reason\'],\'model\':d[\'model\'],\'has_rsid\':bool(d.get(\'request_set_id\'))},sort_keys=True))"'),
+            ],
+          },
+          {
+            matcher: 'abort',
+            hooks: [sh('echo should-not-run')],
+          },
+        ],
+      },
+    },
+    replies: [hello],
+    exit: 0,
+  },
+  {
+    name: 'hooks_cwd-changed',
+    args: ['-p', 'hi', '--yolo'],
+    files: {
+      'sub/a.txt': 'a\n',
+      'sub2/b.txt': 'b\n',
+    },
+    settings: {
+      hooks: {
+        CwdChanged: [
+          {
+            hooks: [
+              sh('python3 -c "import json,os,sys; d=json.load(sys.stdin); open(os.path.join(os.environ[\'QODER_PROJECT_DIR\'],\'cwd.log\'),\'a\').write(json.dumps([d[\'old_cwd\'],d[\'new_cwd\'],d[\'cwd\']])+\'\\n\')" && printf \'export DIR_TAG=%s\\n\' "$(basename "$PWD")" > "$QODER_ENV_FILE"'),
+            ],
+          },
+        ],
+      },
+    },
+    replies: [
+      use(['Bash', { command: 'cd sub && basename "$PWD"' }]),
+      use(['Bash', { command: 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f ../cwd.log ] && break; sleep 0.05; done; echo wait1' }]),
+      use(['Bash', { command: 'echo "TAG1=$DIR_TAG" && cd ../sub2 && basename "$PWD"' }]),
+      use(['Bash', { command: 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ "$(wc -l < ../cwd.log)" -ge 2 ] && break; sleep 0.05; done; echo wait2' }]),
+      use(['Bash', { command: 'echo "TAG2=$DIR_TAG" && cat ../cwd.log' }]),
+      hello,
+    ],
+    exit: 0,
+  },
+  {
+    name: 'hooks_instructions-loaded',
+    args: ['-p', 'hi', '--yolo'],
+    files: {
+      'AGENTS.md': 'ROOT_DOC\n@./extra.md\n',
+      'extra.md': 'EXTRA_DOC\n',
+      'sub/AGENTS.md': 'SUB_DOC\n',
+      'sub/app.ts': 'export const x = 1;\n',
+    },
+    settings: {
+      hooks: {
+        InstructionsLoaded: [
+          {
+            hooks: [
+              sh('python3 -c "import json,os,sys; d=json.load(sys.stdin); open(os.path.join(os.environ[\'QODER_PROJECT_DIR\'],\'inst.log\'),\'a\').write(json.dumps([d[\'file_path\'],d[\'memory_type\'],d[\'load_reason\'],d.get(\'globs\'),d.get(\'parent_file_path\'),d.get(\'trigger_file_path\')])+\'\\n\')"'),
+            ],
+          },
+        ],
+      },
+    },
+    replies: [
+      use(['Read', { file_path: '<ws>/sub/app.ts' }]),
+      use(['Bash', { command: 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f inst.log ] && [ "$(wc -l < inst.log)" -ge 3 ] && break; sleep 0.05; done; sort inst.log' }]),
+      hello,
+    ],
+    exit: 0,
+  },
+  {
+    name: 'hooks_instructions-loaded-rules',
+    args: ['-p', 'hi', '--yolo'],
+    differs: ['stdout', 'request'],
+    files: {
+      '.qoder/rules/ts.md': '---\npaths: ["sub/*.ts"]\n---\nTS_RULE\n',
+      'sub/app.ts': 'export const x = 1;\n',
+    },
+    settings: {
+      hooks: {
+        InstructionsLoaded: [
+          {
+            hooks: [
+              sh('python3 -c "import json,os,sys; d=json.load(sys.stdin); open(os.path.join(os.environ[\'QODER_PROJECT_DIR\'],\'inst.log\'),\'a\').write(json.dumps([os.path.basename(d[\'file_path\']),d[\'memory_type\'],d[\'load_reason\'],d.get(\'globs\'),os.path.basename(d[\'trigger_file_path\']) if d.get(\'trigger_file_path\') else None])+\'\\n\')"'),
+            ],
+          },
+        ],
+      },
+    },
+    replies: [
+      use(['Read', { file_path: '<ws>/sub/app.ts' }]),
+      use(['Bash', { command: 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f inst.log ] && break; sleep 0.05; done; sort inst.log' }]),
+      hello,
+    ],
+    exit: 0,
+  },
   // ---- shell & background tools parity (Bash, Monitor, TaskStop)
   {
     name: 'bash-profile-snapshot',

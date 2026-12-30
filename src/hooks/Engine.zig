@@ -33,6 +33,8 @@ const max_waiting = 100;
 pub const rewake_flush_ms = 4_000;
 const min_end_ms = 1_500;
 const max_end_ms = 60_000;
+const min_query_end_ms = 5_000;
+const max_query_end_ms = 15_000;
 
 pub const Reply = union(enum) {
     /// The hook's JSON output; null when it had none.
@@ -121,9 +123,12 @@ background: usize = 0,
 rewaking: usize = 0,
 /// Ends background hooks with the session.
 background_cancel: c.Cancel = .{},
-/// Never set: SessionEnd hooks also run when everything else was cancelled.
-/// Their time is short.
+/// Never set: SessionEnd and QueryEnd hooks also run when everything else was
+/// cancelled. Their time is short.
 end_cancel: c.Cancel = .{},
+/// Monotonic revision incremented on every cwd change so stale CwdChanged and
+/// FileChanged hooks never overwrite SessionEnv entries from a newer directory.
+cwd_revision: u64 = 0,
 
 const Scoped = struct {
     owner: []const u8,
@@ -300,6 +305,14 @@ fn endTime(calls: []const Call) u64 {
     return std.math.clamp(most, min_end_ms, max_end_ms);
 }
 
+fn queryEndTime(calls: []const Call) u64 {
+    var most: u64 = 0;
+    for (calls) |x| if (x.chosen.hook.timed) {
+        most = @max(most, x.chosen.hook.timeout_ms);
+    };
+    return std.math.clamp(most, min_query_end_ms, max_query_end_ms);
+}
+
 fn slotOf(e: *Engine, x: Chosen) ?*Scoped {
     const y = x.scoped orelse return null;
     for (e.scoped.items) |*s| if (s.owner.ptr == y.owner.ptr) return s;
@@ -334,6 +347,8 @@ const Run = struct {
     next: ?usize = null,
     /// When all hooks of the event must have ended.
     until_ms: ?i64 = null,
+    /// Snapshot of `Engine.cwd_revision` when the run started.
+    cwd_revision: u64 = 0,
     merged: merge.Merged = .{},
 
     fn timeoutOf(run: *const Run, h: *const Hook) u64 {
@@ -342,7 +357,11 @@ const Run = struct {
     }
 
     fn cancel(run: *const Run) *const c.Cancel {
-        return if (run.event == .SessionEnd) &run.e.end_cancel else &run.scope.cancel;
+        return switch (run.event) {
+            .SessionEnd, .QueryEnd => &run.e.end_cancel,
+            .PreModelSwitch, .PostModelSwitch => &run.e.background_cancel,
+            else => &run.scope.cancel,
+        };
     }
 
     fn done(run: *Run) void {
@@ -392,6 +411,17 @@ const Run = struct {
         });
         if (run.event == .SessionStart and run.merged.outcome.reminders.len > 0) {
             run.e.clearAsyncSessionStartDedup();
+        }
+        if (run.event == .PostModelSwitch) {
+            for (run.merged.outcome.reminders) |text| {
+                if (run.e.waiting.items.len >= max_waiting) {
+                    try run.e.tell("Warning: too many background hooks have something to say; one was dropped.", .{});
+                    break;
+                }
+                const own = try run.e.rt.gpa.dupe(u8, text);
+                errdefer run.e.rt.gpa.free(own);
+                try run.e.waiting.append(run.e.rt.gpa, own);
+            }
         }
         if (run.e.talk and run.merged.system_message.len > 0) try run.e.tell("{s}", .{run.merged.system_message});
         if (run.merged.overflow.len == 0) return run.e.rt.post(&run.node);
@@ -489,8 +519,8 @@ const Call = struct {
                 o.cancel = run.cancel();
                 o.bg_cancel = &e.background_cancel;
                 if (e.frames != null) o.on_progress = .{ .ctx = call, .func = onProgress };
-                if (run.event != .SessionEnd and h.rewake == null) {
-                    const ds = try DetachedCommand.create(e, call, run.scope, run.event, call.chosen, call.index, &call.id, call.started_ms, run.tool_name, run.session_source);
+                if (run.event != .SessionEnd and run.event != .QueryEnd and h.rewake == null) {
+                    const ds = try DetachedCommand.create(e, call, run.scope, run.event, call.chosen, call.index, &call.id, call.started_ms, run.tool_name, run.session_source, run.cwd_revision);
                     errdefer ds.destroy();
                     o.on_detach = .{ .ctx = ds, .func = DetachedCommand.onDetach };
                     if (e.frames != null) o.on_progress = .{ .ctx = ds, .func = DetachedCommand.onProgress };
@@ -549,7 +579,9 @@ const Call = struct {
     fn onCommand(ctx: *anyopaque, _: *c.Runtime, ended_: *const types.Ended, exports: []const u8) void {
         const call: *Call = @ptrCast(@alignCast(ctx));
         // One without a file must not wipe what an earlier hook with its number left.
-        if (hasEnvFile(call.chosen.hook)) if (call.run.e.session_env) |s| s.setFor(call.chosen.hook.event, call.index, exports) catch {};
+        // Also ignore stale CwdChanged/FileChanged hooks after a newer directory transition.
+        const stale_cwd = (call.chosen.hook.event == .CwdChanged or call.chosen.hook.event == .FileChanged) and call.run.cwd_revision != call.run.e.cwd_revision;
+        if (hasEnvFile(call.chosen.hook) and !stale_cwd) if (call.run.e.session_env) |s| s.setFor(call.chosen.hook.event, call.index, exports) catch {};
         call.ended(ended_);
     }
 
@@ -644,18 +676,19 @@ const Call = struct {
 
 /// Whether the hook can prepare the environment of later commands.
 fn hasEnvFile(h: *const Hook) bool {
-    return (h.event == .SessionStart or h.event == .FileChanged) and h.action == .command and h.action.command.args == null and h.action.command.shell == .bash;
+    return (h.event == .SessionStart or h.event == .CwdChanged or h.event == .FileChanged) and h.action == .command and h.action.command.args == null and h.action.command.shell == .bash;
 }
 
 fn commandOptions(e: *Engine, a: Allocator, h: *const Hook, scope: *c.Scope, input: json.Value, index: usize, call_id: ?[]const u8) Allocator.Error!command.Options {
     var root = scope;
     while (root.parent) |p| root = p;
     const x = h.action.command;
+    const input_cwd = json.str(input, "cwd");
     return .{
         .command = x,
         .event = h.event,
         .input = try json.stringifyOpts(a, input, .{ .sort_keys = false }),
-        .cwd = scope.cwd,
+        .cwd = if (input_cwd.len > 0) input_cwd else scope.cwd,
         .project_root = root.workspace.root,
         .env = e.env,
         .timeout_ms = h.timeout_ms,
@@ -676,6 +709,55 @@ pub fn fireFileChanged(e: *Engine, scope: *c.Scope, file_path: []const u8, event
         fn done(_: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {}
     };
     fire(e, scope, .FileChanged, input, .{ .ctx = e, .func = Noop.done });
+}
+
+/// Clears directory-scoped `QODER_ENV_FILE` entries and fires `CwdChanged`
+/// asynchronously (fire-and-forget, matching QC `HookSystem.onCwdChanged`).
+pub fn fireCwdChanged(e: *Engine, scope: *c.Scope, old_cwd: []const u8, new_cwd: []const u8) void {
+    if (std.mem.eql(u8, old_cwd, new_cwd)) return;
+    e.cwd_revision += 1;
+    if (e.session_env) |se| se.clearCwd(e.rt.io);
+    if (!e.enabled or !e.hasEvent(.CwdChanged)) return;
+    var tmp: std.heap.ArenaAllocator = .init(e.rt.gpa);
+    defer tmp.deinit();
+    const input = json.object(tmp.allocator(), .{ .cwd = new_cwd, .old_cwd = old_cwd, .new_cwd = new_cwd }) catch return;
+    const Noop = struct {
+        fn done(_: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {}
+    };
+    fire(e, scope, .CwdChanged, input, .{ .ctx = e, .func = Noop.done });
+}
+
+pub const InstructionsLoadedFields = struct {
+    file_path: []const u8,
+    memory_type: []const u8,
+    load_reason: []const u8,
+    globs: ?[]const []const u8 = null,
+    trigger_file_path: ?[]const u8 = null,
+    parent_file_path: ?[]const u8 = null,
+};
+
+/// Fires `InstructionsLoaded` asynchronously (fire-and-forget, notification-only).
+pub fn fireInstructionsLoaded(e: *Engine, scope: *c.Scope, fields: InstructionsLoadedFields) void {
+    if (!e.enabled or !e.hasEvent(.InstructionsLoaded)) return;
+    var tmp: std.heap.ArenaAllocator = .init(e.rt.gpa);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    var input = json.object(a, .{
+        .file_path = fields.file_path,
+        .memory_type = fields.memory_type,
+        .load_reason = fields.load_reason,
+    }) catch return;
+    if (fields.globs) |gs| if (gs.len > 0) {
+        var arr = json.emptyArray(a);
+        for (gs) |g| json.push(&arr, .{ .string = g }) catch return;
+        json.put(a, &input, "globs", arr) catch return;
+    };
+    if (fields.trigger_file_path) |p| if (p.len > 0) json.put(a, &input, "trigger_file_path", .{ .string = p }) catch return;
+    if (fields.parent_file_path) |p| if (p.len > 0) json.put(a, &input, "parent_file_path", .{ .string = p }) catch return;
+    const Noop = struct {
+        fn done(_: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {}
+    };
+    fire(e, scope, .InstructionsLoaded, input, .{ .ctx = e, .func = Noop.done });
 }
 
 fn fire(ptr: *anyopaque, scope: *c.Scope, event: c.HookEvent, input: json.Value, cont: c.HookCont) void {
@@ -713,9 +795,12 @@ fn start(e: *Engine, run: *Run, input: json.Value) Allocator.Error!void {
 
     var calls: std.ArrayList(Call) = .empty;
     var sequential = false;
+    const is_query_end = run.event == .QueryEnd;
     for (list) |x| {
-        // One that may wake the model runs in the foreground when nobody can be woken.
-        const behind = if (x.hook.rewake != null) e.rewake != null else x.hook.background;
+        // QueryEnd forces all matched hooks (including async) to run synchronously
+        // within the finishing deadline, matching QC `hookEventHandler.ts`.
+        // Otherwise, one that may wake the model runs in the foreground when nobody can be woken.
+        const behind = if (is_query_end) false else if (x.hook.rewake != null) e.rewake != null else x.hook.background;
         if (behind) {
             try Background.start(e, x, run.scope, run.input);
             continue;
@@ -729,7 +814,9 @@ fn start(e: *Engine, run: *Run, input: json.Value) Allocator.Error!void {
     run.completed_order = try a.alloc(usize, calls.items.len);
     run.completed_len = 0;
     run.calls = calls.items;
+    run.cwd_revision = e.cwd_revision;
     if (run.event == .SessionEnd) run.until_ms = util.monoMs(e.rt.io) + @as(i64, @intCast(endTime(run.calls)));
+    if (run.event == .QueryEnd) run.until_ms = util.monoMs(e.rt.io) + @as(i64, @intCast(queryEndTime(run.calls)));
     run.scope.retain();
     for (run.calls) |*call| if (e.slotOf(call.chosen)) |s| {
         s.users += 1;
@@ -781,8 +868,19 @@ fn modeName(m: c.PermissionMode) []const u8 {
 
 /// The input with the fields that every event has.
 fn describe(e: *Engine, a: Allocator, scope: *c.Scope, event: c.HookEvent, input: json.Value) Allocator.Error!json.Value {
+    if (event == .PreModelSwitch or event == .PostModelSwitch) {
+        var v = try json.object(a, .{
+            .session_id = scope.session_id,
+            .transcript_path = e.session.transcript_path,
+            .cwd = scope.cwd,
+            .hook_event_name = @as([]const u8, @tagName(event)),
+        });
+        if (input == .object) for (input.object.keys(), input.object.values()) |key, x| try json.put(a, &v, key, try json.clone(a, x));
+        return v;
+    }
     const compaction = event == .PreCompact or event == .PostCompact;
-    const anonymous = event == .UserPromptSubmit or event == .SessionEnd; // QC gives them no model
+    // Events where QC calls createBaseInput without a model argument (QueryEnd supplies `model` in `input`).
+    const anonymous = event == .UserPromptSubmit or event == .SessionEnd or event == .QueryEnd or event == .InstructionsLoaded or event == .CwdChanged;
     var v = try json.object(a, .{
         .session_id = scope.session_id,
         .transcript_path = e.session.transcript_path,
@@ -1034,6 +1132,7 @@ const DetachedCommand = struct {
     session_id: []const u8,
     id: ids.Uuid,
     started_ms: i64,
+    cwd_revision: u64 = 0,
     detached: bool = false,
 
     fn create(
@@ -1047,6 +1146,7 @@ const DetachedCommand = struct {
         started_ms: i64,
         tool_name: []const u8,
         session_source: []const u8,
+        cwd_revision: u64,
     ) Allocator.Error!*DetachedCommand {
         const h = chosen.hook;
         const ds = try e.rt.gpa.create(DetachedCommand);
@@ -1066,6 +1166,7 @@ const DetachedCommand = struct {
             .session_id = "",
             .id = id.*,
             .started_ms = started_ms,
+            .cwd_revision = cwd_revision,
         };
         errdefer ds.arena.deinit();
         const a = ds.arena.allocator();
@@ -1113,7 +1214,8 @@ const DetachedCommand = struct {
             return;
         }
         const e = ds.e;
-        if (ds.has_env_file) if (e.session_env) |se| se.setFor(ds.event, ds.call_index, exports) catch {};
+        const stale_cwd = (ds.event == .CwdChanged or ds.event == .FileChanged) and ds.cwd_revision != e.cwd_revision;
+        if (ds.has_env_file and !stale_cwd) if (e.session_env) |se| se.setFor(ds.event, ds.call_index, exports) catch {};
         if (ended_.response) |*r| {
             const h: Hook = .{ .event = ds.event, .source = .runtime, .name = ds.hook_name, .action = .{ .callback = "" } };
             frameResponse(e, ds.scope, &ds.id, &h, r, util.monoMs(e.rt.io) - ds.started_ms);
@@ -1225,6 +1327,7 @@ const Fixture = struct {
         const a = f.arena.allocator();
         f.outcome = o.*;
         f.outcome.reason = a.dupe(u8, o.reason) catch "";
+        f.outcome.display_reason = a.dupe(u8, o.display_reason) catch "";
         f.outcome.updated_input = if (o.updated_input) |v| json.clone(a, v) catch null else null;
         const list = a.alloc([]const u8, o.reminders.len) catch return;
         for (list, o.reminders) |*x, r| x.* = a.dupe(u8, r) catch "";
@@ -1650,4 +1753,157 @@ test "hooks engine: FileChanged matches basename, delivers file_path and event, 
     const drained = try f.e.drainAsync(a);
     try testing.expectEqual(@as(usize, 1), drained.len);
     try testing.expect(std.mem.find(u8, drained[0], "FileChanged:async.txt hook additional context: reloaded") != null);
+}
+
+test "hooks engine: CwdChanged clears old cwd/file env, writes QODER_ENV_FILE, and delivers old_cwd/new_cwd" {
+    var f: Fixture = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const io = f.t.rt.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "old_dir");
+    try tmp.dir.createDirPath(io, "new_dir");
+    const old_dir = try std.fs.path.join(a, &.{ root, "old_dir" });
+    const new_dir = try std.fs.path.join(a, &.{ root, "new_dir" });
+    const marker = try std.fs.path.join(a, &.{ root, "cwd.json" });
+    const pwd_file = try std.fs.path.join(a, &.{ root, "cwd.pwd" });
+
+    var se: SessionEnv = .{ .gpa = testing.allocator, .root = try std.fs.path.join(a, &.{ root, "env" }), .session_id = "S" };
+    defer se.deinit();
+    try se.setFor(.SessionStart, 0, "export FROM_START=1");
+    try se.setFor(.FileChanged, 0, "export OLD_FC=stale");
+    f.e.session_env = &se;
+
+    var loaded: config.Loaded = .{};
+    const cfg = try std.fmt.allocPrint(a,
+        \\{{"CwdChanged":[{{"hooks":[{{"type":"command","command":"cat > '{s}'; pwd > '{s}'; printf 'export FROM_CWD=2\\n' >> \"$QODER_ENV_FILE\""}}]}}],
+        \\  "FileChanged":[{{"hooks":[{{"type":"command","command":"sleep 0.15; printf 'export STALE_FC=bad\\n' >> \"$QODER_ENV_FILE\""}}]}}]}}
+    , .{ marker, pwd_file });
+    try config.read(a, &loaded, json.parseOrNull(a, cfg).?, .project);
+    try f.e.add(loaded.hooks.items);
+
+    // Start an in-flight FileChanged hook, then transition cwd before it finishes.
+    f.e.fireFileChanged(f.scope, "/old/a.txt", "change");
+    f.e.fireCwdChanged(f.scope, old_dir, new_dir);
+    while (f.t.rt.busy()) f.t.rt.pumpOnce();
+    const payload = try tmp.dir.readFileAlloc(io, "cwd.json", a, .limited(4096));
+    const parsed = try json.parse(a, payload);
+    try testing.expectEqualStrings("CwdChanged", json.str(parsed, "hook_event_name"));
+    try testing.expectEqualStrings(new_dir, json.str(parsed, "cwd"));
+    try testing.expectEqualStrings(old_dir, json.str(parsed, "old_cwd"));
+    try testing.expectEqualStrings(new_dir, json.str(parsed, "new_cwd"));
+    try testing.expect(json.get(parsed, "model") == null);
+    // Command subprocess inherits `input.cwd` (new_dir), not stale `scope.cwd`.
+    const hook_pwd = util.trimSpace(try tmp.dir.readFileAlloc(io, "cwd.pwd", a, .limited(4096)));
+    try testing.expectEqualStrings(new_dir, hook_pwd);
+
+    const script = se.script("S").?;
+    try testing.expect(std.mem.find(u8, script, "FROM_START=1") != null);
+    try testing.expect(std.mem.find(u8, script, "FROM_CWD=2") != null);
+    try testing.expect(std.mem.find(u8, script, "OLD_FC=stale") == null);
+    try testing.expect(std.mem.find(u8, script, "STALE_FC=bad") == null);
+    try testing.expect(std.mem.find(u8, script, "FROM_START=1").? < std.mem.find(u8, script, "FROM_CWD=2").?);
+}
+
+test "hooks engine: QueryEnd runs async hooks synchronously with reason matcher and ignores scope cancel" {
+    var f: Fixture = undefined;
+    try f.init(
+        \\{"QueryEnd":[{"matcher":"abort|end_turn","async":true,"hooks":[{"type":"command","command":"cat > /dev/null; echo '{\"systemMessage\":\"qe ran\"}'"}]}]}
+    );
+    defer f.deinit();
+    f.scope.cancel.set();
+    const o = f.run(.QueryEnd, "{\"request_set_id\":\"rs-1\",\"model\":\"p/m\",\"reason\":\"abort\"}");
+    try testing.expect(o.ran);
+    try testing.expect(std.mem.find(u8, f.said.items, "qe ran") != null);
+    // Non-matching reason does not run.
+    try testing.expect(!f.run(.QueryEnd, "{\"request_set_id\":\"rs-2\",\"model\":\"p/m\",\"reason\":\"error\"}").ran);
+}
+
+test "hooks engine: PreModelSwitch/PostModelSwitch payload shape, matcher, and PostModelSwitch context queue" {
+    var f: Fixture = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const io = f.t.rt.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const pre_seen = try std.fs.path.join(a, &.{ root, "pre.json" });
+
+    var loaded: config.Loaded = .{};
+    const cfg = try std.fmt.allocPrint(a,
+        \\{{"PreModelSwitch":[{{"matcher":"Model B","hooks":[{{"type":"command","command":"cat > '{s}'; printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreModelSwitch\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"need ok\"}}}}'"}}]}}],
+        \\  "PostModelSwitch":[{{"matcher":"Model B","hooks":[{{"type":"command","command":"printf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostModelSwitch\",\"additionalContext\":\"switched to B\"}}}}'"}}]}}]}}
+    , .{pre_seen});
+    try config.read(a, &loaded, json.parseOrNull(a, cfg).?, .user);
+    try f.e.add(loaded.hooks.items);
+
+    // Turn cancellation (scope.cancel) does not cancel session-level model-switch hooks.
+    f.scope.cancel.set();
+    const pre = f.run(.PreModelSwitch, "{\"from_model\":\"Model A\",\"to_model\":\"Model B\"}");
+    try testing.expectEqual(.ask, pre.decision);
+    try testing.expectEqualStrings("need ok", pre.display_reason);
+    const payload = try tmp.dir.readFileAlloc(io, "pre.json", a, .limited(4096));
+    const parsed = try json.parse(a, payload);
+    try testing.expectEqualStrings("PreModelSwitch", json.str(parsed, "hook_event_name"));
+    try testing.expectEqualStrings("Model A", json.str(parsed, "from_model"));
+    try testing.expectEqualStrings("Model B", json.str(parsed, "to_model"));
+    // Minimal payload matches QC createModelSwitchInput (no permission_mode/workspace_dirs/model).
+    try testing.expect(json.get(parsed, "permission_mode") == null);
+    try testing.expect(json.get(parsed, "workspace_dirs") == null);
+    try testing.expect(json.get(parsed, "model") == null);
+
+    const post = f.run(.PostModelSwitch, "{\"from_model\":\"Model A\",\"to_model\":\"Model B\"}");
+    try testing.expect(post.ran);
+    const drained = try f.e.drainAsync(a);
+    try testing.expectEqual(@as(usize, 1), drained.len);
+    try testing.expectEqualStrings("<system-reminder>\nPostModelSwitch hook additional context: switched to B\n</system-reminder>\n", drained[0]);
+}
+
+test "hooks engine: InstructionsLoaded matches load_reason and delivers metadata" {
+    var f: Fixture = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const io = f.t.rt.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const seen = try std.fs.path.join(a, &.{ root, "inst.json" });
+
+    var loaded: config.Loaded = .{};
+    const cfg = try std.fmt.allocPrint(a,
+        \\{{"InstructionsLoaded":[{{"matcher":"path_glob_match","hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}
+    , .{seen});
+    try config.read(a, &loaded, json.parseOrNull(a, cfg).?, .user);
+    try f.e.add(loaded.hooks.items);
+
+    f.e.fireInstructionsLoaded(f.scope, .{
+        .file_path = "/ws/.qoder/rules/a.md",
+        .memory_type = "Project",
+        .load_reason = "session_start",
+    });
+    while (f.t.rt.busy()) f.t.rt.pumpOnce();
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "inst.json", .{}));
+
+    f.e.fireInstructionsLoaded(f.scope, .{
+        .file_path = "/ws/.qoder/rules/b.md",
+        .memory_type = "Project",
+        .load_reason = "path_glob_match",
+        .globs = &.{"src/**/*.zig"},
+        .trigger_file_path = "/ws/src/main.zig",
+    });
+    while (f.t.rt.busy()) f.t.rt.pumpOnce();
+    const payload = try tmp.dir.readFileAlloc(io, "inst.json", a, .limited(4096));
+    const parsed = try json.parse(a, payload);
+    try testing.expectEqualStrings("InstructionsLoaded", json.str(parsed, "hook_event_name"));
+    try testing.expectEqualStrings("/ws/.qoder/rules/b.md", json.str(parsed, "file_path"));
+    try testing.expectEqualStrings("Project", json.str(parsed, "memory_type"));
+    try testing.expectEqualStrings("path_glob_match", json.str(parsed, "load_reason"));
+    try testing.expectEqualStrings("/ws/src/main.zig", json.str(parsed, "trigger_file_path"));
+    try testing.expectEqual(@as(usize, 1), json.arr(parsed, "globs").len);
+    try testing.expectEqualStrings("src/**/*.zig", json.arr(parsed, "globs")[0].string);
 }

@@ -113,6 +113,7 @@ text: std.ArrayList(u8) = .empty,
 last_stop: ?types.StopReason = null,
 usage: types.UsageByModel = .{},
 last_request_id: []const u8 = "",
+last_model_key: []const u8 = "",
 context_usage_ratio: ?f64 = null,
 denials: std.ArrayList(json.Value) = .empty,
 /// Set by tool results, and gone with the Turn.
@@ -276,6 +277,7 @@ fn onSelect(ctx: *anyopaque, _: *Runtime, r: c.SelectResult) void {
         .ok => |s| {
             t.selection = s;
             t.scope.selection = &t.selection;
+            t.last_model_key = t.arena.allocator().dupe(u8, s.model.key) catch t.last_model_key;
             t.buildRequest() catch t.fail(oom);
         },
         .fail => |f| t.selectFailed(f) catch t.fail(oom),
@@ -953,6 +955,7 @@ fn finish(t: *Turn, partial_result: c.TurnResult) void {
     r.api_ms = t.api_ms;
     r.usage = t.usage;
     r.last_request_id = t.last_request_id;
+    r.last_model_key = t.last_model_key;
     r.context_usage_ratio = t.context_usage_ratio;
     r.denials = t.denials.items;
     if (t.note) |n| {

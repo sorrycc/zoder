@@ -93,6 +93,8 @@ pub const Bash = struct {
     stall_threshold_ms: u64 = stall.default_threshold_ms,
     /// What hooks want each command to have in its environment, as a script.
     session_env: ?struct { ctx: *anyopaque, script: *const fn (*anyopaque, session_id: []const u8) ?[]const u8 } = null,
+    /// Notified on the main thread when a Bash command changes `scope.cwd`.
+    on_cwd_changed: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, *c.Scope, old_cwd: []const u8, new_cwd: []const u8) void } = null,
     /// Shared login-shell snapshot cache (PATH, aliases, functions, options).
     snapshot: ShellSnapshot = .{},
     /// Timeout-adjusted base description and dynamic slots set by `tool()`.
@@ -1010,6 +1012,9 @@ fn describe(r: *Run, a: Allocator, out: *const Collected) Allocator.Error!c.Tool
     const e = r.process.?.exit;
     const before = r.scope.cwd;
     const reset = try followCwd(r, a, out.cwd);
+    if (!std.mem.eql(u8, before, r.scope.cwd)) {
+        if (r.b.on_cwd_changed) |cb| cb.func(cb.ctx, r.scope, before, r.scope.cwd);
+    }
     if (e.failed) |why| return Host.failed(a, false, "The command could not be started: {s}", .{why});
     const persisted: ?json.Value = if (out.saved) |s| try json.object(a, .{
         .path = s.path,
@@ -1521,11 +1526,40 @@ test "bash: shell prefix wraps commands, preserves cd/bg/exit/timeout, and fails
     try std.testing.expect(bash_tool.vtable.traits(bash_tool.ptr, &perm_call).read_only);
 
     // 3. Foreground command, exit code, and `cd` tracking all work through the prefix.
+    const CwdRec = struct {
+        a: Allocator,
+        events: std.ArrayList([2][]const u8) = .empty,
+        fn on(ctx: *anyopaque, _: *c.Scope, old_cwd: []const u8, new_cwd: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events.append(self.a, .{
+                self.a.dupe(u8, old_cwd) catch "",
+                self.a.dupe(u8, new_cwd) catch "",
+            }) catch {};
+        }
+    };
+    var cwd_rec: CwdRec = .{ .a = a };
+    bash.on_cwd_changed = .{ .ctx = &cwd_rec, .func = CwdRec.on };
+    defer bash.on_cwd_changed = null;
+
     const ok = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "cd sub && printf 'ok!'" }));
     try std.testing.expect(!ok.is_error);
     try std.testing.expectEqualStrings("ok!", ok.content.string);
     try std.testing.expectEqualStrings(sub, scope.cwd);
+    try std.testing.expectEqual(@as(usize, 1), cwd_rec.events.items.len);
+    try std.testing.expectEqualStrings(root, cwd_rec.events.items[0][0]);
+    try std.testing.expectEqualStrings(sub, cwd_rec.events.items[0][1]);
     try std.testing.expectEqualStrings("WRAPPED\n", util.readFile(a, io, log_file, 4096).?);
+
+    // Staying in the same cwd does not fire on_cwd_changed again.
+    _ = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "pwd" }));
+    try std.testing.expectEqual(@as(usize, 1), cwd_rec.events.items.len);
+
+    // Leaving workspace resets cwd back to root and fires on_cwd_changed.
+    _ = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "cd /" }));
+    try std.testing.expectEqualStrings(root, scope.cwd);
+    try std.testing.expectEqual(@as(usize, 2), cwd_rec.events.items.len);
+    try std.testing.expectEqualStrings(sub, cwd_rec.events.items[1][0]);
+    try std.testing.expectEqualStrings(root, cwd_rec.events.items[1][1]);
 
     const fail_res = runCmd(env.rt, &st, scope, bash_tool, a, try json.object(a, .{ .command = "printf boom >&2; exit 7" }));
     try std.testing.expect(fail_res.is_error);

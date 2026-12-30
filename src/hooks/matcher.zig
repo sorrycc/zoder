@@ -27,6 +27,9 @@ pub fn subject(event: c.HookEvent, input: json.Value) ?[]const u8 {
         .PreToolUse, .PostToolUse, .PostToolUseFailure, .PermissionRequest, .PermissionDenied => "tool_name",
         .SessionStart => "source",
         .SessionEnd => "reason",
+        .QueryEnd => "reason",
+        .InstructionsLoaded => "load_reason",
+        .PreModelSwitch, .PostModelSwitch => "to_model",
         .StopFailure => "error",
         .PreCompact, .PostCompact => "trigger",
         .Notification => "notification_type",
@@ -137,11 +140,20 @@ test "hooks matcher: names and triggers" {
         .{ .PreToolUse, "mcp__a__.*", "mcp__a__b", true },     .{ .SessionStart, "startup", "startup", true },
         .{ .SessionStart, "start", "startup", false },         .{ .SessionStart, "resume | startup", "startup", true },
         .{ .SessionStart, "resume|startup", "startup", true }, .{ .SessionStart, "start.*", "startup", true },
+        .{ .QueryEnd, "end_turn|max_turns", "max_turns", true }, .{ .QueryEnd, "abort", "end_turn", false },
+        .{ .InstructionsLoaded, "session_start|compact", "compact", true }, .{ .InstructionsLoaded, "include", "nested_traversal", false },
+        .{ .PreModelSwitch, "Sonnet 4", "Sonnet 4", true }, .{ .PostModelSwitch, "Opus.*", "Opus 4", true },
+        .{ .CwdChanged, "anything", null, true },
         .{ .Stop, "anything", null, true },
     }) |x| testing.expectEqual(x[3], (try matches(a, x[0], x[1], x[2])).yes) catch |err| {
         std.debug.print("{t} {?s} {?s}\n", .{ x[0], x[1], x[2] });
         return err;
     };
+    try testing.expectEqualStrings("end_turn", subject(.QueryEnd, json.parseOrNull(a, "{\"reason\":\"end_turn\"}").?).?);
+    try testing.expectEqualStrings("path_glob_match", subject(.InstructionsLoaded, json.parseOrNull(a, "{\"load_reason\":\"path_glob_match\"}").?).?);
+    try testing.expectEqualStrings("Model B", subject(.PreModelSwitch, json.parseOrNull(a, "{\"to_model\":\"Model B\"}").?).?);
+    try testing.expectEqualStrings("Model B", subject(.PostModelSwitch, json.parseOrNull(a, "{\"to_model\":\"Model B\"}").?).?);
+    try testing.expect(subject(.CwdChanged, json.parseOrNull(a, "{\"old_cwd\":\"/a\",\"new_cwd\":\"/b\"}").?) == null);
     try testing.expect((try matches(a, .PreToolUse, "^(?!Read)", "Read")).unsupported);
 }
 

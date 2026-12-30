@@ -255,6 +255,14 @@ pub const Session = struct {
     store_flushed: bool = false,
     /// `Engine.changes` when `chooseTools` last rebuilt `scope.tools`.
     engine_changes: u64 = 0,
+    /// Per-query request_set_id shared between UserPromptSubmit and QueryEnd.
+    current_request_set_id: ?ids.Uuid = null,
+    /// QueryEnd reason and last resolved model key captured from the current turn
+    /// independently of `s.result` (which stays pinned on the first error in json mode).
+    last_turn_reason: []const u8 = "",
+    last_turn_model: ?[]u8 = null,
+    /// File paths that have already emitted InstructionsLoaded since start / last compact.
+    instructions_hook_fired: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn init(s: *Session, rt: *Runtime, svc: *const c.Services, emitter: *Emitter, scope: *c.Scope, o: Options) void {
         s.* = .{
@@ -291,6 +299,7 @@ pub const Session = struct {
             .engine_changes = o.engine.changes,
         };
         s.before_request = .{s.compactor.beforeRequest()};
+        s.jit_rules.opts.on_loaded = .{ .ptr = s, .func = onJitInstructionLoaded };
         s.compactor.project_messages = .{ .ptr = s, .func = projectMessages };
         s.compactor.retell = .{ .ptr = s, .func = retell };
         if (o.plan != null or o.goal != null) o.engine.on_mode_change = .{ .ptr = s, .func = onModeChange };
@@ -326,6 +335,9 @@ pub const Session = struct {
         s.o.tasks.main_input = null;
         s.o.agents.used = null;
         s.queue.deinit();
+        s.clearInstructionsHookFired();
+        s.instructions_hook_fired.deinit(s.rt.gpa);
+        if (s.last_turn_model) |m| s.rt.gpa.free(m);
         s.jit_rules.deinit();
         s.context.deinit();
         s.result_arena.deinit();
@@ -622,6 +634,58 @@ pub const Session = struct {
         try s.jit_rules.replaceStartup(collected.loaded_paths, collected.rule_bytes_used, collected.agents_md_bytes_used);
     }
 
+    fn clearInstructionsHookFired(s: *Session) void {
+        var it = s.instructions_hook_fired.keyIterator();
+        while (it.next()) |k| s.rt.gpa.free(k.*);
+        s.instructions_hook_fired.clearRetainingCapacity();
+    }
+
+    fn fireInstructionsLoadedOnce(s: *Session, fields: HookEngine.InstructionsLoadedFields) void {
+        if (!s.o.hooks.enabled or !s.o.hooks.hasEvent(.InstructionsLoaded)) return;
+        if (s.instructions_hook_fired.contains(fields.file_path)) return;
+        const owned = s.rt.gpa.dupe(u8, fields.file_path) catch return;
+        s.instructions_hook_fired.put(s.rt.gpa, owned, {}) catch {
+            s.rt.gpa.free(owned);
+            return;
+        };
+        s.o.hooks.fireInstructionsLoaded(s.scope, fields);
+    }
+
+    fn fireStartupInstructionsLoaded(s: *Session, collected: instructions.Collected, load_reason: []const u8) void {
+        if (!s.o.hooks.enabled or !s.o.hooks.hasEvent(.InstructionsLoaded)) return;
+        for (collected.loaded_files) |f| {
+            if (f.parent_file_path != null) continue;
+            const reason: []const u8 = if (f.globs.len > 0) "path_glob_match" else load_reason;
+            s.fireInstructionsLoadedOnce(.{
+                .file_path = f.path,
+                .memory_type = f.memory_type,
+                .load_reason = reason,
+                .globs = if (f.globs.len > 0) f.globs else null,
+            });
+        }
+        for (collected.loaded_files) |f| {
+            const parent = f.parent_file_path orelse continue;
+            s.fireInstructionsLoadedOnce(.{
+                .file_path = f.path,
+                .memory_type = f.memory_type,
+                .load_reason = "include",
+                .parent_file_path = parent,
+            });
+        }
+    }
+
+    fn onJitInstructionLoaded(ptr: *anyopaque, ev: jit_instructions.LoadedEvent) void {
+        const s: *Session = @ptrCast(@alignCast(ptr));
+        s.fireInstructionsLoadedOnce(.{
+            .file_path = ev.file_path,
+            .memory_type = ev.memory_type,
+            .load_reason = ev.load_reason,
+            .globs = if (ev.globs.len > 0) ev.globs else null,
+            .trigger_file_path = ev.trigger_file_path,
+            .parent_file_path = ev.parent_file_path,
+        });
+    }
+
     /// Awaits startup instruction collection once, emits any warnings, seeds
     /// JIT tracking and shares instructions with subagents.
     fn ensureStartupInstructions(s: *Session) error{OutOfMemory}!void {
@@ -630,6 +694,7 @@ pub const Session = struct {
         s.rt.pumpUntil(&s.context.done);
         for (s.context.warnings.items) |w| s.say("{s}", .{w});
         try s.applyCollectedInstructions(s.context.collected);
+        s.fireStartupInstructionsLoaded(s.context.collected, "session_start");
         s.startup_ready = true;
     }
 
@@ -656,6 +721,8 @@ pub const Session = struct {
         };
         for (warnings.items) |w| s.say("{s}", .{w});
         try s.applyCollectedInstructions(collected);
+        s.clearInstructionsHookFired();
+        s.fireStartupInstructionsLoaded(collected, "compact");
         s.startup_ready = true;
     }
 
@@ -922,8 +989,14 @@ pub const Session = struct {
             .skill => |x| started = try s.expand(a, x.skill, x.args) orelse return,
             .mcp_prompt => |x| started_mcp = try s.expandMcpPrompt(a, x.name, x.args) orelse return,
         }
-        const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{ .prompt = try joinText(a, user) }));
+        const req_set_id = ids.newUuid(s.rt.io);
+        const said = try s.fire(a, .UserPromptSubmit, try json.object(a, .{
+            .prompt = try joinText(a, user),
+            .request_set_id = @as([]const u8, &req_set_id),
+        }));
         if (said.stop or said.decision == .deny) return s.refuse(a, &said);
+        s.current_request_set_id = req_set_id;
+        defer s.current_request_set_id = null;
         try s.record(firstText(user));
         if (s.o.args.replay_user_messages) {
             const content: json.Value = if (s.replay_string and user.len == 1 and user[0] == .text)
@@ -1620,14 +1693,49 @@ pub const Session = struct {
         if (s.o.goal) |g| _ = g.pauseForSafetyLimit();
     }
 
+    fn queryEndReason(r: *const c.TurnResult) []const u8 {
+        if (r.terminal) |t| if (std.mem.eql(u8, t, "repeated_tool_call_denied")) return "repeated_tool_call_denied";
+        return switch (r.outcome) {
+            .end_turn => "end_turn",
+            .max_turns => "max_turns",
+            .aborted => "abort",
+            .err, .refusal => "error",
+        };
+    }
+
+    fn fireQueryEnd(s: *Session, request_set_id: []const u8, overlay: ?c.QueryOverlay) error{OutOfMemory}!void {
+        if (!s.o.hooks.enabled or !s.o.hooks.hasEvent(.QueryEnd)) return;
+        if (s.last_turn_reason.len == 0) return;
+        var scratch: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const model_key = if (s.last_turn_model) |m|
+            m
+        else if (overlay) |ov|
+            ov.model_key orelse s.scope.modelKey()
+        else
+            s.scope.modelKey();
+        _ = try s.fire(a, .QueryEnd, try json.object(a, .{
+            .request_set_id = request_set_id,
+            .model = model_key,
+            .reason = s.last_turn_reason,
+        }));
+    }
+
     fn runTurn(s: *Session, messages: []const c.PendingInput, overlay: ?c.QueryOverlay) error{OutOfMemory}!void {
         s.turn_running = true;
         s.turn_finishing = false;
+        s.last_turn_reason = "";
+        if (s.last_turn_model) |m| {
+            s.rt.gpa.free(m);
+            s.last_turn_model = null;
+        }
         defer {
             s.turn_running = false;
             s.turn_finishing = false;
             if (!s.rt.root_cancel.requested() and !s.hopeless) if (s.o.cron) |cm| cm.poke();
         }
+        const req_set_id = s.current_request_set_id orelse ids.newUuid(s.rt.io);
         s.turn_done = false;
         Turn.start(s.rt, s.svc, s.scope, s.o.store.log(), .{
             .user = messages,
@@ -1649,12 +1757,22 @@ pub const Session = struct {
             error.Busy => unreachable, // submissions run one after another
         };
         s.rt.pumpUntil(&s.turn_done);
+        try s.fireQueryEnd(&req_set_id, overlay);
+        s.report();
     }
 
     /// The result appears only once the conversation is on disk.
     fn onDone(ctx: *anyopaque, _: *Runtime, r: *const c.TurnResult) void {
         const s: *Session = @ptrCast(@alignCast(ctx));
         s.turn_finishing = true;
+        s.last_turn_reason = queryEndReason(r);
+        if (s.last_turn_model) |m| {
+            s.rt.gpa.free(m);
+            s.last_turn_model = null;
+        }
+        if (r.last_model_key.len > 0) {
+            s.last_turn_model = s.rt.gpa.dupe(u8, r.last_model_key) catch null;
+        }
         s.keep(r) catch {
             s.result = .{ .outcome = .err, .err = .{ .kind = .unknown, .message = "Out of memory." } };
         };
@@ -1672,7 +1790,6 @@ pub const Session = struct {
 
     fn saved(ctx: ?*anyopaque, _: *Runtime, _: Runtime.Result) void {
         const s: *Session = @ptrCast(@alignCast(ctx.?));
-        s.report();
         s.turn_done = true;
     }
 
@@ -1690,6 +1807,7 @@ pub const Session = struct {
         out.note = "";
         out.text = try a.dupe(u8, r.text);
         out.last_request_id = try a.dupe(u8, r.last_request_id);
+        out.last_model_key = try a.dupe(u8, r.last_model_key);
         out.usage = .{};
         for (r.usage.entries.items) |e| try out.usage.add(a, e.model, e.usage);
         out.agent_usage = .{};

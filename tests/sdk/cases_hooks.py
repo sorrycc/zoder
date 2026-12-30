@@ -159,10 +159,10 @@ def test_context_for_the_model(model):
 
 def test_events_that_never_happen(model):
     with Session(model, [text("done")]) as s:
-        s.init(hooks={**on("CwdChanged", "h"), **on("PreToolUse", "p")})
+        s.init(hooks={**on("ConfigChange", "h"), **on("PreToolUse", "p")})
         s.user("go")
         s.result()
-        check("CwdChanged hooks are not supported yet by zoder" in s.stderr(), "no warning")
+        check("ConfigChange hooks are not supported yet by zoder" in s.stderr(), "no warning")
         check("PreToolUse" not in s.stderr(), "a warning too many")
 
 
@@ -324,3 +324,122 @@ def test_stop_after_a_failed_tool(model):
         s.reply(s.incoming_request("hook_callback"), {"continue": False})
         equal(s.result()["terminal_reason"], "hook_stopped")
         equal(len(s.requests()), 1)
+
+
+def test_model_switch_hooks(model):
+    """PreModelSwitch can veto (deny or ask in SDK); PostModelSwitch injects context into the next turn."""
+    hooks = {
+        "PreModelSwitch": [{"matcher": "m2", "hookCallbackIds": ["pre"]}],
+        "PostModelSwitch": [{"matcher": "m2", "hookCallbackIds": ["post"]}],
+    }
+    with Session(model, [text("after switch")]) as s:
+        s.init(hooks=hooks)
+        # 1. Explicit deny blocks set_model and leaves model unchanged.
+        rid1 = s.ask("set_model", model="p/m2")
+        q1 = s.incoming_request("hook_callback")
+        v1 = q1["request"]["input"]
+        equal((q1["request"]["callback_id"], v1["hook_event_name"], v1["from_model"], v1["to_model"]),
+              ("pre", "PreModelSwitch", "m1", "m2"))
+        check("permission_mode" not in v1 and "workspace_dirs" not in v1, str(v1))
+        s.reply(q1, {"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "deny", "permissionDecisionReason": "locked"}})
+        resp1 = s.response(rid1)
+        equal((resp1["subtype"], resp1["error"], resp1.get("code")), ("error", "locked", "MODEL_SWITCH_BLOCKED_BY_HOOK"))
+        equal([m["isDefault"] for m in s.ok("get_models")["models"]], [True, False])
+
+        # 2. `ask` also blocks SDK set_model (no interactive confirmation prompt).
+        rid2 = s.ask("set_model", model="p/m2")
+        q2 = s.incoming_request("hook_callback")
+        s.reply(q2, {"hookSpecificOutput": {"hookEventName": "PreModelSwitch", "permissionDecision": "ask", "permissionDecisionReason": "confirm?"}})
+        resp2 = s.response(rid2)
+        equal((resp2["subtype"], resp2["error"], resp2.get("code")), ("error", "confirm?", "MODEL_SWITCH_BLOCKED_BY_HOOK"))
+        equal([m["isDefault"] for m in s.ok("get_models")["models"]], [True, False])
+
+        # 2b. A concurrent same-model set_model supersedes an in-flight PreModelSwitch.
+        rid2b = s.ask("set_model", model="p/m2")
+        q2b = s.incoming_request("hook_callback")
+        s.ok("set_model", model="p/m1")
+        s.reply(q2b, {"decision": "allow"})
+        resp2b = s.response(rid2b)
+        equal(resp2b["subtype"], "error")
+        check("cancelled" in resp2b["error"], str(resp2b))
+        equal([m["isDefault"] for m in s.ok("get_models")["models"]], [True, False])
+
+        # 3. Allow switches model, fires PostModelSwitch, and injects additionalContext on the next turn.
+        rid3 = s.ask("set_model", model="p/m2")
+        q3 = s.incoming_request("hook_callback")
+        equal(q3["request"]["callback_id"], "pre")
+        s.reply(q3, {"decision": "allow"})
+        q4 = s.incoming_request("hook_callback")
+        v4 = q4["request"]["input"]
+        equal((q4["request"]["callback_id"], v4["hook_event_name"], v4["from_model"], v4["to_model"]),
+              ("post", "PostModelSwitch", "m1", "m2"))
+        s.reply(q4, {"hookSpecificOutput": {"hookEventName": "PostModelSwitch", "additionalContext": "switched to m2"}})
+        equal(s.response(rid3)["subtype"], "success")
+        equal([m["isDefault"] for m in s.ok("get_models")["models"]], [False, True])
+
+        s.user("hello")
+        equal(s.result()["result"], "after switch")
+        check("PostModelSwitch hook additional context: switched to m2" in said(s, 0), said(s, 0))
+        check("PreModelSwitch" not in s.stderr() and "PostModelSwitch" not in s.stderr(), s.stderr())
+
+
+def test_cwd_changed_and_query_end(model):
+    """Bash cd fires CwdChanged; top-level turn completion fires QueryEnd with reason and model."""
+    hooks = {
+        "CwdChanged": [{"hookCallbackIds": ["cwd"]}],
+        "QueryEnd": [{"matcher": "end_turn", "hookCallbackIds": ["qe"]}],
+    }
+    with Session(model, args=["--yolo"]) as s:
+        os.makedirs(s.path("sub"), exist_ok=True)
+        model.scripts[s.key] = [bash("cd sub"), text("done")]
+        s.init(hooks=hooks)
+        s.user("go")
+        q_cwd = s.incoming_request("hook_callback")
+        v_cwd = q_cwd["request"]["input"]
+        equal((q_cwd["request"]["callback_id"], v_cwd["hook_event_name"]), ("cwd", "CwdChanged"))
+        equal((os.path.realpath(v_cwd["old_cwd"]), os.path.realpath(v_cwd["new_cwd"]), os.path.realpath(v_cwd["cwd"])),
+              (os.path.realpath(s.cwd), os.path.realpath(s.path("sub")), os.path.realpath(s.path("sub"))))
+        s.reply(q_cwd)
+
+        q_qe = s.incoming_request("hook_callback")
+        v_qe = q_qe["request"]["input"]
+        equal((q_qe["request"]["callback_id"], v_qe["hook_event_name"], v_qe["reason"], v_qe["model"]),
+              ("qe", "QueryEnd", "end_turn", "p/m1"))
+        check(bool(v_qe.get("request_set_id")), str(v_qe))
+        s.reply(q_qe)
+        equal(s.result()["result"], "done")
+        check("CwdChanged" not in s.stderr() and "QueryEnd" not in s.stderr(), s.stderr())
+
+
+def test_instructions_loaded_hook(model):
+    """Startup AGENTS.md, @import, and JIT conditional rules fire InstructionsLoaded."""
+    hooks = {"InstructionsLoaded": [{"hookCallbackIds": ["il"]}]}
+    with Session(model, args=["--yolo"]) as s:
+        os.makedirs(s.path(".qoder/rules"), exist_ok=True)
+        os.makedirs(s.path("sub"), exist_ok=True)
+        with open(s.path("AGENTS.md"), "w") as f:
+            f.write("ROOT_DOC\n@./extra.md\n")
+        with open(s.path("extra.md"), "w") as f:
+            f.write("EXTRA_DOC\n")
+        with open(s.path(".qoder/rules/py.md"), "w") as f:
+            f.write('---\npaths: ["sub/*.py"]\n---\nPY_RULE\n')
+        with open(s.path("sub/app.py"), "w") as f:
+            f.write("x = 1\n")
+        model.scripts[s.key] = [tools(("Read", {"file_path": s.path("sub/app.py")})), text("done")]
+        s.init(hooks=hooks)
+        s.user("go")
+        seen = []
+        while len(seen) < 3:
+            q = s.incoming_request("hook_callback")
+            seen.append(q["request"]["input"])
+            s.reply(q)
+        equal(s.result()["result"], "done")
+        by_base = {os.path.basename(v["file_path"]): v for v in seen}
+        equal(by_base["AGENTS.md"]["load_reason"], "session_start")
+        equal(by_base["AGENTS.md"]["memory_type"], "Project")
+        equal(by_base["extra.md"]["load_reason"], "include")
+        check(by_base["extra.md"]["parent_file_path"].endswith("AGENTS.md"), str(by_base["extra.md"]))
+        equal(by_base["py.md"]["load_reason"], "path_glob_match")
+        equal(by_base["py.md"]["globs"], ["sub/*.py"])
+        check(by_base["py.md"]["trigger_file_path"].endswith("sub/app.py"), str(by_base["py.md"]))
+        check("InstructionsLoaded" not in s.stderr(), s.stderr())

@@ -72,11 +72,13 @@ pub fn mergeWith(a: Allocator, event: c.HookEvent, list: []const Effect, files: 
     var visible_deny: std.ArrayList([]const u8) = .empty;
     var visible_ask: std.ArrayList([]const u8) = .empty;
     var any_suppressed = false;
+    var any_failed = false;
     var last_perm_owner_suppressed: ?bool = null;
 
     // 1. Decisions, input/output updates, worktree state, and visible reasons in declaration order.
     for (limited) |e| {
         if (e.failed) {
+            any_failed = true;
             if (e.failure_message.len > 0) try wt_errors.append(a, e.failure_message);
             continue;
         }
@@ -90,6 +92,7 @@ pub fn mergeWith(a: Allocator, event: c.HookEvent, list: []const Effect, files: 
             if (trimmed.len > 0) wt_stdout_path = trimmed;
         }
         if (e.worktree_remove_status) |st| wt_status_set.insert(st);
+        if (e.permission_denied_retry) |r| out.retry = r;
 
         // Track visible reasons per decision kind (unsuppressed only).
         if (!e.suppressed) {
@@ -273,6 +276,33 @@ pub fn mergeWith(a: Allocator, event: c.HookEvent, list: []const Effect, files: 
             } else if (joined.len > 0) {
                 out.stop_continue = true;
                 out.stop_inject = joined;
+            }
+        },
+        .PostModelSwitch => {
+            if (!any_failed and out.decision != .deny) {
+                var contexts: std.ArrayList([]const u8) = .empty;
+                for (order) |idx| {
+                    const e = limited[idx];
+                    if (e.failed or !e.outcome.ran) continue;
+                    if (e.context.len > 0) try contexts.append(a, e.context);
+                }
+                var stdouts: std.ArrayList([]const u8) = .empty;
+                for (limited) |e| {
+                    if (e.failed or !e.outcome.ran or e.suppressed) continue;
+                    const t = util.trimSpace(e.text);
+                    if (t.len > 0) try stdouts.append(a, t);
+                }
+                const joined_ctx = try std.mem.join(a, "\n", contexts.items);
+                const joined_stdout = try std.mem.join(a, "\n", stdouts.items);
+                if (util.trimSpace(joined_ctx).len > 0) {
+                    const combined = if (joined_stdout.len > 0)
+                        try std.fmt.allocPrint(a, "{s}\n{s}", .{ joined_ctx, joined_stdout })
+                    else
+                        joined_ctx;
+                    try reminders.append(a, try remindEscaped(a, "PostModelSwitch hook additional context: {s}", .{combined}));
+                } else if (joined_stdout.len > 0) {
+                    try reminders.append(a, try remindEscaped(a, "PostModelSwitch hook additional context: {s}", .{joined_stdout}));
+                }
             }
         },
         .PreToolUse, .PostToolUse, .PostToolUseFailure, .PostCompact, .SubagentStart => {
@@ -552,4 +582,42 @@ test "hooks merge" {
     try testing.expectEqual(@as(usize, 2), ss.outcome.reminders.len);
     try testing.expect(std.mem.find(u8, ss.outcome.reminders[0], "hello stdout") != null);
     try testing.expect(std.mem.find(u8, ss.outcome.reminders[1], "ctx-two") != null);
+
+    // PermissionDenied retry merges last explicit value.
+    const pd_true = try merge(a, .PermissionDenied, "Bash", &.{
+        .{ .outcome = .{ .ran = true }, .permission_denied_retry = true },
+        .{ .outcome = .{ .ran = true } },
+    }, files);
+    try testing.expect(pd_true.outcome.retry);
+    const pd_false = try merge(a, .PermissionDenied, "Bash", &.{
+        .{ .outcome = .{ .ran = true }, .permission_denied_retry = true },
+        .{ .outcome = .{ .ran = true }, .permission_denied_retry = false },
+    }, files);
+    try testing.expect(!pd_false.outcome.retry);
+
+    // PostModelSwitch combines additionalContext + unsuppressed stdout, and skips on hook failure.
+    const pms_both = try merge(a, .PostModelSwitch, "", &.{
+        .{ .outcome = .{ .ran = true }, .context = "new ctx", .text = "plain note" },
+    }, files);
+    try testing.expectEqual(@as(usize, 1), pms_both.outcome.reminders.len);
+    try testing.expectEqualStrings("<system-reminder>\nPostModelSwitch hook additional context: new ctx\nplain note\n</system-reminder>\n", pms_both.outcome.reminders[0]);
+    const pms_stdout = try merge(a, .PostModelSwitch, "", &.{
+        .{ .outcome = .{ .ran = true }, .text = "  switched ok  " },
+    }, files);
+    try testing.expectEqualStrings("<system-reminder>\nPostModelSwitch hook additional context: switched ok\n</system-reminder>\n", pms_stdout.outcome.reminders[0]);
+    const pms_failed = try merge(a, .PostModelSwitch, "", &.{
+        .{ .outcome = .{ .ran = true }, .context = "ctx" },
+        .{ .outcome = .{}, .failed = true, .failure_message = "err" },
+    }, files);
+    try testing.expectEqual(@as(usize, 0), pms_failed.outcome.reminders.len);
+    const pms_failed_silent = try merge(a, .PostModelSwitch, "", &.{
+        .{ .outcome = .{ .ran = true }, .context = "ctx" },
+        .{ .outcome = .{}, .failed = true },
+    }, files);
+    try testing.expectEqual(@as(usize, 0), pms_failed_silent.outcome.reminders.len);
+    const pms_denied = try merge(a, .PostModelSwitch, "", &.{
+        .{ .outcome = .{ .ran = true }, .context = "ctx" },
+        .{ .outcome = .{ .ran = true, .decision = .deny, .reason = "exit 2" } },
+    }, files);
+    try testing.expectEqual(@as(usize, 0), pms_denied.outcome.reminders.len);
 }

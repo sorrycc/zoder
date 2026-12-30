@@ -204,6 +204,23 @@ const Tier = enum {
             .local => "user's private project instructions, not checked into the codebase",
         };
     }
+
+    fn memoryType(t: Tier) []const u8 {
+        return switch (t) {
+            .user => "User",
+            .project => "Project",
+            .local => "Local",
+        };
+    }
+};
+
+pub const LoadedFile = struct {
+    path: []const u8,
+    memory_type: []const u8,
+    /// Set for files loaded via `@import`.
+    parent_file_path: ?[]const u8 = null,
+    /// Frontmatter `paths`/`glob`/`globs` when present (`load_reason = "path_glob_match"`).
+    globs: []const []const u8 = &.{},
 };
 
 const File = struct { path: []const u8, tier: Tier, is_rule: bool = false, body: []const u8 };
@@ -318,6 +335,8 @@ pub const Collected = struct {
     model_decision_rules: ?[]const u8 = null,
     /// Canonical paths of all files loaded at startup (including `@import` children).
     loaded_paths: []const []const u8 = &.{},
+    /// Structured metadata for each loaded file and `@import` (for `InstructionsLoaded` hooks).
+    loaded_files: []const LoadedFile = &.{},
     /// Bytes consumed from the shared `project_total_budget` at startup.
     agents_md_bytes_used: usize = 0,
     /// Bytes consumed from the shared `rule_total_budget` at startup.
@@ -333,9 +352,10 @@ pub fn collect(arena: Allocator, io: Io, o: Options) Allocator.Error!?[]const u8
 /// and startup rule budget consumption.
 pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Collected {
     var files: std.ArrayList(File) = .empty;
+    var loaded_files: std.ArrayList(LoadedFile) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var model_decisions: std.ArrayList(ModelDecisionEntry) = .empty;
-    var loader: Loader = .{ .arena = arena, .io = io, .warnings = o.warnings, .seen = &seen, .user_root = o.user_root };
+    var loader: Loader = .{ .arena = arena, .io = io, .warnings = o.warnings, .seen = &seen, .loaded_files = &loaded_files, .user_root = o.user_root };
 
     if (o.user) {
         try loader.add(&files, try path.join(arena, &.{ o.user_root, file_name }), .user, false);
@@ -461,6 +481,7 @@ pub fn collectDetailed(arena: Allocator, io: Io, o: Options) Allocator.Error!Col
         .instructions = try renderInstructions(arena, files.items, budget),
         .model_decision_rules = try renderModelDecisionBlock(arena, model_decisions.items),
         .loaded_paths = loaded.items,
+        .loaded_files = loaded_files.items,
         .agents_md_bytes_used = budget.agents_md_bytes_used,
         .rule_bytes_used = budget.rule_bytes_used,
     };
@@ -1074,6 +1095,7 @@ const Loader = struct {
     io: Io,
     warnings: *std.ArrayList([]const u8),
     seen: *std.StringHashMapUnmanaged(void),
+    loaded_files: *std.ArrayList(LoadedFile),
     /// User config root (`~/.qoder`); project `@import` roots must not cross it.
     user_root: []const u8 = "",
     /// Allowed canonical roots for project and local `AGENTS.md` / `AGENTS.local.md` files.
@@ -1102,11 +1124,21 @@ const Loader = struct {
         if (l.seen.contains(real)) return;
         const raw = try l.read(file) orelse return;
         try l.seen.put(l.arena, real, {});
+        const globs: []const []const u8 = if (splitRuleFrontmatter(raw) != null)
+            (try parseRuleMeta(l.arena, raw)).globs
+        else
+            &.{};
+        try l.loaded_files.append(l.arena, .{
+            .path = file,
+            .memory_type = tier.memoryType(),
+            .globs = globs,
+        });
         const text = if (is_rule) stripRuleFrontmatter(raw) else raw;
         const dir = path.dirname(file) orelse "/";
         const root = try gitRootBefore(l.arena, l.io, dir, l.user_root) orelse dir;
         const expanded = try l.expandImports(text, .{
             .file = file,
+            .tier = tier,
             // The user's own file may import from anywhere.
             .root = if (tier == .user) null else root,
             .stack = &.{file},
@@ -1127,6 +1159,7 @@ const Loader = struct {
 
     const From = struct {
         file: []const u8,
+        tier: Tier = .project,
         /// Imports must stay below this directory.
         root: ?[]const u8,
         /// The files being expanded, outermost first.
@@ -1175,9 +1208,17 @@ const Loader = struct {
                 continue;
             };
             const real_imp = Io.Dir.cwd().realPathFileAlloc(l.io, full, a) catch full;
-            try l.seen.put(a, real_imp, {});
+            const slot = try l.seen.getOrPut(a, real_imp);
+            if (!slot.found_existing) {
+                try l.loaded_files.append(a, .{
+                    .path = full,
+                    .memory_type = from.tier.memoryType(),
+                    .parent_file_path = from.file,
+                });
+            }
             const inner = try l.expandImports(imported, .{
                 .file = full,
+                .tier = from.tier,
                 .root = from.root,
                 .stack = try std.mem.concat(a, []const u8, &.{ from.stack, &.{full} }),
             });
@@ -1194,6 +1235,31 @@ pub const ImportFilter = struct {
     allow: *const fn (*const anyopaque, Allocator, []const u8) Allocator.Error!bool,
 };
 
+pub const ImportEdge = struct {
+    path: []const u8,
+    parent: []const u8,
+};
+
+/// Discovers transitive `@path` import targets referenced by `text` in `file`,
+/// matching `Loader.expandImports` (code-span skipping, depth 5, cycle guard,
+/// and `project_root` boundary). Each edge records the immediate importing file.
+pub fn collectImportEdges(
+    a: Allocator,
+    io: Io,
+    file: []const u8,
+    text: []const u8,
+    project_root: ?[]const u8,
+    filter: ?ImportFilter,
+) Allocator.Error![]const ImportEdge {
+    var out: std.ArrayList(ImportEdge) = .empty;
+    try walkImports(a, io, text, .{
+        .file = file,
+        .root = project_root,
+        .stack = &.{file},
+    }, filter, &out);
+    return out.items;
+}
+
 /// Discovers transitive `@path` import targets referenced by `text` in `file`,
 /// matching `Loader.expandImports` (code-span skipping, depth 5, cycle guard,
 /// and `project_root` boundary). Returned paths are in DFS encounter order.
@@ -1205,13 +1271,10 @@ pub fn collectImportPaths(
     project_root: ?[]const u8,
     filter: ?ImportFilter,
 ) Allocator.Error![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    try walkImports(a, io, text, .{
-        .file = file,
-        .root = project_root,
-        .stack = &.{file},
-    }, filter, &out);
-    return out.items;
+    const edges = try collectImportEdges(a, io, file, text, project_root, filter);
+    const paths = try a.alloc([]const u8, edges.len);
+    for (edges, 0..) |e, i| paths[i] = e.path;
+    return paths;
 }
 
 fn walkImports(
@@ -1220,7 +1283,7 @@ fn walkImports(
     text: []const u8,
     from: Loader.From,
     filter: ?ImportFilter,
-    out: *std.ArrayList([]const u8),
+    out: *std.ArrayList(ImportEdge),
 ) Allocator.Error!void {
     if (from.stack.len > max_import_depth) return;
     const code = try codeRegions(a, text);
@@ -1252,7 +1315,7 @@ fn walkImports(
             else => continue,
         };
         if (!std.unicode.utf8ValidateSlice(imported)) continue;
-        try out.append(a, full);
+        try out.append(a, .{ .path = full, .parent = from.file });
         try walkImports(a, io, imported, .{
             .file = full,
             .root = from.root,
@@ -2176,4 +2239,49 @@ test "instructions: projectMessages hoists post-compact language reminders befor
     try std.testing.expectEqual(@as(usize, 3), out2.len);
     try std.testing.expectEqualStrings(try language_mod.render(a, "Chinese", false), out2[1].text.text);
     try std.testing.expectEqualStrings(sum_b, out2[2].text.text);
+}
+
+test "instructions: collectDetailed records loaded_files metadata and @import parents" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+
+    try f.write("home/.qoder/AGENTS.md", "USER_DOC\n");
+    try f.write("repo/.git/HEAD", "");
+    try f.write("repo/AGENTS.md", "PROJ_DOC\n@./extra.md\n");
+    try f.write("repo/extra.md", "EXTRA_DOC\n");
+    try f.write("repo/AGENTS.local.md", "LOCAL_DOC\n");
+
+    const user_root = try path.join(a, &.{ f.root, "home/.qoder" });
+    const repo = try path.join(a, &.{ f.root, "repo" });
+    const res = try collectDetailed(a, std.testing.io, .{
+        .user_root = user_root,
+        .cwd = repo,
+        .warnings = &f.warnings,
+    });
+    try std.testing.expectEqual(@as(usize, 4), res.loaded_files.len);
+    var saw_user = false;
+    var saw_proj = false;
+    var saw_import = false;
+    var saw_local = false;
+    for (res.loaded_files) |lf| {
+        if (std.mem.endsWith(u8, lf.path, "home/.qoder/AGENTS.md")) {
+            try std.testing.expectEqualStrings("User", lf.memory_type);
+            try std.testing.expect(lf.parent_file_path == null);
+            saw_user = true;
+        } else if (std.mem.endsWith(u8, lf.path, "repo/AGENTS.md")) {
+            try std.testing.expectEqualStrings("Project", lf.memory_type);
+            try std.testing.expect(lf.parent_file_path == null);
+            saw_proj = true;
+        } else if (std.mem.endsWith(u8, lf.path, "repo/extra.md")) {
+            try std.testing.expectEqualStrings("Project", lf.memory_type);
+            try std.testing.expect(std.mem.endsWith(u8, lf.parent_file_path.?, "repo/AGENTS.md"));
+            saw_import = true;
+        } else if (std.mem.endsWith(u8, lf.path, "repo/AGENTS.local.md")) {
+            try std.testing.expectEqualStrings("Local", lf.memory_type);
+            try std.testing.expect(lf.parent_file_path == null);
+            saw_local = true;
+        }
+    }
+    try std.testing.expect(saw_user and saw_proj and saw_import and saw_local);
 }

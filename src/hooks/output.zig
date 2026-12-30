@@ -42,6 +42,8 @@ pub const Effect = struct {
     clear_context: bool = false,
     worktree_path: []const u8 = "",
     worktree_remove_status: ?c.WorktreeRemoveStatus = null,
+    /// Explicit `hookSpecificOutput.retry` from a PermissionDenied hook.
+    permission_denied_retry: ?bool = null,
     failed: bool = false,
     failure_message: []const u8 = "",
 };
@@ -216,8 +218,35 @@ fn readSpecific(x: *Issues, out: *Effect, event: c.HookEvent, v: json.Value) All
             _ = try x.string(v, at, "sessionTitle");
         },
         .PreModelSwitch => {
-            _ = try x.option(v, at, "permissionDecision", &.{ "allow", "deny", "ask", "defer" });
-            _ = try x.string(v, at, "permissionDecisionReason");
+            const d = try x.option(v, at, "permissionDecision", &.{ "allow", "deny", "ask", "defer" });
+            const reason = try x.string(v, at, "permissionDecisionReason");
+            if (same) {
+                const model_veto = if (d) |s|
+                    std.mem.eql(u8, s, "deny") or (std.mem.eql(u8, s, "ask") and o.decision != .deny)
+                else
+                    false;
+                if (model_veto) {
+                    o.decision = decision(d.?);
+                    if (reason.len > 0) {
+                        if (out.display_reason.len == 0) out.display_reason = reason;
+                        if (o.reason.len == 0) o.reason = reason;
+                    }
+                }
+            }
+        },
+        .PermissionDenied => {
+            const retry = try x.boolean(v, at, "retry");
+            if (same) out.permission_denied_retry = retry;
+        },
+        .CwdChanged, .FileChanged => {
+            if (try x.field(v, at, "watchPaths", .array)) |arr| {
+                for (arr.array.items, 0..) |item, idx| {
+                    if (item != .string) {
+                        const p = try std.fmt.allocPrint(x.a, "{s}watchPaths.{d}", .{ at, idx });
+                        try x.add(p, "Invalid input: expected string, received {s}", .{typeName(item)});
+                    }
+                }
+            }
         },
         .WorktreeCreate => {
             const wp = try x.string(v, at, "worktreePath");
@@ -450,6 +479,31 @@ test "hooks output: effects" {
     try testing.expectEqualStrings("finish up", sub_ctx.context);
     const init_msg = try of(a, .SessionStart, "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"initialUserMessage\":\"boot prompt\"}}");
     try testing.expectEqualStrings("boot prompt", init_msg.initial_user_message);
+
+    // PermissionDenied retry parsing (same event only).
+    const pd_yes = try of(a, .PermissionDenied, "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionDenied\",\"retry\":true}}");
+    try testing.expectEqual(@as(?bool, true), pd_yes.permission_denied_retry);
+    const pd_other = try of(a, .PreToolUse, "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionDenied\",\"retry\":true}}");
+    try testing.expectEqual(@as(?bool, null), pd_other.permission_denied_retry);
+
+    // PreModelSwitch permissionDecision veto semantics (deny/ask veto; ask does not downgrade top-level deny; allow does not override deny).
+    const pms_deny = try of(a, .PreModelSwitch, "{\"decision\":\"allow\",\"reason\":\"top\",\"hookSpecificOutput\":{\"hookEventName\":\"PreModelSwitch\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"policy deny\"}}");
+    try testing.expectEqual(.deny, pms_deny.outcome.decision);
+    try testing.expectEqualStrings("policy deny", pms_deny.display_reason);
+    const pms_ask = try of(a, .PreModelSwitch, "{\"hookSpecificOutput\":{\"hookEventName\":\"PreModelSwitch\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"confirm switch\"}}");
+    try testing.expectEqual(.ask, pms_ask.outcome.decision);
+    try testing.expectEqualStrings("confirm switch", pms_ask.display_reason);
+    try testing.expectEqualStrings("confirm switch", pms_ask.outcome.reason);
+    const pms_nodown = try of(a, .PreModelSwitch, "{\"decision\":\"deny\",\"reason\":\"hard deny\",\"hookSpecificOutput\":{\"hookEventName\":\"PreModelSwitch\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"soft ask\"}}");
+    try testing.expectEqual(.deny, pms_nodown.outcome.decision);
+    try testing.expectEqualStrings("", pms_nodown.display_reason);
+    const pms_allow_no_override = try of(a, .PreModelSwitch, "{\"decision\":\"deny\",\"hookSpecificOutput\":{\"hookEventName\":\"PreModelSwitch\",\"permissionDecision\":\"allow\"}}");
+    try testing.expectEqual(.deny, pms_allow_no_override.outcome.decision);
+
+    // CwdChanged watchPaths validation.
+    const cwd_ok = try of(a, .CwdChanged, "{\"hookSpecificOutput\":{\"hookEventName\":\"CwdChanged\",\"watchPaths\":[\".env\"],\"additionalContext\":\"ctx\"}}");
+    try testing.expectEqualStrings("ctx", cwd_ok.context);
+    try testing.expect((try check(a, .CwdChanged, json.parseOrNull(a, "{\"hookSpecificOutput\":{\"hookEventName\":\"CwdChanged\",\"watchPaths\":[123]}}").?, .{})) == .bad);
 
     // escapeReminderContent escapes closing tag case-insensitively while preserving case.
     try testing.expectEqualStrings("a &lt;/SYSTEM-REMINDER> b", try escapeReminderContent(a, "a </SYSTEM-REMINDER> b"));

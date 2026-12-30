@@ -37,6 +37,7 @@ request; anything not listed here is a failure.
 | `hooks_command-compact` | As `manual-compact` | |
 | `hooks_http-prompt` | The request of a prompt hook has a `session-id` of its own and other words | It is a request beside the conversation |
 | `hooks_http-refused` | Wording of a refused connection | As `conn-refused` |
+| `hooks_instructions-loaded-rules` | `stdout` and `request`: conditional `.qoder/rules/*.md` files report `load_reason: "path_glob_match"` and `globs` | Matches QC's `InstructionsLoaded` contract; QC's `memoryDiscovery.ts` strips YAML frontmatter from rule files before `memoryContextManager.ts` runs `resolveLoadReason`, causing QC to emit `"nested_traversal"` without `globs` |
 | `hooks_agent-pretool`, `hooks_agent-prompt-blocked` | `request` (`shared_tools` on the hook-agent request omits `CreateGoal`, `CronCreate`, `CronDelete`, `EnterWorktree`, `ExitWorktree`, `GetGoal`, `ScheduleWakeup`, `SendMessage`, `Skill`, `TaskUpdate`, `UpdateGoal`, and `Workflow`) | Hook verification subagents reuse `subagent.zig`'s `tool_names.never` exclusion set and also exclude session-mutating/spawning tools (`CronCreate`, `CronDelete`, `EnterWorktree`, `ExitWorktree`, `SendMessage`, `Skill`, `TaskUpdate`) so a verifier cannot mutate session state or spawn subagents/workflows |
 | `mcp_stdio-broken` | The tools of a server that died are removed, and the error says how it ended | QC keeps offering them |
 | `mcp_prompt`, `mcp_prompt-args` | Prompt text is sent unquoted | QC wraps `prompts/get` text with `JSON.stringify` |
@@ -199,6 +200,9 @@ request; anything not listed here is a failure.
 | At most 4 MiB of output per hook | Memory |
 | The number of hooks and servers that project settings start is on stderr | They run without a question |
 | `FileChanged` hooks fire on `Write`, `Edit`, and `NotebookEdit` (with basename matching and `QODER_ENV_FILE`), without an external filesystem watcher (`chokidar` or dynamic `watchPaths`) | Matches `zoder`'s no-watcher design; external modifications from `Bash` or other processes do not trigger `FileChanged` hooks |
+| `CwdChanged` hooks fire on `Bash` cwd transitions (including missing-directory recovery and out-of-workspace reset) and committed `EnterWorktree`/`ExitWorktree` transitions (clearing prior `CwdChanged`/`FileChanged` `QODER_ENV_FILE` exports and applying new ones), without consuming `hookSpecificOutput.watchPaths` | Matches `zoder`'s no-watcher design; `watchPaths` is still schema-validated, while dynamic `chokidar` watch paths are omitted |
+| `InstructionsLoaded` for conditional `.qoder/rules/*.md` files reports `load_reason: "path_glob_match"` and their normalized `globs` | Matches QC's `InstructionsLoaded` contract; QC strips rule frontmatter before calling `resolveLoadReason`, so QC falls back to `"nested_traversal"` without `globs` |
+| `PermissionDenied`, `ImagePrepare`, `Setup`, `ConfigChange`, `TeammateIdle`, `Elicitation`, and `ElicitationResult` hooks are validated when configured (`PermissionDenied` also parses `hookSpecificOutput.retry`), but are not fired at runtime (`--debug` and SDK `initialize` warn when configured) | Their underlying surfaces are not implemented in headless `zoder`: `--permission-mode auto` classifier (`PermissionDenied`), image-prepare plugin pipeline (`ImagePrepare`), interactive setup command (`Setup`), live config/file watcher (`ConfigChange`), Agent Teams (`TeammateIdle`), and MCP Elicitation (`Elicitation`/`ElicitationResult`) |
 
 ## MCP servers
 

@@ -117,6 +117,8 @@ pub const ControlSession = struct {
     pending_goal_kickoff: bool = false,
     /// Agents of the host that cannot be used.
     agents_failed: []const agent_registry.Failure = &.{},
+    /// Monotonic generation for in-flight `set_model` hook transitions.
+    model_switch_gen: u64 = 0,
 
     const Request = struct {
         arena: std.heap.ArenaAllocator,
@@ -700,17 +702,7 @@ pub const ControlSession = struct {
             .get_goal => try s.handleGetGoal(a, id),
             .resume_goal => try s.handleResumeGoal(a, id),
             .clear_goal => try s.handleClearGoal(a, id),
-            .set_model => {
-                const key = util.trimSpace(json.str(body, "model"));
-                if (s.o.headless_stream) {
-                    if (key.len > 0 and !s.setModel(key)) return k.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
-                    k.reply(id, try json.object(a, .{ .model = s.session.o.model_display }));
-                } else {
-                    if (key.len == 0) return k.fail(id, "missing model", null);
-                    if (!s.setModel(key)) return k.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
-                    k.reply(id, null);
-                }
-            },
+            .set_model => try s.handleSetModel(a, id, body),
             .set_permission_mode => {
                 const raw = util.trimSpace(json.str(body, "mode"));
                 if (raw.len == 0) return k.fail(id, "missing mode", null);
@@ -918,14 +910,151 @@ pub const ControlSession = struct {
         s.control.reply(id, try json.object(a, .{ .cleared = cleared }));
     }
 
-    /// The running request keeps its model; the next one uses the new one.
-    fn setModel(s: *ControlSession, key: []const u8) bool {
-        const ref = s.o.catalog.find(key) orelse return false;
+    fn replySetModel(s: *ControlSession, a: Allocator, id: []const u8) Allocator.Error!void {
+        if (s.o.headless_stream) {
+            s.control.reply(id, try json.object(a, .{ .model = s.session.o.model_display }));
+        } else {
+            s.control.reply(id, null);
+        }
+    }
+
+    fn applyModelRef(s: *ControlSession, ref: providers.Ref) void {
         s.session.scope.model_key = ref.model.key;
         s.session.o.model_display = ref.model.display_name;
         s.session.o.model_wire = ref.model.id;
         s.updateBudget() catch {}; // the list of skills is only longer or shorter then
         if (s.session.noted) s.session.recordRuntimeConfig() catch {};
+    }
+
+    /// Handles `set_model` with QC's `PreModelSwitch` (veto on deny/ask/stop) and
+    /// `PostModelSwitch` (notification + context injection) hook lifecycle.
+    fn handleSetModel(s: *ControlSession, a: Allocator, id: []const u8, body: json.Value) Allocator.Error!void {
+        const key = util.trimSpace(json.str(body, "model"));
+        if (key.len == 0) {
+            if (s.o.headless_stream) return s.replySetModel(a, id);
+            return s.control.fail(id, "missing model", null);
+        }
+        const ref = s.o.catalog.find(key) orelse return s.control.fail(id, try std.fmt.allocPrint(a, "Unknown model: {s}", .{key}), null);
+        // Supersede any in-flight PreModelSwitch even when selecting the current model.
+        s.model_switch_gen += 1;
+        // Same-model requests do not fire Pre/PostModelSwitch hooks (matching QC modelSwitch.ts).
+        if (std.mem.eql(u8, ref.model.key, s.session.scope.model_key)) {
+            s.applyModelRef(ref);
+            return s.replySetModel(a, id);
+        }
+        const has_pre = s.o.hooks.enabled and s.o.hooks.hasEvent(.PreModelSwitch);
+        const has_post = s.o.hooks.enabled and s.o.hooks.hasEvent(.PostModelSwitch);
+        if (!has_pre and !has_post) {
+            s.applyModelRef(ref);
+            return s.replySetModel(a, id);
+        }
+
+        const from_display = if (s.session.o.model_display.len > 0)
+            s.session.o.model_display
+        else if (s.o.catalog.find(s.session.scope.model_key)) |cur|
+            cur.model.display_name
+        else
+            s.session.scope.model_key;
+        const to_display = if (ref.model.display_name.len > 0) ref.model.display_name else ref.model.key;
+
+        const Switch = struct {
+            s: *ControlSession,
+            arena: std.heap.ArenaAllocator,
+            id: []const u8,
+            ref: providers.Ref,
+            from_model: []const u8,
+            to_model: []const u8,
+            gen: u64,
+            has_post: bool,
+
+            fn destroy(sw: *@This()) void {
+                const gpa = sw.s.rt.gpa;
+                sw.arena.deinit();
+                gpa.destroy(sw);
+            }
+
+            fn finishOk(sw: *@This()) void {
+                if (sw.s.phase != .closing) {
+                    var scratch: std.heap.ArenaAllocator = .init(sw.s.rt.gpa);
+                    defer scratch.deinit();
+                    sw.s.replySetModel(scratch.allocator(), sw.id) catch sw.s.control.fail(sw.id, "Out of memory", null);
+                }
+                sw.destroy();
+            }
+
+            fn firePost(sw: *@This()) void {
+                if (!sw.has_post) return sw.finishOk();
+                const payload = json.object(sw.arena.allocator(), .{
+                    .from_model = sw.from_model,
+                    .to_model = sw.to_model,
+                }) catch return sw.finishOk();
+                const h = sw.s.o.hooks.hooks();
+                h.fire(h.ptr, sw.s.session.scope, .PostModelSwitch, payload, .{ .ctx = sw, .func = afterPost });
+            }
+
+            fn afterPre(ctx: ?*anyopaque, _: *c.Runtime, o: *const c.HookOutcome) void {
+                const sw: *@This() = @ptrCast(@alignCast(ctx.?));
+                if (sw.s.phase == .closing or sw.s.model_switch_gen != sw.gen) {
+                    if (sw.s.phase != .closing) sw.s.control.fail(sw.id, "Session target changed; model update cancelled.", null);
+                    return sw.destroy();
+                }
+                if (o.stop or o.decision == .deny or o.decision == .ask) {
+                    const reason = if (o.display_reason.len > 0)
+                        o.display_reason
+                    else if (o.stop_reason.len > 0)
+                        o.stop_reason
+                    else if (o.reason.len > 0)
+                        o.reason
+                    else
+                        "Model switch blocked by PreModelSwitch hook.";
+                    sw.s.control.fail(sw.id, reason, "MODEL_SWITCH_BLOCKED_BY_HOOK");
+                    return sw.destroy();
+                }
+                sw.s.applyModelRef(sw.ref);
+                sw.firePost();
+            }
+
+            fn afterPost(ctx: ?*anyopaque, _: *c.Runtime, _: *const c.HookOutcome) void {
+                const sw: *@This() = @ptrCast(@alignCast(ctx.?));
+                sw.finishOk();
+            }
+        };
+
+        const sw = try s.rt.gpa.create(Switch);
+        errdefer s.rt.gpa.destroy(sw);
+        sw.* = .{
+            .s = s,
+            .arena = .init(s.rt.gpa),
+            .id = "",
+            .ref = ref,
+            .from_model = "",
+            .to_model = "",
+            .gen = s.model_switch_gen,
+            .has_post = has_post,
+        };
+        errdefer sw.arena.deinit();
+        const sa = sw.arena.allocator();
+        sw.id = try sa.dupe(u8, id);
+        sw.from_model = try sa.dupe(u8, from_display);
+        sw.to_model = try sa.dupe(u8, to_display);
+
+        if (has_pre) {
+            const payload = try json.object(sa, .{
+                .from_model = sw.from_model,
+                .to_model = sw.to_model,
+            });
+            const h = s.o.hooks.hooks();
+            h.fire(h.ptr, s.session.scope, .PreModelSwitch, payload, .{ .ctx = sw, .func = Switch.afterPre });
+        } else {
+            s.applyModelRef(ref);
+            sw.firePost();
+        }
+    }
+
+    /// The running request keeps its model; the next one uses the new one.
+    fn setModel(s: *ControlSession, key: []const u8) bool {
+        const ref = s.o.catalog.find(key) orelse return false;
+        s.applyModelRef(ref);
         return true;
     }
 

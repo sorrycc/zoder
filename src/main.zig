@@ -1099,6 +1099,7 @@ const App = struct {
         host.touched = .{ .ctx = &session, .func = q.headless.Session.touched };
         host.read_ok = .{ .ctx = &session, .func = q.headless.Session.onRead };
         host.file_changed = .{ .ctx = &hooks, .func = fireFileChanged };
+        bash.on_cwd_changed = .{ .ctx = &hooks, .func = fireCwdChanged };
         try session.jit_rules.restoreFromEntries(loaded.entries);
         // Only then can another Turn follow.
         if (lines) hooks.rewake = .{ .ptr = &session, .func = q.headless.Session.rewake };
@@ -1486,6 +1487,11 @@ const App = struct {
 fn fireFileChanged(ctx: *anyopaque, scope: *q.contracts.Scope, path: []const u8, event: []const u8) void {
     const h: *q.HookEngine = @ptrCast(@alignCast(ctx));
     h.fireFileChanged(scope, path, event);
+}
+
+fn fireCwdChanged(ctx: *anyopaque, scope: *q.contracts.Scope, old_cwd: []const u8, new_cwd: []const u8) void {
+    const h: *q.HookEngine = @ptrCast(@alignCast(ctx));
+    h.fireCwdChanged(scope, old_cwd, new_cwd);
 }
 
 const AllowedHttpHookUrls = struct {

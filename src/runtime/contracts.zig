@@ -825,7 +825,7 @@ pub const HookEvent = enum {
     /// Whether anything in this program raises the event yet.
     pub fn fired(e: HookEvent) bool {
         return switch (e) {
-            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted, .WorktreeCreate, .WorktreeRemove, .FileChanged => true,
+            .SessionStart, .SessionEnd, .UserPromptSubmit, .PreToolUse, .PermissionRequest, .PostToolUse, .PostToolUseFailure, .Stop, .StopFailure, .PreCompact, .PostCompact, .Notification, .SubagentStart, .SubagentStop, .TaskCreated, .TaskCompleted, .WorktreeCreate, .WorktreeRemove, .FileChanged, .QueryEnd, .InstructionsLoaded, .CwdChanged, .PreModelSwitch, .PostModelSwitch => true,
             else => false,
         };
     }
@@ -867,6 +867,8 @@ pub const HookOutcome = struct {
     hook_errors: []const u8 = "",
     /// PermissionRequest only.
     permission: PermissionVerdict = .{},
+    /// PermissionDenied only: `hookSpecificOutput.retry`.
+    retry: bool = false,
     /// Ready to append as system reminders, in order.
     reminders: []const []const u8 = &.{},
 
@@ -1057,6 +1059,8 @@ pub const TurnResult = struct {
     agent_usage: UsageByModel = .{},
     /// Of the last request that answered; "" when none did.
     last_request_id: []const u8 = "",
+    /// Key of the last model selected during the turn; "" if no selection succeeded.
+    last_model_key: []const u8 = "",
     context_usage_ratio: ?f64 = null,
     /// What was running when the user canceled; null after partial output.
     aborted_while: ?enum { streaming, tools } = null,
