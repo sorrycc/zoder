@@ -93,11 +93,30 @@ unsupported, but still runs.
 
 [`release.yml`](../.github/workflows/release.yml) then checks that the tag is
 the version in `build.zig.zon`, runs the unit tests on macOS and Linux, builds
-the four archives and `SHA256SUMS`, and creates the GitHub release with
-generated notes.
+the four binaries, signs and notarizes the two macOS binaries with
+[`scripts/sign-macos.sh`](../scripts/sign-macos.sh), packs the four archives
+and `SHA256SUMS`, and creates the GitHub release with generated notes.
 
-If a job fails, there is no release. Run the failed jobs again if the cause was
-temporary. Otherwise fix it on `main`, delete the tag
+The `package` job requires five repository secrets and fails rather than
+publishing unsigned macOS binaries if any is missing:
+
+| Secret | Purpose |
+|---|---|
+| `MACOS_CERTIFICATE` | Base64-encoded `.p12` with the Developer ID Application certificate and private key |
+| `MACOS_CERTIFICATE_PASSWORD` | Password for the `.p12` file |
+| `APPLE_ID` | Apple ID used for notarization |
+| `APPLE_TEAM_ID` | Apple Developer Team ID |
+| `APPLE_APP_PASSWORD` | App-specific password for `notarytool` |
+
+The current Developer ID Application certificate expires on `2031-01-17`.
+Before expiry, export the renewed `.p12` and update `MACOS_CERTIFICATE` (and
+`MACOS_CERTIFICATE_PASSWORD` if changed).
+
+If a job fails, there is no release. When notarization does not return
+`Accepted`, `scripts/sign-macos.sh` prints the `notarytool log` output before
+exiting. Run the failed jobs again if the cause was a temporary Apple service
+outage or timeout. If the log points to a signing, credential, or workflow
+error, fix it on `main` (or update the affected secret), delete the tag
 (`git push origin :vX.Y.Z && git tag -d vX.Y.Z`) and tag the new commit. Do not
 move the tag of a published release; make a new version.
 

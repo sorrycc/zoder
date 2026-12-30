@@ -51,28 +51,87 @@ jobs:
   package:
     needs: [check, test]
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-zig
-      - name: Build and pack
+      - name: Build
         run: |
-          mkdir dist
           while read -r name target; do
             dir="$RUNNER_TEMP/zoder-$name"
             zig build -Doptimize=small -Dtarget="$target" --prefix "$dir"
-            cp LICENSE THIRD_PARTY_NOTICES.md "$dir/bin/"
-            # Without these options, the tar of macOS adds ._ files and extended attributes.
-            COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 -czf "dist/zoder-$name.tar.gz" \
-              -C "$dir/bin" zoder LICENSE THIRD_PARTY_NOTICES.md
           done <<'EOF'
           darwin-arm64 aarch64-macos
           darwin-x64 x86_64-macos
           linux-arm64 aarch64-linux-musl
           linux-x64 x86_64-linux-musl
           EOF
+      - name: Import the certificate and the notary credentials
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          for var in MACOS_CERTIFICATE MACOS_CERTIFICATE_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::missing required secret $var"
+              exit 1
+            fi
+          done
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          cert_file="$RUNNER_TEMP/certificate.p12"
+          ca_file="$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          trap 'rm -f "$cert_file" "$ca_file"' EXIT
+          password="$(openssl rand -base64 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          (
+            umask 077
+            printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$cert_file"
+          )
+          security import "$cert_file" -k "$keychain" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$cert_file"
+          if curl -fsSL -o "$ca_file" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer; then
+            security import "$ca_file" -k "$keychain" || true
+            rm -f "$ca_file"
+          else
+            echo "::warning::could not download DeveloperIDG2CA.cer; relying on existing keychains"
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain
+          xcrun notarytool store-credentials notary --keychain "$keychain" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+          if [ -z "$identity" ]; then
+            echo "::error::no Developer ID Application identity in MACOS_CERTIFICATE"
+            exit 1
+          fi
+          {
+            echo "SIGN_IDENTITY=$identity"
+            echo "SIGN_KEYCHAIN=$keychain"
+            echo "NOTARY_PROFILE=notary"
+          } >> "$GITHUB_ENV"
+      - name: Sign and notarize macOS binaries
+        run: |
+          scripts/sign-macos.sh \
+            "$RUNNER_TEMP/zoder-darwin-arm64/bin/zoder" \
+            "$RUNNER_TEMP/zoder-darwin-x64/bin/zoder"
+      - name: Pack and write SHA256SUMS
+        run: |
+          mkdir dist
+          for name in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            dir="$RUNNER_TEMP/zoder-$name"
+            cp LICENSE THIRD_PARTY_NOTICES.md "$dir/bin/"
+            # Without these options, the tar of macOS adds ._ files and extended attributes.
+            COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 -czf "dist/zoder-$name.tar.gz" \
+              -C "$dir/bin" zoder LICENSE THIRD_PARTY_NOTICES.md
+          done
           cd dist
           shasum -a 256 zoder-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
@@ -81,6 +140,9 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+      - name: Remove the keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
   release:
     needs: package

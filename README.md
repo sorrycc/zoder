@@ -31,7 +31,9 @@ This downloads the latest [release](https://github.com/sorrycc/zoder/releases), 
 curl -fsSL https://raw.githubusercontent.com/sorrycc/zoder/main/install.sh | sh -s -- --version X.Y.Z --dir ~/bin
 ```
 
-You can also download an archive from the releases page and unpack it yourself. The macOS programs are not notarized, so Gatekeeper blocks one that a browser downloaded. Check the archive against `SHA256SUMS`, unpack it, then allow the program:
+You can also download an archive from the releases page, check it against `SHA256SUMS`, and unpack it yourself. macOS releases after v0.1.0 are signed and notarized; because a single binary cannot carry a stapled ticket, the first run may need network access for Gatekeeper to check notarization online.
+
+For v0.1.0 only (which was not notarized), allow a browser-downloaded binary before running it:
 
 ```sh
 xattr -d com.apple.quarantine zoder
