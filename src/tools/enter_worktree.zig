@@ -202,7 +202,7 @@ fn run(ptr: *anyopaque, call: *c.ToolCall, cont: c.ToolCont) void {
             const text = std.fmt.allocPrint(a, "Invalid worktree name: {s}", .{why}) catch why;
             return finishNow(ws.rt, cont, model_errors.rawFailure(a, text, text, true));
         }
-        break :blk .{ .create = slug };
+        break :blk .{ .create = .{ .slug = slug } };
     };
 
     const p = ws.gpa.create(Pending) catch return finishNow(ws.rt, cont, Host.failure(a, "Out of memory", true));

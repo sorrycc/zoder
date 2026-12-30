@@ -917,7 +917,7 @@ pub const Entry = struct {
     pub const Meta = struct {
         synthetic: bool = false,
         forked: bool = false,
-        kind: enum { message, compact_boundary, compact_summary } = .message,
+        kind: enum { message, compact_boundary, compact_summary, link_anchor } = .message,
         /// `tool_use_result` of each block; empty when there is none.
         structured: []const ?json.Value = &.{},
         /// Of a compact boundary.

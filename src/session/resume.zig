@@ -74,6 +74,22 @@ pub const Loaded = struct {
     worktree_pending_exit_state: ?WorktreeState = null,
     /// For whoever adds to the file.
     names: []const transcript.Name = &.{},
+    /// Retained transcript leaf UUID when `--resume-session-at` truncated the chain.
+    retained_leaf: ?c.Uuid = null,
+};
+
+pub const ParseOptions = struct {
+    /// Truncate the historical lineage through this raw entry UUID/id (inclusive).
+    resume_session_at: ?[]const u8 = null,
+    /// Guard UUID ensuring the discarded suffix drops only the declared turn.
+    resume_drops_turn: ?[]const u8 = null,
+    fork: bool = false,
+    session_id: ?[]const u8 = null,
+};
+
+pub const ParseOutcome = union(enum) {
+    ok: Loaded,
+    fail: []const u8,
 };
 
 pub const LoadError = error{ OutOfMemory, NotFound, TooLarge };
@@ -87,7 +103,23 @@ pub fn load(a: Allocator, io: Io, path: []const u8) LoadError!Loaded {
     return parse(a, text);
 }
 
+pub fn loadWithOptions(a: Allocator, io: Io, path: []const u8, o: ParseOptions) LoadError!ParseOutcome {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_file_bytes)) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.TooLarge,
+        else => error.NotFound,
+    };
+    return parseWithOptions(a, text, o);
+}
+
 pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
+    return switch (try parseWithOptions(a, text, .{})) {
+        .ok => |loaded| loaded,
+        .fail => unreachable, // without resume_session_at/resume_drops_turn, parse never fails
+    };
+}
+
+pub fn parseWithOptions(a: Allocator, text: []const u8, o: ParseOptions) Allocator.Error!ParseOutcome {
     var out: Loaded = .{};
     var records: std.ArrayList(transcript.Record) = .empty;
     var by_uuid: std.AutoHashMapUnmanaged(c.Uuid, usize) = .empty;
@@ -170,8 +202,12 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         if (!std.mem.eql(u8, id, &r.uuid)) try names.append(a, .{ .uuid = r.uuid, .text = id });
     }
     out.names = names.items;
-    if (records.items.len == 0 or cleared == records.items.len) return out;
-    try relink(a, records.items, &by_uuid);
+    if (records.items.len == 0 or cleared == records.items.len) {
+        if (o.resume_session_at) |target| return .{ .fail = try missingResumePointError(a, target, o) };
+        return .{ .ok = out };
+    }
+    const historical = o.resume_session_at != null;
+    try relink(a, records.items, &by_uuid, historical);
 
     var tip = leaf orelse records.items[records.items.len - 1].uuid;
     if (leaf != null) for (records.items[after_leaf..]) |r| if (r.parent) |p| if (std.mem.eql(u8, &p, &tip)) {
@@ -191,16 +227,63 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
             out.broken_chain = true;
             break;
         }
-        try full_chain.append(a, records.items[at]);
-        if (!records.items[at].link) try chain.append(a, records.items[at]);
-        next = records.items[at].parent;
+        const rec = records.items[at];
+        try full_chain.append(a, rec);
+        if (!rec.link) try chain.append(a, rec);
+        next = if (historical and rec.entry.meta.kind == .compact_boundary)
+            rec.logical_parent orelse rec.parent
+        else
+            rec.parent;
     }
     std.mem.reverse(transcript.Record, chain.items);
     std.mem.reverse(transcript.Record, full_chain.items);
+
+    var active_full: []const transcript.Record = full_chain.items;
+    var active_chain: []const transcript.Record = &.{};
+    if (o.resume_session_at) |target_raw| {
+        const full_with_siblings = try withSiblings(a, records.items, full_chain.items, &seen);
+        const target_idx = blk: {
+            var idx = full_with_siblings.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (std.mem.eql(u8, full_with_siblings[idx].raw_uuid, target_raw)) break :blk idx;
+            }
+            break :blk null;
+        } orelse return .{ .fail = try missingResumePointError(a, target_raw, o) };
+
+        const retained_full = full_with_siblings[0 .. target_idx + 1];
+        const discarded_full = full_with_siblings[target_idx + 1 ..];
+        if (o.resume_drops_turn) |declared_turn| {
+            if (try validateResumeDropsTurn(a, discarded_full, declared_turn)) |reason| {
+                return .{ .fail = try std.fmt.allocPrint(a, "Error resuming session: Resume rejected by --resume-drops-turn: {s}", .{reason}) };
+            }
+        }
+        out.retained_leaf = retained_full[retained_full.len - 1].uuid;
+        // Project runtime view from the last compact boundary inside the retained chain.
+        const cb_idx: ?usize = blk: {
+            var idx = retained_full.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (retained_full[idx].entry.meta.kind == .compact_boundary) break :blk idx;
+            }
+            break :blk null;
+        };
+        active_full = if (cb_idx) |idx| blk: {
+            // Post-compaction runtime chain is self-contained from the boundary onward.
+            out.broken_chain = false;
+            break :blk retained_full[idx..];
+        } else retained_full;
+        var retained_non_link: std.ArrayList(transcript.Record) = .empty;
+        for (active_full) |r| if (!r.link) try retained_non_link.append(a, r);
+        active_chain = retained_non_link.items;
+    } else {
+        active_chain = try withSiblings(a, records.items, chain.items, &seen);
+    }
+
     var plan_events: std.ArrayList(PlanEvent) = .empty;
     var ultra_effort_events: std.ArrayList(UltraEffortEvent) = .empty;
     var last_entry_uuid: ?c.Uuid = null;
-    for (full_chain.items) |r| {
+    for (active_full) |r| {
         if (!r.link) {
             last_entry_uuid = r.uuid;
         } else if (!r.forked) {
@@ -228,8 +311,13 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     }
     out.plan_events = plan_events.items;
     out.ultra_effort_events = ultra_effort_events.items;
-    out.entries = try join(a, try withSiblings(a, records.items, chain.items, &seen));
-    if (out.broken_chain and out.entries.len > 0 and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
+    out.entries = try join(a, active_chain);
+    if (historical) {
+        out.entries = try filterUnresolvedToolUses(a, out.entries);
+    }
+    if (out.broken_chain and out.entries.len > 0 and out.entries[0].message.role == .assistant and active_chain.len > 0) {
+        if (active_chain[0].parent) |p| out.entries = try addStart(a, out.entries, p);
+    }
     if (out.model == null) if (extractLastAssistantModel(out.entries)) |found| {
         out.model = found.model;
         out.model_provider = found.provider;
@@ -240,7 +328,144 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         } else false;
         if (!present) out.recovery.strip_images_through = null;
     }
-    return out;
+    return .{ .ok = out };
+}
+
+fn missingResumePointError(a: Allocator, target: []const u8, o: ParseOptions) Allocator.Error![]const u8 {
+    if (o.fork) if (o.session_id) |sid| {
+        return std.fmt.allocPrint(a, "Error resuming session: Resume point \"{s}\" was not found in session \"{s}\".", .{ target, sid });
+    };
+    return std.fmt.allocPrint(a, "Error resuming session: Resume point \"{s}\" was not found.", .{target});
+}
+
+/// Validates that a truncating resume only drops the caller-declared turn,
+/// matching QC `services/resumeSessionAt.ts` (`assertResumeDropsTurn`).
+/// Returns null when valid, or an error reason string when rejected.
+pub fn validateResumeDropsTurn(a: Allocator, entries: []const transcript.Record, declared_turn_id: []const u8) Allocator.Error!?[]const u8 {
+    if (!ids.isUuid(declared_turn_id)) {
+        return try std.fmt.allocPrint(a, "declared turn id is not a UUID: {s}", .{declared_turn_id});
+    }
+    var first_index: usize = 0;
+    while (first_index < entries.len and isSkippableBeforeDeclaredTurn(entries[first_index])) {
+        first_index += 1;
+    }
+    if (first_index == entries.len) return null;
+
+    const first = entries[first_index];
+    if (first.raw_type != .user or !std.mem.eql(u8, first.raw_uuid, declared_turn_id)) {
+        return try std.fmt.allocPrint(a, "range does not start with the declared turn prompt; first discarded {s}", .{try describeRecord(a, first, first_index)});
+    }
+    if (first.is_meta or first.is_compact_summary or first.is_synthetic_user_prompt or first.is_tool_result_carrier) {
+        return try std.fmt.allocPrint(a, "declared turn id names a non-prompt user entry; {s}", .{try describeRecord(a, first, first_index)});
+    }
+    if (!isLocallySourcedUser(first)) {
+        return try std.fmt.allocPrint(a, "declared turn id names an externally-sourced entry; {s}", .{try describeRecord(a, first, first_index)});
+    }
+
+    for (entries[first_index + 1 ..], first_index + 1..) |entry, idx| {
+        switch (entry.raw_type) {
+            .assistant, .progress, .system => continue,
+            .attachment => {
+                if (entry.attachment_type) |at| {
+                    if (std.mem.eql(u8, at, "queued_command")) {
+                        return try std.fmt.allocPrint(a, "range contains absorbed queued content; {s}", .{try describeRecord(a, entry, idx)});
+                    }
+                    if (isFurnitureAttachment(at)) continue;
+                }
+                return try std.fmt.allocPrint(a, "range contains a non-furniture attachment; {s}", .{try describeRecord(a, entry, idx)});
+            },
+            .user => {
+                if (std.mem.eql(u8, entry.raw_uuid, declared_turn_id)) continue;
+                if (entry.is_compact_summary) {
+                    return try std.fmt.allocPrint(a, "range contains a compaction summary; {s}", .{try describeRecord(a, entry, idx)});
+                }
+                if (!isLocallySourcedUser(entry)) {
+                    return try std.fmt.allocPrint(a, "range contains an externally-sourced user entry; {s}", .{try describeRecord(a, entry, idx)});
+                }
+                if (entry.is_synthetic_user_prompt or entry.is_tool_result_carrier or entry.is_meta) continue;
+                return try std.fmt.allocPrint(a, "range contains a user entry not attributable to the declared turn; {s}", .{try describeRecord(a, entry, idx)});
+            },
+            .other => {
+                return try std.fmt.allocPrint(a, "range contains an unrecognized entry; {s}", .{try describeRecord(a, entry, idx)});
+            },
+        }
+    }
+    return null;
+}
+
+fn isFurnitureAttachment(att_type: ?[]const u8) bool {
+    const at = att_type orelse return false;
+    return std.mem.eql(u8, at, "task_reminder") or
+        std.mem.eql(u8, at, "skill_listing") or
+        std.mem.eql(u8, at, "agent_listing_delta") or
+        std.mem.eql(u8, at, "mcp_lazy_tools_delta");
+}
+
+fn isLocallySourcedUser(r: transcript.Record) bool {
+    const kind = r.origin_kind orelse return true;
+    return std.mem.eql(u8, kind, "human") or std.mem.eql(u8, kind, "auto-continuation");
+}
+
+fn isSkippableBeforeDeclaredTurn(r: transcript.Record) bool {
+    return switch (r.raw_type) {
+        .user => isLocallySourcedUser(r) and !r.is_compact_summary and (r.is_synthetic_user_prompt or r.is_tool_result_carrier or r.is_meta),
+        .assistant => r.is_meta,
+        .system, .progress => true,
+        .attachment => isFurnitureAttachment(r.attachment_type),
+        .other => false,
+    };
+}
+
+fn describeRecord(a: Allocator, r: transcript.Record, index: usize) Allocator.Error![]const u8 {
+    if (r.raw_type == .attachment) if (r.attachment_type) |at| {
+        return std.fmt.allocPrint(a, "entry {d} [type=attachment ({s}), uuid={s}]", .{ index, at, r.raw_uuid });
+    };
+    return std.fmt.allocPrint(a, "entry {d} [type={s}, uuid={s}]", .{ index, @tagName(r.raw_type), r.raw_uuid });
+}
+
+/// Drops unresolved `tool_use` blocks (whose matching `tool_result` was cut off
+/// by `--resume-session-at`), removing assistant entries that become empty and
+/// re-linking parent pointers, matching QC `filterUnresolvedToolUses`.
+fn filterUnresolvedToolUses(a: Allocator, entries: []const c.Entry) Allocator.Error![]const c.Entry {
+    var tool_uses: std.StringHashMapUnmanaged(void) = .empty;
+    var tool_results: std.StringHashMapUnmanaged(void) = .empty;
+    for (entries) |e| {
+        if (e.message.role == .assistant) {
+            for (e.message.blocks) |b| if (b == .tool_use) try tool_uses.put(a, b.tool_use.id, {});
+        } else {
+            for (e.message.blocks) |b| if (b == .tool_result) try tool_results.put(a, b.tool_result.tool_use_id, {});
+        }
+    }
+    var unresolved: std.StringHashMapUnmanaged(void) = .empty;
+    var it = tool_uses.keyIterator();
+    while (it.next()) |k| {
+        if (!tool_results.contains(k.*)) try unresolved.put(a, k.*, {});
+    }
+    if (unresolved.count() == 0) return entries;
+
+    var out: std.ArrayList(c.Entry) = .empty;
+    var parent: ?c.Uuid = null;
+    for (entries) |e| {
+        if (e.message.role != .assistant) {
+            var copy = e;
+            copy.parent = parent;
+            parent = copy.uuid;
+            try out.append(a, copy);
+            continue;
+        }
+        var kept: std.ArrayList(types.Block) = .empty;
+        for (e.message.blocks) |b| {
+            if (b == .tool_use and unresolved.contains(b.tool_use.id)) continue;
+            try kept.append(a, b);
+        }
+        if (kept.items.len == 0) continue;
+        var copy = e;
+        copy.message.blocks = kept.items;
+        copy.parent = parent;
+        parent = copy.uuid;
+        try out.append(a, copy);
+    }
+    return out.items;
 }
 
 pub const AssistantModel = struct {
@@ -270,7 +495,7 @@ pub fn extractLastAssistantModel(entries: []const c.Entry) ?AssistantModel {
 
 /// QC does not write again what a compaction keeps word for word. The last
 /// boundary says which messages follow its summary.
-fn relink(a: Allocator, records: []transcript.Record, by_uuid: *const std.AutoHashMapUnmanaged(c.Uuid, usize)) Allocator.Error!void {
+fn relink(a: Allocator, records: []transcript.Record, by_uuid: *const std.AutoHashMapUnmanaged(c.Uuid, usize), historical: bool) Allocator.Error!void {
     var last = records.len;
     while (last > 0) {
         last -= 1;
@@ -301,6 +526,7 @@ fn relink(a: Allocator, records: []transcript.Record, by_uuid: *const std.AutoHa
         }
         try kept.append(a, head);
     }
+    const summarized_parent = records[head].parent;
     // What came after the summary comes after the messages that were kept.
     for (records) |*r| if (r.parent) |p| if (std.mem.eql(u8, &p, &anchor)) {
         r.parent = records[tail].uuid;
@@ -309,6 +535,10 @@ fn relink(a: Allocator, records: []transcript.Record, by_uuid: *const std.AutoHa
     for (kept.items) |at| {
         records[at].parent = parent;
         parent = records[at].uuid;
+    }
+    if (historical) {
+        const points_to_anchor = summarized_parent != null and std.mem.eql(u8, &summarized_parent.?, &anchor);
+        if (!points_to_anchor) records[last].logical_parent = summarized_parent;
     }
 }
 
@@ -1133,4 +1363,103 @@ test "resume: runtime-config restores full fields and falls back to last assista
     const l3 = try parse(a, custom_fallback);
     try std.testing.expectEqualStrings("m2", l3.model.?);
     try std.testing.expectEqualStrings("myprov", l3.model_provider.?);
+}
+
+test "resume: --resume-session-at truncates lineage, crosses compact boundaries, and filters unresolved tools" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const usr1 = "11111111-1111-4111-8111-111111111111";
+    const a1 = "22222222-2222-4222-8222-222222222222";
+    const cb = "33333333-3333-4333-8333-333333333333";
+    const sm = "44444444-4444-4444-8444-444444444444";
+    const usr2 = "55555555-5555-4555-8555-555555555555";
+    const a2 = "66666666-6666-4666-8666-666666666666";
+    const tr = "77777777-7777-4777-8777-777777777777";
+    const a3 = "88888888-8888-4888-8888-888888888888";
+
+    const raw =
+        "{\"type\":\"user\",\"uuid\":\"" ++ usr1 ++ "\",\"parentUuid\":null,\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"" ++ a1 ++ "\",\"parentUuid\":\"" ++ usr1 ++ "\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"reply1\"}]}}\n" ++
+        "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"" ++ cb ++ "\",\"parentUuid\":null,\"logicalParentUuid\":\"" ++ a1 ++ "\",\"content\":\"Conversation compacted\"}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"" ++ sm ++ "\",\"parentUuid\":\"" ++ cb ++ "\",\"isCompactSummary\":true,\"message\":{\"role\":\"user\",\"content\":\"Summary\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"" ++ usr2 ++ "\",\"parentUuid\":\"" ++ sm ++ "\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"" ++ a2 ++ "\",\"parentUuid\":\"" ++ usr2 ++ "\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"calling\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/a\"}}]}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"" ++ tr ++ "\",\"parentUuid\":\"" ++ a2 ++ "\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"" ++ a3 ++ "\",\"parentUuid\":\"" ++ tr ++ "\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n";
+
+    // 1. Cut BEFORE compact_boundary restores pre-compact history!
+    const pre = (try parseWithOptions(a, raw, .{ .resume_session_at = a1 })).ok;
+    try std.testing.expectEqual(@as(usize, 2), pre.entries.len);
+    try std.testing.expectEqualStrings("first", pre.entries[0].message.blocks[0].text.text);
+    try std.testing.expectEqualStrings("reply1", pre.entries[1].message.blocks[0].text.text);
+    try std.testing.expectEqualStrings(a1, &pre.retained_leaf.?);
+
+    // 2. Cut AFTER compact_boundary keeps from compact_boundary onward and filters unresolved tool_use!
+    const mid = (try parseWithOptions(a, raw, .{ .resume_session_at = a2 })).ok;
+    try std.testing.expectEqual(@as(usize, 4), mid.entries.len); // cb, summary, usr2, a2 (with tool_use stripped)
+    try std.testing.expect(mid.entries[0].meta.kind == .compact_boundary);
+    try std.testing.expectEqualStrings("Summary", mid.entries[1].message.blocks[0].text.text);
+    try std.testing.expectEqualStrings("second", mid.entries[2].message.blocks[0].text.text);
+    try std.testing.expectEqual(@as(usize, 1), mid.entries[3].message.blocks.len);
+    try std.testing.expectEqualStrings("calling", mid.entries[3].message.blocks[0].text.text);
+    try std.testing.expectEqualStrings(a2, &mid.retained_leaf.?);
+
+    // 3. Missing resume point fails cleanly (with session id on fork).
+    const miss = (try parseWithOptions(a, raw, .{ .resume_session_at = "nope" })).fail;
+    try std.testing.expectEqualStrings("Error resuming session: Resume point \"nope\" was not found.", miss);
+    const miss_fork = (try parseWithOptions(a, raw, .{ .resume_session_at = "nope", .fork = true, .session_id = "sid-1" })).fail;
+    try std.testing.expectEqualStrings("Error resuming session: Resume point \"nope\" was not found in session \"sid-1\".", miss_fork);
+}
+
+test "resume: --resume-drops-turn validates discarded suffix per QC" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const usr1 = "11111111-1111-4111-8111-111111111111";
+    const a1 = "22222222-2222-4222-8222-222222222222";
+    const usr2 = "33333333-3333-4333-8333-333333333333";
+    const a2 = "44444444-4444-4444-8444-444444444444";
+    const usr3 = "55555555-5555-4555-8555-555555555555";
+    const att = "66666666-6666-4666-8666-666666666666";
+
+    const base =
+        "{\"type\":\"user\",\"uuid\":\"" ++ usr1 ++ "\",\"parentUuid\":null,\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"" ++ a1 ++ "\",\"parentUuid\":\"" ++ usr1 ++ "\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1\"}]}}\n" ++
+        "{\"type\":\"attachment\",\"uuid\":\"" ++ att ++ "\",\"parentUuid\":\"" ++ a1 ++ "\",\"attachment\":{\"type\":\"task_reminder\"}}\n" ++
+        "{\"type\":\"user\",\"uuid\":\"" ++ usr2 ++ "\",\"parentUuid\":\"" ++ att ++ "\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}\n" ++
+        "{\"type\":\"assistant\",\"uuid\":\"" ++ a2 ++ "\",\"parentUuid\":\"" ++ usr2 ++ "\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2\"}]}}\n";
+
+    // Valid: drops only usr2 (+ leading furniture attachment + assistant reply).
+    const ok = (try parseWithOptions(a, base, .{ .resume_session_at = a1, .resume_drops_turn = usr2 })).ok;
+    try std.testing.expectEqual(@as(usize, 2), ok.entries.len);
+
+    // Valid: cutting at leaf (nothing discarded) still succeeds when declared turn is a UUID.
+    const leaf_ok = (try parseWithOptions(a, base, .{ .resume_session_at = a2, .resume_drops_turn = usr2 })).ok;
+    try std.testing.expectEqual(@as(usize, 4), leaf_ok.entries.len);
+
+    // Reject non-UUID declared turn.
+    const bad_uuid = (try parseWithOptions(a, base, .{ .resume_session_at = a1, .resume_drops_turn = "not-a-uuid" })).fail;
+    try std.testing.expect(std.mem.find(u8, bad_uuid, "declared turn id is not a UUID: not-a-uuid") != null);
+
+    // Reject wrong first turn UUID.
+    const wrong_turn = (try parseWithOptions(a, base, .{ .resume_session_at = a1, .resume_drops_turn = usr3 })).fail;
+    try std.testing.expect(std.mem.find(u8, wrong_turn, "range does not start with the declared turn prompt") != null);
+
+    // Reject when a second user turn arrived after usr2.
+    const extra_turn = base ++ "{\"type\":\"user\",\"uuid\":\"" ++ usr3 ++ "\",\"parentUuid\":\"" ++ a2 ++ "\",\"message\":{\"role\":\"user\",\"content\":\"third\"}}\n";
+    const two_turns = (try parseWithOptions(a, extra_turn, .{ .resume_session_at = a1, .resume_drops_turn = usr2 })).fail;
+    try std.testing.expect(std.mem.find(u8, two_turns, "not attributable to the declared turn") != null);
+
+    // Reject absorbed queued_command attachment.
+    const queued = base ++ "{\"type\":\"attachment\",\"uuid\":\"" ++ usr3 ++ "\",\"parentUuid\":\"" ++ a2 ++ "\",\"attachment\":{\"type\":\"queued_command\",\"prompt\":\"wait\"}}\n";
+    const q_err = (try parseWithOptions(a, queued, .{ .resume_session_at = a1, .resume_drops_turn = usr2 })).fail;
+    try std.testing.expect(std.mem.find(u8, q_err, "range contains absorbed queued content") != null);
+
+    // Reject externally-sourced user entry.
+    const ext = base ++ "{\"type\":\"user\",\"uuid\":\"" ++ usr3 ++ "\",\"parentUuid\":\"" ++ a2 ++ "\",\"origin\":{\"kind\":\"task-notification\"},\"message\":{\"role\":\"user\",\"content\":\"done\"}}\n";
+    const ext_err = (try parseWithOptions(a, ext, .{ .resume_session_at = a1, .resume_drops_turn = usr2 })).fail;
+    try std.testing.expect(std.mem.find(u8, ext_err, "range contains an externally-sourced user entry") != null);
 }

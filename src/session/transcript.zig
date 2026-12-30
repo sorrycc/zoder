@@ -7,6 +7,7 @@ const image_mod = @import("../base/image.zig");
 const json = @import("../base/json.zig");
 const ids = @import("../base/ids.zig");
 const time = @import("../base/time.zig");
+const util = @import("../base/util.zig");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const Allocator = std.mem.Allocator;
@@ -201,11 +202,42 @@ pub const PlanAttachment = struct {
 
 pub const UltraEffortAttachment = enum { enter, exit };
 
+pub const RawType = enum { user, assistant, attachment, system, progress, other };
+
+/// Exact synthetic prompt strings matching QC `SYNTHETIC_MESSAGES`
+/// (`protocol/transcript/message-utils.ts`).
+pub fn isSyntheticPromptText(raw: []const u8) bool {
+    const trimmed = util.trimSpace(raw);
+    const messages = [_][]const u8{
+        "[Request interrupted by user]",
+        "[Request interrupted by user for tool use]",
+        "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.",
+        "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). Do not repeat this call; take a different approach, or if you cannot proceed without it, tell the user what you were trying to do and why you need it.",
+        "No response requested.",
+    };
+    for (messages) |m| if (std.mem.eql(u8, trimmed, m)) return true;
+    return false;
+}
+
 /// One line that is part of the conversation.
 pub const Record = struct {
     uuid: Uuid,
+    /// Original `"uuid"` string from JSONL (may be an opaque non-UUID id).
+    raw_uuid: []const u8 = "",
     parent: ?Uuid,
+    /// Top-level `"logicalParentUuid"` on `compact_boundary` records.
+    logical_parent: ?Uuid = null,
     entry: c.Entry,
+    /// Original JSONL `"type"`.
+    raw_type: RawType = .other,
+    /// For `type == "attachment"`, the `"attachment.type"` discriminator.
+    attachment_type: ?[]const u8 = null,
+    /// For `type == "user"`, the `"origin.kind"` string when present.
+    origin_kind: ?[]const u8 = null,
+    is_meta: bool = false,
+    is_compact_summary: bool = false,
+    is_tool_result_carrier: bool = false,
+    is_synthetic_user_prompt: bool = false,
     /// Of an answer; its other blocks share both.
     message_id: []const u8 = "",
     request_id: []const u8 = "",
@@ -223,45 +255,97 @@ pub const Record = struct {
 /// null for records that hold no message. Strings point into `v`.
 pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
     const kind = json.str(v, "type");
-    const boundary = std.mem.eql(u8, kind, "system") and std.mem.eql(u8, json.str(v, "subtype"), "compact_boundary");
-    const assistant = std.mem.eql(u8, kind, "assistant");
+    const raw_type: RawType = if (std.mem.eql(u8, kind, "user"))
+        .user
+    else if (std.mem.eql(u8, kind, "assistant"))
+        .assistant
+    else if (std.mem.eql(u8, kind, "attachment"))
+        .attachment
+    else if (std.mem.eql(u8, kind, "system"))
+        .system
+    else if (std.mem.eql(u8, kind, "progress"))
+        .progress
+    else
+        .other;
+    const boundary = raw_type == .system and std.mem.eql(u8, json.str(v, "subtype"), "compact_boundary");
+    const assistant = raw_type == .assistant;
     // What the user wrote while an answer was on its way.
-    const queued = if (std.mem.eql(u8, kind, "attachment")) json.get(v, "attachment") else null;
-    const prompt = if (queued) |q| (if (std.mem.eql(u8, json.str(q, "type"), "queued_command")) json.get(q, "prompt") else null) else null;
+    const queued = if (raw_type == .attachment) json.get(v, "attachment") else null;
+    const att_type = if (queued) |q| optional(q, "type") else null;
+    const prompt = if (queued) |q| (if (att_type != null and std.mem.eql(u8, att_type.?, "queued_command")) json.get(q, "prompt") else null) else null;
     // QC shows a failed request as an answer, but never sends it.
     const problem = assistant and json.boolean(v, "isApiErrorMessage");
-    const link = problem or (!boundary and !assistant and prompt == null and !std.mem.eql(u8, kind, "user"));
-    if (link and !problem and !std.mem.eql(u8, kind, "attachment") and !std.mem.eql(u8, kind, "system")) return null;
-    const uuid = toUuid(optional(v, "uuid")) orelse return null;
+    const link = problem or (!boundary and !assistant and prompt == null and raw_type != .user);
+    if (link and !problem and raw_type != .attachment and raw_type != .system and raw_type != .progress) return null;
+    const raw_uuid = optional(v, "uuid") orelse return null;
+    const uuid = toUuid(raw_uuid) orelse return null;
     const parent = toUuid(optional(v, "parentUuid"));
+    const logical_parent = toUuid(optional(v, "logicalParentUuid"));
     const forked = json.get(v, "forkedFrom") != null;
+    const is_meta = json.boolean(v, "isMeta");
+    const is_compact_summary = json.boolean(v, "isCompactSummary");
+    const origin_kind = if (raw_type == .user) blk: {
+        const orig = json.get(v, "origin") orelse break :blk null;
+        break :blk optional(orig, "kind");
+    } else null;
     const plan_attachment: ?PlanAttachment = if (queued) |q| blk: {
-        const att_type = json.str(q, "type");
-        if (std.mem.eql(u8, att_type, "plan_mode_exit")) break :blk .{ .kind = .exit };
-        if (std.mem.eql(u8, att_type, "plan_mode_reentry")) break :blk .{ .kind = .reentry, .plan_file_path = json.str(q, "planFilePath") };
-        if (std.mem.eql(u8, att_type, "plan_mode") and !json.boolean(q, "isSubAgent")) {
+        const at = att_type orelse break :blk null;
+        if (std.mem.eql(u8, at, "plan_mode_exit")) break :blk .{ .kind = .exit };
+        if (std.mem.eql(u8, at, "plan_mode_reentry")) break :blk .{ .kind = .reentry, .plan_file_path = json.str(q, "planFilePath") };
+        if (std.mem.eql(u8, at, "plan_mode") and !json.boolean(q, "isSubAgent")) {
             break :blk .{ .kind = .active, .plan_file_path = json.str(q, "planFilePath") };
         }
         break :blk null;
     } else null;
-    const ultra_effort_attachment: ?UltraEffortAttachment = if (queued) |q| blk: {
-        const att_type = json.str(q, "type");
-        if (std.mem.eql(u8, att_type, "ultra_effort_enter")) break :blk .enter;
-        if (std.mem.eql(u8, att_type, "ultra_effort_exit")) break :blk .exit;
+    const ultra_effort_attachment: ?UltraEffortAttachment = if (queued != null) blk: {
+        const at = att_type orelse break :blk null;
+        if (std.mem.eql(u8, at, "ultra_effort_enter")) break :blk .enter;
+        if (std.mem.eql(u8, at, "ultra_effort_exit")) break :blk .exit;
         break :blk null;
     } else null;
     if (link) return .{
         .uuid = uuid,
+        .raw_uuid = raw_uuid,
         .parent = parent,
+        .logical_parent = logical_parent,
         .entry = .{ .uuid = uuid, .parent = parent, .timestamp_ms = 0, .message = .{ .role = .user, .blocks = &.{} } },
+        .raw_type = raw_type,
+        .attachment_type = att_type,
+        .origin_kind = origin_kind,
+        .is_meta = is_meta,
+        .is_compact_summary = is_compact_summary,
         .forked = forked,
         .plan_attachment = plan_attachment,
         .ultra_effort_attachment = ultra_effort_attachment,
         .link = true,
     };
     const message = json.get(v, "message") orelse .null;
+    const raw_content = prompt orelse json.get(message, "content");
+    var is_tool_result_carrier = false;
+    var is_synthetic_user_prompt = false;
+    if (raw_type == .user) {
+        if (raw_content) |content| switch (content) {
+            .string => |s| is_synthetic_user_prompt = isSyntheticPromptText(s),
+            .array => |list| {
+                if (list.items.len > 0) {
+                    var all_tr = true;
+                    for (list.items) |item| {
+                        if (!std.mem.eql(u8, json.str(item, "type"), "tool_result")) {
+                            all_tr = false;
+                            break;
+                        }
+                    }
+                    is_tool_result_carrier = all_tr;
+                    if (list.items.len == 1 and std.mem.eql(u8, json.str(list.items[0], "type"), "text")) {
+                        is_synthetic_user_prompt = isSyntheticPromptText(json.str(list.items[0], "text"));
+                    }
+                }
+            },
+            else => {},
+        };
+    }
     var blocks: std.ArrayList(types.Block) = .empty;
-    if (prompt orelse json.get(message, "content")) |content| switch (content) {
+    if (raw_content) |content| switch (content) {
         .string => |s| try blocks.append(a, .{ .text = .{ .text = s } }),
         .array => |list| for (list.items) |x| if (x == .string) {
             try blocks.append(a, .{ .text = .{ .text = x.string } });
@@ -269,13 +353,13 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
         else => {},
     };
     var meta: c.Entry.Meta = .{
-        .synthetic = json.boolean(v, "isMeta") or (prompt != null and json.boolean(queued.?, "isMeta")),
+        .synthetic = is_meta or (prompt != null and json.boolean(queued.?, "isMeta")),
         .forked = forked,
     };
     if (boundary) {
         meta.kind = .compact_boundary;
         meta.boundary = json.get(v, "compactMetadata");
-    } else if (json.boolean(v, "isCompactSummary")) meta.kind = .compact_summary;
+    } else if (is_compact_summary) meta.kind = .compact_summary;
     if (assistant) {
         meta.message_id = json.str(message, "id");
         meta.request_id = optional(v, "requestId");
@@ -295,7 +379,9 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
     }
     return .{
         .uuid = uuid,
+        .raw_uuid = raw_uuid,
         .parent = parent,
+        .logical_parent = logical_parent,
         .entry = .{
             .uuid = uuid,
             .parent = parent,
@@ -309,6 +395,13 @@ pub fn decode(a: Allocator, v: Value) Allocator.Error!?Record {
             },
             .meta = meta,
         },
+        .raw_type = raw_type,
+        .attachment_type = att_type,
+        .origin_kind = origin_kind,
+        .is_meta = is_meta,
+        .is_compact_summary = is_compact_summary,
+        .is_tool_result_carrier = is_tool_result_carrier,
+        .is_synthetic_user_prompt = is_synthetic_user_prompt,
         .message_id = meta.message_id orelse "",
         .request_id = meta.request_id orelse "",
         .sidechain = json.boolean(v, "isSidechain"),

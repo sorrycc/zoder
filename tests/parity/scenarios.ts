@@ -919,6 +919,174 @@ for p in glob.glob(os.path.join(os.environ["HOME"], ".qoder/projects/*/${session
   { name: 'resume-no-id', args: ['-p', 'hi', '--resume'], replies: [hello], exit: 42, requests: 0 },
   { name: 'continue-none', args: ['-p', 'hi', '--continue'], replies: [hello], exit: 42, requests: 0 },
   { name: 'fork-alone', args: ['-p', 'hi', '--fork-session'], replies: [hello], exit: 42, requests: 0 },
+  { name: 'resume-session-at-alone', args: ['-p', 'hi', '--resume-session-at', '22222222-2222-4222-8222-222222222222'], replies: [hello], exit: 42, requests: 0 },
+  { name: 'resume-drops-turn-alone', args: ['-p', 'hi', '--resume', sessionId, '--resume-drops-turn', '33333333-3333-4333-8333-333333333333'], replies: [hello], exit: 42, requests: 0 },
+  {
+    name: 'resume-session-at-basic',
+    args: ['-p', 'first', '--session-id', sessionId],
+    replies: [say('one'), say('two'), say('reply-branch'), say('after-branch')],
+    between: [
+      undefined,
+      `python3 - << 'PY'\n` +
+        `import json, os, re, pathlib\n` +
+        `cwd = os.getcwd()\n` +
+        `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `raw = p.read_text()\n` +
+        `a1 = None\n` +
+        `for line in raw.splitlines():\n` +
+        `    if not line.strip(): continue\n` +
+        `    d = json.loads(line)\n` +
+        `    if d.get('type') == 'assistant' and any(isinstance(b, dict) and b.get('text') == 'one' for b in d.get('message', {}).get('content', [])):\n` +
+        `        a1 = d['uuid']\n` +
+        `assert a1, 'missing a1'\n` +
+        `p.write_text(raw.replace(a1, '22222222-2222-4222-8222-222222222222'))\n` +
+        `PY`,
+    ],
+    then: [
+      ['-p', 'second', '--resume', sessionId],
+      ['-p', 'branched', '--resume', sessionId, '--resume-session-at', '22222222-2222-4222-8222-222222222222'],
+      ['-p', 'follow', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'resume-session-at-fork',
+    args: ['-p', 'first', '--session-id', sessionId],
+    replies: [say('one'), say('two'), say('fork-reply'), say('orig-reply')],
+    between: [
+      undefined,
+      `python3 - << 'PY'\n` +
+        `import json, os, re, pathlib\n` +
+        `cwd = os.getcwd()\n` +
+        `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `raw = p.read_text()\n` +
+        `a1 = None\n` +
+        `for line in raw.splitlines():\n` +
+        `    if not line.strip(): continue\n` +
+        `    d = json.loads(line)\n` +
+        `    if d.get('type') == 'assistant' and any(isinstance(b, dict) and b.get('text') == 'one' for b in d.get('message', {}).get('content', [])):\n` +
+        `        a1 = d['uuid']\n` +
+        `assert a1, 'missing a1'\n` +
+        `p.write_text(raw.replace(a1, '22222222-2222-4222-8222-222222222222'))\n` +
+        `PY`,
+    ],
+    then: [
+      ['-p', 'second', '--resume', sessionId],
+      ['-p', 'forked-at', '--resume', sessionId, '--fork-session', '--session-id', otherId, '--resume-session-at', '22222222-2222-4222-8222-222222222222'],
+      ['-p', 'orig-next', '--resume', sessionId],
+    ],
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'resume-session-at-pre-compact',
+    differs: [...counts(6), 'stdout[9].usage.input_tokens', 'stdout[9].usage.output_tokens'],
+    args: ['-p', 'before-compact ' + 'long '.repeat(400), '--session-id', sessionId],
+    replies: [say('r1'), say('<summary>SUM</summary>'), say('r2'), say('pre-compact-ok')],
+    between: [
+      undefined,
+      undefined,
+      `python3 - << 'PY'\n` +
+        `import json, os, re, pathlib\n` +
+        `cwd = os.getcwd()\n` +
+        `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `raw = p.read_text()\n` +
+        `a1 = None\n` +
+        `for line in raw.splitlines():\n` +
+        `    if not line.strip(): continue\n` +
+        `    d = json.loads(line)\n` +
+        `    if d.get('type') == 'assistant' and any(isinstance(b, dict) and b.get('text') == 'r1' for b in d.get('message', {}).get('content', [])):\n` +
+        `        a1 = d['uuid']\n` +
+        `assert a1, 'missing a1'\n` +
+        `p.write_text(raw.replace(a1, '22222222-2222-4222-8222-222222222222'))\n` +
+        `PY`,
+    ],
+    then: [
+      ['-p', '/compact', '--resume', sessionId],
+      ['-p', 'after-compact', '--resume', sessionId],
+      ['-p', 'rewound', '--resume', sessionId, '--resume-session-at', '22222222-2222-4222-8222-222222222222'],
+    ],
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'resume-session-at-drops-turn-ok',
+    args: ['-p', 'first', '--session-id', sessionId],
+    replies: [say('one'), say('two'), say('redone')],
+    between: [
+      undefined,
+      `python3 - << 'PY'\n` +
+        `import json, os, re, pathlib\n` +
+        `cwd = os.getcwd()\n` +
+        `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+        `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc / '${sessionId}.jsonl'\n` +
+        `raw = p.read_text()\n` +
+        `a1 = u2 = None\n` +
+        `for line in raw.splitlines():\n` +
+        `    if not line.strip(): continue\n` +
+        `    d = json.loads(line)\n` +
+        `    if d.get('type') == 'assistant' and any(isinstance(b, dict) and b.get('text') == 'one' for b in d.get('message', {}).get('content', [])):\n` +
+        `        a1 = d['uuid']\n` +
+        `    if d.get('type') == 'user' and not d.get('isMeta'):\n` +
+        `        c = d.get('message', {}).get('content')\n` +
+        `        if c == 'second' or (isinstance(c, list) and any(isinstance(b, dict) and b.get('text') == 'second' for b in c)):\n` +
+        `            u2 = d['uuid']\n` +
+        `assert a1 and u2, f'missing a1={a1} u2={u2}'\n` +
+        `p.write_text(raw.replace(a1, '22222222-2222-4222-8222-222222222222').replace(u2, '33333333-3333-4333-8333-333333333333'))\n` +
+        `PY`,
+    ],
+    then: [
+      ['-p', 'second', '--resume', sessionId],
+      ['-p', 'redo', '--resume', sessionId, '--resume-session-at', '22222222-2222-4222-8222-222222222222', '--resume-drops-turn', '33333333-3333-4333-8333-333333333333'],
+    ],
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'resume-session-at-drops-turn-rejected',
+    setup:
+      `python3 - << 'PY'\n` +
+      `import json, os, re, pathlib\n` +
+      `cwd = os.getcwd()\n` +
+      `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+      `sid = '${sessionId}'\n` +
+      `def u(uid, p, text, ts): return {'type':'user','uuid':uid,'parentUuid':p,'timestamp':ts,'isSidechain':False,'cwd':cwd,'sessionId':sid,'userType':'external','entrypoint':'cli','version':'1.5.0','message':{'role':'user','content':text}}\n` +
+      `def a(uid, p, mid, text, ts): return {'type':'assistant','uuid':uid,'parentUuid':p,'timestamp':ts,'isSidechain':False,'cwd':cwd,'sessionId':sid,'userType':'external','entrypoint':'cli','version':'1.5.0','message':{'id':mid,'type':'message','role':'assistant','model':'m1','content':[{'type':'text','text':text}],'stop_reason':'end_turn','stop_sequence':None}}\n` +
+      `u1, a1, u2, a2, u3, a3 = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444', '55555555-5555-4555-8555-555555555555', '66666666-6666-4666-8666-666666666666'\n` +
+      `lines = [u(u1, None, 'first', '2026-01-02T03:04:01.000Z'), a(a1, u1, 'm1', 'one', '2026-01-02T03:04:02.000Z'), u(u2, a1, 'second', '2026-01-02T03:04:03.000Z'), a(a2, u2, 'm2', 'two', '2026-01-02T03:04:04.000Z'), u(u3, a2, 'third', '2026-01-02T03:04:05.000Z'), a(a3, u3, 'm3', 'three', '2026-01-02T03:04:06.000Z')]\n` +
+      `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc\n` +
+      `p.mkdir(parents=True, exist_ok=True)\n` +
+      `(p / f'{sid}.jsonl').write_text('\\n'.join(json.dumps(x) for x in lines) + '\\n')\n` +
+      `PY`,
+    args: ['-p', 'redo', '--resume', sessionId, '--resume-session-at', '22222222-2222-4222-8222-222222222222', '--resume-drops-turn', '33333333-3333-4333-8333-333333333333'],
+    replies: [hello],
+    exit: 42,
+    requests: 0,
+  },
+  {
+    name: 'resume-session-at-missing',
+    differs: ['stderr'],
+    setup:
+      `python3 - << 'PY'\n` +
+      `import json, os, re, pathlib\n` +
+      `cwd = os.getcwd()\n` +
+      `enc = re.sub(r'[^A-Za-z0-9]', '-', cwd)\n` +
+      `sid = '${sessionId}'\n` +
+      `u1 = '11111111-1111-4111-8111-111111111111'\n` +
+      `rec = {'type':'user','uuid':u1,'parentUuid':None,'timestamp':'2026-01-02T03:04:01.000Z','isSidechain':False,'cwd':cwd,'sessionId':sid,'userType':'external','entrypoint':'cli','version':'1.5.0','message':{'role':'user','content':'first'}}\n` +
+      `p = pathlib.Path(os.environ['HOME']) / '.qoder' / 'projects' / enc\n` +
+      `p.mkdir(parents=True, exist_ok=True)\n` +
+      `(p / f'{sid}.jsonl').write_text(json.dumps(rec) + '\\n')\n` +
+      `PY`,
+    args: ['-p', 'hi', '--resume', sessionId, '--resume-session-at', '99999999-9999-4999-8999-999999999999'],
+    replies: [hello],
+    exit: 42,
+    requests: 0,
+  },
   // ---- compaction
   { name: 'auto-compact', unordered: true, differs: counts(5), args: ['-p', 'hi', '--yolo'], provider: small, files: { b1: 'one\n', b2: 'two\n', b3: 'three\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), sized(use(['Read', { file_path: '<ws>/b2' }]), 45_000), say('<analysis>a</analysis>\n<summary>\nSUM\n\n\nline\n</summary>'), use(['Read', { file_path: '<ws>/b3' }]), say('fin')], exit: 0, requests: 5 },
   { name: 'overflow-compact', unordered: true, differs: counts(5), args: ['-p', 'hi', '--yolo'], files: { b1: 'one is long\n'.repeat(900), b2: 'two\n' }, replies: [use(['Read', { file_path: '<ws>/b1' }]), sized(use(['Read', { file_path: '<ws>/b2' }]), 5_000), tooLong, say('<summary>SUM</summary>'), say('fin')], exit: 0, requests: 5 },
@@ -4605,6 +4773,98 @@ PY`;
     },
     exit: 0,
     requests: 6,
+  },
+  // ---- --worktree startup CLI flag ------------------------------------------
+  {
+    name: 'worktree-flag-basic',
+    args: ['-p', 'hi', '--worktree', 'feat-cli', '--yolo', '--session-id', sessionId],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['Bash', { command: 'pwd -P' }]),
+      use(['Write', { file_path: 'wt-file.txt', content: 'from-cli-wt\n' }]),
+      use(['ExitWorktree', { action: 'keep' }]),
+      use(['Bash', { command: 'pwd -P' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('.qoder/worktrees/feat-cli')) errs.push('startup --worktree did not enter .qoder/worktrees/feat-cli');
+      if (!msgs.includes('Exited worktree. Your work is preserved')) errs.push('ExitWorktree(keep) after --worktree failed');
+      return errs;
+    },
+    exit: 0,
+    requests: 5,
+  },
+  {
+    name: 'worktree-flag-resume',
+    args: ['-p', 'first', '--worktree', 'keep-cli', '--yolo', '--session-id', sessionId],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['Bash', { command: 'pwd -P' }]),
+      say('one'),
+      use(['Bash', { command: 'pwd -P' }]),
+      say('two'),
+    ],
+    then: [['-p', 'second', '--resume', sessionId, '--yolo']],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('.qoder/worktrees/keep-cli')) errs.push('--resume after --worktree did not restore worktree cwd');
+      return errs;
+    },
+    exit: 0,
+    requests: 4,
+  },
+  {
+    name: 'worktree-flag-hook',
+    args: ['-p', 'hi', '--worktree', 'hook-cli', '--yolo'],
+    settings: {
+      hooks: {
+        WorktreeCreate: [{
+          hooks: [{
+            type: 'command',
+            command: 'd="$PWD/.hook-cli-wt"; mkdir -p "$d"; printf \'{"hookSpecificOutput":{"hookEventName":"WorktreeCreate","worktreePath":"%s"}}\' "$d"',
+          }],
+        }],
+      },
+    },
+    replies: [
+      use(['Bash', { command: 'pwd -P' }]),
+      hello,
+    ],
+    zigCheck: (zig) => {
+      const msgs = JSON.stringify(zig.requests.at(-1)?.body?.messages ?? []);
+      const errs: string[] = [];
+      if (!msgs.includes('.hook-cli-wt')) errs.push('--worktree did not run WorktreeCreate hook');
+      return errs;
+    },
+    exit: 0,
+    requests: 2,
+  },
+  {
+    name: 'worktree-flag-no-persistence',
+    args: ['-p', 'hi', '--worktree', 'no-persist', '--no-session-persistence'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && git add . && git commit -qm init',
+    replies: [hello],
+    exit: 1,
+    requests: 0,
+  },
+  {
+    name: 'worktree-flag-bad-name',
+    args: ['-p', 'hi', '--worktree', '../escape'],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && git add . && git commit -qm init',
+    replies: [hello],
+    exit: 1,
+    requests: 0,
   },
   // ---- goal tools -----------------------------------------------------------
   {

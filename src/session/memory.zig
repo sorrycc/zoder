@@ -64,7 +64,7 @@ pub const MemoryLog = struct {
             if (r.strip_images_through) |through| if (std.mem.eql(u8, &e.uuid, &through)) {
                 strip_images = true;
             };
-            if (e.meta.kind != .compact_boundary) {
+            if (e.meta.kind != .compact_boundary and e.meta.kind != .link_anchor) {
                 try out.append(a, try recovery.applyToMessage(a, e.message, strip_images));
             }
             next = e.parent;

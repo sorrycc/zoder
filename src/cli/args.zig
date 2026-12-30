@@ -68,7 +68,13 @@ pub const Args = struct {
     continue_latest: bool = false,
     /// "" when the flag had no value.
     resume_id: ?[]const u8 = null,
+    /// Message UUID/id to truncate the resumed history through (`--resume-session-at`).
+    resume_session_at: ?[]const u8 = null,
+    /// Guard UUID ensuring `--resume-session-at` only drops the declared turn (`--resume-drops-turn`).
+    resume_drops_turn: ?[]const u8 = null,
     fork_session: bool = false,
+    /// "" when `--worktree` was passed with no name.
+    worktree: ?[]const u8 = null,
     list_sessions: bool = false,
     list_models: bool = false,
     /// Trimmed display name from `-n`/`--name`; null if omitted or blank.
@@ -113,7 +119,7 @@ const Id = enum {
     proxy, debug, version, help, permission_mode, bypass, tools, allowed_tools, disallowed_tools,
     add_dir, attachment, include_hook_events, headless_fast_hooks, disable_builtin_skills, enable_builtin_skills, strict_mcp_config,
     permission_prompt_tool, mcp_config, allowed_mcp_server_names,
-    no_session_persistence, continue_latest, resume_session, fork_session, list_sessions, name, delete_session, agent, agents,
+    no_session_persistence, continue_latest, resume_session, resume_session_at, resume_drops_turn, fork_session, worktree, list_sessions, name, delete_session, agent, agents,
     ignored, later, unsupported,
     // zig fmt: on
 };
@@ -180,9 +186,8 @@ const options = [_]Option{
     .{ .long = "allowed-mcp-server-names", .arity = .value, .id = .allowed_mcp_server_names },
     .{ .long = "agent", .arity = .value, .id = .agent },
     .{ .long = "agents", .arity = .value, .id = .agents },
-    // Planned for later phases.
-    .{ .long = "resume-session-at", .arity = .value, .id = .later },
-    .{ .long = "resume-drops-turn", .arity = .value, .id = .later },
+    .{ .long = "resume-session-at", .arity = .value, .id = .resume_session_at },
+    .{ .long = "resume-drops-turn", .arity = .value, .id = .resume_drops_turn },
     // No effect without a terminal UI.
     .{ .long = "quiet", .short = 'q', .id = .ignored },
     .{ .long = "screen-reader", .id = .ignored },
@@ -196,7 +201,7 @@ const options = [_]Option{
     .{ .long = "acp", .id = .unsupported },
     .{ .long = "sdk", .id = .unsupported },
     .{ .long = "bare", .id = .unsupported },
-    .{ .long = "worktree", .arity = .optional, .id = .unsupported },
+    .{ .long = "worktree", .arity = .optional, .id = .worktree },
     .{ .long = "attachment", .arity = .value, .id = .attachment },
     .{ .long = "plugin-dir", .arity = .value, .id = .unsupported },
     .{ .long = "session-mirror", .id = .unsupported },
@@ -425,7 +430,10 @@ const Parser = struct {
             .no_session_persistence => o.no_session_persistence = true,
             .continue_latest => o.continue_latest = true,
             .resume_session => o.resume_id = v,
+            .resume_session_at => o.resume_session_at = v,
+            .resume_drops_turn => o.resume_drops_turn = v,
             .fork_session => o.fork_session = true,
+            .worktree => o.worktree = v,
             .list_sessions => o.list_sessions = true,
             .name => {
                 const trimmed = util.trimSpace(v);
@@ -625,6 +633,7 @@ pub const usage =
     \\  -m, --model <provider/model>      Model for this session
     \\      --list-models                 List configured models and exit
     \\  -w, --cwd <dir>                   Working directory
+    \\      --worktree [name]             Start in a new git worktree
     \\      --config-dir <dir>            User configuration root (default ~/.qoder)
     \\  -o, --output-format <format>      text, json, or stream-json
     \\      --input-format <format>       text or stream-json
@@ -847,4 +856,34 @@ test "args: --proxy validation" {
         try std.testing.expect(std.mem.find(u8, res.fail, "alice") == null);
         try std.testing.expect(std.mem.find(u8, res.fail, "s3cr3t") == null);
     }
+}
+
+test "args: --worktree, --resume-session-at and --resume-drops-turn" {
+    var t: TestArgs = .{};
+    defer t.arena.deinit();
+
+    // --worktree optional value forms.
+    const w_auto = try t.ok(&.{ "--worktree", "-p", "hi" });
+    try std.testing.expectEqualStrings("", w_auto.worktree.?);
+    try std.testing.expectEqualStrings("hi", w_auto.prompt.?);
+
+    const w_named = try t.ok(&.{ "-p", "--worktree", "feat-1", "hi" });
+    try std.testing.expectEqualStrings("feat-1", w_named.worktree.?);
+    try std.testing.expectEqualStrings("hi", w_named.prompt.?);
+
+    const w_eq = try t.ok(&.{ "-p", "--worktree=user/feat-2", "hi" });
+    try std.testing.expectEqualStrings("user/feat-2", w_eq.worktree.?);
+
+    const w_pr = try t.ok(&.{ "-p", "--worktree", "#42", "review" });
+    try std.testing.expectEqualStrings("#42", w_pr.worktree.?);
+
+    // --resume-session-at and --resume-drops-turn require a value.
+    const r = try t.ok(&.{ "-p", "--resume", "s1", "--resume-session-at", "msg-1", "--resume-drops-turn", "turn-2", "go" });
+    try std.testing.expectEqualStrings("s1", r.resume_id.?);
+    try std.testing.expectEqualStrings("msg-1", r.resume_session_at.?);
+    try std.testing.expectEqualStrings("turn-2", r.resume_drops_turn.?);
+    try std.testing.expectEqualStrings("go", r.prompt.?);
+
+    try t.fails(&.{ "-p", "--resume-session-at" }, "error: option '--resume-session-at' argument missing");
+    try t.fails(&.{ "-p", "--resume-drops-turn" }, "error: option '--resume-drops-turn' argument missing");
 }

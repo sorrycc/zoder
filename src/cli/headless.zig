@@ -1985,6 +1985,9 @@ const Context = struct {
                 x.is_git = true;
                 x.is_worktree = instructions.isWorktree(a, io, root) catch false;
             }
+            if (s.o.worktree_session) |ws| if (ws.activeState() != null) {
+                x.is_worktree = true;
+            };
             var status = io.async(git_context.collect, .{ a, io, s.o.env, s.scope.cwd, &s.scope.cancel });
             x.collected = instructions.collectDetailed(a, io, .{
                 .user_root = s.o.user_root,

@@ -82,7 +82,29 @@ const App = struct {
         // `.env` can supply argument defaults, but where it is depends on the
         // arguments, so they are parsed again after loading it.
         var args = try app.parseArgs(argv) orelse return app.code;
-        const cwd = try app.resolveCwd(process_cwd, args.cwd);
+        var cwd = try app.resolveCwd(process_cwd, args.cwd);
+        const short_cmd = app.mcp != null or args.list_sessions or args.list_models or args.delete_session != null;
+        const inherited_worktree: ?q.worktree_session.WorktreeSession.StartupRequest = switch (try q.worktree_session.WorktreeSession.resolveStartupRequest(a, app.env, null, cwd, !short_cmd)) {
+            .none => null,
+            .request => |req| blk: {
+                if (req == .restore_inherited) {
+                    const orig = req.restore_inherited.original_cwd;
+                    if (orig.len > 0) {
+                        const resolved = try std.fs.path.resolve(a, &.{ process_cwd, orig });
+                        if (Io.Dir.cwd().realPathFileAlloc(app.io, resolved, a)) |real| {
+                            if (Io.Dir.cwd().statFile(app.io, real, .{})) |st| {
+                                if (st.kind == .directory) cwd = real;
+                            } else |_| {}
+                        } else |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => {},
+                        }
+                    }
+                }
+                break :blk req;
+            },
+            .err => |msg| return app.fail(exit_code.failure, "{s}\n", .{msg}),
+        };
         const paths = q.paths.resolve(a, app.env, args.config_dir, process_cwd) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidDirName => return app.fail(1, "Error: {s}\n", .{q.paths.invalid_dir_name_message}),
@@ -139,7 +161,7 @@ const App = struct {
         };
         if (q.headless.incompatibility(args, format)) |message| return app.fail(1, "{s}\n", .{message});
 
-        return app.runSession(.{ .args = args, .settings = settings, .format = format, .cwd = cwd, .paths = paths, .data = data });
+        return app.runSession(.{ .args = args, .settings = settings, .format = format, .cwd = cwd, .paths = paths, .data = data, .inherited_worktree = inherited_worktree });
     }
 
     /// null when the arguments asked for something other than a session.
@@ -192,6 +214,7 @@ const App = struct {
         cwd: []const u8,
         paths: q.paths.Paths,
         data: q.paths.DataPaths,
+        inherited_worktree: ?q.worktree_session.WorktreeSession.StartupRequest = null,
     };
 
     fn permissionMode(app: *App, plan: Plan) Error!q.contracts.PermissionMode {
@@ -394,6 +417,8 @@ const App = struct {
             .session_id = args.session_id,
             .latest = args.continue_latest,
             .wanted = args.resume_id,
+            .resume_session_at = args.resume_session_at,
+            .resume_drops_turn = args.resume_drops_turn,
             .fork = args.fork_session,
             .persist = !args.no_session_persistence,
             .env = app.env,
@@ -781,7 +806,7 @@ const App = struct {
             .existing = choice.loaded != null and choice.source == null,
         });
         defer if (!app.leave_now) store.deinit();
-        try app.restore(&store, choice.source, loaded.entries, loaded.recovery, &scope.recovery);
+        try app.restore(&store, choice.source, loaded.entries, loaded.retained_leaf, loaded.recovery, &scope.recovery);
         try q.resume_session.restoreFiles(&scope.read_state, loaded.entries);
 
         var sign_in: q.oauth_flow.SignIn = .{
@@ -856,6 +881,33 @@ const App = struct {
             .ambiguous => |why| return app.fail(exit_code.failure, "Error: {s}\n", .{why}),
         };
         if (no_model) return app.fail(exit_code.input, "{s}", .{try q.select.invalidModelText(a, catalog, model_key)});
+
+        const startup_worktree: ?q.worktree_session.WorktreeSession.StartupRequest = plan.inherited_worktree orelse
+            if (args.worktree) |wt_name|
+                .{ .create = .{ .raw_name = wt_name, .original_cwd = session_original_cwd } }
+            else
+                null;
+        if (startup_worktree) |wt_req| {
+            switch (try worktree_session.applyStartupRequest(a, app.env, wt_req)) {
+                .ok => {},
+                .err => |msg| {
+                    sign_in.close();
+                    mcp.close();
+                    rt.root_cancel.set();
+                    while (rt.inflight > 0) rt.pumpOnce();
+                    if (plan.format == .@"stream-json") {
+                        const res: q.contracts.TurnResult = .{
+                            .outcome = .err,
+                            .not_started = true,
+                            .err = .{ .kind = .unknown, .message = try std.fmt.allocPrint(a, "API Error: {s}", .{msg}) },
+                        };
+                        emitter.emit(scope, .{ .result = &res });
+                        return exit_code.failure;
+                    }
+                    return app.fail(exit_code.failure, "{s}\n", .{msg});
+                },
+            }
+        }
         const skill_budget = try app.skillBudget(plan, if (fake == null) try custom.selector.window(a, model_key) else null, wire_model);
         const kept: ?q.paths.DataPaths = if (args.no_session_persistence) null else plan.data;
         agents = .{
@@ -1347,11 +1399,24 @@ const App = struct {
         store: *q.store.Store,
         source: ?[]const u8,
         entries: []const q.contracts.Entry,
+        retained_leaf: ?q.contracts.Uuid,
         loaded_recovery: q.contracts.RequestRecovery,
         scope_recovery: *q.contracts.RequestRecovery,
     ) Error!void {
         if (source == null) {
             for (entries) |e| try store.restore(e);
+            if (retained_leaf) |leaf| {
+                const last_uuid: ?q.contracts.Uuid = if (entries.len > 0) entries[entries.len - 1].uuid else null;
+                if (last_uuid == null or !std.mem.eql(u8, &last_uuid.?, &leaf)) {
+                    try store.restore(.{
+                        .uuid = leaf,
+                        .parent = last_uuid,
+                        .timestamp_ms = 0,
+                        .message = .{ .role = .user, .blocks = &.{} },
+                        .meta = .{ .kind = .link_anchor },
+                    });
+                }
+            }
             scope_recovery.* = loaded_recovery;
             return;
         }

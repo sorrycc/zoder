@@ -18,6 +18,10 @@ pub const Options = struct {
     latest: bool = false,
     /// An id or a number from the list; "" when the flag had no value.
     wanted: ?[]const u8 = null,
+    /// Optional target message UUID/id to truncate the resumed chain through.
+    resume_session_at: ?[]const u8 = null,
+    /// Optional guard UUID ensuring only the declared turn is discarded.
+    resume_drops_turn: ?[]const u8 = null,
     fork: bool = false,
     /// Whether this run writes the session.
     persist: bool = true,
@@ -49,6 +53,8 @@ pub const Result = union(enum) {
 
 pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options) Allocator.Error!Result {
     const resuming = o.latest or o.wanted != null;
+    if (o.resume_session_at != null and o.wanted == null) return .{ .fail = "--resume-session-at must be used with --resume." };
+    if (o.resume_drops_turn != null and o.resume_session_at == null) return .{ .fail = "--resume-drops-turn must be used with --resume-session-at." };
     if (o.fork and !resuming) return .{ .fail = "--fork-session must be used with --continue or --resume." };
     const bucket_list = try worktree_discovery.buckets(a, io, o.env, data, cwd);
     if (o.session_id) |id| {
@@ -82,13 +88,25 @@ pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options
         error.Busy => return .{ .fail = try std.fmt.allocPrint(a, "Session {s} is in use by another zoder process.", .{id}) },
         error.Failed => null,
     };
-    const loaded = resume_mod.load(a, io, try target_data.transcript(a, id)) catch |e| {
+    const loaded_outcome = resume_mod.loadWithOptions(a, io, try target_data.transcript(a, id), .{
+        .resume_session_at = o.resume_session_at,
+        .resume_drops_turn = o.resume_drops_turn,
+        .fork = o.fork,
+        .session_id = id,
+    }) catch |e| {
         if (lock) |f| f.close(io);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.NotFound => unknown(a, bucket_list, id),
             error.TooLarge => .{ .fail = "Error resuming session: the session is larger than 512 MiB. Start a new one instead." },
         };
+    };
+    const loaded = switch (loaded_outcome) {
+        .ok => |l| l,
+        .fail => |msg| {
+            if (lock) |f| f.close(io);
+            return .{ .fail = msg };
+        },
     };
     return .{ .ok = .{
         .id = if (o.fork) fresh else id,
@@ -353,6 +371,9 @@ test "resume: choosing a session" {
     try std.testing.expectEqualStrings("\nAvailable sessions for this project (1):\n  1. hi you (Just now) [" ++ id ++ "]\n", try listing(a, io, data, "/w"));
 
     try fails(try choose(a, io, data, "/w", .{ .fork = true }), "--fork-session must");
+    try fails(try choose(a, io, data, "/w", .{ .resume_session_at = id }), "--resume-session-at must be used with --resume.");
+    try fails(try choose(a, io, data, "/w", .{ .latest = true, .resume_session_at = id }), "--resume-session-at must be used with --resume.");
+    try fails(try choose(a, io, data, "/w", .{ .wanted = id, .resume_drops_turn = new }), "--resume-drops-turn must be used with --resume-session-at.");
     try fails(try choose(a, io, data, "/w", .{ .session_id = "../x" }), "Invalid session ID.");
     try fails(try choose(a, io, data, "/w", .{ .session_id = id }), "Session ID " ++ id ++ " is already in use.");
     try fails(try choose(a, io, data, "/w", .{ .session_id = new, .latest = true }), "--session-id can only");

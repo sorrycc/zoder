@@ -10,6 +10,7 @@
 //! Everything blocks on git: call it from jobs only. Allocators must be arenas.
 
 const std = @import("std");
+const id_gen = @import("../base/ids.zig");
 const json = @import("../base/json.zig");
 const util = @import("../base/util.zig");
 const git = @import("../base/git.zig");
@@ -23,6 +24,7 @@ const Environ = std.process.Environ;
 
 const command_ms = 5_000;
 const fetch_ms = 5_000;
+const review_fetch_ms = 30_000;
 const add_ms = 10 * 60_000;
 const repo_lock_ms = 30_000;
 /// Another agent may be checking out a large repository meanwhile.
@@ -1294,6 +1296,64 @@ pub fn flattenSlug(a: Allocator, slug: []const u8) Allocator.Error![]const u8 {
     return out;
 }
 
+/// Parses a PR/MR reference (`#N`, GitHub PR URL, or GitLab MR URL), matching
+/// QC `services/worktree/naming.ts` `parsePRReference`.
+pub fn parsePRReference(input: []const u8) ?u64 {
+    if (input.len >= 2 and input[0] == '#') {
+        return parseAllDigits(input[1..]);
+    }
+    const after_scheme = blk: {
+        if (input.len > 8 and std.ascii.eqlIgnoreCase(input[0..8], "https://")) break :blk input[8..];
+        if (input.len > 7 and std.ascii.eqlIgnoreCase(input[0..7], "http://")) break :blk input[7..];
+        return null;
+    };
+    const host_end = std.mem.findScalar(u8, after_scheme, '/') orelse return null;
+    if (host_end == 0) return null;
+    const raw_path = after_scheme[host_end + 1 ..];
+    const query_or_frag = std.mem.findAny(u8, raw_path, "?#") orelse raw_path.len;
+    const clean_path = std.mem.trimEnd(u8, raw_path[0..query_or_frag], "/");
+
+    // GitHub: <owner>/<repo>/pull/<N>
+    if (parseGithubPullPath(clean_path)) |n| return n;
+    // GitLab: <group...>/<repo>/-/merge_requests/<N>
+    if (parseGitlabMrPath(clean_path)) |n| return n;
+    return null;
+}
+
+fn parseAllDigits(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    for (s) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u64, s, 10) catch null;
+}
+
+fn parseGithubPullPath(path: []const u8) ?u64 {
+    var it = std.mem.splitScalar(u8, path, '/');
+    const owner = it.next() orelse return null;
+    const repo = it.next() orelse return null;
+    const pull = it.next() orelse return null;
+    const num = it.next() orelse return null;
+    if (it.next() != null) return null;
+    if (owner.len == 0 or repo.len == 0 or !std.ascii.eqlIgnoreCase(pull, "pull")) return null;
+    return parseAllDigits(num);
+}
+
+fn parseGitlabMrPath(path: []const u8) ?u64 {
+    // Expect non-empty prefix before "/-/merge_requests/<N>" (case-insensitive).
+    const marker = "/-/merge_requests/";
+    if (path.len <= marker.len) return null;
+    var found: ?usize = null;
+    var i: usize = 0;
+    while (i + marker.len <= path.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(path[i .. i + marker.len], marker)) {
+            found = i;
+            break;
+        }
+    }
+    const pos = found orelse return null;
+    if (pos == 0) return null;
+    return parseAllDigits(path[pos + marker.len ..]);
+}
+
 /// Generates a random QC-style slug (`<adj>-<noun>-<4chars>`).
 pub fn randomSlug(a: Allocator, io: Io) Allocator.Error![]const u8 {
     const adjs = [_][]const u8{ "swift", "bright", "calm", "keen", "bold" };
@@ -1875,6 +1935,8 @@ pub const MainCreateOptions = struct {
     /// Stable original working directory of the session.
     original_cwd: []const u8,
     settings: Settings = .{},
+    /// Optional GitHub PR / GitLab MR number to fetch as the worktree base commit.
+    pr_number: ?u64 = null,
 };
 
 pub const MainWorktreeInfo = struct {
@@ -2082,7 +2144,13 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
     {
         const rlock = try repoLock(a, io, index, create_lock_ms, cancel, diag);
         defer rlock.close(io);
-        const start = try findBase(a, h, g, repo, o.settings, diag);
+        const start = if (o.pr_number) |pr|
+            if (pr > 0)
+                Base{ .id = try fetchReviewHead(a, h, g, pr, diag), .ref = "FETCH_HEAD", .differs = true }
+            else
+                try findBase(a, h, g, repo, o.settings, diag)
+        else
+            try findBase(a, h, g, repo, o.settings, diag);
         rec.base = start.id;
         if (wanted.len > 0) {
             const on = g.read(&.{ "config", "--type=bool", "extensions.worktreeConfig" }) catch |e| return gitError(a, e, diag);
@@ -2144,6 +2212,57 @@ pub fn createMain(a: Allocator, h: Host, o: MainCreateOptions, cancel: *const Ca
         .entered_existing = false,
         .warnings = warnings.items,
     };
+}
+
+fn fetchReviewHead(a: Allocator, h: Host, g: Git, pr_number: u64, diag: *[]const u8) CreateError![]const u8 {
+    const ReviewProvider = enum { github, gitlab, other };
+    const provider: ReviewProvider = blk: {
+        const remote = g.read(&.{ "remote", "get-url", "origin" }) catch |e| return gitError(a, e, diag);
+        const raw = remote orelse break :blk .other;
+        const lower = try std.ascii.allocLowerString(a, util.trimSpace(raw));
+        if (std.mem.find(u8, lower, "gitlab") != null) break :blk .gitlab;
+        if (std.mem.find(u8, lower, "github") != null) break :blk .github;
+        break :blk .other;
+    };
+    const gh_ref = try std.fmt.allocPrint(a, "pull/{d}/head", .{pr_number});
+    const gl_ref = try std.fmt.allocPrint(a, "merge-requests/{d}/head", .{pr_number});
+    const refs: []const []const u8 = switch (provider) {
+        .github => &.{gh_ref},
+        .gitlab => &.{gl_ref},
+        .other => &.{ gh_ref, gl_ref },
+    };
+    const uuid = id_gen.newUuid(h.io);
+    const temp_ref = try std.fmt.allocPrint(a, "refs/qoder/worktree-fetch/{s}", .{&uuid});
+    defer {
+        const clean_git: Git = .{ .a = a, .h = h, .dir = g.dir, .cancel = &never };
+        _ = clean_git.run(&.{ "update-ref", "-d", temp_ref }, command_ms) catch {};
+    }
+    var first_err: []const u8 = "";
+    for (refs) |review_ref| {
+        const refspec = try std.fmt.allocPrint(a, "{s}:{s}", .{ review_ref, temp_ref });
+        const o = g.run(&.{ "fetch", "origin", refspec }, review_fetch_ms) catch |e| switch (e) {
+            error.OutOfMemory, error.Canceled => return gitError(a, e, diag),
+            else => {
+                if (first_err.len == 0) first_err = "fetch failed or timed out";
+                continue;
+            },
+        };
+        if (o.code != 0) {
+            if (first_err.len == 0) first_err = util.trimSpace(o.stderr);
+            continue;
+        }
+        const sha = (g.commit(temp_ref) catch |e| return gitError(a, e, diag)) orelse {
+            diag.* = try std.fmt.allocPrint(a, "Failed to resolve the fetched commit for PR/MR #{d}.", .{pr_number});
+            return error.GitFailed;
+        };
+        return sha;
+    }
+    const reason = if (first_err.len > 0)
+        util.cutUtf8(first_err, max_error_bytes)
+    else
+        "it may not exist, the fetch may have timed out, or the repository may not have a remote named \"origin\"";
+    diag.* = try std.fmt.allocPrint(a, "Failed to fetch PR/MR #{d}: {s}", .{ pr_number, reason });
+    return error.GitFailed;
 }
 
 fn linkMainDirs(a: Allocator, h: Host, rec: *const Record, root: []const u8, wanted: []const []const u8, warnings: *std.ArrayList([]const u8)) CreateError!void {
@@ -3453,4 +3572,20 @@ test "worktree: main-session protects ignored files, modified .worktreeinclude, 
     try testing.expect(inspect(a, h, &sub_wt).changed == .ignored_files);
     try testing.expect(!removeIfUnchanged(a, h, &sub_wt));
     try testing.expect(util.exists(io, try join(a, sub_nested, "x")));
+}
+
+test "worktree: parsePRReference parses #N, GitHub PR and GitLab MR URLs" {
+    try testing.expectEqual(@as(?u64, 42), parsePRReference("#42"));
+    try testing.expectEqual(@as(?u64, 123), parsePRReference("https://github.com/owner/repo/pull/123"));
+    try testing.expectEqual(@as(?u64, 123), parsePRReference("https://github.com/owner/repo/pull/123/"));
+    try testing.expectEqual(@as(?u64, 123), parsePRReference("https://github.com/owner/repo/pull/123?w=1#discussion_r1"));
+    try testing.expectEqual(@as(?u64, 7), parsePRReference("HTTP://github.example.com/a/b/PULL/7"));
+    try testing.expectEqual(@as(?u64, 99), parsePRReference("https://gitlab.com/group/sub/repo/-/merge_requests/99"));
+    try testing.expectEqual(@as(?u64, 99), parsePRReference("https://gitlab.com/group/repo/-/merge_requests/99/?tab=diffs"));
+    try testing.expectEqual(@as(?u64, null), parsePRReference("42"));
+    try testing.expectEqual(@as(?u64, null), parsePRReference("feature-branch"));
+    try testing.expectEqual(@as(?u64, null), parsePRReference("#"));
+    try testing.expectEqual(@as(?u64, null), parsePRReference("#12abc"));
+    try testing.expectEqual(@as(?u64, null), parsePRReference("https://github.com/owner/repo/issues/123"));
+    try testing.expectEqual(@as(?u64, null), parsePRReference("https://github.com/owner/repo/pull/123/files"));
 }

@@ -257,13 +257,22 @@ pub const WorktreeSession = struct {
         const io = ws.rt.io;
 
         const wt_ok = blk: {
-            const st1 = Io.Dir.cwd().statFile(io, state.worktree_path, .{}) catch break :blk false;
+            const real_wt = Io.Dir.cwd().realPathFileAlloc(io, state.worktree_path, a) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                break :blk false;
+            };
+            const st1 = Io.Dir.cwd().statFile(io, real_wt, .{}) catch break :blk false;
             if (st1.kind != .directory) break :blk false;
-            const st2 = Io.Dir.cwd().statFile(io, state.worktree_cwd, .{}) catch break :blk false;
+            const real_cwd = Io.Dir.cwd().realPathFileAlloc(io, state.worktree_cwd, a) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                break :blk false;
+            };
+            const st2 = Io.Dir.cwd().statFile(io, real_cwd, .{}) catch break :blk false;
             if (st2.kind != .directory) break :blk false;
+            if (permission_paths.below(real_wt, real_cwd) == null) break :blk false;
             if (!state.hook_based) {
                 // Verify the linked worktree registration is still intact, not just a stale `.git` file.
-                if (!try worktree.isLinkedWorktree(a, ws.host, state.worktree_path)) break :blk false;
+                if (!try worktree.isLinkedWorktree(a, ws.host, real_wt)) break :blk false;
             }
             break :blk true;
         };
@@ -357,10 +366,187 @@ pub const WorktreeSession = struct {
         worktree.deactivateMainOwner(scratch.allocator(), ws.host, act.path, act.session_id, act.hook_based);
     }
 
+    // ---- Startup worktree request (--worktree / inherited env) --------------
+
+    pub const env_handled = "QODER_CLI_WORKTREE_HANDLED";
+    pub const env_info = "QODER_CLI_WORKTREE_INFO";
+
+    pub const StartupRequest = union(enum) {
+        create: struct {
+            /// Raw value from `--worktree` ("" means auto-generate a slug).
+            raw_name: []const u8,
+            original_cwd: []const u8,
+        },
+        restore_inherited: resume_session.WorktreeState,
+    };
+
+    pub const ResolveStartupResult = union(enum) {
+        none,
+        request: StartupRequest,
+        err: []const u8,
+    };
+
+    /// Resolves a startup worktree request from inherited environment variables
+    /// (`QODER_CLI_WORKTREE_HANDLED=1` + `QODER_CLI_WORKTREE_INFO`) or an
+    /// explicit `--worktree` CLI flag, matching QC `worktreeStartupRequest.ts`.
+    pub fn resolveStartupRequest(
+        a: Allocator,
+        env: *const std.process.Environ.Map,
+        requested_name: ?[]const u8,
+        original_cwd: []const u8,
+        strict: bool,
+    ) Allocator.Error!ResolveStartupResult {
+        if (std.mem.eql(u8, util.getenv(env, env_handled), "1")) {
+            const raw_info = util.getenv(env, env_info);
+            const parsed = parseInheritedState(a, raw_info, original_cwd) orelse {
+                if (!strict) return .none;
+                return .{ .err = "Invalid inherited worktree information. Clear the worktree environment variables or repair the launch configuration before retrying." };
+            };
+            return .{ .request = .{ .restore_inherited = parsed } };
+        }
+        if (requested_name) |name| {
+            return .{ .request = .{ .create = .{ .raw_name = name, .original_cwd = original_cwd } } };
+        }
+        return .none;
+    }
+
+    fn parseInheritedState(a: Allocator, serialized: []const u8, fallback_original_cwd: []const u8) ?resume_session.WorktreeState {
+        if (serialized.len == 0) return null;
+        const v = json.parseOrNull(a, serialized) orelse return null;
+        if (v != .object) return null;
+        const wt_name = json.str(v, "name");
+        const wt_path = json.str(v, "path");
+        if (wt_name.len == 0 or wt_path.len == 0 or !std.fs.path.isAbsolute(wt_path)) return null;
+        const raw_orig = json.str(v, "originalCwd");
+        const orig = if (raw_orig.len > 0) raw_orig else fallback_original_cwd;
+        const raw_cwd = json.str(v, "worktreeCwd");
+        const wt_branch = json.str(v, "worktreeBranch");
+        const orig_branch = json.str(v, "originalBranch");
+        const raw_head = json.str(v, "originalHeadCommit");
+        const raw_base = json.str(v, "baseSha");
+        const head = if (raw_head.len > 0) raw_head else if (raw_base.len > 0) raw_base else "";
+        const sid = json.str(v, "sessionId");
+        return .{
+            .original_cwd = orig,
+            .worktree_path = wt_path,
+            .worktree_cwd = raw_cwd,
+            .worktree_name = wt_name,
+            .worktree_branch = if (wt_branch.len > 0) wt_branch else null,
+            .original_branch = if (orig_branch.len > 0) orig_branch else null,
+            .original_head_commit = if (head.len > 0) head else null,
+            .session_id = if (sid.len > 0) sid else "inherited",
+            .lifecycle = .attached,
+            .hook_based = json.boolean(v, "hookBased"),
+            .entered_existing = true,
+        };
+    }
+
+    pub const StartupOutcome = union(enum) {
+        ok,
+        err: []const u8,
+    };
+
+    /// Applies a startup worktree request synchronously (pumping the runtime
+    /// until the git/hook job finishes) before the first turn starts.
+    pub fn applyStartupRequest(ws: *WorktreeSession, a: Allocator, env: ?*std.process.Environ.Map, req: StartupRequest) Allocator.Error!StartupOutcome {
+        if (!ws.persist_enabled or ws.store.writer == null) {
+            return .{ .err = "Worktree entry requires session persistence." };
+        }
+        if (env) |m| {
+            _ = m.swapRemove(env_handled);
+            _ = m.swapRemove(env_info);
+        }
+        switch (req) {
+            .restore_inherited => |raw_state| {
+                const io = ws.rt.io;
+                const real_wt = Io.Dir.cwd().realPathFileAlloc(io, raw_state.worktree_path, a) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .err = try std.fmt.allocPrint(a, "Inherited worktree path does not exist: {s}", .{raw_state.worktree_path}) },
+                };
+                const wt_st = Io.Dir.cwd().statFile(io, real_wt, .{}) catch {
+                    return .{ .err = try std.fmt.allocPrint(a, "Inherited worktree path is not accessible: {s}", .{raw_state.worktree_path}) };
+                };
+                if (wt_st.kind != .directory) {
+                    return .{ .err = try std.fmt.allocPrint(a, "Inherited worktree path is not a directory: {s}", .{raw_state.worktree_path}) };
+                }
+                var state = raw_state;
+                state.worktree_path = real_wt;
+                state.session_id = ws.scope.session_id;
+                state.lifecycle = .attached;
+                state.entered_existing = true;
+                if (state.worktree_cwd.len == 0) {
+                    const sub = (worktree.repoSubdir(a, ws.host, state.original_cwd) catch null) orelse "";
+                    state.worktree_cwd = if (sub.len > 0)
+                        try std.fs.path.join(a, &.{ real_wt, sub })
+                    else
+                        real_wt;
+                }
+                const real_cwd = Io.Dir.cwd().realPathFileAlloc(io, state.worktree_cwd, a) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .err = "Persisted worktreeCwd is not an accessible directory." },
+                };
+                const cwd_st = Io.Dir.cwd().statFile(io, real_cwd, .{}) catch {
+                    return .{ .err = "Persisted worktreeCwd is not an accessible directory." };
+                };
+                if (cwd_st.kind != .directory or permission_paths.below(real_wt, real_cwd) == null) {
+                    return .{ .err = "Persisted worktreeCwd is outside the worktree." };
+                }
+                state.worktree_cwd = real_cwd;
+                try ws.restoreOnResume(state);
+                if (ws.active) |act| {
+                    ws.recordState(act, false) catch {};
+                    return .ok;
+                }
+                return .{ .err = try std.fmt.allocPrint(a, "Inherited worktree at {s} is not a valid linked worktree.", .{real_wt}) };
+            },
+            .create => |cr| {
+                const trimmed = util.trimSpace(cr.raw_name);
+                var slug: []const u8 = "";
+                var pr_number: ?u64 = null;
+                if (trimmed.len == 0) {
+                    slug = try worktree.randomSlug(a, ws.rt.io);
+                } else if (worktree.parsePRReference(trimmed)) |pr| {
+                    pr_number = if (pr > 0) pr else null;
+                    slug = try std.fmt.allocPrint(a, "pr-{d}", .{pr});
+                } else {
+                    if (try worktree.slugProblem(a, trimmed)) |why| {
+                        return .{ .err = why };
+                    }
+                    slug = trimmed;
+                }
+
+                const Wait = struct {
+                    a: Allocator,
+                    done: bool = false,
+                    out: StartupOutcome = .ok,
+
+                    fn on(ctx: *anyopaque, _: *c.Runtime, outcome: EnterOutcome) void {
+                        const w: *@This() = @ptrCast(@alignCast(ctx));
+                        w.out = switch (outcome) {
+                            .ok => .ok,
+                            .err => |msg| .{ .err = w.a.dupe(u8, msg) catch msg },
+                            .not_git_repo => |msg| .{ .err = w.a.dupe(u8, msg) catch msg },
+                        };
+                        w.done = true;
+                    }
+                };
+                var wait: Wait = .{ .a = a };
+                try ws.enter(.{ .create = .{ .slug = slug, .pr_number = pr_number } }, &ws.rt.root_cancel, .{ .ctx = &wait, .func = Wait.on });
+                ws.rt.pumpUntil(&wait.done);
+                return wait.out;
+            },
+        }
+    }
+
     // ---- EnterWorktree (async) ----------------------------------------------
 
+    pub const CreateRequest = struct {
+        slug: []const u8,
+        pr_number: ?u64 = null,
+    };
+
     pub const EnterRequest = union(enum) {
-        create: []const u8, // slug
+        create: CreateRequest,
         attach: []const u8, // path
     };
 
@@ -392,7 +578,7 @@ pub const WorktreeSession = struct {
         // Hook-based creation when a WorktreeCreate hook is configured.
         if (req == .create) {
             if (ws.hooks) |he| if (he.hasEvent(.WorktreeCreate)) {
-                return ws.enterViaHook(req.create, cont);
+                return ws.enterViaHook(req.create.slug, cont);
             };
         }
 
@@ -413,7 +599,7 @@ pub const WorktreeSession = struct {
         job.current_cwd = try a.dupe(u8, ws.scope.cwd);
         job.session_id = try a.dupe(u8, ws.scope.session_id);
         job.req = switch (req) {
-            .create => |s| .{ .create = try a.dupe(u8, s) },
+            .create => |cr| .{ .create = .{ .slug = try a.dupe(u8, cr.slug), .pr_number = cr.pr_number } },
             .attach => |p| .{ .attach = try a.dupe(u8, p) },
         };
         try ws.rt.spawn(.{ .ctx = job, .func = EnterJob.done }, EnterJob.work, job);
@@ -445,11 +631,12 @@ pub const WorktreeSession = struct {
             const ws = j.ws;
             j.before_is_git = (worktree.repoSubdir(a, ws.host, j.current_cwd) catch null) != null;
             j.info = switch (j.req) {
-                .create => |slug| worktree.createMain(a, ws.host, .{
-                    .slug = slug,
+                .create => |cr| worktree.createMain(a, ws.host, .{
+                    .slug = cr.slug,
                     .session_id = j.session_id,
                     .original_cwd = ws.original_cwd,
                     .settings = ws.settings,
+                    .pr_number = cr.pr_number,
                 }, j.cancel, &j.diag) catch null,
                 .attach => |target| worktree.attachMain(a, ws.host, .{
                     .target_path = target,
@@ -631,6 +818,9 @@ pub const WorktreeSession = struct {
                     } else |_| {}
                 };
                 return h.cont.func(h.cont.ctx, rt, .{ .err = "Worktree state requires an active transcript writer and session persistence." });
+            };
+            if (prev_act) |prev| if (prev.lifecycle == .owner) {
+                worktree.releaseMainOwner(a, ws.host, prev.path, prev.session_id, prev.hook_based);
             };
             ws.active = act;
             ws.scope.resetWrites();
@@ -1387,4 +1577,116 @@ test "worktree session: toAttachedForkWorktreeSession attaches without taking ow
     try testing.expectEqual(resume_session.WorktreeLifecycle.attached, reparsed.worktree_session.?.lifecycle);
     try testing.expectEqualStrings("fork-session", reparsed.worktree_session.?.session_id);
     try testing.expect(permission_paths.same(reparsed.worktree_session.?.worktree_path, created.path));
+}
+
+test "worktree session: resolveStartupRequest and applyStartupRequest" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp: @import("../test_util.zig").SystemTmp = try .init();
+    defer tmp.deinit();
+    var env = try testing.environ.createMap(a);
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+
+    // 1. Resolve none / explicit / invalid inherited env.
+    try testing.expect((try WorktreeSession.resolveStartupRequest(a, &env, null, "/repo", true)) == .none);
+    const explicit = (try WorktreeSession.resolveStartupRequest(a, &env, "feat-cli", "/repo", true)).request;
+    try testing.expectEqualStrings("feat-cli", explicit.create.raw_name);
+
+    try env.put(WorktreeSession.env_handled, "1");
+    try env.put(WorktreeSession.env_info, "{bad");
+    try testing.expect((try WorktreeSession.resolveStartupRequest(a, &env, "feat", "/repo", true)) == .err);
+    try testing.expect((try WorktreeSession.resolveStartupRequest(a, &env, "feat", "/repo", false)) == .none);
+    _ = env.swapRemove(WorktreeSession.env_handled);
+    _ = env.swapRemove(WorktreeSession.env_info);
+
+    // 2. Setup a real git repo and apply startup worktree request.
+    const repo = try std.fs.path.join(a, &.{ tmp.path(), "repo" });
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/f", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.gitignore", .data = ".qoder/\n" });
+    const git = @import("../base/git.zig");
+    const never: @import("../runtime/Cancel.zig") = .{};
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "." },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "init" },
+    }) |args| try testing.expectEqual(0, (try git.run(a, io, &env, args, .{ .dir = repo, .timeout_ms = 5_000 }, &never)).code);
+
+    const host: worktree.Host = .{ .io = io, .env = &env, .data_root = try std.fs.path.join(a, &.{ tmp.path(), "data" }), .config_dir_name = ".qoder" };
+    const transcript_path = try std.fs.path.join(a, &.{ tmp.path(), "s-cli.jsonl" });
+    var empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "s-cli",
+        .model_key = "m",
+        .cwd = repo,
+        .tools = &empty_view,
+    });
+    defer scope.release();
+
+    // Without persistence: refused before side effects.
+    var mem_store: Store = undefined;
+    mem_store.init(t.rt, .{ .header = .{ .session_id = "s-cli", .cwd = repo, .version = "0" } });
+    defer mem_store.deinit();
+    var ws_no_persist = try WorktreeSession.init(testing.allocator, .{
+        .rt = t.rt,
+        .scope = scope,
+        .store = &mem_store,
+        .host = host,
+        .original_cwd = repo,
+        .persist_enabled = false,
+    });
+    defer ws_no_persist.deinit();
+    const no_p = try ws_no_persist.applyStartupRequest(a, &env, .{ .create = .{ .raw_name = "no-p", .original_cwd = repo } });
+    try testing.expect(no_p == .err and std.mem.find(u8, no_p.err, "persistence") != null);
+
+    // With persistence: invalid slug refused, valid slug creates & switches runtime.
+    var store: Store = undefined;
+    store.init(t.rt, .{ .header = .{ .session_id = "s-cli", .cwd = repo, .version = "0" }, .path = transcript_path });
+    var ws = try WorktreeSession.init(testing.allocator, .{
+        .rt = t.rt,
+        .scope = scope,
+        .store = &store,
+        .host = host,
+        .original_cwd = repo,
+        .persist_enabled = true,
+    });
+    defer ws.deinit();
+    const bad_slug = try ws.applyStartupRequest(a, &env, .{ .create = .{ .raw_name = "../escape", .original_cwd = repo } });
+    try testing.expect(bad_slug == .err and std.mem.find(u8, bad_slug.err, "must not contain") != null);
+
+    // Inherited worktree with relative path is rejected at parse time, and worktreeCwd outside worktreePath is refused.
+    try env.put(WorktreeSession.env_handled, "1");
+    try env.put(WorktreeSession.env_info, "{\"name\":\"rel\",\"path\":\"relative/path\"}");
+    try testing.expect((try WorktreeSession.resolveStartupRequest(a, &env, null, repo, true)) == .err);
+    _ = env.swapRemove(WorktreeSession.env_handled);
+    _ = env.swapRemove(WorktreeSession.env_info);
+
+    const escape_res = try ws.applyStartupRequest(a, &env, .{ .restore_inherited = .{
+        .original_cwd = repo,
+        .worktree_path = repo,
+        .worktree_cwd = tmp.path(),
+        .worktree_name = "esc",
+        .session_id = "inherited",
+        .lifecycle = .attached,
+        .entered_existing = true,
+    } });
+    try testing.expect(escape_res == .err and std.mem.find(u8, escape_res.err, "outside the worktree") != null);
+    try testing.expect(ws.activeState() == null);
+
+    const ok = try ws.applyStartupRequest(a, &env, .{ .create = .{ .raw_name = "cli-wt", .original_cwd = repo } });
+    try testing.expect(ok == .ok);
+    const act = ws.activeState().?;
+    try testing.expectEqualStrings("cli-wt", act.name);
+    try testing.expectEqual(worktree.Lifecycle.owner, act.lifecycle);
+    try testing.expect(permission_paths.same(scope.cwd, act.worktree_cwd));
+    ws.releaseOnShutdown();
+    store.deinit();
+    const raw = util.readFile(a, io, transcript_path, 64 << 10).?;
+    try testing.expect(std.mem.find(u8, raw, "\"worktree-state\"") != null);
+    try testing.expect(std.mem.find(u8, raw, "\"worktreeName\":\"cli-wt\"") != null);
 }
