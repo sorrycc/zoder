@@ -291,11 +291,55 @@ test "turn: plain answer" {
     try std.testing.expect(!k.scope.busy);
 }
 
+/// `StubEcho` that logs each call as it starts, with how many run then.
+const Watched = struct {
+    a: Allocator,
+    inner: c.Tool,
+    vtable: c.Tool.VTable,
+    active: usize = 0,
+    log: std.ArrayList(u8) = .empty,
+
+    const Running = struct { s: *Watched, cont: c.ToolCont };
+
+    fn init(a: Allocator) !*Watched {
+        const s = try a.create(Watched);
+        const inner = try stub.tool(a);
+        s.* = .{ .a = a, .inner = inner, .vtable = inner.vtable.* };
+        s.vtable.run = run;
+        return s;
+    }
+
+    /// The other functions of `StubEcho` do not use their pointer.
+    fn tool(s: *Watched) c.Tool {
+        var t = s.inner;
+        t.ptr = s;
+        t.vtable = &s.vtable;
+        return t;
+    }
+
+    fn run(ptr: *anyopaque, x: *c.ToolCall, cont: c.ToolCont) void {
+        const s: *Watched = @ptrCast(@alignCast(ptr));
+        s.active += 1;
+        s.log.print(s.a, "{s}:{d} ", .{ x.id, s.active }) catch @panic("out of memory");
+        const r = s.a.create(Running) catch @panic("out of memory");
+        r.* = .{ .s = s, .cont = cont };
+        s.inner.vtable.run(s.inner.ptr, x, .{ .ctx = r, .func = ended });
+    }
+
+    fn ended(ctx: *anyopaque, rt: *Runtime, result: ?*const c.ToolResult) void {
+        const r: *Running = @ptrCast(@alignCast(ctx));
+        r.s.active -= 1;
+        r.cont.func(r.cont.ctx, rt, result);
+    }
+};
+
 test "turn: tools run in order, in parallel where safe" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
     const a = w.arena.allocator();
+    const watched: *Watched = try .init(a);
+    try w.registry.setOwned(.builtin, &.{watched.tool()});
     const calls = [_]Block{
         text("let me"),
         try call(a, "1", "{\"text\":\"slow\",\"delay_ms\":60}"),
@@ -310,7 +354,8 @@ test "turn: tools run in order, in parallel where safe" {
     const r = try k.run();
     try std.testing.expectEqualStrings("hello", r.text);
     try std.testing.expectEqual(2, r.num_turns);
-    try std.testing.expect(r.duration_ms < 115); // 1 and 2 overlap
+    // 1 and 2 overlap, 3 waits for both, 4 and 5 never start.
+    try std.testing.expectEqualStrings("1:1 2:2 3:1 ", watched.log.items);
     try std.testing.expectEqualStrings(
         "u:hi|a:let me|call:1|call:2|call:3|call:4|call:5|result:1=slow|result:2=slow2|result:3=bad|result:4=<tool_use_error>InputValidationError: StubEcho failed due to the following issue:\nThe required parameter `text` is missing</tool_use_error>|result:5=Error: Tool \"Nope\" not found. Did you mean \"StubEcho\"?|",
         try k.sentText(1),

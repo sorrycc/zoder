@@ -73,9 +73,14 @@ different directory layout (`packages/harness/cli` rather than `packages/cli`).
 - `ZODER_FAKE_ROUTES` gives each agent its own file of `--fake-responses`: a
   JSON object mapping prompts, or `main`, to response files.
 
+## CI
+
+[`ci.yml`](../.github/workflows/ci.yml) runs the unit tests on macOS and Linux
+for pull requests and pushes to `main`. The other suites run only locally.
+
 ## Releasing
 
-On `main`, clean and level with `origin/main`:
+On `main`, clean, level with `origin/main` and with CI passed:
 
 ```sh
 scripts/bump.sh patch   # or minor, major, or a version such as 1.2.0

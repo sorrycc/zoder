@@ -336,6 +336,8 @@ const Recorder = struct {
     log: std.ArrayList(u8) = .empty,
     want: usize,
     done: bool = false,
+    /// How many results arrived; jobs may read it.
+    count: std.atomic.Value(usize) = .init(0),
 
     fn cont(r: *Recorder) Cont {
         return .{ .ctx = r, .func = on };
@@ -344,6 +346,7 @@ const Recorder = struct {
         const r: *Recorder = @ptrCast(@alignCast(ctx.?));
         r.log.appendSlice(std.testing.allocator, if (result.text.len > 0) result.text else "t") catch {};
         r.done = r.log.items.len >= r.want;
+        _ = r.count.fetchAdd(1, .release);
     }
 };
 
@@ -353,13 +356,15 @@ test "runtime: jobs return arena data in order of completion" {
     var r: Recorder = .{ .want = 3 };
     defer r.log.deinit(std.testing.allocator);
     const job = struct {
-        fn run(arena: Allocator, p: struct { io: Io, ms: i64, text: []const u8 }) Result {
-            Io.sleep(p.io, .fromMilliseconds(p.ms), .awake) catch {};
+        /// Completes once `after` results arrived, or late if they never do.
+        fn run(arena: Allocator, p: struct { io: Io, count: *const std.atomic.Value(usize), after: usize, text: []const u8 }) Result {
+            const end = util.monoMs(p.io) + 10_000;
+            while (p.count.load(.acquire) < p.after and util.monoMs(p.io) < end) Io.sleep(p.io, .fromMilliseconds(1), .awake) catch {};
             return .{ .text = arena.dupe(u8, p.text) catch "!" };
         }
     }.run;
-    try t.rt.spawn(r.cont(), job, .{ .io = t.rt.io, .ms = 60, .text = "c" });
-    try t.rt.spawn(r.cont(), job, .{ .io = t.rt.io, .ms = 30, .text = "b" });
+    try t.rt.spawn(r.cont(), job, .{ .io = t.rt.io, .count = &r.count, .after = 2, .text = "c" });
+    try t.rt.spawn(r.cont(), job, .{ .io = t.rt.io, .count = &r.count, .after = 1, .text = "b" });
     t.rt.complete(r.cont(), .{ .text = "a" });
     t.rt.pumpUntil(&r.done);
     try std.testing.expectEqualStrings("abc", r.log.items);

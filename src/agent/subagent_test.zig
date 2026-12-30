@@ -374,7 +374,7 @@ test "worktree: without a repository the agent does not start" {
     try testing.expect(!got[0].is_error and std.mem.startsWith(u8, got[0].text, "Agent 'general-purpose' failed. Error: Cannot create an isolated worktree: /"));
     try testing.expect(std.mem.startsWith(u8, got[1].text, "Async agent launched"));
     try w.settle();
-    try testing.expect(std.mem.find(u8, w.told.items[0], "<summary>Agent \"d\" failed: Cannot create an isolated worktree") != null);
+    try holds(w.told.items[0], "<summary>Agent \"d\" failed: Cannot create an isolated worktree");
     try testing.expect(!util.exists(testing.io, try std.fs.path.join(a, &.{ w.scope.cwd, "shared" })));
     try w.deinit();
 }
