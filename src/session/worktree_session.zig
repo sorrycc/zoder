@@ -233,6 +233,20 @@ pub const WorktreeSession = struct {
 
     // ---- resume & shutdown --------------------------------------------------
 
+    /// Projects a source session's worktree state into an attached fork state,
+    /// matching QC `toAttachedForkWorktreeSession`: the fork continues inside
+    /// the same checkout with its own `session_id` but never inherits owner
+    /// cleanup rights.
+    pub fn toAttachedForkWorktreeSession(
+        source: resume_session.WorktreeState,
+        fork_session_id: []const u8,
+    ) resume_session.WorktreeState {
+        var attached = source;
+        attached.session_id = fork_session_id;
+        attached.lifecycle = .attached;
+        return attached;
+    }
+
     /// Restores a persisted `worktree-state` on `--resume` / `--continue`.
     /// If the worktree disappeared, warns, records `worktreeSession: null` with
     /// `pendingExit: true`, and stays in `original_cwd`.
@@ -1279,4 +1293,98 @@ test "worktree session: restoreOnResume preserves created_branch when HEAD switc
     try testing.expectEqualStrings("user-branch", act.worktree_branch.?);
     try testing.expectEqualStrings("worktree-res-sw", act.created_branch.?);
     try testing.expectEqualStrings(created.original_head_commit.?, act.original_head_commit.?);
+}
+
+test "worktree session: toAttachedForkWorktreeSession attaches without taking owner lock and records attached state" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.rt.io;
+    var tmp: @import("../test_util.zig").SystemTmp = try .init();
+    defer tmp.deinit();
+    var env = try testing.environ.createMap(a);
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+
+    const repo = try std.fs.path.join(a, &.{ tmp.path(), "repo" });
+    try tmp.dir.createDirPath(io, "repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/f", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.gitignore", .data = ".qoder/\n" });
+    const git = @import("../base/git.zig");
+    const never: @import("../runtime/Cancel.zig") = .{};
+    for ([_][]const []const u8{
+        &.{ "init", "-q", "-b", "main" },
+        &.{ "add", "." },
+        &.{ "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "init" },
+    }) |args| try testing.expectEqual(0, (try git.run(a, io, &env, args, .{ .dir = repo, .timeout_ms = 5_000 }, &never)).code);
+
+    const host: worktree.Host = .{ .io = io, .env = &env, .data_root = try std.fs.path.join(a, &.{ tmp.path(), "data" }), .config_dir_name = ".qoder" };
+    var diag: []const u8 = "";
+    const created = try worktree.createMain(a, host, .{ .slug = "fork-wt", .session_id = "src-session", .original_cwd = repo }, &never, &diag);
+    worktree.deactivateMainOwner(a, host, created.path, "src-session", false);
+
+    const source_state: resume_session.WorktreeState = .{
+        .original_cwd = repo,
+        .worktree_path = created.path,
+        .worktree_cwd = created.path,
+        .worktree_name = "fork-wt",
+        .worktree_branch = created.worktree_branch,
+        .original_branch = "main",
+        .original_head_commit = created.original_head_commit,
+        .session_id = "src-session",
+        .lifecycle = .owner,
+        .hook_based = false,
+        .entered_existing = false,
+    };
+    const attached = WorktreeSession.toAttachedForkWorktreeSession(source_state, "fork-session");
+    try testing.expectEqual(resume_session.WorktreeLifecycle.attached, attached.lifecycle);
+    try testing.expectEqualStrings("fork-session", attached.session_id);
+    try testing.expectEqualStrings(created.path, attached.worktree_path);
+    try testing.expectEqualStrings(repo, attached.original_cwd);
+
+    var empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "fork-session",
+        .model_key = "m",
+        .cwd = repo,
+        .tools = &empty_view,
+    });
+    defer scope.release();
+    const transcript_path = try std.fs.path.join(a, &.{ tmp.path(), "fork.jsonl" });
+    var store: Store = undefined;
+    store.init(t.rt, .{
+        .header = .{ .session_id = "fork-session", .cwd = repo, .version = "0" },
+        .path = transcript_path,
+    });
+    var ws = try WorktreeSession.init(testing.allocator, .{
+        .rt = t.rt,
+        .scope = scope,
+        .store = &store,
+        .host = host,
+        .original_cwd = repo,
+        .persist_enabled = true,
+    });
+    defer ws.deinit();
+
+    try ws.restoreOnResume(attached);
+    const act = ws.activeState().?;
+    try testing.expectEqual(worktree.Lifecycle.attached, act.lifecycle);
+    try testing.expect(act.created_branch == null);
+    try testing.expect(permission_paths.same(scope.cwd, created.path));
+    try ws.recordState(act, false);
+
+    // Shutdown of attached fork does not release the parent session's owner metadata.
+    ws.releaseOnShutdown();
+    try testing.expectEqual(worktree.ClaimResult.owned, try worktree.reclaimMainOwner(a, host, created.path, "src-session", false, repo));
+    worktree.deactivateMainOwner(a, host, created.path, "src-session", false);
+
+    store.deinit();
+    const raw = util.readFile(a, io, transcript_path, 64 << 10).?;
+    const reparsed = try resume_session.parse(a, raw);
+    try testing.expect(reparsed.worktree_session != null);
+    try testing.expectEqual(resume_session.WorktreeLifecycle.attached, reparsed.worktree_session.?.lifecycle);
+    try testing.expectEqualStrings("fork-session", reparsed.worktree_session.?.session_id);
+    try testing.expect(permission_paths.same(reparsed.worktree_session.?.worktree_path, created.path));
 }

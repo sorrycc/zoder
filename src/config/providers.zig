@@ -132,6 +132,52 @@ pub const Overrides = struct {
     reset_effort: bool = false,
     /// `--thinking auto` drops the stored thinking mode.
     reset_thinking: bool = false,
+
+    pub fn hasReasoningOverride(o: Overrides) bool {
+        return o.reset_effort or o.reset_thinking or o.preferences.effort != null or o.preferences.thinking != null;
+    }
+};
+
+/// Three-state value for persisted `runtime-config` fields: absent (omitted or
+/// invalid), explicitly cleared (`null`), or set to a normalized value.
+pub fn TriState(comptime T: type) type {
+    return union(enum) {
+        absent,
+        cleared,
+        set: T,
+    };
+}
+
+/// Normalized `LlmGenerationConfig` carried in transcript `runtime-config`
+/// records, matching QC `config/generation-config.ts`.
+pub const GenerationConfig = struct {
+    temperature: ?f64 = null,
+    top_p: ?f64 = null,
+    top_k: ?u32 = null,
+    max_output_tokens: ?u32 = null,
+    effort: ?Effort = null,
+    thinking: ?Thinking = null,
+    /// `reasoning.enabled` when no explicit `thinking` block was given.
+    reasoning_enabled: ?bool = null,
+    preserve: ?bool = null,
+
+    pub fn isEmpty(g: GenerationConfig) bool {
+        return g.temperature == null and g.top_p == null and g.top_k == null and
+            g.max_output_tokens == null and g.effort == null and g.thinking == null and
+            g.reasoning_enabled == null and g.preserve == null;
+    }
+};
+
+/// Persisted `runtime-config` payload matching QC `RuntimeConfigEntry`.
+pub const RuntimeConfig = struct {
+    model: ?[]const u8 = null,
+    reasoning_effort: TriState(Effort) = .absent,
+    context_window: TriState(u32) = .absent,
+    generation: TriState(GenerationConfig) = .absent,
+
+    pub fn hasAnyOverride(rc: RuntimeConfig) bool {
+        return rc.reasoning_effort != .absent or rc.context_window != .absent or rc.generation != .absent;
+    }
 };
 
 /// Resolved parameters of one request.
@@ -230,6 +276,101 @@ pub fn parsePreferences(arena: Allocator, v: Value) Allocator.Error!Preferences 
 /// The preferences stored for `key`, merged over all settings layers.
 pub fn preferencesFor(arena: Allocator, s: settings_mod.Settings, key: []const u8) Allocator.Error!Preferences {
     return parsePreferences(arena, s.get(&.{ "model", "preferences", key }) orelse return .{});
+}
+
+/// Validates and normalizes a raw `LlmGenerationConfig` JSON value, matching QC
+/// `normalizeLlmGenerationConfig`. Returns null when nothing usable remains.
+pub fn parseGeneration(v: Value) ?GenerationConfig {
+    if (v != .object) return null;
+    var out: GenerationConfig = .{
+        .top_k = positiveInt(json.get(v, "topK")),
+        .max_output_tokens = positiveInt(json.get(v, "maxTokens")),
+    };
+    if (number(json.get(v, "temperature"))) |t| if (t >= 0) {
+        out.temperature = t;
+    };
+    if (number(json.get(v, "topP"))) |p| if (p >= 0 and p <= 1) {
+        out.top_p = p;
+    };
+    if (json.get(v, "reasoning")) |r| if (r == .object) {
+        const effort = if (json.get(r, "effort")) |e| (if (json.asStr(e)) |s| parseEffort(s) else null) else null;
+        const enabled = boolean(json.get(r, "enabled"));
+        const budget = positiveInt(json.get(r, "budgetTokens"));
+        out.preserve = boolean(json.get(r, "preserve"));
+        if (json.get(r, "thinking")) |t| if (t == .object) {
+            const kind = json.str(t, "type");
+            if (std.mem.eql(u8, kind, "adaptive")) out.thinking = .adaptive;
+            if (std.mem.eql(u8, kind, "disabled")) out.thinking = .disabled;
+            if (std.mem.eql(u8, kind, "enabled")) if (positiveInt(json.get(t, "budgetTokens"))) |b| {
+                out.thinking = .{ .enabled = b };
+            };
+        };
+        if (out.thinking == null) {
+            if (enabled == false or effort == .none) {
+                out.reasoning_enabled = false;
+            } else if (budget) |b| {
+                out.thinking = .{ .enabled = b };
+            } else if (enabled == true) {
+                out.reasoning_enabled = true;
+            }
+        }
+        if (effort != null and effort != .none) out.effort = effort;
+    };
+    return if (out.isEmpty()) null else out;
+}
+
+/// Parses one `runtime-config` JSONL record into a `RuntimeConfig` with
+/// three-state fields matching QC `RuntimeConfigEntry` and `resumeModel.ts`.
+pub fn parseRuntimeConfig(v: Value) RuntimeConfig {
+    var out: RuntimeConfig = .{ .model = readString(v, "model") };
+    if (json.get(v, "reasoningEffort")) |raw| {
+        if (raw == .null) {
+            out.reasoning_effort = .cleared;
+        } else if (json.asStr(raw)) |s| if (parseEffort(s)) |e| {
+            out.reasoning_effort = .{ .set = e };
+        };
+    }
+    if (json.get(v, "contextWindow")) |raw| {
+        if (raw == .null) {
+            out.context_window = .cleared;
+        } else if (positiveInt(raw)) |w| {
+            out.context_window = .{ .set = w };
+        }
+    }
+    if (json.get(v, "generation")) |raw| {
+        if (raw == .null) {
+            out.generation = .cleared;
+        } else if (parseGeneration(raw)) |g| {
+            out.generation = .{ .set = g };
+        }
+    }
+    return out;
+}
+
+/// Serializes effective `Preferences` into a QC `LlmGenerationConfig` JSON
+/// object, or `.null` when no generation fields are configured.
+pub fn generationToJson(arena: Allocator, prefs: Preferences) Allocator.Error!Value {
+    var out = json.emptyObject();
+    if (prefs.temperature) |t| if (std.math.isFinite(t) and t >= 0) try json.put(arena, &out, "temperature", .{ .float = t });
+    if (prefs.top_p) |p| if (std.math.isFinite(p) and p >= 0 and p <= 1) try json.put(arena, &out, "topP", .{ .float = p });
+    if (prefs.top_k) |k| if (std.math.isFinite(k) and k == @trunc(k) and k > 0 and k <= max_safe_integer) {
+        try json.put(arena, &out, "topK", .{ .integer = @intFromFloat(k) });
+    };
+    if (prefs.max_output_tokens) |m| if (m > 0) try json.put(arena, &out, "maxTokens", .{ .integer = m });
+
+    var reasoning = json.emptyObject();
+    if (prefs.thinking) |t| switch (t) {
+        .adaptive => try json.put(arena, &reasoning, "thinking", try json.object(arena, .{ .type = "adaptive" })),
+        .disabled => try json.put(arena, &reasoning, "thinking", try json.object(arena, .{ .type = "disabled" })),
+        .enabled => |b| if (b > 0) try json.put(arena, &reasoning, "thinking", try json.object(arena, .{ .type = "enabled", .budgetTokens = b })),
+    } else if (prefs.effort == .none) {
+        try json.put(arena, &reasoning, "enabled", .{ .bool = false });
+    }
+    if (prefs.effort) |e| if (e != .none) try json.put(arena, &reasoning, "effort", .{ .string = @tagName(e) });
+    if (prefs.preserve) |p| try json.put(arena, &reasoning, "preserve", .{ .bool = p });
+    if (reasoning.object.count() > 0) try json.put(arena, &out, "reasoning", reasoning);
+
+    return if (out.object.count() > 0) out else .null;
 }
 
 // ---- parsing ----------------------------------------------------------------
@@ -889,4 +1030,63 @@ test "providers: preferences and resolved parameters" {
     const off = try parsePreferences(a, try json.parse(a, "{\"reasoning\":{\"enabled\":false}}"));
     try std.testing.expect(resolveParams(&thinker, off).thinkingDisabled());
     try std.testing.expect(!resolveParams(&thinker, off.merge(.{ .effort = .low })).thinkingDisabled());
+}
+
+test "providers: runtime-config parse and generationToJson round-trip" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Full record parses values and normalizes generation.
+    const full = parseRuntimeConfig(try json.parse(a,
+        \\{"type":"runtime-config","sessionId":"s","model":" p/m ","reasoningEffort":"high","contextWindow":200000,
+        \\ "generation":{"temperature":0.6,"topP":0.9,"topK":40,"maxTokens":4096,"reasoning":{"effort":"high","preserve":false,"thinking":{"type":"enabled","budgetTokens":2048}}}}
+    ));
+    try std.testing.expectEqualStrings("p/m", full.model.?);
+    try std.testing.expectEqual(Effort.high, full.reasoning_effort.set);
+    try std.testing.expectEqual(@as(u32, 200_000), full.context_window.set);
+    const g = full.generation.set;
+    try std.testing.expectEqual(@as(f64, 0.6), g.temperature.?);
+    try std.testing.expectEqual(@as(f64, 0.9), g.top_p.?);
+    try std.testing.expectEqual(@as(u32, 40), g.top_k.?);
+    try std.testing.expectEqual(@as(u32, 4096), g.max_output_tokens.?);
+    try std.testing.expectEqual(Effort.high, g.effort.?);
+    try std.testing.expectEqual(false, g.preserve.?);
+    try std.testing.expectEqual(@as(u32, 2048), g.thinking.?.enabled);
+
+    // Explicit null vs omitted vs invalid values.
+    const cleared = parseRuntimeConfig(try json.parse(a,
+        \\{"type":"runtime-config","sessionId":"s","reasoningEffort":null,"contextWindow":null,"generation":null}
+    ));
+    try std.testing.expect(cleared.model == null);
+    try std.testing.expectEqual(@as(@TypeOf(cleared.reasoning_effort), .cleared), cleared.reasoning_effort);
+    try std.testing.expectEqual(@as(@TypeOf(cleared.context_window), .cleared), cleared.context_window);
+    try std.testing.expectEqual(@as(@TypeOf(cleared.generation), .cleared), cleared.generation);
+
+    const invalid = parseRuntimeConfig(try json.parse(a,
+        \\{"type":"runtime-config","sessionId":"s","model":"   ","reasoningEffort":"bogus","contextWindow":-5,"generation":{"temperature":-1,"topP":2,"topK":0,"maxTokens":1.5}}
+    ));
+    try std.testing.expect(invalid.model == null);
+    try std.testing.expectEqual(@as(@TypeOf(invalid.reasoning_effort), .absent), invalid.reasoning_effort);
+    try std.testing.expectEqual(@as(@TypeOf(invalid.context_window), .absent), invalid.context_window);
+    try std.testing.expectEqual(@as(@TypeOf(invalid.generation), .absent), invalid.generation);
+
+    // generationToJson omits empty config and serializes reasoning/sampling fields.
+    try std.testing.expect((try generationToJson(a, .{ .context_window = 128_000 })) == .null);
+    const serialized = try generationToJson(a, .{
+        .temperature = 0.5,
+        .top_p = 0.8,
+        .top_k = 32,
+        .max_output_tokens = 8192,
+        .effort = .none,
+        .preserve = true,
+    });
+    const reparsed = parseGeneration(serialized).?;
+    try std.testing.expectEqual(@as(f64, 0.5), reparsed.temperature.?);
+    try std.testing.expectEqual(@as(f64, 0.8), reparsed.top_p.?);
+    try std.testing.expectEqual(@as(u32, 32), reparsed.top_k.?);
+    try std.testing.expectEqual(@as(u32, 8192), reparsed.max_output_tokens.?);
+    try std.testing.expectEqual(false, reparsed.reasoning_enabled.?);
+    try std.testing.expect(reparsed.effort == null);
+    try std.testing.expectEqual(true, reparsed.preserve.?);
 }

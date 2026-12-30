@@ -821,6 +821,99 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
   { name: 'resume', args: ['-p', 'first', '--session-id', sessionId], files: { a: 'a' }, replies: [use(['Read', { file_path: '<ws>/a' }]), say('one'), say('two'), say('three')], then: [['-p', 'second', '--resume', sessionId], ['-p', 'third', '--resume', '1']], exit: 0, requests: 4 },
   { name: 'continue', args: ['-p', 'first', '--session-id', sessionId], replies: [say('one'), say('two')], then: [['-p', 'second', '--continue']], exit: 0, requests: 2 },
   { name: 'fork', args: ['-p', 'first', '--session-id', sessionId], replies: [say('one'), say('two'), say('three')], then: [['-p', 'second', '--resume', sessionId, '--fork-session', '--session-id', otherId], ['-p', 'third', '--resume', sessionId]], exit: 0, requests: 3 },
+  {
+    name: 'fork-worktree',
+    args: ['-p', 'first', '--yolo', '--session-id', sessionId],
+    setup:
+      'git init -q -b main . && git config user.name t && git config user.email t@e && ' +
+      'printf "base\\n" > file.txt && printf ".qoder/\\n" > .gitignore && git add . && git commit -qm init',
+    replies: [
+      use(['EnterWorktree', { name: 'fork-wt' }]),
+      say('entered'),
+      use(['Bash', { command: 'pwd -P' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      say('forked'),
+      use(['Bash', { command: 'pwd -P' }]),
+      use(['ExitWorktree', { action: 'remove' }]),
+      say('parent-done'),
+    ],
+    then: [
+      ['-p', 'second', '--yolo', '--resume', sessionId, '--fork-session', '--session-id', otherId],
+      ['-p', 'third', '--yolo', '--resume', sessionId],
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      const forkMsgs = JSON.stringify(zig.requests[4]?.body?.messages ?? []);
+      const parentMsgs = JSON.stringify(zig.requests[7]?.body?.messages ?? []);
+      if (!forkMsgs.includes('.qoder/worktrees/fork-wt')) errs.push('fork did not attach to source worktree');
+      if (!forkMsgs.includes('does not own the worktree')) errs.push('fork was allowed to remove non-owned worktree');
+      if (!parentMsgs.includes('Exited and removed worktree at')) errs.push('parent lost worktree ownership after fork');
+      return errs;
+    },
+    exit: 0,
+    requests: 8,
+  },
+  {
+    name: 'resume-runtime-config',
+    model: null,
+    provider: {
+      protocol: 'openai-responses',
+      models: [{ model: 'm1', contextWindow: 200_000, capabilities: { thinking: { modes: ['adaptive'], supportsEffort: true } } }],
+    },
+    settings: {
+      model: {
+        name: 'resume-runtime-config/m1',
+        preferences: { 'resume-runtime-config/m1': { temperature: 0.2, reasoning: { effort: 'low' } } },
+      },
+    },
+    args: ['-p', 'first', '--session-id', sessionId, '--reasoning-effort', 'high'],
+    replies: [helloResponses, helloResponses, helloResponses],
+    then: [
+      ['-p', 'second', '--resume', sessionId],
+      ['-p', 'third', '--resume', sessionId, '--reasoning-effort', 'medium'],
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      if (zig.requests[0]?.body?.reasoning?.effort !== 'high') errs.push(`req[0] effort=${zig.requests[0]?.body?.reasoning?.effort}, want high`);
+      if (zig.requests[1]?.body?.reasoning?.effort !== 'high') errs.push(`req[1] resumed effort=${zig.requests[1]?.body?.reasoning?.effort}, want high`);
+      if (zig.requests[1]?.body?.temperature !== 0.2) errs.push(`req[1] resumed temperature=${zig.requests[1]?.body?.temperature}, want 0.2`);
+      if (zig.requests[2]?.body?.reasoning?.effort !== 'medium') errs.push(`req[2] cli override effort=${zig.requests[2]?.body?.reasoning?.effort}, want medium`);
+      if (zig.requests[2]?.body?.temperature !== 0.2) errs.push(`req[2] temperature=${zig.requests[2]?.body?.temperature}, want 0.2`);
+      return errs;
+    },
+    exit: 0,
+    requests: 3,
+  },
+  {
+    name: 'resume-last-assistant-model',
+    model: null,
+    provider: { models: [{ model: 'm1' }, { model: 'm2' }] },
+    settings: { model: { name: 'resume-last-assistant-model/m1' } },
+    args: ['-p', 'first', '--session-id', sessionId, '-m', 'resume-last-assistant-model/m2'],
+    replies: [say('one'), say('two')],
+    between: [
+      `python3 -c 'import glob, json, os
+for p in glob.glob(os.path.join(os.environ["HOME"], ".qoder/projects/*/${sessionId}.jsonl")):
+    out = []
+    for line in open(p):
+        obj = json.loads(line)
+        if obj.get("type") == "runtime-config":
+            obj.pop("model", None)
+        elif obj.get("type") == "assistant":
+            obj["message"]["model"] = "resume-last-assistant-model/m2"
+        out.append(json.dumps(obj))
+    open(p, "w").write("\\n".join(out) + "\\n")
+'`,
+    ],
+    then: [['-p', 'second', '--resume', sessionId]],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      if (zig.requests[1]?.body?.model !== 'm2') errs.push(`req[1] model=${zig.requests[1]?.body?.model}, want m2`);
+      return errs;
+    },
+    exit: 0,
+    requests: 2,
+  },
   { name: 'session-in-use', args: ['-p', 'first', '--session-id', sessionId], replies: [say('one')], then: [['-p', 'second', '--session-id', sessionId]], exit: 42, requests: 1 },
   { name: 'resume-unknown', differs: ['stderr'], args: ['-p', 'hi', '--resume', 'zzz'], replies: [hello], exit: 42, requests: 0 },
   { name: 'resume-no-id', args: ['-p', 'hi', '--resume'], replies: [hello], exit: 42, requests: 0 },
@@ -1285,6 +1378,28 @@ open("u16/be.txt", "wb").write(b"\\xfe\\xff" + "needle\\n".encode("utf-16-be"))
     then: [['-p', 'second', '--session-id', otherId, '-n', 'Second Session'], ['--delete-session', '1'], ['--list-sessions']], exit: 0, requests: 2 },
   { name: 'delete-session-id', args: ['-p', 'first', '--session-id', sessionId, '-n', 'Keep Me'], format: 'text', replies: [say('one'), say('two')],
     then: [['-p', 'second', '--session-id', otherId, '-n', 'Drop Me'], ['--delete-session', otherId], ['--list-sessions']], exit: 0, requests: 2 },
+  {
+    name: 'delete-session-id-case',
+    differs: ['stdout', 'stderr'],
+    args: ['-p', 'first', '--session-id', sessionId, '-n', 'Keep Me'],
+    format: 'text',
+    replies: [say('one'), say('two')],
+    then: [
+      ['-p', 'second', '--session-id', 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d', '-n', 'Drop Case'],
+      ['--delete-session', 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D'],
+      ['--list-sessions'],
+    ],
+    zigCheck: (zig) => {
+      const errs: string[] = [];
+      if (typeof zig.stdout !== 'string' || !zig.stdout.includes('Deleted session 1: Drop Case')) errs.push(`missing deleted line in stdout: ${zig.stdout}`);
+      if (typeof zig.stdout !== 'string' || !zig.stdout.includes('Keep Me')) errs.push('kept session missing from --list-sessions');
+      if (typeof zig.stdout === 'string' && zig.stdout.includes('a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d')) errs.push('deleted session still listed');
+      if (zig.stderr.trim().length > 0) errs.push(`unexpected stderr: ${zig.stderr}`);
+      return errs;
+    },
+    exit: 0,
+    requests: 2,
+  },
   { name: 'delete-session-bad', args: ['-p', 'first', '--session-id', sessionId], format: 'text', replies: [say('one')],
     then: [['--delete-session', '99']], exit: 0, requests: 1 },
   { name: 'delete-session-empty-arg', args: ['--delete-session', ''], model: null, format: 'text', replies: [], exit: 42, requests: 0 },

@@ -8,6 +8,7 @@ const ids = @import("../base/ids.zig");
 const c = @import("../runtime/contracts.zig");
 const types = @import("../model/types.zig");
 const DataPaths = @import("../config/paths.zig").DataPaths;
+const providers = @import("../config/providers.zig");
 const transcript = @import("transcript.zig");
 const text_file = @import("../tools/text_file.zig");
 const worktree_discovery = @import("worktree_discovery.zig");
@@ -19,6 +20,7 @@ pub const max_file_bytes = 512 << 20;
 const probe_bytes = 64 << 10;
 const missing_text = "[The start of this session could not be read.]";
 const interrupted_text = "Error: tool execution was interrupted (stream truncated)";
+const synthetic_model = "<synthetic>";
 
 pub const WorktreeLifecycle = enum { owner, attached };
 
@@ -47,8 +49,14 @@ pub const Loaded = struct {
     plan_events: []const PlanEvent = &.{},
     /// Non-forked QC ultra_effort attachments along the active chain, oldest first.
     ultra_effort_events: []const UltraEffortEvent = &.{},
-    /// Of the last `runtime-config` record.
+    /// Of the last `runtime-config` record, or the last real assistant message
+    /// when `runtime-config` has no `model`.
     model: ?[]const u8 = null,
+    /// Non-null when `model` came from a custom-provider assistant message's
+    /// `customProviderId` fallback.
+    model_provider: ?[]const u8 = null,
+    /// Full payload of the last `runtime-config` record.
+    runtime_config: providers.RuntimeConfig = .{},
     /// Of the last `custom-title` record.
     custom_title: ?[]const u8 = null,
     /// Lines that could not be read.
@@ -114,7 +122,8 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
             continue;
         }
         if (std.mem.eql(u8, kind, "runtime-config")) {
-            if (json.str(v, "model").len > 0) out.model = json.str(v, "model");
+            out.runtime_config = providers.parseRuntimeConfig(v);
+            out.model = out.runtime_config.model;
             continue;
         }
         if (std.mem.eql(u8, kind, "custom-title")) {
@@ -221,6 +230,10 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
     out.ultra_effort_events = ultra_effort_events.items;
     out.entries = try join(a, try withSiblings(a, records.items, chain.items, &seen));
     if (out.broken_chain and out.entries.len > 0 and out.entries[0].message.role == .assistant) out.entries = try addStart(a, out.entries, chain.items[0].parent.?);
+    if (out.model == null) if (extractLastAssistantModel(out.entries)) |found| {
+        out.model = found.model;
+        out.model_provider = found.provider;
+    };
     if (out.recovery.strip_images_through) |through| {
         const present = for (out.entries) |e| {
             if (std.mem.eql(u8, &e.uuid, &through)) break true;
@@ -228,6 +241,31 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Loaded {
         if (!present) out.recovery.strip_images_through = null;
     }
     return out;
+}
+
+pub const AssistantModel = struct {
+    model: []const u8,
+    /// Non-null when the assistant message carried a non-empty `customProviderId`.
+    provider: ?[]const u8 = null,
+};
+
+/// Matches QC `extractLastAssistantModelFromTranscript`: returns the trimmed
+/// model (and optional `customProviderId`) of the last real assistant response,
+/// skipping meta, compact summary, empty, and `<synthetic>` entries
+/// (`isApiErrorMessage` is excluded on decode).
+pub fn extractLastAssistantModel(entries: []const c.Entry) ?AssistantModel {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const e = entries[i];
+        if (e.message.role != .assistant) continue;
+        if (e.meta.synthetic or e.meta.kind == .compact_summary) continue;
+        const model = util.trimSpace(e.meta.model orelse continue);
+        if (model.len == 0 or std.mem.eql(u8, model, synthetic_model)) continue;
+        const prov = if (e.message.provider) |p| (if (p.len > 0) p else null) else null;
+        return .{ .model = model, .provider = prov };
+    }
+    return null;
 }
 
 /// QC does not write again what a compaction keeps word for word. The last
@@ -1046,4 +1084,53 @@ test "resume: decodes forkedFrom and QC plan attachments without re-sending them
     try std.testing.expectEqual(@as(usize, 1), loaded.plan_events.len);
     try std.testing.expectEqual(@as(@TypeOf(loaded.plan_events[0].kind), .exit), loaded.plan_events[0].kind);
     try std.testing.expectEqualStrings("22222222-2222-4222-8222-222222222222", &loaded.plan_events[0].after_uuid.?);
+}
+
+test "resume: runtime-config restores full fields and falls back to last assistant model" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Last runtime-config replaces earlier ones completely (including explicit nulls).
+    const multi_rc =
+        \\{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"message":{"role":"user","content":"hi"}}
+        \\{"type":"runtime-config","sessionId":"s","model":"p/old","reasoningEffort":"low","contextWindow":200000,"generation":{"temperature":0.2},"timestamp":1}
+        \\{"type":"runtime-config","sessionId":"s","model":"p/new","reasoningEffort":"high","contextWindow":null,"generation":{"temperature":0.7,"reasoning":{"effort":"high","preserve":false}},"timestamp":2}
+        \\
+    ;
+    const l1 = try parse(a, multi_rc);
+    try std.testing.expectEqualStrings("p/new", l1.model.?);
+    try std.testing.expectEqual(providers.Effort.high, l1.runtime_config.reasoning_effort.set);
+    try std.testing.expectEqual(@as(@TypeOf(l1.runtime_config.context_window), .cleared), l1.runtime_config.context_window);
+    try std.testing.expectEqual(@as(f64, 0.7), l1.runtime_config.generation.set.temperature.?);
+    try std.testing.expectEqual(false, l1.runtime_config.generation.set.preserve.?);
+
+    // Without runtime-config model, falls back to last real assistant message,
+    // skipping compact summary, meta, <synthetic>, empty, and API error messages.
+    const fallback_raw =
+        \\{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"message":{"role":"user","content":"hi"}}
+        \\{"type":"assistant","uuid":"22222222-2222-4222-8222-222222222222","parentUuid":"11111111-1111-4111-8111-111111111111","message":{"id":"m1","role":"assistant","model":"p/older","content":[{"type":"text","text":"one"}]}}
+        \\{"type":"assistant","uuid":"33333333-3333-4333-8333-333333333333","parentUuid":"22222222-2222-4222-8222-222222222222","message":{"id":"m2","role":"assistant","model":"  p/real  ","content":[{"type":"text","text":"two"}]}}
+        \\{"type":"assistant","uuid":"44444444-4444-4444-8444-444444444444","parentUuid":"33333333-3333-4333-8333-333333333333","isCompactSummary":true,"message":{"id":"m3","role":"assistant","model":"p/compact","content":[{"type":"text","text":"sum"}]}}
+        \\{"type":"assistant","uuid":"55555555-5555-4555-8555-555555555555","parentUuid":"44444444-4444-4444-8444-444444444444","isMeta":true,"message":{"id":"m4","role":"assistant","model":"p/meta","content":[{"type":"text","text":"meta"}]}}
+        \\{"type":"assistant","uuid":"66666666-6666-4666-8666-666666666666","parentUuid":"55555555-5555-4555-8555-555555555555","message":{"id":"m5","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"syn"}]}}
+        \\{"type":"assistant","uuid":"77777777-7777-4777-8777-777777777777","parentUuid":"66666666-6666-4666-8666-666666666666","isApiErrorMessage":true,"message":{"id":"m6","role":"assistant","model":"p/err","content":[{"type":"text","text":"err"}]}}
+        \\{"type":"runtime-config","sessionId":"s","reasoningEffort":"medium","timestamp":3}
+        \\
+    ;
+    const l2 = try parse(a, fallback_raw);
+    try std.testing.expectEqualStrings("p/real", l2.model.?);
+    try std.testing.expect(l2.model_provider == null);
+    try std.testing.expect(l2.runtime_config.model == null);
+    try std.testing.expectEqual(providers.Effort.medium, l2.runtime_config.reasoning_effort.set);
+
+    // Custom-provider assistant message preserves customProviderId for model-key lookup.
+    const custom_fallback =
+        \\{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"message":{"role":"user","content":"hi"}}
+        \\{"type":"assistant","uuid":"22222222-2222-4222-8222-222222222222","parentUuid":"11111111-1111-4111-8111-111111111111","modelSource":"custom","customProviderId":"myprov","message":{"id":"m1","role":"assistant","model":"m2","content":[{"type":"text","text":"ok"}]}}
+        \\
+    ;
+    const l3 = try parse(a, custom_fallback);
+    try std.testing.expectEqualStrings("m2", l3.model.?);
+    try std.testing.expectEqualStrings("myprov", l3.model_provider.?);
 }

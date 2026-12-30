@@ -124,6 +124,7 @@ request; anything not listed here is a failure.
 | Variables that hold provider keys stay unexpanded in the settings of a project | The same: `env` there could hand them to commands |
 | Two processes cannot continue the same session | QC lets both write |
 | `--delete-session` refuses to delete a session that another process has open: one that holds its lock, one of QC that is registered in `~/.qoder/sessions`, or one that this program never opened and that changed in the last five minutes | QC has no cross-process session lock, and registers only some sessions |
+| `--delete-session` matches UUIDs case-insensitively (consistent with `--resume`) | QC's `SessionSelector.findSession` compares UUIDs case-sensitively (`===`), rejecting uppercase UUIDs |
 | Messages in a resumed session that QC keeps as `attachment` or `system` records (reminders, output of hooks, lists of skills) are not sent again | The environment, agents, skills and instructions are described anew; the conversation itself is complete |
 | Without `-m`, a resumed session that used a model of a Qoder account goes on with the model in the settings | There is no Qoder platform |
 | Removing a rule, asked for by an SDK host, is saved | QC forgets it at the end of the session. Like there, `replaceRules` only adds to the file |

@@ -16,6 +16,11 @@ pub const Selector = struct {
     /// Command-line parameters. They apply to the main conversation, and to
     /// what works for it with the same model.
     overrides: providers.Overrides = .{},
+    /// Session-scoped runtime-config restored from a resumed transcript,
+    /// applied only when selecting `resumed_model_key` (above `settings`,
+    /// below CLI `overrides`).
+    resumed_model_key: ?[]const u8 = null,
+    resumed: providers.RuntimeConfig = .{},
 
     pub fn choose(s: *const Selector, arena: Allocator, ctx: c.SelectContext) c.SelectError!c.Selection {
         if (ctx.purpose == .subagent) if (ctx.parent) |parent| return s.forAgent(arena, ctx, parent);
@@ -70,14 +75,32 @@ pub const Selector = struct {
         return x.params.context_window;
     }
 
+    /// Effective main-conversation preferences for `key` (settings overlaid
+    /// with any restored session `runtime-config` and CLI `overrides`), used
+    /// both for request selection and for writing `runtime-config` records.
+    pub fn effectivePreferences(s: *const Selector, arena: Allocator, key: []const u8) Allocator.Error!providers.Preferences {
+        const model: ?*const providers.ModelInfo = if (s.catalog.find(key)) |ref| ref.model else null;
+        return s.mainPreferences(arena, key, model);
+    }
+
+    fn mainPreferences(s: *const Selector, arena: Allocator, key: []const u8, model: ?*const providers.ModelInfo) Allocator.Error!providers.Preferences {
+        var prefs: providers.Preferences = if (s.settings) |st| try providers.preferencesFor(arena, st, key) else .{};
+        if (s.resumed_model_key) |rk| if (std.mem.eql(u8, rk, key) and s.resumed.hasAnyOverride()) {
+            applyRuntimeConfig(&prefs, s.resumed, s.overrides, model);
+        };
+        if (s.overrides.reset_effort) prefs.effort = null;
+        if (s.overrides.reset_thinking) prefs.thinking = null;
+        return prefs.merge(s.overrides.preferences);
+    }
+
     fn selection(s: *const Selector, arena: Allocator, ref: providers.Ref, ctx: c.SelectContext) Allocator.Error!c.Selection {
-        var prefs: providers.Preferences = if (s.settings) |st| try providers.preferencesFor(arena, st, ref.model.key) else .{};
         const for_main = ctx.agent_id == null and (ctx.purpose == .main or (inherits(ctx.purpose) and std.mem.eql(u8, ref.model.key, ctx.main_key)));
-        if (for_main) {
-            if (s.overrides.reset_effort) prefs.effort = null;
-            if (s.overrides.reset_thinking) prefs.thinking = null;
-            prefs = prefs.merge(s.overrides.preferences);
-        }
+        var prefs: providers.Preferences = if (for_main)
+            try s.mainPreferences(arena, ref.model.key, ref.model)
+        else if (s.settings) |st|
+            try providers.preferencesFor(arena, st, ref.model.key)
+        else
+            .{};
         if (ctx.effort) |text| if (providers.effortOrBudget(text)) |e| {
             prefs = prefs.merge(.{ .effort = e });
         };
@@ -85,6 +108,81 @@ pub const Selector = struct {
         return .{ .provider = ref.provider, .model = ref.model, .params = providers.resolveParams(ref.model, prefs) };
     }
 };
+
+/// Applies resumed `runtime-config` fields in QC order (`generation`, then
+/// `reasoningEffort`, then `contextWindow`), respecting CLI overrides and
+/// skipping values unsupported by `model`.
+fn applyRuntimeConfig(
+    prefs: *providers.Preferences,
+    rc: providers.RuntimeConfig,
+    cli: providers.Overrides,
+    model: ?*const providers.ModelInfo,
+) void {
+    const cli_reasoning = cli.hasReasoningOverride();
+    switch (rc.generation) {
+        .absent => {},
+        .cleared => {
+            prefs.temperature = null;
+            prefs.top_p = null;
+            prefs.top_k = null;
+            prefs.max_output_tokens = null;
+            if (!cli_reasoning) {
+                prefs.effort = null;
+                prefs.thinking = null;
+                prefs.preserve = null;
+            }
+        },
+        .set => |g| {
+            prefs.temperature = g.temperature;
+            prefs.top_p = g.top_p;
+            prefs.top_k = if (g.top_k) |k| @floatFromInt(k) else null;
+            prefs.max_output_tokens = g.max_output_tokens;
+            if (!cli_reasoning) {
+                prefs.preserve = g.preserve;
+                const supports_thinking = model == null or model.?.supportsThinking();
+                prefs.thinking = if (g.thinking) |t|
+                    (if (t == .disabled or supports_thinking) t else null)
+                else if (g.reasoning_enabled == false)
+                    .disabled
+                else
+                    null;
+                const g_effort: ?providers.Effort = if (g.effort) |e|
+                    e
+                else if (g.reasoning_enabled == false or (prefs.thinking != null and prefs.thinking.? == .disabled))
+                    .none
+                else
+                    null;
+                if (g_effort) |e| {
+                    if (effortSupported(model, e)) prefs.effort = e;
+                } else {
+                    prefs.effort = null;
+                }
+            }
+        },
+    }
+    if (!cli_reasoning) switch (rc.reasoning_effort) {
+        .absent => {},
+        .cleared => prefs.effort = null,
+        .set => |e| if (effortSupported(model, e)) {
+            prefs.effort = e;
+        },
+    };
+    if (cli.preferences.context_window == null) switch (rc.context_window) {
+        .absent => {},
+        .cleared => prefs.context_window = null,
+        .set => |w| if (model == null or w <= model.?.context_window) {
+            prefs.context_window = w;
+        },
+    };
+}
+
+fn effortSupported(model: ?*const providers.ModelInfo, effort: providers.Effort) bool {
+    const m = model orelse return true;
+    if (effort == .none) return true;
+    if (!m.supportsThinking()) return false;
+    if (m.efforts.len == 0) return true;
+    return std.mem.findScalar(providers.Effort, m.efforts, effort) != null;
+}
 
 fn inherits(purpose: types.Purpose) bool {
     return purpose == .compact or purpose == .subagent;
@@ -253,4 +351,146 @@ test "providers select: modelListText formatting and truncation" {
         "MODEL\nqwen4-max (bailian/qwen4-max)\np/same\nLong Model (provider/very-long-model-identifier-exc…)\n",
         got,
     );
+}
+
+test "providers select: restored runtime-config precedence, clearing, and bounds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const models = [_]providers.ModelInfo{
+        .{
+            .id = "m1",
+            .key = "p/m1",
+            .display_name = "m1",
+            .context_window = 200_000,
+            .thinking_modes = &.{.enabled},
+            .efforts = &.{ .low, .medium, .high },
+        },
+        .{ .id = "m2", .key = "p/m2", .display_name = "m2", .context_window = 128_000 },
+    };
+    const list = [_]providers.ProviderConfig{.{
+        .id = "p",
+        .base_url = "http://h",
+        .api_key = "k",
+        .protocol = .chat,
+        .auth = .bearer,
+        .default_model = "m1",
+        .models = &models,
+    }};
+    const st: settings.Settings = .{
+        .merged = try json.parse(a,
+            \\{"model":{"preferences":{"p/m1":{"temperature":0.2,"contextWindow":128000,"reasoning":{"effort":"medium"}}}}}
+        ),
+        .layers = .initFill(json.emptyObject()),
+        .warnings = &.{},
+    };
+    const base_ctx: c.SelectContext = .{ .purpose = .main, .session_id = "s", .agent_id = null, .turn_index = 0, .main_key = "p/m1" };
+
+    // Restores generation, reasoningEffort, and contextWindow over settings.
+    const restored_sel: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .resumed_model_key = "p/m1",
+        .resumed = .{
+            .model = "p/m1",
+            .generation = .{ .set = .{ .temperature = 0.6, .top_k = 40, .max_output_tokens = 4096, .effort = .low, .preserve = false } },
+            .reasoning_effort = .{ .set = .high },
+            .context_window = .{ .set = 180_000 },
+        },
+    };
+    const r1 = try restored_sel.choose(a, base_ctx);
+    try std.testing.expectEqual(@as(f64, 0.6), r1.params.temperature.?);
+    try std.testing.expectEqual(@as(f64, 40), r1.params.top_k.?);
+    try std.testing.expectEqual(@as(u32, 4096), r1.params.max_output_tokens);
+    try std.testing.expectEqual(providers.Effort.high, r1.params.effort.?);
+    try std.testing.expectEqual(false, r1.params.preserve.?);
+    try std.testing.expectEqual(@as(u32, 180_000), r1.params.context_window);
+
+    // Explicit null clears settings values; generation: null leaves contextWindow untouched.
+    const clear_gen_only: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .resumed_model_key = "p/m1",
+        .resumed = .{ .generation = .cleared },
+    };
+    const p_cleared = try clear_gen_only.effectivePreferences(a, "p/m1");
+    try std.testing.expect(p_cleared.temperature == null);
+    try std.testing.expect(p_cleared.effort == null);
+    try std.testing.expectEqual(@as(u32, 128_000), p_cleared.context_window.?);
+
+    const clear_ctx: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .resumed_model_key = "p/m1",
+        .resumed = .{ .context_window = .cleared },
+    };
+    try std.testing.expect((try clear_ctx.effectivePreferences(a, "p/m1")).context_window == null);
+    try std.testing.expectEqual(@as(u32, 200_000), (try clear_ctx.choose(a, base_ctx)).params.context_window);
+
+    // CLI reasoning override wins over transcript reasoning while still restoring sampling fields.
+    const cli_wins: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .overrides = .{ .preferences = .{ .effort = .low } },
+        .resumed_model_key = "p/m1",
+        .resumed = .{
+            .generation = .{ .set = .{ .temperature = 0.7, .effort = .high, .thinking = .{ .enabled = 2048 } } },
+            .reasoning_effort = .{ .set = .high },
+            .context_window = .{ .set = 160_000 },
+        },
+    };
+    const p_cli = try cli_wins.effectivePreferences(a, "p/m1");
+    try std.testing.expectEqual(providers.Effort.low, p_cli.effort.?);
+    try std.testing.expect(p_cli.thinking == null);
+    try std.testing.expectEqual(@as(f64, 0.7), p_cli.temperature.?);
+    try std.testing.expectEqual(@as(u32, 160_000), p_cli.context_window.?);
+
+    // Unsupported effort or contextWindow is skipped without failing, and
+    // selecting a different model ignores resumed runtime-config.
+    const out_of_bounds: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .resumed_model_key = "p/m1",
+        .resumed = .{
+            .reasoning_effort = .{ .set = .max },
+            .context_window = .{ .set = 500_000 },
+        },
+    };
+    const p_oob = try out_of_bounds.effectivePreferences(a, "p/m1");
+    try std.testing.expectEqual(providers.Effort.medium, p_oob.effort.?);
+    try std.testing.expectEqual(@as(u32, 128_000), p_oob.context_window.?);
+
+    const other_prefs = try restored_sel.effectivePreferences(a, "p/m2");
+    try std.testing.expect(other_prefs.temperature == null and other_prefs.context_window == null);
+
+    // Restoring `thinking: disabled` alongside an effort keeps thinking disabled.
+    const disabled_with_effort: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .resumed_model_key = "p/m1",
+        .resumed = .{
+            .generation = .{ .set = .{ .thinking = .disabled, .effort = .high } },
+            .reasoning_effort = .{ .set = .high },
+        },
+    };
+    const r_dis = try disabled_with_effort.choose(a, base_ctx);
+    try std.testing.expect(r_dis.params.thinkingDisabled());
+    try std.testing.expectEqual(providers.Thinking.disabled, r_dis.params.thinking.?);
+
+    // Unsupported generation effort preserves settings effort; unsupported
+    // thinking mode on a non-thinking model is not carried into effectivePreferences.
+    const bad_gen_effort: Selector = .{
+        .catalog = .{ .providers = &list },
+        .settings = st,
+        .resumed_model_key = "p/m1",
+        .resumed = .{ .generation = .{ .set = .{ .effort = .max } } },
+    };
+    try std.testing.expectEqual(providers.Effort.medium, (try bad_gen_effort.effectivePreferences(a, "p/m1")).effort.?);
+
+    const non_thinking_gen: Selector = .{
+        .catalog = .{ .providers = &list },
+        .resumed_model_key = "p/m2",
+        .resumed = .{ .generation = .{ .set = .{ .thinking = .{ .enabled = 2048 } } } },
+    };
+    try std.testing.expect((try non_thinking_gen.effectivePreferences(a, "p/m2")).thinking == null);
 }

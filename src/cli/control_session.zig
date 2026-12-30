@@ -925,6 +925,7 @@ pub const ControlSession = struct {
         s.session.o.model_display = ref.model.display_name;
         s.session.o.model_wire = ref.model.id;
         s.updateBudget() catch {}; // the list of skills is only longer or shorter then
+        if (s.session.noted) s.session.recordRuntimeConfig() catch {};
         return true;
     }
 

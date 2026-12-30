@@ -423,6 +423,14 @@ const App = struct {
         if (declared.items.len > 0 and !(sdk and lines))
             return app.fail(exit_code.failure, "Error: MCP servers of type \"sdk\" need an SDK that runs them.\n", .{});
         const loaded = choice.loaded orelse q.resume_session.Loaded{};
+        if (choice.source != null) if (loaded.worktree_session) |wt| {
+            // Match QC `artifactProjectRoot`: store a worktree fork's transcript
+            // under the original project bucket so it survives worktree removal.
+            plan.data.project = try std.fs.path.join(a, &.{ plan.data.root, "projects", try q.paths.encodeProject(a, wt.original_cwd) });
+            if (args.session_id != null and q.util.exists(app.io, try plan.data.transcript(a, choice.id))) {
+                return app.fail(exit_code.input, "Session ID {s} is already in use.\n", .{choice.id});
+            }
+        };
         if (loaded.bad_lines > 0) app.warn("Warning: {d} damaged lines of the session were skipped.", .{loaded.bad_lines});
         if (loaded.broken_chain) app.warn("Warning: the start of the session is missing.", .{});
         if (loaded.recovery.strip_images_through != null) app.warn("{s}", .{q.recovery.resumedWarning()});
@@ -450,10 +458,22 @@ const App = struct {
             for (warnings.items) |w| app.warn("{s}", .{w});
             const configured = plan.settings.string(&.{ "model", "name" }) orelse "";
             // A session of qodercli can have used a model of a Qoder account,
-            // whose name has no provider.
-            const resumed = if (loaded.model) |m| (if (catalog.find(m) != null or std.mem.findScalar(u8, m, '/') != null) m else null) else null;
+            // whose name has no provider. When falling back to the last
+            // assistant message, also try `<customProviderId>/<model>` and
+            // ignore unknown wire model snapshots without failing resume.
+            const resumed: ?[]const u8 = if (loaded.model) |m| blk: {
+                if (loaded.runtime_config.model != null) {
+                    break :blk if (catalog.find(m) != null or std.mem.findScalar(u8, m, '/') != null) m else null;
+                }
+                if (catalog.find(m)) |ref| break :blk ref.model.key;
+                if (loaded.model_provider) |prov| {
+                    const qualified = try std.fmt.allocPrint(a, "{s}/{s}", .{ prov, m });
+                    if (catalog.find(qualified)) |ref| break :blk ref.model.key;
+                }
+                break :blk null;
+            } else null;
             model_key = args.model orelse resumed orelse configured;
-            if (args.model == null and resumed == null) if (loaded.model) |m| if (catalog.find(configured) != null)
+            if (args.model == null and resumed == null and loaded.model_provider == null) if (loaded.model) |m| if (catalog.find(configured) != null)
                 app.warn("Warning: the session used the model \"{s}\" of a Qoder account, which is not available here. It continues with {s}.", .{ m, configured });
             if (catalog.find(model_key)) |ref| {
                 display = ref.model.display_name;
@@ -466,7 +486,16 @@ const App = struct {
                 display = model_key;
                 wire_model = model_key;
             }
-            custom.init(rt, app.env, .{ .catalog = catalog, .settings = plan.settings, .overrides = args.overrides });
+            const expected_resume_model = resumed orelse loaded.model;
+            const should_restore_runtime_config = choice.loaded != null and loaded.runtime_config.hasAnyOverride() and
+                (if (expected_resume_model) |rm| std.mem.eql(u8, model_key, rm) else args.model == null);
+            custom.init(rt, app.env, .{
+                .catalog = catalog,
+                .settings = plan.settings,
+                .overrides = args.overrides,
+                .resumed_model_key = if (should_restore_runtime_config) model_key else null,
+                .resumed = if (should_restore_runtime_config) loaded.runtime_config else .{},
+            });
             custom.max_attempts = if (args.max_model_request_retries) |r|
                 r + 1
             else
@@ -529,8 +558,10 @@ const App = struct {
         q.bash_tool.ShellSnapshot.cleanupStale(a, app.io, plan.data.root);
         bash.applyTestOverrides(app.env, test_tools);
         var monitor = q.monitor_tool.Monitor.initFromEnv(&bash, args.input_format == .text and !(sdk and lines), app.env, test_tools);
-        const session_original_cwd: []const u8 = if (choice.source == null)
-            if (loaded.worktree_session) |wt| wt.original_cwd else if (loaded.worktree_pending_exit_state) |wt| wt.original_cwd else plan.cwd
+        const session_original_cwd: []const u8 = if (loaded.worktree_session) |wt|
+            wt.original_cwd
+        else if (choice.source == null)
+            if (loaded.worktree_pending_exit_state) |wt| wt.original_cwd else plan.cwd
         else
             plan.cwd;
         var workflow_cache = q.workflow_cache.Cache.init(app.gpa);
@@ -650,7 +681,11 @@ const App = struct {
             .allowed = args.allowed_tools,
             .disallowed = try std.mem.concat(a, []const u8, &.{ args.disallowed_tools, try app.leftOut(plan, builtin.items) }),
             // The history of a copied session still points at these files.
-            .readable = if (choice.source) |id| try a.dupe([]const u8, &.{try plan.data.toolResults(a, id)}) else &.{},
+            .readable = if (choice.source) |id| blk: {
+                var src_data = plan.data;
+                if (choice.source_project_dir) |pdir| src_data.project = pdir;
+                break :blk try a.dupe([]const u8, &.{try src_data.toolResults(a, id)});
+            } else &.{},
             .mode = mode,
             .plan_file = initial_plan_file,
             .local = try app.alwaysAllowed(servers),
@@ -795,6 +830,12 @@ const App = struct {
             } else if (loaded.worktree_pending_exit_state) |pending_state| {
                 try worktree_session.settlePendingExit(pending_state);
             }
+        } else if (loaded.worktree_session) |wt_state| {
+            const attached = q.worktree_session.WorktreeSession.toAttachedForkWorktreeSession(wt_state, choice.id);
+            try worktree_session.restoreOnResume(attached);
+            if (worktree_session.activeState()) |act| {
+                worktree_session.recordState(act, false) catch {};
+            }
         }
 
         const definitions = try app.loadAgents(plan, catalog);
@@ -887,8 +928,11 @@ const App = struct {
         const kw_trigger_enabled = if (plan.settings.get(&.{"workflowKeywordTriggerEnabled"})) |v| (if (v == .bool) v.bool else true) else true;
         var ultracode_enabled = args.ultracode_requested;
         if (!ultracode_enabled and settings_ultracode and !args.has_explicit_ordinary_effort) {
-            const stored_prefs = try q.providers.preferencesFor(a, plan.settings, model_key);
-            if (stored_prefs.effort == null) {
+            const effective_prefs = if (fake == null)
+                try custom.selector.effectivePreferences(a, model_key)
+            else
+                try q.providers.preferencesFor(a, plan.settings, model_key);
+            if (effective_prefs.effort == null) {
                 ultracode_enabled = true;
                 if (fake == null) {
                     custom.selector.overrides.preferences.effort = .xhigh;

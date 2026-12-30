@@ -37,6 +37,8 @@ pub const Choice = struct {
     project_dir: ?[]const u8 = null,
     /// Working directory corresponding to `project_dir`.
     project_cwd: ?[]const u8 = null,
+    /// Project bucket where `source` lives when forking across worktrees.
+    source_project_dir: ?[]const u8 = null,
 };
 
 pub const Result = union(enum) {
@@ -95,6 +97,7 @@ pub fn choose(a: Allocator, io: Io, data: DataPaths, cwd: []const u8, o: Options
         .lock = lock,
         .project_dir = if (!o.fork and chosen.project_dir.len > 0) chosen.project_dir else null,
         .project_cwd = if (!o.fork and chosen.project_cwd.len > 0) chosen.project_cwd else null,
+        .source_project_dir = if (o.fork and chosen.project_dir.len > 0) chosen.project_dir else null,
     } };
 }
 
@@ -156,7 +159,7 @@ pub fn deleteSessionWithEnv(a: Allocator, io: Io, env: ?*const Environ.Map, data
     var target: ?resume_mod.Session = null;
     var index: usize = 0;
     for (sessions, 1..) |s, i| {
-        if (std.mem.eql(u8, s.id, trimmed)) {
+        if (std.ascii.eqlIgnoreCase(s.id, trimmed)) {
             target = s;
             index = i;
             break;
@@ -271,7 +274,7 @@ fn openElsewhere(a: Allocator, io: Io, data: DataPaths, id: []const u8) Allocato
         const pid = std.fmt.parseInt(std.c.pid_t, e.name[0 .. e.name.len - ".json".len], 10) catch continue;
         if (pid <= 0) continue;
         const text = dir.readFileAlloc(io, e.name, a, .limited(256 << 10)) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else continue;
-        if (!std.mem.eql(u8, json.str(json.parseOrNull(a, text) orelse continue, "sessionId"), id)) continue;
+        if (!std.ascii.eqlIgnoreCase(json.str(json.parseOrNull(a, text) orelse continue, "sessionId"), id)) continue;
         const r = std.c.kill(pid, @fromBackingInt(@intCast(0)));
         if (r == 0 or std.c.errno(r) == .PERM) return true;
     }
@@ -509,4 +512,34 @@ test "delete-session: removes only the target session and refuses open sessions"
     try std.testing.expect(withinRoot("/projects/-w", "/"));
     try std.testing.expect(withinRoot("/a/b", "/a/"));
     try std.testing.expect(!withinRoot("/ab/c", "/a"));
+}
+
+test "delete-session: UUID matching is case-insensitive" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const data: DataPaths = .{
+        .root = try std.fs.path.join(a, &.{ root, "zig-home" }),
+        .project = try std.fs.path.join(a, &.{ root, "zig-home", "projects", "-w" }),
+    };
+    const lower = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+    const upper = "A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D";
+    const mixed = "a1B2c3D4-e5F6-4a7B-8c9D-0e1F2a3B4c5D";
+
+    for ([_][]const u8{ upper, mixed }) |query| {
+        const line = try std.fmt.allocPrint(a, "{{\"type\":\"user\",\"uuid\":\"41111111-2222-4333-8444-555555555555\",\"cwd\":\"/w\",\"message\":{{\"content\":\"hi\"}}}}\n{{\"type\":\"custom-title\",\"sessionId\":\"{s}\",\"customTitle\":\"Case Session\"}}\n", .{lower});
+        const tr = try data.transcript(a, lower);
+        try util.writeFile(io, tr, line);
+        try Io.Dir.cwd().setTimestamps(io, tr, .{ .modify_timestamp = .init(.{ .nanoseconds = 100 * std.time.ns_per_s }) });
+        try util.writeFile(io, try std.fmt.allocPrint(a, "{s}/out.txt", .{try data.toolResults(a, lower)}), "res");
+
+        const del = (try deleteSession(a, io, data, "/w", query)).deleted;
+        try std.testing.expect(std.mem.startsWith(u8, del, "Deleted session 1: Case Session ("));
+        try std.testing.expect(!util.exists(io, tr));
+        try std.testing.expect(!util.exists(io, try data.sessionDir(a, lower)));
+    }
 }

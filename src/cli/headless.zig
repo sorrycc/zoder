@@ -791,6 +791,30 @@ pub const Session = struct {
         s.compactor.system = system;
     }
 
+    /// Writes a `runtime-config` metadata line reflecting the active model and
+    /// effective main-session preferences (matching QC `recordTranscriptRuntimeConfig`).
+    pub fn recordRuntimeConfig(s: *Session) error{OutOfMemory}!void {
+        var scratch: std.heap.ArenaAllocator = .init(s.rt.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const prefs: providers.Preferences = if (s.o.selector) |sel|
+            try sel.effectivePreferences(a, s.scope.model_key)
+        else
+            .{};
+        const effort_val: json.Value = if (prefs.effort) |e| .{ .string = @tagName(e) } else .null;
+        const window_val: json.Value = if (prefs.context_window) |w| .{ .integer = w } else .null;
+        const gen_val = try providers.generationToJson(a, prefs);
+        try s.o.store.note(.{
+            .type = "runtime-config",
+            .sessionId = s.scope.session_id,
+            .model = s.scope.model_key,
+            .reasoningEffort = effort_val,
+            .contextWindow = window_val,
+            .generation = gen_val,
+            .timestamp = Io.Clock.real.now(s.rt.io).toMilliseconds(),
+        });
+    }
+
     /// Writes the records that belong to a new run and a new prompt.
     fn record(s: *Session, prompt_text: []const u8) error{OutOfMemory}!void {
         const store = s.o.store;
@@ -798,15 +822,7 @@ pub const Session = struct {
         if (!s.noted) {
             s.noted = true;
             try store.note(.{ .type = "workspace-directories", .sessionId = id, .directories = s.scope.workspace.write_roots });
-            try store.note(.{
-                .type = "runtime-config",
-                .sessionId = id,
-                .model = s.scope.model_key,
-                .reasoningEffort = null,
-                .contextWindow = null,
-                .generation = null,
-                .timestamp = Io.Clock.real.now(s.rt.io).toMilliseconds(),
-            });
+            try s.recordRuntimeConfig();
             if (s.custom_title) |t| if (t.len > 0) {
                 try store.note(.{ .type = "custom-title", .sessionId = id, .customTitle = t });
             };
@@ -2078,4 +2094,77 @@ test "headless: signal exit code wins over EIO and EPIPE output errors" {
     emitter.lost = error.NoSpaceLeft;
     try std.testing.expectEqual(exit_code.failure, s.finalExitCode(null));
     try std.testing.expect(std.mem.find(u8, err_w.buffered(), "NoSpaceLeft") != null);
+}
+
+test "headless: recordRuntimeConfig persists effort, contextWindow, and generation" {
+    const t: c.Runtime.Testing = try .init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.rt.io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "session.jsonl" });
+
+    const models = [_]providers.ModelInfo{.{
+        .id = "m1",
+        .key = "p/m1",
+        .display_name = "m1",
+        .context_window = 200_000,
+        .thinking_modes = &.{.enabled},
+        .efforts = &.{ .low, .medium, .high },
+    }};
+    const list = [_]providers.ProviderConfig{.{
+        .id = "p",
+        .base_url = "http://h",
+        .api_key = "k",
+        .protocol = .chat,
+        .auth = .bearer,
+        .default_model = "m1",
+        .models = &models,
+    }};
+    const sel: select_mod.Selector = .{
+        .catalog = .{ .providers = &list },
+        .overrides = .{ .preferences = .{
+            .effort = .high,
+            .context_window = 160_000,
+            .temperature = 0.4,
+            .max_output_tokens = 8192,
+            .preserve = false,
+        } },
+    };
+
+    var empty_view: c.ToolView = .{};
+    const scope = try @import("../runtime/Scope.zig").create(t.rt, .{
+        .session_id = "11111111-2222-4333-8444-555555555555",
+        .model_key = "p/m1",
+        .cwd = root,
+        .tools = &empty_view,
+    });
+    defer scope.release();
+    var store: Store = undefined;
+    store.init(t.rt, .{
+        .header = .{ .session_id = scope.session_id, .cwd = root, .version = "0" },
+        .path = path,
+    });
+
+    var s: Session = undefined;
+    s.rt = t.rt;
+    s.scope = scope;
+    s.o.store = &store;
+    s.o.selector = &sel;
+    try s.recordRuntimeConfig();
+    store.deinit();
+
+    const resume_mod = @import("../session/resume.zig");
+    const loaded = try resume_mod.load(a, t.rt.io, path);
+    try std.testing.expectEqualStrings("p/m1", loaded.model.?);
+    try std.testing.expectEqual(providers.Effort.high, loaded.runtime_config.reasoning_effort.set);
+    try std.testing.expectEqual(@as(u32, 160_000), loaded.runtime_config.context_window.set);
+    const g = loaded.runtime_config.generation.set;
+    try std.testing.expectEqual(@as(f64, 0.4), g.temperature.?);
+    try std.testing.expectEqual(@as(u32, 8192), g.max_output_tokens.?);
+    try std.testing.expectEqual(providers.Effort.high, g.effort.?);
+    try std.testing.expectEqual(false, g.preserve.?);
 }
